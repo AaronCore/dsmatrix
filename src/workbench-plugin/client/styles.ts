@@ -1,3 +1,5 @@
+import { releaseNotesCss } from '../../main/release-notes.ts'
+
 const STYLE_ID = 'dsh-desktop-workbench-style'
 
 const CSS = `
@@ -437,6 +439,25 @@ const CSS = `
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+${releaseNotesCss('.dsh_wb_updateNotes', {
+  text: 'var(--dsw-alias-label-secondary, #61666b)',
+  strong: 'var(--dsw-alias-label-primary, #0f1115)',
+  border: 'var(--dsw-alias-border-l2, rgba(0, 0, 0, .08))',
+  surface: 'var(--dsw-alias-bg-module-platform, rgba(127, 127, 127, .08))',
+})}
+.dsh_wb_updateNotesTitle {
+  margin: 0 0 8px;
+}
+.dsh_wb_updateNotes {
+  max-height: 300px;
+  margin: 0;
+  padding: 2px 8px 3px 2px;
+  overflow-wrap: anywhere;
+  scrollbar-gutter: stable;
+}
+.dsh_wb_updateNotes:focus-visible {
+  outline-offset: -2px;
 }
 .dsh_wb_toolbar {
   display: flex;

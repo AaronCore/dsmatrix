@@ -1,18 +1,42 @@
 /** Desktop Workbench and official Settings coexist on a fresh bundled profile. */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { _electron as electron } from 'playwright-core'
 import { sanitizedElectronEnv } from './lib/electron-env.mjs'
 import { openOfficialSettings, settleFirstRunDialogs } from './lib/open-official-settings.mjs'
+import { requiredPlatformKeys } from './release-artifacts.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+const updatePayload = Buffer.alloc(256 * 1024, 1)
+const updateHash = createHash('sha256').update(updatePayload).digest('hex')
 for (const language of ['zh', 'en']) {
 const home = mkdtempSync(join(tmpdir(), 'dsh-official-settings-'))
 let app
+let downloadResponse
+const updateServer = createServer((req, res) => {
+  if (req.url === '/latest.json') {
+    const url = `http://127.0.0.1:${updateServer.address().port}/installer.bin`
+    const platforms = Object.fromEntries(requiredPlatformKeys().map(key => [key, { url, sha256: updateHash }]))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ version: '99.0.0', notes: '### Release highlights\n- **Updated** `dsh`.', platforms }))
+  } else if (req.url === '/installer.bin') {
+    downloadResponse = res
+    res.writeHead(200, { 'content-length': updatePayload.length })
+    res.write(updatePayload.subarray(0, updatePayload.length / 4))
+  } else {
+    res.writeHead(404).end()
+  }
+})
 try {
+  await new Promise((resolve, reject) => {
+    updateServer.once('error', reject)
+    updateServer.listen(0, '127.0.0.1', resolve)
+  })
   const desktopHome = join(home, 'desktop')
   mkdirSync(desktopHome)
   writeFileSync(join(desktopHome, 'settings.json'), JSON.stringify({ connectionMode: 'smart', smartRuntimes: ['bundled'], localWebPort: 0 }))
@@ -20,7 +44,9 @@ try {
   writeFileSync(join(home, 'dsh/settings.yaml'), 'locale:\n  preference: ' + language + '\n')
   app = await electron.launch({ args: [join(root, '.build/main.mjs'), '--user-data-dir=' + join(home, 'chromium')],
     env: { ...sanitizedElectronEnv(), DSH_HOME: join(home, 'dsh'), DSH_DESKTOP_HOME: desktopHome,
-      DSH_DESKTOP_SKIP_PROBE: '1', DSH_DESKTOP_SKIP_INSTALLED_DSH: '1', DSH_DESKTOP_SKIP_UPDATE_PROMPT: '1' } })
+      DSH_DESKTOP_SKIP_PROBE: '1', DSH_DESKTOP_SKIP_INSTALLED_DSH: '1', DSH_DESKTOP_SKIP_UPDATE_PROMPT: '1',
+      DSH_DESKTOP_SKIP_UPDATE_CHECK: '1', DSH_DESKTOP_UPDATE_DRY_RUN: '1', DSH_DESKTOP_UPDATE_GITHUB_API: '',
+      DSH_DESKTOP_UPDATE_FEED: `http://127.0.0.1:${updateServer.address().port}/latest.json` } })
   const page = await app.firstWindow()
   // Hosted Windows display scaling can leave the 1280-DIP BrowserWindow below
   // the official UI's desktop breakpoint. Pin a desktop CSS viewport so the
@@ -82,6 +108,19 @@ try {
 
   await page.getByRole('tab', { name: labels.updates, exact: true }).click()
   await page.getByRole('heading', { name: labels.updateHeading, exact: true }).waitFor()
+  const notes = page.getByRole('region', { name: language === 'en' ? "What's new" : '本次更新', exact: true })
+  assert.equal(await notes.count(), 0)
+  await page.getByRole('button', { name: language === 'en' ? 'Check for Updates' : '检查更新', exact: true }).click()
+  await notes.getByRole('heading', { name: 'Release highlights' }).waitFor({ timeout: 10_000 })
+  assert.equal(await notes.locator('li strong').textContent(), 'Updated')
+  assert.equal(await notes.locator('li code').textContent(), 'dsh')
+  const install = page.getByRole('button', { name: language === 'en' ? 'Download & Install' : '下载并安装', exact: true })
+  await install.click()
+  await page.getByText(language === 'en' ? 'Downloading update 25%…' : '正在下载更新 25%…', { exact: true }).waitFor()
+  assert.ok(await notes.isVisible())
+  downloadResponse.end(updatePayload.subarray(updatePayload.length / 4))
+  await install.waitFor()
+
   await openOfficialSettings(page)
   const general = page.getByRole('dialog').getByText(/^(通用设置|General|General Settings)$/).first()
   await general.click()
@@ -89,9 +128,11 @@ try {
   await page.keyboard.press('Escape')
   await general.waitFor({ state: 'hidden' })
   await page.getByRole('heading', { name: labels.updateHeading, exact: true }).waitFor()
-  console.log('official-settings: PASS; bundled DSH ' + status.dshVersion + '; ' + language + '; Workbench, source draft, updates, and official settings')
+  console.log('official-settings: PASS; bundled DSH ' + status.dshVersion + '; ' + language + '; Workbench, source draft, update notes during download, and official settings')
 } finally {
   await app?.close()
+  updateServer.closeAllConnections()
+  await new Promise(resolve => updateServer.close(resolve))
   rmSync(home, { recursive: true, force: true })
 }
 }

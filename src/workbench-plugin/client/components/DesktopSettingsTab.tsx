@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../../../main/agent-runtime-copy.ts'
 import { formatMarketInstallationStatus } from '../../../main/market-status-copy.ts'
+import { renderReleaseNotes } from '../../../main/release-notes.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import { DesktopMonitorIcon, PinIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { ConnectionStatus, DesktopBridge, SmartRuntimeId, TranslateFn, UpdateState } from '../types.ts'
@@ -243,6 +244,8 @@ export function PersonalDesktopPage({
   const update = useWorkbench(s => s.update)
   const sidebarPinned = useWorkbench(s => s.sidebarPinned)
   const chinese = isChinese()
+  const releaseNotes = update?.info?.notes ?? ''
+  const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
 
   const baselineMode = status?.selectedMode ?? 'smart'
   const baselineRuntimes = status?.smartRuntimes !== undefined && status.smartRuntimes.length > 0
@@ -975,6 +978,20 @@ export function PersonalDesktopPage({
                   )}
                   {updateText !== '' && (
                     <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
+                  )}
+                  {releaseNotesMarkup.__html !== '' && (
+                    <section>
+                      <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
+                        {t('set.update.notes')}
+                      </h3>
+                      <div
+                        className="dsh_wb_updateNotes"
+                        role="region"
+                        aria-labelledby="dsh-wb-update-notes-title"
+                        tabIndex={0}
+                        dangerouslySetInnerHTML={releaseNotesMarkup}
+                      />
+                    </section>
                   )}
                 </div>
               </div>

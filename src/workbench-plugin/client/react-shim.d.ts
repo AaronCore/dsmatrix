@@ -34,6 +34,8 @@ declare namespace React {
     title?: string
     role?: string
     hidden?: boolean
+    tabIndex?: number
+    dangerouslySetInnerHTML?: { __html: string }
     style?: Record<string, string | number | undefined>
     children?: ReactNode
     onClick?: (event: MouseEvent<T>) => void
