@@ -21,7 +21,8 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'dsh-console-login-'))
 const config = loadConfig({
   DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'c'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'console-e2e', DSH_TENANT_NAME: 'Console E2E', DSH_GATEWAY: 'none', DSH_BOOTSTRAP_TOKEN: 'boot-console-e2e',
+  DSH_TENANT_ID: 'console-e2e', DSH_TENANT_NAME: 'Console E2E', DSH_GATEWAY: 'none',
+  DSH_BOOTSTRAP_TOKEN: 'boot-console-e2e', DSH_DEV_LOGIN: '1',
 })
 const server = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
 let browser
@@ -48,12 +49,15 @@ app.whenReady().then(() => {
     cwd: root,
   })
   const page = await browser.firstWindow()
+  const pageErrors = []
+  page.on('pageerror', (error) => { pageErrors.push(error) })
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
   await page.locator('#bootstrap-token').fill('boot-console-e2e')
   await page.getByRole('button', { name: /登录并开始初始化|Sign in to start setup/ }).click()
   await page.locator('.bootstrap-wizard').waitFor()
-  console.log('✓ bootstrap token signs the console into the initialization wizard')
+  await page.locator('.security-banner').waitFor()
+  console.log('✓ bootstrap token signs the console into the initialization wizard (with dev-login banner)')
 
   await page.getByRole('button', { name: /一键开启账号密码登录|Enable password sign-in/ }).click()
   const createFirst = page.getByRole('button', { name: /新建首位管理员|Create first administrator/ })
@@ -112,6 +116,7 @@ app.whenReady().then(() => {
   await page.locator('dialog').waitFor({ state: 'detached' })
   console.log('✓ saving an untested OIDC configuration opens a nested explicit-risk confirmation')
 
+  assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-login: PASS')
 } finally {
   if (browser !== undefined) await browser.close().catch(() => undefined)

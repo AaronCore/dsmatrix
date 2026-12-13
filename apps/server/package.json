@@ -1,6 +1,6 @@
 {
   "name": "@dsh-desktop-pro/server",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "DSH Desktop Pro management server: organisation sign-in, desired-state distribution, devices and audit",
   "private": true,
   "type": "module",

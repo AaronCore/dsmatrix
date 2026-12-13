@@ -180,7 +180,7 @@ function shell(crumbs, content) {
           : !hasUsableAdmin
             ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSH_DEV_LOGIN 设为 0 并重启')
             : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSH_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
-        const actionBtn = !canWrite()
+        const actionBtn = !ctx.canWrite()
           ? null
           : !hasMethod
             ? h('a', { class: 'btn small', href: '#/identity' }, t('前往配置'))
