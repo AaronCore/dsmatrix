@@ -41,8 +41,9 @@ app.whenReady().then(() => {
 });
 `)
 
+  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
   browser = await electron.launch({
-    args: [main],
+    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
     env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
     cwd: root,
   })

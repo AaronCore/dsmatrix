@@ -240,6 +240,8 @@ export function OverviewTab({
                 </div>
               ) : t('wb.overview.noModels')}
             </dd>
+            <dt>{t('wb.overview.webSearch')}</dt>
+            <dd>{t('wb.overview.webSearchUnavailable')}</dd>
             <dt>{t('wb.overview.deniedTools')}</dt>
             <dd>
               {deniedLabel !== '' ? (
