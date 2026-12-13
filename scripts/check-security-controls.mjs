@@ -14,6 +14,7 @@ import { API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, PROTOCOL
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { identityConfigFingerprint } from '../apps/server/src/identity/fingerprint.ts'
 import { createEnterpriseController } from '../src/main/enterprise/controller.ts'
 import { PLAIN_CODEC, ServerSession, SessionError } from '../src/main/enterprise/server-session.ts'
 
@@ -612,6 +613,330 @@ try {
   assert.equal(standaloneCfg.passwordLogin, true)
 
   console.log('✓ standalone password auth (strength, lockout, unlock, forced change, self-change, directory fallback, standalone config)')
+
+  // --- Stage 5 integration checks: zero-config bootstrap startup, 3-state password policy, single-page console login, anti-lockout ---
+  const noMethodDb = await openDb('sqlite:' + join(work, 'no-method.sqlite'))
+  try {
+    const noMethodCfg = loadConfig({
+      PORT: '0',
+      DSH_PUBLIC_URL: 'http://127.0.0.1',
+      DSH_SERVER_SECRET: 'z'.repeat(40),
+      DSH_GATEWAY: 'none',
+    })
+    await assert.rejects(
+      () => createApp({ config: noMethodCfg, db: noMethodDb }),
+      /configure a sign-in/,
+      'createApp must refuse startup when neither env nor DB nor bootstrap token provides a sign-in method',
+    )
+  } finally {
+    await noMethodDb.close()
+  }
+
+  // Bootstrap-only startup (zero SSO/password/dev in .env) -> configure admins_only + admin password -> restart without bootstrap token or dev login
+  const bootDbPath = 'sqlite:' + join(work, 'boot-flow.sqlite')
+  const bootDb1 = await openDb(bootDbPath)
+  const bootCfg1 = loadConfig({
+    PORT: '0',
+    DSH_PUBLIC_URL: 'http://127.0.0.1',
+    DSH_SERVER_SECRET: 'b'.repeat(40),
+    DSH_TENANT_ID: 'boot-org',
+    DSH_BOOTSTRAP_TOKEN: 'boot-only-token',
+    DSH_GATEWAY: 'none',
+  })
+  const bootApp1 = await createApp({ config: bootCfg1, db: bootDb1 })
+  try {
+    const bootBase = await bootApp1.listen()
+    bootCfg1.publicUrl = bootBase
+    const bSess = await fetch(bootBase + '/admin/api/session', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'boot-only-token' }),
+    })
+    assert.equal(bSess.status, 200)
+    const bCookie = extractCookie(bSess.headers, 'dsh_console')
+    const bAdmin = async (method, path, body) => {
+      const res = await fetch(bootBase + path, {
+        method,
+        headers: { cookie: bCookie, ...body !== undefined && { 'content-type': 'application/json' } },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+      return { status: res.status, body: await res.json().catch(() => null), headers: res.headers }
+    }
+
+    // Enable admins_only break-glass password mode and create first admin with mustChangePassword=true
+    const modeRes = await bAdmin('PATCH', '/admin/api/organization', { passwordLoginMode: 'admins_only' })
+    assert.equal(modeRes.status, 200)
+    assert.equal(modeRes.body.passwordLoginMode, 'admins_only')
+    assert.equal(modeRes.body.passwordLoginEnabled, false)
+
+    const createdAdmin = await bAdmin('POST', '/admin/api/users', {
+      name: 'Break Glass Admin', email: 'bg@boot.example', role: 'admin',
+      password: 'InitPassword1', mustChangePassword: true,
+    })
+    assert.equal(createdAdmin.status, 200)
+    const createdMember = await bAdmin('POST', '/admin/api/users', {
+      name: 'Regular Member', email: 'mem@boot.example', role: 'member',
+      password: 'MemberPass1', mustChangePassword: false,
+    })
+    assert.equal(createdMember.status, 200)
+
+    // Client /v1/discovery hides password in admins_only mode; console /admin/api/bootstrap shows password with scope=admins_only
+    const discRes = await fetch(bootBase + '/v1/discovery')
+    const discBody = await discRes.json()
+    assert.equal(discBody.signIn.some(m => m.id === 'password'), false, 'admins_only must hide password from client discovery')
+    const bsBody = await (await fetch(bootBase + '/admin/api/bootstrap')).json()
+    assert.equal(bsBody.passwordLoginMode, 'admins_only')
+    assert.equal(bsBody.signIn.find(m => m.id === 'password')?.scope, 'admins_only')
+
+    // Client password login is rejected in admins_only mode
+    const clientFlow = await bootApp1.auth.startFlow('client', { redirect: 'http://127.0.0.1:4321/callback', state: 'st1', challenge: 'x'.repeat(43) })
+    await assert.rejects(
+      () => bootApp1.auth.passwordLogin(clientFlow.id, 'bg@boot.example', 'InitPassword1'),
+      err => err.code === 'password_login_disabled',
+      'client flow must reject password login when passwordLoginMode is admins_only',
+    )
+
+    // Single-page console login: wrong password -> 401; regular member -> 403; admin -> must_change_password -> change -> closes bootstrap
+    const loginFlowCount = async () => Number((await bootDb1.get('SELECT COUNT(*) AS n FROM login_flows'))?.n ?? 0)
+    const flowsBeforeFailedLogins = await loginFlowCount()
+    const badPwRes = await fetch(bootBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'bg@boot.example', password: 'WrongPassword9' }),
+    })
+    assert.equal(badPwRes.status, 401)
+    assert.equal((await badPwRes.json()).error, 'invalid_credentials')
+
+    const memLoginRes = await fetch(bootBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mem@boot.example', password: 'MemberPass1' }),
+    })
+    assert.equal(memLoginRes.status, 403)
+    assert.equal((await memLoginRes.json()).error, 'not_an_administrator')
+    assert.equal(await loginFlowCount(), flowsBeforeFailedLogins, 'failed single-page logins must not leave login_flows rows behind')
+
+    const mustChangeRes = await fetch(bootBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'bg@boot.example', password: 'InitPassword1' }),
+    })
+    assert.equal(mustChangeRes.status, 200)
+    const mustChangeBody = await mustChangeRes.json()
+    assert.equal(mustChangeBody.status, 'must_change_password')
+    const flowCookie = extractCookie(mustChangeRes.headers, 'dsh_auth_flow')
+    assert.ok(flowCookie)
+
+    const changedRes = await fetch(bootBase + '/admin/api/login/password/change', {
+      method: 'POST', headers: { 'content-type': 'application/json', cookie: flowCookie },
+      body: JSON.stringify({ flowId: mustChangeBody.flowId, newPassword: 'FinalAdmin99', confirmPassword: 'FinalAdmin99' }),
+    })
+    assert.equal(changedRes.status, 200)
+    assert.equal((await changedRes.json()).status, 'ok')
+    assert.ok(extractCookie(changedRes.headers, 'dsh_console'))
+    assert.equal(await bootApp1.auth.bootstrapOpen(), false, 'formal console password login closes bootstrap')
+  } finally {
+    await bootApp1.close()
+  }
+
+  // Restart the SAME database with NO DSH_BOOTSTRAP_TOKEN and NO DSH_DEV_LOGIN and NO .env SSO -> succeeds using DB passwordLoginMode
+  const bootDb2 = await openDb(bootDbPath)
+  const bootCfg2 = loadConfig({
+    PORT: '0',
+    DSH_PUBLIC_URL: 'http://127.0.0.1',
+    DSH_SERVER_SECRET: 'b'.repeat(40),
+    DSH_TENANT_ID: 'boot-org',
+    DSH_GATEWAY: 'none',
+  })
+  const bootApp2 = await createApp({ config: bootCfg2, db: bootDb2 })
+  try {
+    const bootBase2 = await bootApp2.listen()
+    bootCfg2.publicUrl = bootBase2
+    const loginRes = await fetch(bootBase2 + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'bg@boot.example', password: 'FinalAdmin99' }),
+    })
+    assert.equal(loginRes.status, 200)
+    const adminCookie2 = extractCookie(loginRes.headers, 'dsh_console')
+    const admin2 = async (method, path, body) => {
+      const res = await fetch(bootBase2 + path, {
+        method,
+        headers: { cookie: adminCookie2, ...body !== undefined && { 'content-type': 'application/json' } },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+
+    // Anti-lockout: cannot turn off password login when it is the only formal method
+    const lockOff = await admin2('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })
+    assert.equal(lockOff.status, 409)
+    assert.equal(lockOff.body.error, 'last_sign_in_method')
+
+    // Anti-lockout: cannot clear the last active administrator's password when no SSO exists
+    const bgUser = (await admin2('GET', '/admin/api/users')).body.find(u => u.email === 'bg@boot.example')
+    const lockClear = await admin2('DELETE', '/admin/api/users/' + bgUser.id + '/password')
+    assert.equal(lockClear.status, 409)
+    assert.equal(lockClear.body.error, 'last_password_admin')
+
+    const backupAdmin = await admin2('POST', '/admin/api/users', {
+      name: 'Backup Admin', email: 'backup@boot.example', role: 'admin',
+      password: 'BackupPass1', mustChangePassword: false,
+    })
+    assert.equal(backupAdmin.status, 200)
+    const backupLoginRes = await fetch(bootBase2 + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'backup@boot.example', password: 'BackupPass1' }),
+    })
+    assert.equal(backupLoginRes.status, 200)
+    const backupCookie = extractCookie(backupLoginRes.headers, 'dsh_console')
+    assert.ok(backupCookie)
+    const backupAdminApi = async (method, path, body) => {
+      const res = await fetch(bootBase2 + path, {
+        method,
+        headers: { cookie: backupCookie, ...body !== undefined && { 'content-type': 'application/json' } },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+    assert.equal((await admin2('DELETE', '/admin/api/users/' + backupAdmin.body.id + '/password')).status, 200)
+    const demoteLastPasswordAdmin = await backupAdminApi('PATCH', '/admin/api/users/' + bgUser.id, { role: 'member' })
+    assert.equal(demoteLastPasswordAdmin.status, 409)
+    assert.equal(demoteLastPasswordAdmin.body.error, 'last_password_admin')
+
+    const csvDemoteRes = await fetch(bootBase2 + '/admin/api/users/import', {
+      method: 'POST', headers: { cookie: backupCookie, 'content-type': 'text/csv' },
+      body: 'name,email,department,role\nBreak Glass Admin,bg@boot.example,,member\n',
+    })
+    assert.equal(csvDemoteRes.status, 200)
+    const csvDemoteBody = await csvDemoteRes.json()
+    assert.equal(csvDemoteBody.errors.length, 1)
+    const bgAfterDemoteAttempts = (await admin2('GET', '/admin/api/users')).body.find(u => u.id === bgUser.id)
+    assert.equal(bgAfterDemoteAttempts.role, 'admin')
+
+    const raceAdmin = await admin2('POST', '/admin/api/users', {
+      name: 'Race Admin', email: 'race@boot.example', role: 'admin',
+      password: 'RacePass1', mustChangePassword: false,
+    })
+    assert.equal(raceAdmin.status, 200)
+    const [raceDemote, raceClear] = await Promise.all([
+      backupAdminApi('PATCH', '/admin/api/users/' + bgUser.id, { role: 'member' }),
+      backupAdminApi('DELETE', '/admin/api/users/' + raceAdmin.body.id + '/password'),
+    ])
+    assert.deepEqual([raceDemote.status, raceClear.status].sort(), [200, 409])
+    const passwordAdminRow = await bootDb2.get("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''", [bootApp2.store.tenantId])
+    assert.ok(Number(passwordAdminRow?.n ?? 0) >= 1, 'concurrent admin mutations must not remove the last password-holding administrator')
+
+    // A merely configured but never proven OIDC provider must not count as a
+    // usable formal sign-in method when the password fallback is removed.
+    const addOidc = await backupAdminApi('PUT', '/admin/api/identity/oidc', {
+      issuer: 'http://127.0.0.1:9998', clientId: 'cid-1', label: 'Temp SSO',
+    })
+    assert.equal(addOidc.status, 200)
+    const unverifiedOff = await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })
+    assert.equal(unverifiedOff.status, 409)
+    assert.equal(unverifiedOff.body.error, 'sign_in_method_unverified')
+
+    const provenOidc = {
+      issuer: 'http://127.0.0.1:9998', clientId: 'cid-1', scopes: 'openid profile email', label: 'Temp SSO',
+      trustEmail: false, fetchUserInfo: true,
+    }
+    await bootDb2.run('INSERT INTO external_identities (tenant_id, provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4, $5)', [
+      bootApp2.store.tenantId, 'oidc', 'backup-at-idp', backupAdmin.body.id, Date.now(),
+    ])
+    await bootDb2.run('INSERT INTO auth_method_verifications (tenant_id, provider, user_id, config_hash, verified_at) VALUES ($1, $2, $3, $4, $5)', [
+      bootApp2.store.tenantId, 'oidc', backupAdmin.body.id, identityConfigFingerprint('b'.repeat(40), provenOidc), Date.now(),
+    ])
+    const identityHealth = await backupAdminApi('GET', '/admin/api/identity')
+    assert.equal(identityHealth.status, 200)
+    assert.equal(identityHealth.body.authHealth.verifiedSsoAdminCount, 1)
+    assert.equal((await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })).status, 200)
+    const lockDelOidc = await backupAdminApi('DELETE', '/admin/api/identity/oidc')
+    assert.equal(lockDelOidc.status, 409)
+    assert.equal(lockDelOidc.body.error, 'last_sign_in_method')
+    const replaceLastVerified = await backupAdminApi('PUT', '/admin/api/identity/oidc', {
+      issuer: 'http://127.0.0.1:9998', clientId: 'cid-2', label: 'Temp SSO',
+    })
+    assert.equal(replaceLastVerified.status, 409, 'the last verified SSO configuration cannot be invalidated while password fallback is off')
+    assert.equal(replaceLastVerified.body.error, 'sso_reverification_required')
+
+    // Legacy boolean writes cannot silently round-trip administrators-only mode
+    // back to off; an explicit three-state mode is required. `true` remains the
+    // historical "everyone may use passwords" meaning.
+    assert.equal((await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginMode: 'admins_only' })).status, 200)
+    const legacyFalse = await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginEnabled: false })
+    assert.equal(legacyFalse.status, 400)
+    assert.equal(legacyFalse.body.error, 'password_login_mode_required')
+    const legacyTrue = await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginEnabled: true })
+    assert.equal(legacyTrue.status, 200)
+    assert.equal(legacyTrue.body.passwordLoginMode, 'all')
+    assert.equal((await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginMode: 'admins_only' })).status, 200)
+
+    // Changing the OIDC configuration invalidates the earlier proof, even
+    // though a provider configuration still exists.
+    const changeOidc = await backupAdminApi('PUT', '/admin/api/identity/oidc', {
+      issuer: 'http://127.0.0.1:9998', clientId: 'cid-2', label: 'Temp SSO',
+    })
+    assert.equal(changeOidc.status, 200)
+    const staleProofOff = await backupAdminApi('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })
+    assert.equal(staleProofOff.status, 409)
+    assert.equal(staleProofOff.body.error, 'sign_in_method_unverified')
+    assert.equal((await backupAdminApi('DELETE', '/admin/api/identity/oidc')).status, 200, 'a password fallback lets IT remove an unproven SSO configuration')
+  } finally {
+    await bootApp2.close()
+  }
+
+  // Single-page dev login does NOT close bootstrap_closed_at
+  const devDb = await openDb('sqlite:' + join(work, 'dev-login.sqlite'))
+  const devCfg = loadConfig({
+    PORT: '0',
+    DSH_PUBLIC_URL: 'http://127.0.0.1',
+    DSH_SERVER_SECRET: 'd'.repeat(40),
+    DSH_TENANT_ID: 'dev-org',
+    DSH_DEV_LOGIN: '1',
+    DSH_BOOTSTRAP_TOKEN: 'dev-boot',
+    DSH_GATEWAY: 'none',
+  })
+  const devApp = await createApp({ config: devCfg, db: devDb })
+  try {
+    const devBase = await devApp.listen()
+    devCfg.publicUrl = devBase
+    await devApp.store.createUser({ name: 'Dev Admin', email: 'dev@dev.example', role: 'admin' })
+    const devRes = await fetch(devBase + '/admin/api/login/dev', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev@dev.example' }),
+    })
+    assert.equal(devRes.status, 200)
+    const devCookie = extractCookie(devRes.headers, 'dsh_console')
+    assert.ok(devCookie)
+    assert.equal(await devApp.auth.bootstrapOpen(), true, 'dev login must not close bootstrap')
+    const devAdmin = async (method, path, body) => {
+      const res = await fetch(devBase + path, {
+        method,
+        headers: { cookie: devCookie, ...body !== undefined && { 'content-type': 'application/json' } },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+    const devLoginFlowCount = async () => Number((await devDb.get('SELECT COUNT(*) AS n FROM login_flows'))?.n ?? 0)
+    const flowsBeforeDisabledPasswordLogin = await devLoginFlowCount()
+    const disabledPasswordRes = await fetch(devBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: '', password: '' }),
+    })
+    assert.equal(disabledPasswordRes.status, 403)
+    assert.equal((await disabledPasswordRes.json()).error, 'password_login_disabled')
+    assert.equal(await devLoginFlowCount(), flowsBeforeDisabledPasswordLogin, 'disabled password login must not create login_flows rows')
+
+    assert.equal((await devAdmin('PATCH', '/admin/api/organization', { passwordLoginMode: 'admins_only' })).status, 200)
+    assert.equal((await devAdmin('POST', '/admin/api/users', {
+      name: 'Dev Backup', email: 'dev-backup@dev.example', role: 'admin', password: 'DevAdmin99', mustChangePassword: false,
+    })).status, 200)
+    await devDb.run('UPDATE tenants SET bootstrap_closed_at = $1 WHERE id = $2', [Date.now(), devApp.store.tenantId])
+    const devBypassAttempt = await devAdmin('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })
+    assert.equal(devBypassAttempt.status, 409, 'DSH_DEV_LOGIN must not bypass formal sign-in lockout protection')
+    assert.equal(devBypassAttempt.body.error, 'last_sign_in_method')
+
+  } finally {
+    await devApp.close()
+  }
+
+  console.log('✓ zero-config bootstrap startup, 3-state password policy, single-page console login, dev-login guard, and anti-lockout verified')
   console.log('security-controls: PASS')
 } finally {
   await app.close()

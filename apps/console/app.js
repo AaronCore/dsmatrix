@@ -162,10 +162,39 @@ function shell(crumbs, content) {
     h('header', { class: 'topbar' },
       topbarNav,
       h('div', { class: 'spacer' }),
+      me?.role === 'auditor' && badge(t('只读 · 审计员'), 'plain'),
       languageSwitch(),
       triggerBtn,
       menuHost),
-    h('main', { class: 'content' }, content)))
+    h('main', { class: 'content' },
+      (() => {
+        const health = me?.authHealth
+        if (health?.devLoginEnabled !== true) return null
+        const hasSso = (health.formalSsoCount ?? 0) > 0
+        const hasPw = Boolean(health.passwordLoginMode && health.passwordLoginMode !== 'off')
+        const hasMethod = hasSso || hasPw
+        const hasVerifiedSsoAdmin = (health.verifiedSsoAdminCount ?? 0) > 0
+        const hasUsableAdmin = (health.activeAdminCount ?? 0) > 0 && (hasVerifiedSsoAdmin || (hasPw && (health.passwordAdminCount ?? 0) > 0))
+        const subText = (!hasMethod
+          ? t('任何能访问服务端的人均可用成员邮箱免密登录。请先在「登录与通讯录」启用企业 SSO 或账号密码登录，再将 DSH_DEV_LOGIN 设为 0 并重启')
+          : !hasUsableAdmin
+            ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSH_DEV_LOGIN 设为 0 并重启')
+            : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSH_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
+        const actionBtn = !canWrite()
+          ? null
+          : !hasMethod
+            ? h('a', { class: 'btn small', href: '#/identity' }, t('前往配置'))
+            : !hasUsableAdmin
+              ? h('a', { class: 'btn small', href: '#/members' }, t('前往成员管理'))
+              : null
+        return h('div', { class: 'security-banner', role: 'alert' },
+          icon('alert'),
+          h('div', { class: 'security-banner-text' },
+            h('div', { class: 'security-banner-title' }, t('当前已开启免密评估登录（DSH_DEV_LOGIN=1）'), badge(t('高危模式'), 'bad')),
+            h('div', { class: 'security-banner-sub' }, subText)),
+          actionBtn)
+      })(),
+      content)))
 }
 
 /** The bootstrap session has no person behind it; name it in the console's language. */
@@ -255,6 +284,15 @@ const ctx = {
       location.assign(nextHref)
     }
   },
+  handleSelfPasswordReset() {
+    me = null
+    dirty = false
+    dirtyScope = ''
+    routeVersion += 1
+    clearReturnHash()
+    toast(t('密码已设置，请使用新密码重新登录'))
+    void login()
+  },
 }
 
 async function route() {
@@ -341,10 +379,156 @@ async function login(prefetchedInfo) {
   const methods = Array.isArray(info?.signIn) ? info.signIn : []
   const ssoMethods = methods.filter(method => method.id !== 'dev' && method.id !== 'password')
   const hasPasswordLogin = methods.some(method => method.id === 'password')
-  const hasDevLogin = methods.some(method => method.id === 'dev')
+  const passwordLoginMode = info?.passwordLoginMode ?? (hasPasswordLogin ? 'all' : 'off')
+  const hasDevLogin = info?.devLogin === true || methods.some(method => method.id === 'dev')
+
+  const buildPasswordForm = (primary) => {
+    const host = h('div', { class: 'login-inline-form' })
+    const renderLoginForm = () => {
+      const formError = h('div', { class: 'error', role: 'alert' })
+      const emailInput = h('input', {
+        type: 'email', autocomplete: 'email', placeholder: 'admin@example.com',
+        oninput: () => setFieldError(emailInput, formError, ''),
+      })
+      const pwInput = h('input', {
+        type: 'password', autocomplete: 'current-password', placeholder: t('请输入登录密码'),
+        oninput: () => setFieldError(pwInput, formError, ''),
+      })
+      const submitBtn = button(t('登录'), { type: 'submit', kind: primary ? 'primary wide' : 'wide' })
+      const submit = async (event) => {
+        event.preventDefault()
+        const email = emailInput.value.trim()
+        const password = pwInput.value
+        if (email === '' || password === '') {
+          setFieldError(email === '' ? emailInput : pwInput, formError, t('请输入邮箱和密码'))
+          ;(email === '' ? emailInput : pwInput).focus()
+          return
+        }
+        setFieldError(pwInput, formError, '')
+        submitBtn.disabled = true
+        submitBtn.classList.add('busy')
+        try {
+          const result = await api('POST', '/admin/api/login/password', { email, password })
+          if (result?.status === 'must_change_password') {
+            renderChangeForm(result.flowId, result.email ?? email)
+            return
+          }
+          location.reload()
+        } catch (failure) {
+          const msg = failure.code === 'account_locked'
+            ? tf('连续输错密码次数过多，账号已暂时锁定（约 {m} 分钟后解锁，或联系管理员解锁）', { m: failure.lockedMinutes ?? 15 })
+            : failure.message
+          setFieldError(pwInput, formError, msg)
+          pwInput.focus()
+        } finally {
+          submitBtn.disabled = false
+          submitBtn.classList.remove('busy')
+        }
+      }
+      host.replaceChildren(h('form', { onsubmit: submit },
+        h('div', { class: 'field' }, h('label', {}, t('邮箱')), emailInput),
+        h('div', { class: 'field' }, h('label', {}, t('密码')), pwInput, formError),
+        submitBtn))
+      return emailInput
+    }
+    const renderChangeForm = (flowId, email) => {
+      const formError = h('div', { class: 'error', role: 'alert' })
+      const newInput = h('input', {
+        type: 'password', autocomplete: 'new-password',
+        placeholder: t('新密码（至少 8 位，含字母和数字）'),
+        oninput: () => setFieldError(newInput, formError, ''),
+      })
+      const confirmInput = h('input', {
+        type: 'password', autocomplete: 'new-password',
+        placeholder: t('再次输入新密码'),
+        oninput: () => setFieldError(confirmInput, formError, ''),
+      })
+      const submitBtn = button(t('保存并继续登录'), { type: 'submit', kind: 'primary wide' })
+      const submit = async (event) => {
+        event.preventDefault()
+        const next = newInput.value
+        const confirm = confirmInput.value
+        const weak = next.length < 8 || next.length > 128 || !/[A-Za-z]/.test(next) || !/[0-9]/.test(next)
+        if (weak) {
+          setFieldError(newInput, formError, t('密码须为 8–128 位，且同时包含英文字母与数字'))
+          newInput.focus()
+          return
+        }
+        if (confirm !== next) {
+          setFieldError(confirmInput, formError, t('两次输入的新密码不一致'))
+          confirmInput.focus()
+          return
+        }
+        setFieldError(confirmInput, formError, '')
+        submitBtn.disabled = true
+        submitBtn.classList.add('busy')
+        try {
+          await api('POST', '/admin/api/login/password/change', { flowId, newPassword: next, confirmPassword: confirm })
+          location.reload()
+        } catch (failure) {
+          setFieldError(newInput, formError, failure.message)
+          newInput.focus()
+        } finally {
+          submitBtn.disabled = false
+          submitBtn.classList.remove('busy')
+        }
+      }
+      host.replaceChildren(h('form', { onsubmit: submit },
+        callout('info', tf('首次使用密码登录须设置新密码（{email}）', { email })),
+        h('div', { class: 'field' }, h('label', {}, t('新密码')), newInput),
+        h('div', { class: 'field' }, h('label', {}, t('确认新密码')), confirmInput, formError),
+        submitBtn,
+        button(t('返回登录'), { kind: 'ghost wide', onclick: () => { const input = renderLoginForm(); input.focus() } })))
+      newInput.focus()
+    }
+    const emailInput = renderLoginForm()
+    return { node: host, input: emailInput }
+  }
+
+  const buildDevForm = (primary) => {
+    const formError = h('div', { class: 'error', role: 'alert' })
+    const emailInput = h('input', {
+      type: 'email', autocomplete: 'email', placeholder: 'admin@example.com',
+      oninput: () => setFieldError(emailInput, formError, ''),
+    })
+    const submitBtn = button(t('使用评估邮箱登录'), { type: 'submit', kind: primary ? 'primary wide' : 'wide' })
+    const submit = async (event) => {
+      event.preventDefault()
+      const email = emailInput.value.trim()
+      if (email === '') {
+        setFieldError(emailInput, formError, t('请输入邮箱'))
+        emailInput.focus()
+        return
+      }
+      setFieldError(emailInput, formError, '')
+      submitBtn.disabled = true
+      submitBtn.classList.add('busy')
+      try {
+        await api('POST', '/admin/api/login/dev', { email })
+        location.reload()
+      } catch (failure) {
+        setFieldError(emailInput, formError, failure.message)
+        emailInput.focus()
+      } finally {
+        submitBtn.disabled = false
+        submitBtn.classList.remove('busy')
+      }
+    }
+    return {
+      input: emailInput,
+      node: h('form', { class: 'login-inline-form', onsubmit: submit },
+        h('div', { class: 'field' },
+          h('label', {}, t('评估邮箱'), ' ', badge(t('仅限试用'), 'warn plain')),
+          emailInput,
+          h('div', { class: 'help' }, t('由 DSH_DEV_LOGIN=1 控制，正式使用前请启用正式登录方式并将其设为 0 后重启')),
+          formError),
+        submitBtn),
+    }
+  }
 
   const buildSignInMethods = (primary) => {
     const items = []
+    let firstInput = null
     for (const method of ssoMethods) {
       const name = method.labels?.[lang] ?? method.label
       items.push(h('a', {
@@ -353,25 +537,36 @@ async function login(prefetchedInfo) {
       }, tf('使用{name}登录', { name })))
     }
     if (hasPasswordLogin) {
-      items.push(h('a', {
-        class: 'btn wide' + (primary && ssoMethods.length === 0 ? ' primary' : ''),
-        href: '/admin/login?idp=password',
-      }, t('使用账号密码登录')))
+      const pwPrimary = primary && ssoMethods.length === 0
+      const pw = buildPasswordForm(pwPrimary)
+      if (ssoMethods.length > 0 && passwordLoginMode === 'admins_only') {
+        items.push(h('details', { class: 'login-fold' },
+          h('summary', {}, t('管理员 / 审计员应急密码登录')),
+          pw.node))
+      } else {
+        if (ssoMethods.length > 0) items.push(h('div', { class: 'login-or' }, t('或')))
+        items.push(pw.node)
+        if (pwPrimary) firstInput ??= pw.input
+      }
     }
     if (hasDevLogin) {
-      items.push(h('a', {
-        class: 'btn wide' + (primary && ssoMethods.length === 0 && !hasPasswordLogin ? ' primary' : ''),
-        href: ssoMethods.length > 0 || hasPasswordLogin ? '/admin/login?idp=dev' : '/admin/login',
-      }, t('使用评估邮箱登录'), badge(t('仅限试用'), 'warn plain')))
-      if (ssoMethods.length === 0 && !hasPasswordLogin) {
+      const devPrimary = primary && ssoMethods.length === 0 && !hasPasswordLogin
+      const dev = buildDevForm(devPrimary)
+      if (ssoMethods.length > 0 || hasPasswordLogin) {
+        items.push(h('details', { class: 'login-fold' },
+          h('summary', {}, t('评估邮箱登录（仅限试用）')),
+          dev.node))
+      } else {
+        items.push(dev.node)
         items.push(h('div', { class: 'login-note' }, t('尚未启用正式登录方式。登录后可在「成员与组织 → 登录与通讯录」中接入企业 SSO 或启用账号密码登录')))
+        if (devPrimary) firstInput ??= dev.input
       }
     } else if (info === null) {
       items.push(h('a', { class: 'btn wide' + (primary ? ' primary' : ''), href: '/admin/login' }, t('使用企业账号登录')))
     } else if (ssoMethods.length === 0 && !hasPasswordLogin) {
-      items.push(h('div', { class: 'login-note' }, t('尚未配置企业登录方式。完成初始化后，可在「成员与组织 → 登录与通讯录」中接入飞书、钉钉、企业微信或 OIDC')))
+      items.push(h('div', { class: 'login-note' }, t('尚未配置正式登录方式。完成初始化后，可在「成员与组织 → 登录与通讯录」中接入企业 SSO（飞书、钉钉、企业微信、OIDC）或启用账号密码登录')))
     }
-    return h('div', { class: 'login-methods' }, items)
+    return { node: h('div', { class: 'login-methods' }, items), input: firstInput }
   }
 
   const buildTokenForm = (primary) => {
@@ -436,13 +631,15 @@ async function login(prefetchedInfo) {
       form.node,
       h('details', {},
         h('summary', {}, t('已有管理员账号？切换登录方式')),
-        buildSignInMethods(false)),
+        buildSignInMethods(false).node),
     )
   } else {
     if (missingBootstrap) {
       body.push(callout('warn', t('当前没有活跃管理员。首次部署请配置 DSH_BOOTSTRAP_TOKEN。已完成初始化的组织请由服务端运维人员恢复管理权限。')))
     }
-    body.push(buildSignInMethods(!missingBootstrap))
+    const methodsView = buildSignInMethods(!missingBootstrap)
+    focusTarget = methodsView.input
+    body.push(methodsView.node)
     if (setupOpen) {
       const form = buildTokenForm(false)
       body.push(

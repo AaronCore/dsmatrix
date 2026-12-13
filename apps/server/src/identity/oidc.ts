@@ -194,5 +194,39 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
         ...config.matchAttribute !== undefined && { matchAttribute: config.matchAttribute },
       }
     },
+    async test() {
+      metadata = undefined
+      const found = await discover()
+      for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
+        if (typeof found[key] !== 'string' || found[key].trim() === '') {
+          throw new IdentityError('idp_error', 'OIDC discovery missing required field: ' + key, 502)
+        }
+      }
+      if (found.issuer.replace(/\/+$/, '') !== config.issuer.replace(/\/+$/, '')) {
+        throw new IdentityError('idp_error', 'OIDC discovery issuer does not match configured issuer', 502)
+      }
+      for (const key of ['authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
+        let parsed: URL
+        try {
+          parsed = new URL(found[key])
+        } catch {
+          throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
+        }
+        const loopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]'
+        if (parsed.username !== '' || parsed.password !== '' || (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback))) {
+          throw new IdentityError('idp_error', 'OIDC discovery endpoint must use HTTPS: ' + key, 502)
+        }
+      }
+      const jwksBody = await callJson<{ keys?: unknown }>(fetchImpl, found.jwks_uri, { what: 'OIDC JWKS' })
+      if (!Array.isArray(jwksBody.keys)) {
+        throw new IdentityError('idp_error', 'OIDC JWKS did not return a keys array', 502)
+      }
+      const keyCount = String(jwksBody.keys.length)
+      const summaries = {
+        zh: 'OIDC Discovery 与 JWKS 连通性验证通过（' + keyCount + ' 个密钥）；尚未验证 Client Secret、Redirect URI 或完整登录流程',
+        en: 'OIDC Discovery and JWKS connectivity verified (' + keyCount + ' keys); client secret, redirect URI, and full sign-in flow have not been verified yet',
+      }
+      return { summary: summaries.zh, summaries }
+    },
   }
 }

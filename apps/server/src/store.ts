@@ -93,6 +93,9 @@ export const MAX_DEVICES_PER_USER_CAP = 100
 export const CLIENT_UPDATE_MODES = ['official', 'hosted'] as const
 export type ClientUpdateMode = typeof CLIENT_UPDATE_MODES[number]
 
+export const PASSWORD_LOGIN_MODES = ['off', 'admins_only', 'all'] as const
+export type PasswordLoginMode = typeof PASSWORD_LOGIN_MODES[number]
+
 export interface ClientUpdatePolicy {
   mode: ClientUpdateMode
   autoCheck?: boolean
@@ -119,9 +122,16 @@ export interface TenantRecord {
   idle_timeout_enabled: number
   idle_timeout_minutes: number
   password_login_enabled: number
+  admin_password_login_enabled: number
 }
 
-const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled'
+const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled'
+
+export function passwordLoginModeOf(row: Pick<TenantRecord, 'password_login_enabled' | 'admin_password_login_enabled'>): PasswordLoginMode {
+  if (Number(row.password_login_enabled ?? 0) !== 0) return 'all'
+  if (Number(row.admin_password_login_enabled ?? 0) !== 0) return 'admins_only'
+  return 'off'
+}
 
 function normalizeTenant(row: TenantRecord): TenantRecord {
   const policy: DeviceLimitPolicy = row.device_limit_policy === 'reject' ? 'reject' : 'kick_oldest'
@@ -143,6 +153,7 @@ function normalizeTenant(row: TenantRecord): TenantRecord {
     idle_timeout_enabled: Number(row.idle_timeout_enabled ?? 0),
     idle_timeout_minutes: Math.max(MIN_IDLE_TIMEOUT_MINUTES, Math.min(MAX_IDLE_TIMEOUT_MINUTES, Number(row.idle_timeout_minutes ?? 120) || 120)),
     password_login_enabled: Number(row.password_login_enabled ?? 0),
+    admin_password_login_enabled: Number(row.admin_password_login_enabled ?? 0),
   }
 }
 
@@ -261,6 +272,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     idleTimeoutEnabled?: unknown
     idleTimeoutMinutes?: unknown
     passwordLoginEnabled?: unknown
+    passwordLoginMode?: unknown
   }): Promise<TenantRecord> {
     const updates: string[] = []
     const params: Param[] = []
@@ -394,10 +406,21 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       params.push(patch.idleTimeoutMinutes)
       updates.push('idle_timeout_minutes = $' + String(params.length))
     }
-    if (patch.passwordLoginEnabled !== undefined) {
+    if (patch.passwordLoginMode !== undefined) {
+      if (typeof patch.passwordLoginMode !== 'string' || !(PASSWORD_LOGIN_MODES as readonly string[]).includes(patch.passwordLoginMode)) {
+        throw new HttpError(400, 'invalid_password_login_mode')
+      }
+      const mode = patch.passwordLoginMode as PasswordLoginMode
+      params.push(mode === 'all' ? 1 : 0)
+      updates.push('password_login_enabled = $' + String(params.length))
+      params.push(mode === 'admins_only' ? 1 : 0)
+      updates.push('admin_password_login_enabled = $' + String(params.length))
+    } else if (patch.passwordLoginEnabled !== undefined) {
       if (typeof patch.passwordLoginEnabled !== 'boolean') throw new HttpError(400, 'invalid_password_login_enabled')
       params.push(patch.passwordLoginEnabled ? 1 : 0)
       updates.push('password_login_enabled = $' + String(params.length))
+      params.push(0)
+      updates.push('admin_password_login_enabled = $' + String(params.length))
     }
     return retryTransaction(db, async (tx) => {
       if (updates.length > 0) {

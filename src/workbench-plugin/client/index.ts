@@ -100,9 +100,32 @@ export function apply(ctx: CordisClientContext): void {
     onSelectTab: (tab: WorkbenchTabId) => { controller.setActiveTab(tab) },
     onRefreshStatus: async () => { await controller.refreshStatus() },
     onRepinToSidebar,
-    onLoadSkills: () => controller.loadSkills(),
+    onLoadSkills: async () => { await Promise.all([controller.loadSkills(), controller.loadSkillSubmissions()]) },
     onLoadMcps: () => controller.loadMcps(),
     onLoadQuotas: () => controller.loadQuotas(),
+    onLoadAccount: () => controller.loadAccount(),
+    onRevokeDevice: async (id: string) => {
+      if (typeof bridge.connection.revokeEnterpriseDevice !== 'function') return { ok: false, error: 'Unsupported' }
+      const res = await bridge.connection.revokeEnterpriseDevice(id)
+      if (res.ok && res.account !== undefined) {
+        controller.store.patch({ account: res.account })
+      }
+      return res
+    },
+    onChangePassword: async (payload: { currentPassword: string; newPassword: string }) => {
+      if (typeof bridge.connection.changeEnterprisePassword !== 'function') return { ok: false, error: 'Unsupported' }
+      const res = await bridge.connection.changeEnterprisePassword(payload)
+      if (res.ok) await controller.loadAccount()
+      return res
+    },
+    onSubmitSkill: async (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => {
+      if (typeof bridge.connection.submitEnterpriseSkill !== 'function') return { ok: false, error: 'Unsupported' }
+      const res = await bridge.connection.submitEnterpriseSkill(payload)
+      if (res.ok && res.submissions !== undefined) {
+        controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
+      }
+      return res
+    },
     onToggleSkill: async (skill: { id: string }, installed: boolean) => {
       const res = await bridge.connection.setEnterpriseSkill({ id: skill.id, installed })
       if (res.saved && res.skills !== undefined) {

@@ -94,6 +94,19 @@ export function createFeishu(config: FeishuConfig, fetchImpl: typeof fetch = fet
       const email = info.enterprise_email || info.email
       return { provider: 'feishu', subject: info.union_id, name: info.name ?? info.union_id, ...email ? { email } : {}, emailVerified: false, directoryBound: true }
     },
+    async test() {
+      try {
+        await tenantToken()
+        await get<{ items?: unknown[] }>('/open-apis/contact/v3/departments/0/children', { fetch_child: 'true', page_size: '1', department_id_type: 'open_department_id' }, 'Feishu departments')
+        const summaries = {
+          zh: '飞书应用凭证与通讯录权限验证通过；尚未验证完整登录流程',
+          en: 'Feishu app credentials and directory permissions verified; full sign-in flow has not been verified yet',
+        }
+        return { summary: summaries.zh, summaries }
+      } catch (error) {
+        throw explainDirectoryError(error)
+      }
+    },
   }
 
   async function fetchDirectory(): Promise<DirectorySnapshot> {

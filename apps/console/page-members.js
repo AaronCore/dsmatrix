@@ -603,11 +603,81 @@ function parseCsv(text) {
   return rows
 }
 
+function csvEscapeCell(value) {
+  const raw = String(value ?? '')
+  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(raw) ? "'" + raw : raw
+  return /[",\r\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe
+}
+
+function generatedCredentialsDialog(credentials) {
+  let exported = false
+  const buildCsv = () => '\uFEFF' + [
+    ['name', 'email', 'initial_password'],
+    ...credentials.map(item => [item.name, item.email, item.password]),
+  ].map(row => row.map(csvEscapeCell).join(',')).join('\r\n') + '\r\n'
+  const download = () => {
+    exported = true
+    const blob = new Blob([buildCsv()], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = h('a', { href: url, download: 'initial-passwords.csv' })
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  return openDialog({
+    title: t('一次性初始密码分发清单'),
+    wide: true,
+    isDirty: () => !exported,
+    build: (close) => ({
+      body: [
+        callout('warn', t('以下随机初始密码仅展示这一次，关闭弹窗后服务端不会保留明文。请立即导出 CSV 并通过可信渠道分发给对应员工，成员首次登录将被强制修改密码。')),
+        table([
+          { label: t('姓名'), cell: item => item.name },
+          { label: t('邮箱'), cell: item => item.email },
+          { label: t('初始密码'), cell: item => h('code', { class: 'mono' }, item.password) },
+        ], credentials),
+      ],
+      actions: [
+        button(t('复制清单'), {
+          iconName: 'copy',
+          onclick: async () => {
+            try {
+              const lines = credentials.map(item => `${item.name}\t${item.email}\t${item.password}`).join('\n')
+              await navigator.clipboard.writeText(lines)
+              exported = true
+              toast(t('已复制初始密码清单'))
+            } catch {
+              toast(t('无法写入剪贴板，请使用「下载 CSV 凭证清单」保存'), 'bad')
+            }
+          },
+        }),
+        button(t('下载 CSV 凭证清单'), { kind: 'primary', iconName: 'download', onclick: download }),
+        button(t('我已保存，关闭'), { onclick: () => { exported = true; close() } }),
+      ],
+    }),
+  })
+}
+
 function importDialog(ctx, users = [], deptPath = () => '') {
   const text = h('textarea', { class: 'code', rows: 8, placeholder: t('name,email,department,role\n张三,zhangsan@example.com,财务部/应付组,member') })
   text.style.minHeight = '140px'
   const preview = h('div')
   const file = h('input', { type: 'file', accept: '.csv,text/csv', class: 'hidden' })
+  const passwordLoginMode = ctx.me?.organization?.passwordLoginMode ?? (ctx.me?.organization?.passwordLoginEnabled ? 'all' : 'off')
+  let generatePasswords = passwordLoginMode === 'all'
+  const genPwBox = passwordLoginMode !== 'off'
+    ? h('label', { class: 'check' + (generatePasswords ? ' on' : '') },
+      h('input', {
+        type: 'checkbox',
+        checked: generatePasswords,
+        onchange: (event) => {
+          generatePasswords = event.target.checked
+          event.target.closest('.check')?.classList.toggle('on', generatePasswords)
+        },
+      }),
+      h('div', {},
+        h('div', { class: 'check-title' }, t('为新导入成员自动生成随机初始密码')),
+        h('div', { class: 'check-desc' }, t('导入完成后弹出一次性分发清单（可导出 CSV），成员首次登录将被强制修改密码'))))
+    : null
   const existingMap = new Map()
   for (const user of users) {
     if (user.email) {
@@ -637,10 +707,14 @@ function importDialog(ctx, users = [], deptPath = () => '') {
           if (!confirmed) return
         }
         await busy(run, async () => {
-          const result = await api('POST', '/admin/api/users/import', text.value)
+          const endpoint = generatePasswords ? '/admin/api/users/import?generatePasswords=1' : '/admin/api/users/import'
+          const result = await api('POST', endpoint, text.value)
           toast(tf('新增 {created} 人，更新 {updated} 人', { created: result.created, updated: result.updated }) + (result.errors.length ? tf('，{n} 行没有导入', { n: result.errors.length }) : ''), result.errors.length ? 'bad' : '')
           close(true)
           ctx.refresh()
+          if (Array.isArray(result.credentials) && result.credentials.length > 0) {
+            void generatedCredentialsDialog(result.credentials)
+          }
         })
       } })
       const downloadTemplate = () => {
@@ -826,6 +900,7 @@ function importDialog(ctx, users = [], deptPath = () => '') {
             button(t('选择 CSV 文件'), { iconName: 'upload', onclick: () => file.click() }),
             button(t('下载 CSV 模板'), { kind: 'ghost', iconName: 'download', onclick: downloadTemplate }),
             file),
+          genPwBox,
           text, preview,
         ],
         actions: [button(t('取消'), { onclick: () => close() }), run],
@@ -858,9 +933,13 @@ function passwordDialog(ctx, person, options = {}) {
           if (setFieldError(pwInput, pwError, weak ? t('密码须为 8–128 位，且同时包含英文字母与数字') : '')) { pwInput.focus(); return }
           if (setFieldError(confirmInput, confirmError, confirmInput.value !== pw ? t('两次输入的密码不一致') : '')) { confirmInput.focus(); return }
           await api('POST', '/admin/api/users/' + person.id + '/password', { password: pw, mustChangePassword: mustChange })
-          toast(t('已保存登录密码'))
           close(true)
-          ctx.refresh()
+          if (isSelf) {
+            ctx.handleSelfPasswordReset()
+          } else {
+            toast(t('已保存登录密码'))
+            ctx.refresh()
+          }
         }),
       })
       const clearBtn = person.has_password && !isSelf

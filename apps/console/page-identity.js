@@ -265,14 +265,40 @@ export function imConfigDialog(ctx, kind, info) {
         if (firstInvalid) { firstInvalid.focus(); return false }
         return true
       }
+      const buildPayload = () => (kind === 'feishu'
+        ? { kind, appId: draft.appId.trim(), appSecret: draft.appSecret.trim(), lark: draft.lark }
+        : kind === 'dingtalk'
+          ? { kind, clientId: draft.clientId.trim(), clientSecret: draft.clientSecret.trim(), corpId: draft.corpId.trim() }
+          : { kind, corpId: draft.corpId.trim(), agentId: draft.agentId.trim(), secret: draft.secret.trim() })
+      const testResult = h('div')
+      let testedPayload = null
+      const testBtn = button(t('测试连接'), {
+        onclick: () => busy(testBtn, async () => {
+          if (!validate()) return
+          testResult.replaceChildren()
+          const payload = buildPayload()
+          try {
+            const res = await api('POST', '/admin/api/identity/directory/test', payload)
+            testedPayload = JSON.stringify(payload)
+            testResult.replaceChildren(callout('ok', res?.summaries?.[lang] || res?.summary || t('连通性测试通过')))
+          } catch (error) {
+            testedPayload = null
+            testResult.replaceChildren(callout('bad', error.message))
+          }
+        }),
+      })
       const persist = async (andSync) => {
         if (!validate()) return
-        const body = kind === 'feishu'
-          ? { kind, appId: draft.appId.trim(), appSecret: draft.appSecret.trim(), lark: draft.lark }
-          : kind === 'dingtalk'
-            ? { kind, clientId: draft.clientId.trim(), clientSecret: draft.clientSecret.trim(), corpId: draft.corpId.trim() }
-            : { kind, corpId: draft.corpId.trim(), agentId: draft.agentId.trim(), secret: draft.secret.trim() }
-        await api('PUT', '/admin/api/identity/directory', body)
+        const payload = buildPayload()
+        if (testedPayload !== JSON.stringify(payload)) {
+          const confirmed = await confirmAction({
+            title: t('保存未通过验证的配置？'),
+            text: t('当前配置尚未通过连接测试，或测试后又发生了修改。测试仅验证应用凭证与通讯录权限，不能证明完整登录流程；但保存不可达配置可能导致正式登录验证失败。建议先测试通过。'),
+            confirmLabel: t('仍然保存'),
+          })
+          if (!confirmed) return
+        }
+        await api('PUT', '/admin/api/identity/directory', payload)
         toast(tf('已接入{source}，授权登录与通讯录同步已生效', { source: provider.title() }))
         close(true)
         if (andSync) await syncNow(ctx, false)
@@ -313,8 +339,10 @@ export function imConfigDialog(ctx, kind, info) {
             h('div', { class: 'label' }, t('OAuth 回调地址（复制到应用后台）')),
             h('div', { class: 'callback-box' }, h('code', {}, callbackUrl), copyButton(callbackUrl))),
           ...fields,
+          callout('info', t('「测试连接」仅验证应用凭证与通讯录 API 权限，不会验证扫码/授权登录的完整流程。保存后请完成一次真实管理员登录验证，再关闭密码应急通道。')),
+          testResult,
         ],
-        actions: [button(t('取消'), { onclick: () => close() }), saveOnly, saveAndSync],
+        actions: [testBtn, button(t('取消'), { onclick: () => close() }), saveOnly, saveAndSync],
       }
     },
   })
@@ -360,25 +388,56 @@ export function oidcConfigDialog(ctx, info) {
       const clientIdError = h('div', { class: 'error', role: 'alert' })
       const issuerInput = h('input', { class: 'mono', value: draft.issuer, placeholder: 'https://login.example.com', oninput: (e) => { draft.issuer = e.target.value; setFieldError(issuerInput, issuerError, '') } })
       const clientIdInput = h('input', { class: 'mono', value: draft.clientId, oninput: (e) => { draft.clientId = e.target.value; setFieldError(clientIdInput, clientIdError, '') } })
-      const save = button(t('保存'), { kind: 'primary', onclick: () => busy(save, async () => {
+      const validateOidc = () => {
         let firstInvalid = null
         if (setFieldError(issuerInput, issuerError, !isAllowedOidcIssuer(draft.issuer.trim()) ? t('OIDC Issuer 须使用 https://；仅本机开发可使用 http:// 回环地址，且不能包含凭据、查询参数或锚点') : '')) firstInvalid ??= issuerInput
         if (setFieldError(clientIdInput, clientIdError, draft.clientId.trim() === '' ? t('请填写 Client ID') : '')) firstInvalid ??= clientIdInput
-        if (firstInvalid) { firstInvalid.focus(); return }
-        await api('PUT', '/admin/api/identity/oidc', {
-          issuer: draft.issuer.trim(),
-          clientId: draft.clientId.trim(),
-          clientSecret: draft.clientSecret,
-          label: draft.label,
-          scopes: draft.scopes.trim() || 'openid profile email',
-          trustEmail: draft.trustEmail,
-          fetchUserInfo: draft.fetchUserInfo,
-          captureExtraClaims: draft.captureExtraClaims,
-          claimMappings: draft.claimMappingsText,
-          matchAttribute: draft.matchAttribute.trim(),
-          nameClaim: draft.nameClaim.trim(),
-          emailClaim: draft.emailClaim.trim(),
-        })
+        if (firstInvalid) { firstInvalid.focus(); return false }
+        return true
+      }
+      const buildOidcPayload = () => ({
+        issuer: draft.issuer.trim(),
+        clientId: draft.clientId.trim(),
+        clientSecret: draft.clientSecret,
+        label: draft.label,
+        scopes: draft.scopes.trim() || 'openid profile email',
+        trustEmail: draft.trustEmail,
+        fetchUserInfo: draft.fetchUserInfo,
+        captureExtraClaims: draft.captureExtraClaims,
+        claimMappings: draft.claimMappingsText,
+        matchAttribute: draft.matchAttribute.trim(),
+        nameClaim: draft.nameClaim.trim(),
+        emailClaim: draft.emailClaim.trim(),
+      })
+      const testResult = h('div')
+      let testedPayload = null
+      const testBtn = button(t('测试连接'), {
+        onclick: () => busy(testBtn, async () => {
+          if (!validateOidc()) return
+          testResult.replaceChildren()
+          const payload = buildOidcPayload()
+          try {
+            const res = await api('POST', '/admin/api/identity/oidc/test', payload)
+            testedPayload = JSON.stringify(payload)
+            testResult.replaceChildren(callout('ok', res?.summaries?.[lang] || res?.summary || t('连通性测试通过')))
+          } catch (error) {
+            testedPayload = null
+            testResult.replaceChildren(callout('bad', error.message))
+          }
+        }),
+      })
+      const save = button(t('保存'), { kind: 'primary', onclick: () => busy(save, async () => {
+        if (!validateOidc()) return
+        const payload = buildOidcPayload()
+        if (testedPayload !== JSON.stringify(payload)) {
+          const confirmed = await confirmAction({
+            title: t('保存未通过验证的 OIDC 配置？'),
+            text: t('当前配置尚未通过 Discovery/JWKS 连接测试，或测试后又发生了修改。该测试不能验证 Client Secret、Redirect URI 注册或完整登录流程，但可避免明显的不可达配置。建议先测试通过。'),
+            confirmLabel: t('仍然保存'),
+          })
+          if (!confirmed) return
+        }
+        await api('PUT', '/admin/api/identity/oidc', payload)
         toast(t('已保存 OIDC 登录配置'))
         close(true)
         ctx.refresh()
@@ -416,8 +475,10 @@ export function oidcConfigDialog(ctx, info) {
                 field(t('姓名声明（可选）'), h('input', { class: 'mono', value: draft.nameClaim, placeholder: 'name', oninput: (e) => { draft.nameClaim = e.target.value } })),
                 field(t('邮箱声明（可选）'), h('input', { class: 'mono', value: draft.emailClaim, placeholder: 'email', oninput: (e) => { draft.emailClaim = e.target.value } })))),
           ),
+          callout('info', t('「测试连接」仅验证服务端到 OIDC Discovery 与 JWKS 的连通性；不会验证 Client Secret、Redirect URI 注册、scope 授权或完整登录流程。保存后请完成一次真实管理员登录验证，再关闭密码应急通道。')),
+          testResult,
         ],
-        actions: [button(t('取消'), { onclick: () => close() }), save],
+        actions: [testBtn, button(t('取消'), { onclick: () => close() }), save],
       }
     },
   })
@@ -429,7 +490,9 @@ export async function render(ctx) {
   const directory = info.directory
   const configuredDir = info.configured?.directory ?? null
   const configuredOidc = info.configured?.oidc ?? null
-  const passwordLoginEnabled = info.passwordLoginEnabled === true
+  const passwordLoginMode = info.passwordLoginMode ?? (info.passwordLoginEnabled === true ? 'all' : 'off')
+  const passwordAdminCount = info.authHealth?.passwordAdminCount ?? null
+  const verifiedSsoAdminCount = info.authHealth?.verifiedSsoAdminCount ?? null
   const sourceName = directory ? SOURCE_LABEL[directory.source] ?? directory.source : ''
 
   const disconnectDirectory = async () => {
@@ -485,48 +548,75 @@ export async function render(ctx) {
   })
 
   const hasOtherSso = Array.isArray(info.signIn) && info.signIn.some(m => m.id !== 'dev' && m.id !== 'password')
+  const PW_MODE_BADGE = {
+    off: { label: t('未启用'), tone: 'plain' },
+    admins_only: { label: t('仅管理员应急'), tone: 'accent' },
+    all: { label: t('全员已启用'), tone: 'ok' },
+  }
+  const PW_MODE_OPTIONS = [
+    { id: 'off', label: t('关闭') },
+    { id: 'admins_only', label: t('仅管理员应急') },
+    { id: 'all', label: t('全员启用') },
+  ]
+  const switchPasswordMode = async (nextMode, trigger) => {
+    if (nextMode === passwordLoginMode) return
+    if (nextMode === 'off') {
+      const confirmed = await confirmAction({
+        title: t('关闭账号密码登录？'),
+        text: hasOtherSso
+          ? t('关闭后成员与管理员将无法使用邮箱和密码登录客户端与控制台；服务端会要求至少一名活跃管理员已通过当前 SSO 配置成功登录')
+          : t('当前未配置其他企业 SSO 登录方式，关闭账号密码登录后将无法通过常规方式登录。确定关闭吗？'),
+        confirmLabel: t('确定关闭'),
+      })
+      if (!confirmed) return
+    }
+    await busy(trigger, async () => {
+      const updated = await api('PATCH', '/admin/api/organization', { passwordLoginMode: nextMode })
+      ctx.me.organization.passwordLoginEnabled = updated.passwordLoginEnabled
+      ctx.me.organization.passwordLoginMode = updated.passwordLoginMode
+      toast(nextMode === 'all' ? t('已对全员启用账号密码登录') : nextMode === 'admins_only' ? t('已切换为仅管理员应急密码登录') : t('已关闭账号密码登录'))
+      ctx.refresh()
+    })
+  }
+  const modeMeta = PW_MODE_BADGE[passwordLoginMode] ?? PW_MODE_BADGE.off
   const passwordPanel = panel({
     title: t('账号密码登录'),
-    description: t('允许成员使用邮箱与管理员分配的本地密码登录客户端与控制台，用于独立部署或作为企业 SSO 的兜底认证方式'),
+    description: t('按组织安全要求选择关闭、仅管理员应急（推荐搭配企业 SSO）或全员启用本地邮箱与密码登录'),
     actions: [
-      passwordLoginEnabled ? badge(t('已启用'), 'ok') : badge(t('未启用'), 'plain'),
-      writable && button(passwordLoginEnabled ? t('关闭账号密码登录') : t('启用账号密码登录'), {
-        kind: passwordLoginEnabled ? 'small' : 'small primary',
-        onclick: async (event) => {
-          const trigger = event.currentTarget
-          const next = !passwordLoginEnabled
-          if (!next) {
-            const confirmed = await confirmAction({
-              title: t('关闭账号密码登录？'),
-              text: hasOtherSso
-                ? t('关闭后成员将无法使用邮箱和密码登录客户端与控制台')
-                : t('当前未配置其他企业 SSO 登录方式，关闭账号密码登录后成员与管理员将无法通过常规方式登录。确定关闭吗？'),
-              confirmLabel: t('确定关闭'),
-            })
-            if (!confirmed) return
-          }
-          await busy(trigger, async () => {
-            const updated = await api('PATCH', '/admin/api/organization', { passwordLoginEnabled: next })
-            ctx.me.organization.passwordLoginEnabled = updated.passwordLoginEnabled
-            toast(next ? t('已启用账号密码登录') : t('已关闭账号密码登录'))
-            ctx.refresh()
-          })
-        },
-      }),
+      badge(modeMeta.label, modeMeta.tone),
+      writable && h('div', { class: 'segmented small', role: 'group', 'aria-label': t('账号密码登录策略') },
+        PW_MODE_OPTIONS.map(opt => h('button', {
+          type: 'button',
+          class: opt.id === passwordLoginMode ? 'active' : null,
+          'aria-pressed': opt.id === passwordLoginMode ? 'true' : 'false',
+          onclick: (event) => switchPasswordMode(opt.id, event.currentTarget),
+        }, opt.label))),
     ].filter(Boolean),
     body: [
-      callout('info', t('密码规则：不少于 8 位且须同时包含英文字母与数字；连续输错 5 次将自动锁定 15 分钟；初始密码首次登录须强制修改。目录同步成员默认不设本地密码，可在成员详情中按需开启。')),
-    ],
+      hasOtherSso && verifiedSsoAdminCount === 0 && callout('warn', t('当前已配置企业 SSO，但尚无活跃管理员通过当前配置成功登录。连接测试通过不等于登录可用；关闭密码应急通道前，请先使用该 SSO 完成一次真实管理员登录验证。')),
+      passwordLoginMode !== 'off' && passwordAdminCount === 0 && callout('warn', h('span', {},
+        t('当前尚无任何活跃管理员设置本地密码，请尽快为至少一位管理员设置密码以免应急时无法登录。'),
+        writable && [' ', h('a', { href: '#/members' }, t('前往设置管理员密码 →'))])),
+      callout('info', t('密码规则：不少于 8 位且须同时包含英文字母与数字；连续输错 5 次将自动锁定 15 分钟；初始密码首次登录须强制修改。「仅管理员应急」模式下客户端不暴露密码入口，普通员工仅可通过企业 SSO 登录。')),
+    ].filter(Boolean),
   })
 
   const signIn = panel({
     title: t('当前生效的登录方式'),
     flush: true,
     body: table([
-      { label: t('方式'), cell: method => h('div', {}, h('div', { class: 'cell-title' }, method.labels?.[lang] ?? method.label), method.id === 'dev' && h('div', { class: 'cell-sub' }, t('免密评估登录，仅限内网试用')), method.id === 'password' && h('div', { class: 'cell-sub' }, t('邮箱 + 本地密码，连续输错 5 次锁定 15 分钟'))) },
+      { label: t('方式'), cell: method => h('div', {},
+        h('div', { class: 'cell-title' }, method.labels?.[lang] ?? method.label),
+        method.id === 'dev' && h('div', { class: 'cell-sub' }, t('环境变量 DSH_DEV_LOGIN=1 控制，正式使用前需设为 0 并重启')),
+        method.id === 'password' && h('div', { class: 'cell-sub' }, (method.scope === 'admins_only' || passwordLoginMode === 'admins_only')
+          ? t('仅限管理员应急登录控制台，客户端不开放密码登录')
+          : t('邮箱 + 本地密码，连续输错 5 次锁定 15 分钟'))) },
       { label: t('回调地址'), cell: method => method.callbackUrl ? h('div', { class: 'title-line' }, h('code', { class: 'mono' }, method.callbackUrl), copyButton(method.callbackUrl)) : h('span', { class: 'faint' }, '—') },
-      { label: t('适用范围'), className: 'wrap', cell: method => method.id === 'dev' ? t('成员列表中的任意邮箱')
-        : method.id === 'password' ? t('已设置本地密码的在职成员（含按需设密的通讯录成员）')
+      { label: t('适用范围'), className: 'wrap', cell: method => method.id === 'dev' ? t('成员列表中的任意邮箱（免密高危）')
+        : method.id === 'password'
+          ? ((method.scope === 'admins_only' || passwordLoginMode === 'admins_only')
+            ? t('仅限已设密码的管理员与审计员登录控制台')
+            : t('已设置本地密码的在职成员（含按需设密的通讯录成员）'))
           : method.id === 'oidc' ? t('已关联账号或身份提供方已验证邮箱的成员')
             : tf('来自{source}通讯录的成员', { source: SOURCE_LABEL[method.id] ?? method.id }) },
     ], info.signIn, { emptyState: empty({ iconName: 'key', title: t('尚未配置登录方式'), text: t('请在上方接入飞书、钉钉、企业微信、OIDC 或启用账号密码登录') }) }),

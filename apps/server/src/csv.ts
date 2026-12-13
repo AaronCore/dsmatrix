@@ -29,7 +29,7 @@ export function parseCsv(text: string): string[][] {
   return rows
 }
 
-function csvCell(value: unknown): string {
+export function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? '' : String(value)
   const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(text) ? "'" + text : text
   return safe !== text || /[",\n\r]/.test(text) ? '"' + safe.replace(/"/g, '""') + '"' : safe

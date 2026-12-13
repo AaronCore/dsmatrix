@@ -64,8 +64,8 @@ export function injectManagedChatNotice(): void {
     const hint = document.createElement('p')
     hint.className = CHAT_HINT_CLASS
     hint.textContent = english
-      ? 'Cannot reach the organisation server. Check your network or company VPN, or open Desktop settings → Organisation to check the connection status and retry.'
-      : '连不上公司服务，请检查网络或公司 VPN，或打开「桌面设置 → 组织」查看连接状态后重试。'
+      ? 'Cannot reach the organisation server. Check your network or company VPN, or open Enterprise Workbench → Overview to check the connection status and retry.'
+      : '连不上公司服务，请检查网络或公司 VPN，或打开「企业工作台 → 概览」查看连接状态后重试。'
     el.appendChild(hint)
   }
 }

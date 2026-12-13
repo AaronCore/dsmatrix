@@ -1,0 +1,119 @@
+/**
+ * Browser-level regression for the single-page console sign-in and bootstrap
+ * wizard in a real Chromium session: token bootstrap, first administrator,
+ * inline password errors, forced password change, and bootstrap closure.
+ *
+ * The browser is Electron's Chromium pointed directly at the server-hosted
+ * console; no client shell code is involved.
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { _electron as electron } from 'playwright-core'
+import { createApp } from '../apps/server/src/app.ts'
+import { loadConfig } from '../apps/server/src/config.ts'
+import { openDb } from '../apps/server/src/db.ts'
+import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+const work = mkdtempSync(join(tmpdir(), 'dsh-console-login-'))
+const config = loadConfig({
+  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'c'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSH_TENANT_ID: 'console-e2e', DSH_TENANT_NAME: 'Console E2E', DSH_GATEWAY: 'none', DSH_BOOTSTRAP_TOKEN: 'boot-console-e2e',
+})
+const server = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
+let browser
+try {
+  const base = await server.listen()
+  config.publicUrl = base
+
+  const main = join(work, 'main.cjs')
+  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
+app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
+app.whenReady().then(() => {
+  const win = new BrowserWindow({
+    width: 1280, height: 900, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  win.loadURL(process.env.CONSOLE_URL);
+});
+`)
+
+  browser = await electron.launch({
+    args: [main],
+    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
+    cwd: root,
+  })
+  const page = await browser.firstWindow()
+
+  await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  await page.locator('#bootstrap-token').fill('boot-console-e2e')
+  await page.getByRole('button', { name: /登录并开始初始化|Sign in to start setup/ }).click()
+  await page.locator('.bootstrap-wizard').waitFor()
+  console.log('✓ bootstrap token signs the console into the initialization wizard')
+
+  await page.getByRole('button', { name: /一键开启账号密码登录|Enable password sign-in/ }).click()
+  const createFirst = page.getByRole('button', { name: /新建首位管理员|Create first administrator/ })
+  await createFirst.waitFor()
+  await createFirst.click()
+  const dialog = page.locator('dialog').last()
+  await dialog.getByLabel(/姓名|Name/).fill('E2E Admin')
+  await dialog.getByLabel(/邮箱|Email/).fill('e2e-admin@example.com')
+  await dialog.getByLabel(/初始登录密码|Initial password/).fill('InitPass123')
+  await dialog.getByLabel(/确认密码|Confirm password/).fill('InitPass123')
+  await dialog.locator('.check input[type="checkbox"]').check()
+  await dialog.getByRole('button', { name: /新建管理员|New administrator/ }).click()
+  await page.locator('dialog').waitFor({ state: 'detached' })
+  console.log('✓ the wizard enables password sign-in and creates the first administrator')
+
+  const switchButton = page.getByRole('button', { name: /退出并使用正式账号登录|Sign out & sign in with formal account/ })
+  await switchButton.waitFor()
+  await switchButton.click()
+  await page.locator('main.login').waitFor()
+  const loginForm = page.locator('.login-methods form').first()
+  await loginForm.waitFor()
+  await loginForm.locator('input[type="email"]').fill('e2e-admin@example.com')
+  await loginForm.locator('input[type="password"]').fill('WrongPass123')
+  await loginForm.getByRole('button', { name: /^登录$|^Sign-in$/i }).click()
+  await page.getByText(/邮箱或密码错误|Invalid email or password/).waitFor()
+  console.log('✓ a wrong password stays inline on the single-page console login')
+
+  await loginForm.locator('input[type="password"]').fill('InitPass123')
+  await loginForm.getByRole('button', { name: /^登录$|^Sign-in$/i }).click()
+  await page.getByText(/首次使用密码登录须设置新密码|Set a new password before continuing/).waitFor()
+  const newPasswords = page.locator('main.login input[autocomplete="new-password"]')
+  await newPasswords.nth(0).fill('FinalPass123')
+  await newPasswords.nth(1).fill('FinalPass123')
+  await page.getByRole('button', { name: /保存并继续登录|Save and continue/ }).click()
+  await page.locator('.shell').waitFor()
+  assert.equal(await server.auth.bootstrapOpen(), false, 'the successful formal administrator login closes bootstrap')
+  assert.equal(await page.locator('.bootstrap-wizard').count(), 0, 'the bootstrap wizard is gone for the formal administrator')
+  console.log('✓ forced password change completes in-browser, enters the console, and closes bootstrap')
+
+  await page.evaluate(() => { location.hash = '#/identity' })
+  const oidcCard = page.locator('.im-card', { hasText: /OIDC SSO/ })
+  await oidcCard.waitFor()
+  await oidcCard.getByRole('button', { name: /接入|Connect/ }).click()
+  const oidcDialog = page.locator('dialog').last()
+  await oidcDialog.getByLabel(/Issuer/).fill('https://issuer.example.com')
+  await oidcDialog.getByLabel(/Client ID/).fill('console-e2e-client')
+  await oidcDialog.getByRole('button', { name: /^保存$|^Save$/ }).click()
+  await page.getByText(/保存未通过验证的 OIDC 配置|Save an unverified OIDC configuration/).waitFor()
+  const confirmDialog = page.locator('dialog').last()
+  const confirmText = await confirmDialog.innerText()
+  assert.match(confirmText, /Discovery\/JWKS|Client Secret|Redirect URI/, 'the warning explains the limited scope of the OIDC connectivity test')
+  await confirmDialog.getByRole('button', { name: /^取消$|^Cancel$/ }).click()
+  await page.getByText(/保存未通过验证的 OIDC 配置|Save an unverified OIDC configuration/).waitFor({ state: 'detached' })
+  assert.equal(await page.locator('dialog').count(), 1, 'cancelling the risk confirmation returns to the OIDC editor')
+  await page.locator('dialog').last().getByRole('button', { name: /^取消$|^Cancel$/ }).click()
+  await page.locator('dialog').waitFor({ state: 'detached' })
+  console.log('✓ saving an untested OIDC configuration opens a nested explicit-risk confirmation')
+
+  console.log('console-login: PASS')
+} finally {
+  if (browser !== undefined) await browser.close().catch(() => undefined)
+  await server.close()
+  rmSync(work, { recursive: true, force: true })
+}

@@ -86,6 +86,19 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
       if (typeof who.userid !== 'string' || who.userid === '') throw new IdentityError('wrong_organization', 'This WeCom account is not a member of the organisation', 403)
       return { provider: 'wecom', subject: who.userid, name: who.userid, emailVerified: false, directoryBound: true }
     },
+    async test() {
+      try {
+        await appToken()
+        await get<WeComAnswer & { department?: unknown[] }>('/cgi-bin/department/list', {}, 'WeCom departments')
+        const summaries = {
+          zh: '企业微信应用凭证与通讯录权限验证通过；尚未验证完整登录流程',
+          en: 'WeCom app credentials and directory permissions verified; full sign-in flow has not been verified yet',
+        }
+        return { summary: summaries.zh, summaries }
+      } catch (error) {
+        throw explainDirectoryError(error)
+      }
+    },
   }
 
   const directory: DirectoryConnector = {

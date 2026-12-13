@@ -32,6 +32,30 @@ export function validatePasswordStrength(password: unknown): { ok: true; value: 
   return { ok: true, value: password }
 }
 
+export function generateInitialPassword(length = 12): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+  const lower = 'abcdefghijkmnopqrstuvwxyz'
+  const digits = '23456789'
+  const all = upper + lower + digits
+  const target = Math.max(PASSWORD_MIN_LENGTH, Math.min(PASSWORD_MAX_LENGTH, length))
+  const pick = (pool: string): string => {
+    const limit = Math.floor(256 / pool.length) * pool.length
+    while (true) {
+      const byte = randomBytes(1)[0] ?? 0
+      if (byte < limit) return pool[byte % pool.length] ?? pool[0] ?? 'A'
+    }
+  }
+  const chars = [pick(upper), pick(lower), pick(digits)]
+  while (chars.length < target) chars.push(pick(all))
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = (randomBytes(1)[0] ?? 0) % (i + 1)
+    const tmp = chars[i]
+    chars[i] = chars[j] ?? ''
+    chars[j] = tmp ?? ''
+  }
+  return chars.join('')
+}
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16)
   const derived = await deriveScrypt(password, salt)

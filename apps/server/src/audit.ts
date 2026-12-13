@@ -101,11 +101,35 @@ export async function verifyAudit(db: Db, tenantId: string): Promise<{ ok: true;
 export interface AuditQuery {
   action?: string
   actorId?: string
+  source?: 'server' | 'client'
+  search?: string
+  riskOnly?: boolean
   since?: number
   until?: number
   limit?: number
   beforeSeq?: number
 }
+
+const HIGH_RISK_ACTIONS = [
+  'login.refused',
+  'login.email_unverified',
+  'login.locked',
+  'session.refresh_reused',
+  'session.idle_expired',
+  'bootstrap.closed',
+  'device.revoked',
+  'device.self_revoked',
+  'device.evicted',
+  'device.enroll_refused',
+  'desired-state.partial',
+  'desired-state.failed',
+  'client.tool.denied',
+  'directory.sync.blocked',
+  'directory.sync.failed',
+  'directory.user.disabled',
+  'agent-runtime.corrupted',
+  'user.password_change_failed',
+] as const
 
 export async function queryAudit(db: Db, tenantId: string, query: AuditQuery): Promise<Array<Record<string, unknown>>> {
   const clauses = ['tenant_id = $1']
@@ -113,6 +137,20 @@ export async function queryAudit(db: Db, tenantId: string, query: AuditQuery): P
   const add = (sql: string, value: string | number): void => { params.push(value); clauses.push(sql.replace('?', '$' + String(params.length))) }
   if (query.action !== undefined && query.action !== '') add("action LIKE ? ESCAPE '!'", query.action.replace(/[!%_]/g, '!$&') + '%')
   if (query.actorId !== undefined && query.actorId !== '') add('actor_id = ?', query.actorId)
+  if (query.source === 'server' || query.source === 'client') add('source = ?', query.source)
+  if (query.riskOnly === true) {
+    const placeholders = HIGH_RISK_ACTIONS.map((action) => {
+      params.push(action)
+      return '$' + String(params.length)
+    })
+    clauses.push('action IN (' + placeholders.join(', ') + ')')
+  }
+  if (query.search !== undefined && query.search.trim() !== '') {
+    const needle = '%' + query.search.trim().toLowerCase().replace(/[!%_]/g, '!$&') + '%'
+    params.push(needle)
+    const p = '$' + String(params.length)
+    clauses.push(`(LOWER(action) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(target, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(detail, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(actor_id, '')) LIKE ${p} ESCAPE '!')`)
+  }
   if (query.since !== undefined) add('at >= ?', query.since)
   if (query.until !== undefined) add('at <= ?', query.until)
   if (query.beforeSeq !== undefined) add('seq < ?', query.beforeSeq)

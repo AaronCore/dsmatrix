@@ -27,6 +27,7 @@ export const API = {
   status: '/v1/status',
   audit: '/v1/audit',
   activity: '/v1/activity',
+  account: '/v1/account',
   changePassword: '/v1/account/password',
   discovery: '/v1/discovery',
   /**
@@ -37,6 +38,8 @@ export const API = {
   enrollment: '/v1/enrollment',
   /** The organisation's skill library; `/v1/skills/<id>/subscription` installs or removes an optional one. */
   skills: '/v1/skills',
+  /** Employee skill contribution submissions awaiting administrator review. */
+  skillSubmissions: '/v1/skills/submissions',
   /** The organisation's MCP library; `/v1/mcp/<id>/subscription` installs or removes an optional one. */
   mcp: '/v1/mcp',
   /** The limits currently applying to the signed-in person, with usage and reset time. */
@@ -119,8 +122,10 @@ export interface CompanySkill {
   id: string
   title: string
   description?: string
-  /** `everyone`: always installed. `optional`: the person chooses. */
-  distribution: 'everyone' | 'optional'
+  /** `everyone`: always installed. `optional`: the person chooses. `profile`: installed via assigned profile(s). */
+  distribution: 'everyone' | 'optional' | 'profile'
+  /** Profile names that deliver this skill when `distribution === 'profile'`. */
+  sourceProfiles?: string[]
   version: number
   updatedAt: string
   installed: boolean
@@ -128,6 +133,56 @@ export interface CompanySkill {
 
 export interface SkillListResponse {
   skills: CompanySkill[]
+}
+
+export interface ClientOwnDevice {
+  id: string
+  hostname: string
+  platform: string
+  arch: string
+  clientVersion: string
+  createdAt: string
+  lastSeenAt: string
+  current: boolean
+}
+
+export interface ClientEffectiveProfile {
+  id: string
+  name: string
+  version: number
+}
+
+export interface ClientAccountOverview {
+  user: {
+    id: string
+    name: string
+    email?: string
+    hasPassword: boolean
+  }
+  passwordLoginMode: 'off' | 'admins_only' | 'all'
+  profiles: ClientEffectiveProfile[]
+  deviceLimit: {
+    max: number
+    policy: 'kick_oldest' | 'reject'
+  }
+  currentDeviceId: string
+  devices: ClientOwnDevice[]
+}
+
+export interface ClientSkillSubmission {
+  id: string
+  skillId: string
+  title: string
+  description?: string
+  note?: string
+  status: 'pending' | 'approved' | 'rejected'
+  reviewNote?: string
+  createdAt: string
+  reviewedAt?: string
+}
+
+export interface SkillSubmissionListResponse {
+  submissions: ClientSkillSubmission[]
 }
 
 /** One MCP server of the organisation's library, as one person sees it. */

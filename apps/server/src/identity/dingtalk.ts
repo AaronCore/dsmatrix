@@ -102,6 +102,19 @@ export function createDingTalk(config: DingTalkConfig, fetchImpl: typeof fetch =
       if (typeof me.unionId !== 'string' || me.unionId === '') throw new IdentityError('idp_token', 'DingTalk returned no unionId', 502)
       return { provider: 'dingtalk', subject: me.unionId, name: me.nick ?? me.unionId, ...me.email ? { email: me.email } : {}, emailVerified: false, directoryBound: true }
     },
+    async test() {
+      try {
+        await appToken()
+        await topapi<unknown[]>('/topapi/v2/department/listsub', { dept_id: Number(ROOT) }, 'DingTalk departments')
+        const summaries = {
+          zh: '钉钉应用凭证与通讯录权限验证通过；尚未验证完整登录流程',
+          en: 'DingTalk app credentials and directory permissions verified; full sign-in flow has not been verified yet',
+        }
+        return { summary: summaries.zh, summaries }
+      } catch (error) {
+        throw explainDirectoryError(error)
+      }
+    },
   }
 
   const directory: DirectoryConnector = {

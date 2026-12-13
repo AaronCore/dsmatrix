@@ -26,9 +26,19 @@ if (process.argv[2] === 'recover-admin') {
 } else {
   const app = await createApp({ config, db })
   const address = await app.listen()
+  const signIn = await app.signInSummary()
+  const methodDesc = signIn.methods
+    .map(m => m.id + (m.detail !== undefined ? ':' + m.detail : '') + '(' + m.source + ')')
+    .join(', ') || 'none'
   console.log('[server] DSH Desktop Pro management server v' + SERVER_VERSION + ' for "' + config.tenant.name + '" listening on ' + address + ' (public URL ' + config.publicUrl + ')')
-  if (config.devLogin) console.warn('[server] DSH_DEV_LOGIN is on: anyone who can reach this server can sign in as any imported e-mail address.')
-  if (config.bootstrapToken !== undefined) console.warn('[server] DSH_BOOTSTRAP_TOKEN is set: remove it once an administrator can sign in through SSO.')
+  console.log('[server] Active sign-in methods: ' + methodDesc)
+  if (config.devLogin) {
+    console.warn('[server] DSH_DEV_LOGIN is on: anyone who can reach this server can sign in as any imported e-mail address.')
+    if (signIn.hasFormal) {
+      console.warn('[server] Formal sign-in methods are already configured alongside DSH_DEV_LOGIN=1. Set DSH_DEV_LOGIN=0 and restart before production use.')
+    }
+  }
+  if (config.bootstrapToken !== undefined) console.warn('[server] DSH_BOOTSTRAP_TOKEN is set: remove it once an administrator can sign in through a formal sign-in method.')
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => { void app.close().finally(() => process.exit(0)) })

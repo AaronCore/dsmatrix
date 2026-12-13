@@ -11,7 +11,7 @@ import {
 export const DISTRIBUTION = {
   profile: { label: t('按场景包下发'), help: t('保存在 Skill 库中，仅下发给引用它的场景包，修改后自动同步') },
   everyone: { label: t('全员下发'), help: t('自动安装到每位员工的电脑，员工不可移除') },
-  optional: { label: t('员工自选'), help: t('员工可在客户端「设置 → 公司 Skill」中按需安装') },
+  optional: { label: t('员工自选'), help: t('员工可在客户端「企业工作台 → 公司 Skill」中按需安装') },
 }
 
 const SKILL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/
@@ -23,13 +23,16 @@ function starter(id, title) {
 }
 
 export async function renderList(ctx) {
-  const [skills, profiles, office, presetCatalog] = await Promise.all([
+  const [skills, profiles, office, presetCatalog, submissions] = await Promise.all([
     api('GET', '/admin/api/skills'),
     api('GET', '/admin/api/profiles'),
     api('GET', '/admin/api/office-skills'),
     api('GET', '/admin/api/preset-skills').catch(() => ({ skills: [] })),
+    api('GET', '/admin/api/skill-submissions').catch(() => []),
   ])
   const writable = ctx.canWrite()
+  const pendingSubmissions = (submissions ?? []).filter(item => item.status === 'pending')
+  const tab = ctx.query?.get('tab') === 'submissions' ? 'submissions' : 'library'
   const usedIn = new Map()
   for (const profile of profiles) {
     const ids = new Set([
@@ -90,6 +93,42 @@ export async function renderList(ctx) {
   }
 
   const hasPresetLibrary = (presetCatalog?.skills?.length ?? 0) > 0
+  const tabBar = h('div', { class: 'filters' },
+    h('div', { class: 'segmented', role: 'group', 'aria-label': t('Skill 视图') },
+      h('a', { href: '#/skills', class: tab === 'library' ? 'active' : null, 'aria-current': tab === 'library' ? 'true' : null }, t('公司 Skill 库')),
+      h('a', { href: '#/skills?tab=submissions', class: tab === 'submissions' ? 'active' : null, 'aria-current': tab === 'submissions' ? 'true' : null },
+        t('员工投稿审核'),
+        pendingSubmissions.length > 0 && [' ', badge(String(pendingSubmissions.length), 'warn')])))
+
+  const submissionStatus = {
+    pending: [t('待审核'), 'warn'],
+    approved: [t('已上架'), 'ok'],
+    rejected: [t('已驳回'), 'bad'],
+  }
+
+  const submissionsPanel = panel({
+    title: t('员工 Skill 投稿'),
+    description: t('员工可在客户端「企业工作台 → 公司 Skill」将打磨好的工作流提交审核，通过后即可发布到公司 Skill 库'),
+    body: (submissions ?? []).length === 0
+      ? empty({
+          iconName: 'book',
+          title: t('暂无员工投稿'),
+          text: t('员工提交 Skill 分享申请后将显示在此处，供管理员预览 SKILL.md 并审核上架或驳回'),
+        })
+      : cardGrid(submissions, item => resourceCard({
+          leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
+          title: item.title,
+          titleExtras: [badge(submissionStatus[item.status]?.[0] ?? item.status, submissionStatus[item.status]?.[1] ?? 'plain')],
+          subtitle: h('span', { class: 'mono' }, item.skillId),
+          description: item.description || item.note || '',
+          meta: [
+            { label: t('投稿人'), value: item.userName || item.userId },
+            { label: t('提交时间'), value: timeCell(item.createdAt) },
+            item.reviewNote && { label: t('审核备注'), value: item.reviewNote },
+          ].filter(Boolean),
+          onclick: () => reviewSubmissionDialog(ctx, item, writable),
+        })),
+  })
 
   ctx.render([{ label: t('Skill 库') }], [
     pageHead({
@@ -101,8 +140,9 @@ export async function renderList(ctx) {
           ].filter(Boolean)
         : [],
     }),
-    officePanel,
-    panel({
+    tabBar,
+    tab === 'submissions' ? submissionsPanel : officePanel,
+    tab === 'library' && panel({
       body: cardGrid(skills, skill => resourceCard({
         leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
         title: skill.title,
@@ -129,7 +169,91 @@ export async function renderList(ctx) {
         }),
       }),
     }),
-  ])
+  ].filter(Boolean))
+}
+
+function reviewSubmissionDialog(ctx, item, writable) {
+  let distribution = 'optional'
+  const noteInput = h('input', { type: 'text', placeholder: t('可选：填写给投稿员工的审核说明'), value: item.reviewNote ?? '' })
+  const distSelect = h('select', {
+    onchange: (event) => { distribution = event.target.value },
+  },
+  h('option', { value: 'optional', selected: true }, DISTRIBUTION.optional.label),
+  h('option', { value: 'everyone' }, DISTRIBUTION.everyone.label),
+  h('option', { value: 'profile' }, DISTRIBUTION.profile.label))
+  const filesMap = item.files && typeof item.files === 'object' ? item.files : {}
+  const skillContent = typeof filesMap['SKILL.md'] === 'string'
+    ? filesMap['SKILL.md']
+    : (Object.values(filesMap).find(val => typeof val === 'string') ?? '')
+
+  return openDialog({
+    title: item.title,
+    wide: true,
+    build: (close) => {
+      const submitApprove = async (overwrite = false) => {
+        await api('POST', '/admin/api/skill-submissions/' + encodeURIComponent(item.id) + '/approve', {
+          distribution,
+          reviewNote: noteInput.value.trim() || undefined,
+          ...overwrite && { overwrite: true },
+        })
+        toast(t('已审核通过并发布到公司 Skill 库'))
+        close(true)
+        ctx.refresh()
+      }
+      const approveBtn = button(t('审核通过并上架'), {
+        kind: 'primary',
+        iconName: 'check',
+        onclick: () => busy(approveBtn, async () => {
+          try {
+            await submitApprove(false)
+          } catch (error) {
+            if (error?.code === 'skill_already_exists') {
+              const confirmed = await confirmAction({
+                title: t('覆盖已有同名 Skill？'),
+                text: tf('公司 Skill 库中已存在标识为「{id}」的 Skill。继续审核通过将替换其文件内容并按当前所选方式分发，是否覆盖？', { id: item.skillId }),
+                confirmLabel: t('确认覆盖并上架'),
+              })
+              if (!confirmed) return
+              await submitApprove(true)
+              return
+            }
+            throw error
+          }
+        }),
+      })
+      const rejectBtn = button(t('驳回投稿'), {
+        kind: 'danger',
+        onclick: () => busy(rejectBtn, async () => {
+          await api('POST', '/admin/api/skill-submissions/' + encodeURIComponent(item.id) + '/reject', {
+            reviewNote: noteInput.value.trim() || undefined,
+          })
+          toast(t('已驳回该 Skill 投稿'))
+          close(true)
+          ctx.refresh()
+        }),
+      })
+      return {
+        body: [
+          h('dl', { class: 'props' },
+            h('dt', {}, t('Skill 标识')), h('dd', { class: 'mono' }, item.skillId),
+            h('dt', {}, t('投稿人')), h('dd', {}, item.userName || item.userId),
+            h('dt', {}, t('提交时间')), h('dd', {}, timeCell(item.createdAt)),
+            item.description && [h('dt', {}, t('简介')), h('dd', {}, item.description)],
+            item.note && [h('dt', {}, t('投稿说明')), h('dd', {}, item.note)],
+            item.status !== 'pending' && item.reviewerName && [h('dt', {}, t('审核人')), h('dd', {}, item.reviewerName === 'bootstrap' ? t('初始管理员') : item.reviewerName)],
+            item.status !== 'pending' && item.reviewedAt && [h('dt', {}, t('审核时间')), h('dd', {}, timeCell(item.reviewedAt))],
+            item.status !== 'pending' && item.reviewNote && [h('dt', {}, t('审核备注')), h('dd', {}, item.reviewNote)]),
+          h('h4', {}, 'SKILL.md'),
+          h('pre', { class: 'code notice-text' }, skillContent),
+          writable && item.status === 'pending' && field(t('上架分发方式'), distSelect, t('审核通过后将以此分发方式发布到公司 Skill 库')),
+          writable && item.status === 'pending' && field(t('审核备注（可选）'), noteInput),
+        ].filter(Boolean),
+        actions: writable && item.status === 'pending'
+          ? [button(t('关闭'), { onclick: () => close() }), rejectBtn, approveBtn]
+          : [button(t('关闭'), { onclick: () => close() })],
+      }
+    },
+  })
 }
 
 async function previewPresetSkillDialog(item) {

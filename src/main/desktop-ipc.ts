@@ -14,6 +14,13 @@ interface Options {
   enterpriseMcps: () => Promise<{ ok: boolean; mcps?: unknown; error?: string }>
   setEnterpriseMcp: (value: unknown) => Promise<{ saved: boolean; mcps?: unknown; synced?: boolean; error?: string }>
   enterpriseQuotas?: () => Promise<{ ok: boolean; timeZone?: string; quotas?: unknown; error?: string }>
+  enterpriseAccount?: () => Promise<{ ok: boolean; account?: unknown; error?: string }>
+  revokeEnterpriseDevice?: (id: unknown) => Promise<{ ok: boolean; account?: unknown; error?: string }>
+  changeEnterprisePassword?: (payload: unknown) => Promise<{ ok: boolean; error?: string }>
+  enterpriseSkillSubmissions?: () => Promise<{ ok: boolean; submissions?: unknown; error?: string }>
+  submitEnterpriseSkill?: (payload: unknown) => Promise<{ ok: boolean; submissions?: unknown; error?: string }>
+  requestNetworkProxySave?: (value: unknown) => { saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; error?: string } | Promise<{ saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; error?: string }>
+  requestPluginRegistrySave?: (value: unknown) => { saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; error?: string } | Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; error?: string }>
   setBundledMarketEnabled: (enabled: unknown, remoteCaller: boolean) => Promise<{ enabled: boolean }>
   validateDeepSeekKey?: (key: unknown) => Promise<DeepSeekKeyCheckResult>
   bridgeCaller: (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => BridgeCaller
@@ -112,6 +119,43 @@ export function createDesktopIpc(options: Options) {
       const caller = bridgeCaller(event)
       if (!caller.trusted || caller.remote) throw bridgeDenied()
       return options.enterpriseQuotas?.() ?? { ok: true, timeZone: 'UTC', quotas: [] }
+    })
+    ipcMain.handle('desktop:enterprise:account', async (event) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      return options.enterpriseAccount?.() ?? { ok: false, error: 'not available' }
+    })
+    ipcMain.handle('desktop:enterprise:revoke-device', async (event, id: unknown) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      return options.revokeEnterpriseDevice?.(id) ?? { ok: false, error: 'not available' }
+    })
+    ipcMain.handle('desktop:enterprise:change-password', async (event, payload: unknown) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      return options.changeEnterprisePassword?.(payload) ?? { ok: false, error: 'not available' }
+    })
+    ipcMain.handle('desktop:enterprise:skill-submissions', async (event) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      return options.enterpriseSkillSubmissions?.() ?? { ok: true, submissions: [] }
+    })
+    ipcMain.handle('desktop:enterprise:submit-skill', async (event, payload: unknown) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      return options.submitEnterpriseSkill?.(payload) ?? { ok: false, error: 'not available' }
+    })
+    ipcMain.handle('desktop:network-proxy:set', async (event, payload: unknown) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      if (options.requestNetworkProxySave === undefined) return { saved: false, error: 'network proxy setting not configured' }
+      return options.requestNetworkProxySave(payload)
+    })
+    ipcMain.handle('desktop:plugin-registry:set', async (event, payload: unknown) => {
+      const caller = bridgeCaller(event)
+      if (!caller.trusted || caller.remote) throw bridgeDenied()
+      if (options.requestPluginRegistrySave === undefined) return { saved: false, error: 'plugin registry setting not configured' }
+      return options.requestPluginRegistrySave(payload)
     })
     ipcMain.handle('desktop:market:set', async (event, enabled: unknown) => {
       const caller = bridgeCaller(event)

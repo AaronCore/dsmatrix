@@ -72,6 +72,10 @@ const STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,Bli
   + '.help{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}'
   + '.alert-error{margin-top:16px;padding:10px 12px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-state-warn-label);font-size:12px;line-height:18px}'
   + '.empty{margin-top:20px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);text-align:center}'
+  + '.alt-methods{margin-top:18px;border-top:.5px solid var(--dsw-alias-border-l2);padding-top:12px}'
+  + '.alt-methods summary{cursor:pointer;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);list-style:none;text-align:center}'
+  + '.alt-methods summary::-webkit-details-marker{display:none}'
+  + '.alt-methods[open] summary{margin-bottom:12px}'
   + 'footer{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:16px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);text-align:center}footer svg{width:13px;height:13px;flex:none}'
 
 function page(lang: PageLanguage, title: string, body: string, host: string): string {
@@ -94,6 +98,7 @@ export interface SignInPageOptions {
   host: string
   errorMessage?: string
   emailValue?: string
+  preferredMethod?: 'password' | 'dev'
 }
 
 /** Choosing how to sign in: the company SSO first, then password login, and evaluation login below. */
@@ -104,22 +109,35 @@ export function signInPage(options: SignInPageOptions): string {
   const buttons = sso.map(method => '<a class="button" href="/v1/auth/start/' + escapeHtml(method.id) + '?flow=' + encodeURIComponent(options.flowId) + '">'
     + escapeHtml(t('使用' + (method.labels?.zh ?? method.label) + '登录', 'Continue with ' + (method.labels?.en ?? method.label))) + '</a>').join('')
   const errorBox = options.errorMessage ? '<div class="alert-error" role="alert">' + escapeHtml(options.errorMessage) + '</div>' : ''
-  const passwordForm = options.passwordLogin
-    ? (sso.length > 0 ? '<div class="or">' + t('或', 'or') + '</div>' : '<div style="height:20px"></div>')
-      + '<div class="dev-head">' + t('账号密码登录', 'Sign in with password') + '</div>'
-      + '<form method="post" action="/v1/auth/password"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
-      + '<input name="email" type="email" required value="' + escapeHtml(options.emailValue ?? '') + '" placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (options.emailValue ? '' : ' autofocus') + '>'
-      + '<input name="password" type="password" required placeholder="' + t('密码', 'Password') + '" autocomplete="current-password" aria-label="' + t('密码', 'Password') + '"' + (options.emailValue ? ' autofocus' : '') + '>'
-      + '<button type="submit">' + t('登录', 'Sign in') + '</button></form>'
-    : ''
-  const dev = options.devLogin
-    ? (sso.length > 0 || options.passwordLogin ? '<div class="or">' + t('或', 'or') + '</div>' : '<div style="height:24px"></div>')
-      + '<div class="dev-head">' + t('评估登录', 'Evaluation sign-in') + '</div>'
-      + '<form method="post" action="/v1/auth/dev"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
-      + '<input name="email" type="email" required placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (!options.passwordLogin && sso.length === 0 ? ' autofocus' : '') + '>'
-      + '<button type="submit"' + (sso.length > 0 || options.passwordLogin ? ' class="secondary"' : '') + '>' + t('继续', 'Continue') + '</button>'
-      + '<p class="help">' + t('评估入口，正式使用前请接入企业 SSO 并关闭', 'Evaluation sign-in. Connect company SSO and disable before production use.') + '</p></form>'
-    : ''
+  const preferred = options.preferredMethod === 'password' && options.passwordLogin
+    ? 'password'
+    : options.preferredMethod === 'dev' && options.devLogin
+      ? 'dev'
+      : undefined
+  const renderPasswordForm = (primary: boolean): string => (primary ? '<div style="height:20px"></div>' : '<div class="or">' + t('或', 'or') + '</div>')
+    + '<div class="dev-head">' + t('账号密码登录', 'Sign in with password') + '</div>'
+    + '<form method="post" action="/v1/auth/password"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
+    + '<input name="email" type="email" required value="' + escapeHtml(options.emailValue ?? '') + '" placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (primary && !options.emailValue ? ' autofocus' : '') + '>'
+    + '<input name="password" type="password" required placeholder="' + t('密码', 'Password') + '" autocomplete="current-password" aria-label="' + t('密码', 'Password') + '"' + (primary && options.emailValue ? ' autofocus' : '') + '>'
+    + '<button type="submit">' + t('登录', 'Sign in') + '</button></form>'
+  const renderDevForm = (primary: boolean): string => (primary ? '<div style="height:20px"></div>' : '<div class="or">' + t('或', 'or') + '</div>')
+    + '<div class="dev-head">' + t('评估登录', 'Evaluation sign-in') + '</div>'
+    + '<form method="post" action="/v1/auth/dev"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
+    + '<input name="email" type="email" required placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (primary ? ' autofocus' : '') + '>'
+    + '<button type="submit"' + (primary ? '' : ' class="secondary"') + '>' + t('继续', 'Continue') + '</button>'
+    + '<p class="help">' + t('评估入口，正式使用前请启用企业 SSO 或账号密码登录，并将 DSH_DEV_LOGIN 设为 0 后重启服务', 'Evaluation sign-in. Enable company SSO or password sign-in, then set DSH_DEV_LOGIN=0 and restart before production use.') + '</p></form>'
+  let content = ''
+  if (preferred === 'password') {
+    const others = (buttons !== '' ? '<div class="methods">' + buttons + '</div>' : '') + (options.devLogin ? renderDevForm(false) : '')
+    content = renderPasswordForm(true) + (others !== '' ? '<details class="alt-methods"><summary>' + t('切换其他登录方式', 'Use another sign-in method') + '</summary>' + others + '</details>' : '')
+  } else if (preferred === 'dev') {
+    const others = (buttons !== '' ? '<div class="methods">' + buttons + '</div>' : '') + (options.passwordLogin ? renderPasswordForm(false) : '')
+    content = renderDevForm(true) + (others !== '' ? '<details class="alt-methods"><summary>' + t('切换其他登录方式', 'Use another sign-in method') + '</summary>' + others + '</details>' : '')
+  } else {
+    const passwordForm = options.passwordLogin ? renderPasswordForm(sso.length === 0) : ''
+    const dev = options.devLogin ? renderDevForm(sso.length === 0 && !options.passwordLogin) : ''
+    content = (buttons !== '' ? '<div class="methods">' + buttons + '</div>' : '') + passwordForm + dev
+  }
   const none = sso.length === 0 && !options.passwordLogin && !options.devLogin
     ? '<p class="empty">' + t('暂未配置登录方式，请联系 IT 管理员', 'No sign-in method configured. Contact your IT administrator.') + '</p>'
     : ''
@@ -138,7 +156,7 @@ export function signInPage(options: SignInPageOptions): string {
     '<div class="identity">' + MARK + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
     + errorBox
-    + (buttons !== '' ? '<div class="methods">' + buttons + '</div>' : '') + passwordForm + dev + none + back,
+    + content + none + back,
     options.host)
 }
 

@@ -19,6 +19,10 @@ export interface WorkbenchPageProps {
   onLoadSkills: () => Promise<void>
   onLoadMcps: () => Promise<void>
   onLoadQuotas: () => Promise<void>
+  onLoadAccount?: () => Promise<void>
+  onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
+  onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
+  onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out') => Promise<{ ok: boolean; error?: string }>
@@ -35,6 +39,10 @@ export function WorkbenchPage({
   onLoadSkills,
   onLoadMcps,
   onLoadQuotas,
+  onLoadAccount,
+  onRevokeDevice,
+  onChangePassword,
+  onSubmitSkill,
   onToggleSkill,
   onToggleMcp,
   onEnterpriseAction,
@@ -111,7 +119,7 @@ export function WorkbenchPage({
       }
       if (action === 'sync') {
         await onRefreshStatus()
-        await Promise.all([onLoadSkills(), onLoadMcps(), onLoadQuotas()])
+        await Promise.all([onLoadSkills(), onLoadMcps(), onLoadQuotas(), onLoadAccount?.()])
         setBanner({ text: t('wb.syncDone'), isError: false })
       } else if (action === 'diagnostics') {
         setBanner({ text: t('wb.exportDone'), isError: false })
@@ -227,20 +235,27 @@ export function WorkbenchPage({
             quotas={state.quotas}
             quotasLoaded={state.quotasLoaded}
             quotasTimeZone={state.quotasTimeZone}
+            account={state.account}
+            accountLoading={state.accountLoading}
+            accountError={state.accountError}
             chinese={chinese}
             t={t}
             onSelectTab={onSelectTab}
+            onRevokeDevice={onRevokeDevice}
+            onChangePassword={onChangePassword}
           />
         )}
         {activeEnterpriseTab === 'skills' && (
           <SkillsTab
             mode={ent.mode}
             skills={state.skills}
+            submissions={state.skillSubmissions}
             loading={state.skillsLoading}
             error={state.skillsError}
             t={t}
             onRefresh={onLoadSkills}
             onToggleSkill={onToggleSkill}
+            onSubmitSkill={onSubmitSkill}
           />
         )}
         {activeEnterpriseTab === 'mcps' && (

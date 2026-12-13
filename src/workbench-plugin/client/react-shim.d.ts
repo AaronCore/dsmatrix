@@ -58,9 +58,20 @@ declare namespace React {
     placeholder?: string
     disabled?: boolean
     checked?: boolean
+    required?: boolean
     maxLength?: number
     autoComplete?: string
     inputMode?: string
+    spellCheck?: boolean
+    onChange?: (event: ChangeEvent<T>) => void
+  }
+  interface TextareaHTMLAttributes<T> extends HTMLAttributes<T> {
+    value?: string
+    placeholder?: string
+    disabled?: boolean
+    required?: boolean
+    rows?: number
+    maxLength?: number
     spellCheck?: boolean
     onChange?: (event: ChangeEvent<T>) => void
   }
@@ -103,6 +114,9 @@ declare namespace JSX {
     label: React.HTMLAttributes<HTMLLabelElement>
     button: React.ButtonHTMLAttributes<HTMLButtonElement>
     input: React.InputHTMLAttributes<HTMLInputElement>
+    textarea: React.TextareaHTMLAttributes<HTMLTextAreaElement>
+    details: React.HTMLAttributes<HTMLDetailsElement> & { open?: boolean }
+    summary: React.HTMLAttributes<HTMLElement>
     img: React.HTMLAttributes<HTMLImageElement> & { src?: string; alt?: string; width?: number | string; height?: number | string }
     dl: React.HTMLAttributes<HTMLDListElement>
     dt: React.HTMLAttributes<HTMLElement>

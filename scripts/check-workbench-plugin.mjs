@@ -198,6 +198,7 @@ try {
       return {
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useEffect: () => {},
+        useMemo: (factory) => factory(),
         useRef: (v) => ({ current: v }),
       }
     }

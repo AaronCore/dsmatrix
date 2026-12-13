@@ -7,6 +7,7 @@
 import type { ServerConfig } from '../config.ts'
 import { createDingTalk } from './dingtalk.ts'
 import { createFeishu } from './feishu.ts'
+import { identityConfigFingerprint } from './fingerprint.ts'
 import { createOidc } from './oidc.ts'
 import type { DirectoryConnector, SignInConnector } from './types.ts'
 import { createWeCom } from './wecom.ts'
@@ -18,9 +19,11 @@ export function createIdentitySources(config: ServerConfig, fetchImpl: typeof fe
     const source = config.directory.kind === 'feishu' ? createFeishu(config.directory.feishu, fetchImpl)
       : config.directory.kind === 'dingtalk' ? createDingTalk(config.directory.dingtalk, fetchImpl)
         : createWeCom(config.directory.wecom, fetchImpl)
-    signIn.push(source.signIn)
+    signIn.push({ ...source.signIn, configFingerprint: identityConfigFingerprint(config.secret, config.directory) })
     directory = source.directory
   }
-  if (config.oidc !== undefined) signIn.push(createOidc(config.oidc, fetchImpl))
+  if (config.oidc !== undefined) {
+    signIn.push({ ...createOidc(config.oidc, fetchImpl), configFingerprint: identityConfigFingerprint(config.secret, config.oidc) })
+  }
   return { signIn, ...directory !== undefined && { directory } }
 }

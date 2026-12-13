@@ -1,7 +1,8 @@
+import { useState } from 'react'
 import { formatDeniedTools } from '../../../main/enterprise/tool-labels.ts'
 import { formatQuotaRuleLine } from '../../../main/quota-format.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
-import type { CompanyMcpItem, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, TranslateFn } from '../types.ts'
+import type { CompanyMcpItem, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn } from '../types.ts'
 
 export interface OverviewTabProps {
   status: ConnectionStatus
@@ -12,18 +13,28 @@ export interface OverviewTabProps {
   quotas: CompanyQuotaItem[]
   quotasLoaded: boolean
   quotasTimeZone: string
+  account: EnterpriseAccountOverview | null
+  accountLoading: boolean
+  accountError?: string | null
   chinese: boolean
   t: TranslateFn
   onSelectTab: (tab: WorkbenchTabId) => void
+  onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
+  onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
 }
 
-function formatTime(ms: number | undefined, chinese: boolean): string {
-  if (ms === undefined) return '—'
+function formatTime(value: number | string | undefined, chinese: boolean): string {
+  if (value === undefined) return '—'
   try {
-    return new Date(ms).toLocaleString(chinese ? 'zh-CN' : 'en-US')
+    return new Date(value).toLocaleString(chinese ? 'zh-CN' : 'en-US')
   } catch {
-    return new Date(ms).toISOString()
+    return String(value)
   }
+}
+
+function formatPlatform(platform: string, arch: string): string {
+  const os = platform === 'darwin' ? 'macOS' : platform === 'win32' ? 'Windows' : platform === 'linux' ? 'Linux' : platform
+  return arch !== '' ? `${os} (${arch})` : os
 }
 
 function quotaRatio(q: CompanyQuotaItem): number {
@@ -50,10 +61,25 @@ export function OverviewTab({
   quotas,
   quotasLoaded,
   quotasTimeZone,
+  account,
+  accountLoading,
+  accountError = null,
   chinese,
   t,
   onSelectTab,
+  onRevokeDevice,
+  onChangePassword,
 }: OverviewTabProps) {
+  const [revokingId, setRevokingId] = useState<string | null>(null)
+  const [deviceNote, setDeviceNote] = useState<{ text: string; isError: boolean } | null>(null)
+
+  const [pwdOpen, setPwdOpen] = useState(false)
+  const [currentPwd, setCurrentPwd] = useState('')
+  const [nextPwd, setNextPwd] = useState('')
+  const [confirmPwd, setConfirmPwd] = useState('')
+  const [pwdBusy, setPwdBusy] = useState(false)
+  const [pwdNote, setPwdNote] = useState<{ text: string; isError: boolean } | null>(null)
+
   const ent = status.enterprise
   if (ent === undefined || ent.mode === 'personal') return null
   const problems = ent.problems ?? []
@@ -65,10 +91,55 @@ export function OverviewTab({
   const topQuotas = quotas.slice(0, 3)
 
   const skillsInstalled = skills.filter(s => s.installed).length
-  const skillsEveryone = skills.filter(s => s.distribution === 'everyone').length
+  const skillsRequired = skills.filter(s => s.distribution === 'everyone' || s.distribution === 'profile').length
   const mcpsEnabled = mcps.filter(m => m.installed).length
   const mcpsEveryone = mcps.filter(m => m.distribution === 'everyone').length
   const exhaustedCount = quotas.filter(q => q.spent).length
+
+  const canChangePassword = ent.mode === 'server' && account !== null && account.user.hasPassword && onChangePassword !== undefined
+
+  const handleRevoke = async (id: string): Promise<void> => {
+    if (onRevokeDevice === undefined || revokingId !== null) return
+    setRevokingId(id)
+    setDeviceNote(null)
+    try {
+      const res = await onRevokeDevice(id)
+      if (!res.ok) throw new Error(res.error ?? 'Failed to remove device')
+      setDeviceNote({ text: t('wb.overview.deviceRevoked'), isError: false })
+    } catch (error) {
+      setDeviceNote({ text: error instanceof Error ? error.message : String(error), isError: true })
+    } finally {
+      setRevokingId(null)
+    }
+  }
+
+  const handlePasswordSubmit = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault()
+    if (onChangePassword === undefined || pwdBusy) return
+    if (nextPwd !== confirmPwd) {
+      setPwdNote({ text: t('wb.password.mismatch'), isError: true })
+      return
+    }
+    if (nextPwd.length < 8 || nextPwd.length > 128 || !/[A-Za-z]/.test(nextPwd) || !/\d/.test(nextPwd)) {
+      setPwdNote({ text: t('wb.password.tooShort'), isError: true })
+      return
+    }
+    setPwdBusy(true)
+    setPwdNote(null)
+    try {
+      const res = await onChangePassword({ currentPassword: currentPwd, newPassword: nextPwd })
+      if (!res.ok) throw new Error(res.error ?? 'Password change failed')
+      setCurrentPwd('')
+      setNextPwd('')
+      setConfirmPwd('')
+      setPwdOpen(false)
+      setPwdNote({ text: t('wb.password.changedOk'), isError: false })
+    } catch (error) {
+      setPwdNote({ text: error instanceof Error ? error.message : String(error), isError: true })
+    } finally {
+      setPwdBusy(false)
+    }
+  }
 
   return (
     <div className="dsh_wb_inner">
@@ -84,7 +155,7 @@ export function OverviewTab({
           <span className="dsh_wb_kpiVal">{skillsLoaded ? String(skills.length) : '—'}</span>
           <span className="dsh_wb_kpiSub">
             {skillsLoaded
-              ? t('wb.kpi.skillsSub', { installed: skillsInstalled, everyone: skillsEveryone })
+              ? t('wb.kpi.skillsSub', { installed: skillsInstalled, everyone: skillsRequired })
               : t('wb.kpi.loading')}
           </span>
         </button>
@@ -134,25 +205,25 @@ export function OverviewTab({
         <section className="dsh_wb_card">
           <div className="dsh_wb_cardHead">
             <h2 className="dsh_wb_cardTitle">{t('wb.overview.policyConnCard')}</h2>
-            {ent.revision !== undefined && (
-              <span className="dsh_wb_badge">{t('wb.rev', { n: ent.revision })}</span>
-            )}
+            <span className="dsh_wb_badge">{ent.organization ?? t('wb.defaultOrg')}</span>
           </div>
           <dl className="dsh_wb_facts">
-            <dt>{t('wb.overview.orgName')}</dt>
-            <dd>{ent.organization ?? t('wb.defaultOrg')}</dd>
-            <dt>{t('wb.overview.mode')}</dt>
-            <dd>{ent.mode === 'file' ? t('wb.overview.modeFile') : t('wb.overview.modeServer')}</dd>
-            {ent.lastCheckedAt !== undefined && (
+            {ent.mode === 'server' && (
               <>
-                <dt>{t('wb.overview.lastCheck')}</dt>
-                <dd>{formatTime(ent.lastCheckedAt, chinese)}</dd>
-              </>
-            )}
-            {ent.managedFile !== undefined && (
-              <>
-                <dt>{t('wb.overview.managedFile')}</dt>
-                <dd className="dsh_wb_mono">{ent.managedFile}</dd>
+                <dt>{t('wb.overview.profiles')}</dt>
+                <dd>
+                  {account !== null && account.profiles.length > 0 ? (
+                    <div className="dsh_wb_chips">
+                      {account.profiles.map(p => (
+                        <span key={p.id} className="dsh_wb_chip">{p.name}</span>
+                      ))}
+                    </div>
+                  ) : accountLoading
+                    ? t('wb.kpi.loading')
+                    : accountError !== null
+                      ? <span className="is-err">{t('wb.overview.accountLoadFailed', { error: accountError })}</span>
+                      : t('wb.overview.noProfiles')}
+                </dd>
               </>
             )}
             {policy?.defaultModel !== undefined && (
@@ -169,8 +240,6 @@ export function OverviewTab({
                 </div>
               ) : t('wb.overview.noModels')}
             </dd>
-            <dt>{t('wb.overview.webSearch')}</dt>
-            <dd>{t('wb.overview.webSearchUnavailable')}</dd>
             <dt>{t('wb.overview.deniedTools')}</dt>
             <dd>
               {deniedLabel !== '' ? (
@@ -180,6 +249,34 @@ export function OverviewTab({
               ) : t('wb.overview.none')}
             </dd>
           </dl>
+
+          <details style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.16))' }}>
+            <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
+              {t('wb.overview.techDetails')}
+            </summary>
+            <dl className="dsh_wb_facts" style={{ marginTop: 10 }}>
+              <dt>{t('wb.overview.mode')}</dt>
+              <dd>{ent.mode === 'file' ? t('wb.overview.modeFile') : t('wb.overview.modeServer')}</dd>
+              {ent.revision !== undefined && (
+                <>
+                  <dt>{t('wb.overview.policyCard')}</dt>
+                  <dd>{t('wb.rev', { n: ent.revision })}</dd>
+                </>
+              )}
+              {ent.lastCheckedAt !== undefined && (
+                <>
+                  <dt>{t('wb.overview.lastCheck')}</dt>
+                  <dd>{formatTime(ent.lastCheckedAt, chinese)}</dd>
+                </>
+              )}
+              {ent.managedFile !== undefined && (
+                <>
+                  <dt>{t('wb.overview.managedFile')}</dt>
+                  <dd className="dsh_wb_mono">{ent.managedFile}</dd>
+                </>
+              )}
+            </dl>
+          </details>
         </section>
 
         <section className="dsh_wb_card">
@@ -220,6 +317,131 @@ export function OverviewTab({
           )}
         </section>
       </div>
+
+      {ent.mode === 'server' && account === null && !accountLoading && accountError !== null && (
+        <div className="dsh_wb_notice is-err" style={{ marginTop: 14 }} role="status">
+          {t('wb.overview.accountLoadFailed', { error: accountError })}
+        </div>
+      )}
+
+      {ent.mode === 'server' && account !== null && (
+        <div className="dsh_wb_splitGrid" style={{ marginTop: 14 }}>
+          <section className="dsh_wb_card">
+            <div className="dsh_wb_cardHead">
+              <h2 className="dsh_wb_cardTitle">{t('wb.overview.devicesCard')}</h2>
+              <span className="dsh_wb_badge">
+                {account.deviceLimit.max > 0
+                  ? t('wb.overview.devicesLimit', { count: account.devices.length, max: account.deviceLimit.max })
+                  : t('wb.overview.devicesUnlimited', { count: account.devices.length })}
+              </span>
+            </div>
+            {deviceNote !== null && (
+              <div className={`dsh_wb_notice ${deviceNote.isError ? 'is-err' : 'is-ok'}`} style={{ marginBottom: 10 }}>
+                {deviceNote.text}
+              </div>
+            )}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {account.devices.map((dev) => (
+                <div
+                  key={dev.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.16))',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span>{dev.hostname || dev.id}</span>
+                      {dev.current && <span className="dsh_wb_badge is-ok">{t('wb.overview.deviceCurrent')}</span>}
+                    </div>
+                    <div className="dsh_wb_cardDesc" style={{ marginTop: 2 }}>
+                      {formatPlatform(dev.platform, dev.arch)}
+                      {dev.clientVersion !== '' ? ` · v${dev.clientVersion}` : ''}
+                      {' · '}
+                      {t('wb.overview.deviceLastSeen', { time: formatTime(dev.lastSeenAt, chinese) })}
+                    </div>
+                  </div>
+                  {!dev.current && onRevokeDevice !== undefined && (
+                    <button
+                      type="button"
+                      className="dsh_wb_btn is-danger"
+                      disabled={revokingId !== null}
+                      onClick={() => { void handleRevoke(dev.id) }}
+                    >
+                      {revokingId === dev.id ? t('wb.overview.deviceRevoking') : t('wb.overview.deviceRevoke')}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="dsh_wb_card">
+            <div className="dsh_wb_cardHead">
+              <h2 className="dsh_wb_cardTitle">{t('wb.password.cardTitle')}</h2>
+              {canChangePassword && !pwdOpen && (
+                <button type="button" className="dsh_wb_btn" onClick={() => { setPwdOpen(true); setPwdNote(null) }}>
+                  {t('wb.password.changeBtn')}
+                </button>
+              )}
+            </div>
+            {pwdNote !== null && (
+              <div className={`dsh_wb_notice ${pwdNote.isError ? 'is-err' : 'is-ok'}`} style={{ marginBottom: 10 }}>
+                {pwdNote.text}
+              </div>
+            )}
+            {!canChangePassword ? (
+              <p className="dsh_wb_cardDesc">{t('wb.password.ssoOnlyNote')}</p>
+            ) : !pwdOpen ? (
+              <p className="dsh_wb_cardDesc">{t('wb.password.hint')}</p>
+            ) : (
+              <form onSubmit={(event) => { void handlePasswordSubmit(event) }} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <input
+                  type="password"
+                  className="dsh_wb_input"
+                  autoComplete="current-password"
+                  placeholder={t('wb.password.current')}
+                  value={currentPwd}
+                  onChange={(event) => { setCurrentPwd(event.target.value) }}
+                  required
+                />
+                <input
+                  type="password"
+                  className="dsh_wb_input"
+                  autoComplete="new-password"
+                  placeholder={t('wb.password.next')}
+                  value={nextPwd}
+                  onChange={(event) => { setNextPwd(event.target.value) }}
+                  required
+                />
+                <input
+                  type="password"
+                  className="dsh_wb_input"
+                  autoComplete="new-password"
+                  placeholder={t('wb.password.confirm')}
+                  value={confirmPwd}
+                  onChange={(event) => { setConfirmPwd(event.target.value) }}
+                  required
+                />
+                <p className="dsh_wb_cardDesc">{t('wb.password.hint')}</p>
+                <div className="dsh_wb_actionRow">
+                  <button type="button" className="dsh_wb_btn" disabled={pwdBusy} onClick={() => { setPwdOpen(false); setPwdNote(null) }}>
+                    {t('wb.password.cancelBtn')}
+                  </button>
+                  <button type="submit" className="dsh_wb_btn is-primary" disabled={pwdBusy}>
+                    {pwdBusy ? t('wb.password.saving') : t('wb.password.submitBtn')}
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   )
 }

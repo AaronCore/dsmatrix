@@ -1,7 +1,7 @@
 import { t, tf } from './i18n.js'
 import { ACTION_GROUPS, actionLabel, actionTone, api } from './api.js'
 import { eventTargetText } from './page-overview.js'
-import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, select, table, timeCell } from './ui.js'
+import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, timeCell } from './ui.js'
 
 const PAGE = 100
 
@@ -28,25 +28,50 @@ export async function render(ctx) {
     mcps: new Map((mcps ?? []).map(item => [item.id, item.title])),
     sources: new Map((market.sources ?? []).map(source => [source.id, source.name || source.url])),
   }
-  const filters = { action: '', actor: '', days: '30' }
+  const filters = { action: '', actor: '', source: '', q: '', days: '30', from: '', to: '', preset: 'all' }
   let events = []
   let filterVersion = 0
   let hasMore = false
   let since
+  let until
   const tableHost = h('div')
   const result = h('span', { class: 'result' })
   const more = button(t('加载更早的记录'), { kind: 'small' })
   const integrity = h('div', { class: 'title-line integrity' })
+  const customRangeHost = h('div', { class: 'title-line hidden' })
 
   const actorName = (event) => (event.actorId === 'bootstrap' ? t('初始管理员') : event.actorId ? names.get(event.actorId) ?? event.actorId : event.actorType === 'system' ? t('系统') : '—')
-  const query = (before) => {
-    const params = new URLSearchParams({ limit: String(PAGE) })
-    if (filters.action) params.set('action', filters.action)
-    if (filters.actor) params.set('actor', filters.actor)
-    if (since !== undefined) params.set('since', String(since))
-    if (before) params.set('before', String(before))
-    return '/admin/api/audit?' + params.toString()
+  const getBounds = () => {
+    if (filters.days === 'custom') {
+      const s = filters.from ? new Date(filters.from + 'T00:00:00').getTime() : undefined
+      const u = filters.to ? new Date(filters.to + 'T23:59:59.999').getTime() : undefined
+      return {
+        since: s !== undefined && !Number.isNaN(s) ? s : undefined,
+        until: u !== undefined && !Number.isNaN(u) ? u : undefined,
+      }
+    }
+    return {
+      since: filters.days ? Date.now() - Number(filters.days) * 86_400_000 : undefined,
+      until: undefined,
+    }
   }
+  const buildFilterParams = (extra = {}, bounds = { since, until }) => {
+    const params = new URLSearchParams()
+    const effectiveAction = filters.preset === 'denied' ? 'client.tool.denied' : filters.action
+    if (effectiveAction) params.set('action', effectiveAction)
+    if (filters.actor) params.set('actor', filters.actor)
+    if (filters.source) params.set('source', filters.source)
+    if (filters.q.trim()) params.set('q', filters.q.trim())
+    if (filters.preset === 'risk') params.set('risk', '1')
+    if (bounds.since !== undefined) params.set('since', String(bounds.since))
+    if (bounds.until !== undefined) params.set('until', String(bounds.until))
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined && v !== '') params.set(k, String(v))
+    }
+    return params
+  }
+  const query = (before) => '/admin/api/audit?' + buildFilterParams({ limit: PAGE, before }).toString()
+  const exportUrl = (format) => '/admin/api/audit/export?' + buildFilterParams({ format }, getBounds()).toString()
   const draw = () => {
     result.textContent = tf('{n} 条', { n: events.length })
     tableHost.replaceChildren(table([
@@ -68,7 +93,9 @@ export async function render(ctx) {
   }
   const load = async () => {
     const version = ++filterVersion
-    since = filters.days ? Date.now() - Number(filters.days) * 86_400_000 : undefined
+    const bounds = getBounds()
+    since = bounds.since
+    until = bounds.until
     events = []
     hasMore = false
     more.classList.add('hidden')
@@ -99,20 +126,79 @@ export async function render(ctx) {
       ? badge(tf('校验通过：共 {n} 条记录，链路完整', { n: res.events }), 'ok')
       : badge(tf('校验失败：第 {n} 条起哈希链异常', { n: res.brokenAt }), 'bad'))
   }) })
+  const exportCsvBtn = button(t('导出 CSV'), { iconName: 'download', onclick: () => {
+    const link = h('a', { href: exportUrl('csv'), download: 'audit-log.csv' })
+    link.click()
+  } })
+  const exportJsonBtn = button(t('导出 JSON（含哈希链）'), { iconName: 'download', onclick: () => {
+    const link = h('a', { href: exportUrl('json'), download: 'audit-log.json' })
+    link.click()
+  } })
+
+  const fromInput = h('input', { type: 'date', 'aria-label': t('开始日期'), onchange: (e) => { filters.from = e.target.value; void load() } })
+  const toInput = h('input', { type: 'date', 'aria-label': t('结束日期'), onchange: (e) => { filters.to = e.target.value; void load() } })
+  customRangeHost.append(fromInput, h('span', { class: 'muted' }, '—'), toInput)
+
+  let searchTimer
+  const actionSelectNode = select(ACTION_GROUPS, '', value => {
+    filters.action = value
+    if (filters.preset !== 'all') {
+      filters.preset = 'all'
+      renderPresets()
+    }
+    void load()
+  }, t('事件类型'))
+
+  const presetHost = h('div', { class: 'segmented small', role: 'group', 'aria-label': t('快捷筛选') })
+  const renderPresets = () => {
+    const items = [
+      ['all', t('全部事件')],
+      ['risk', t('高危与异常')],
+      ['denied', t('端侧工具拦截')],
+    ]
+    presetHost.replaceChildren(...items.map(([id, label]) => h('button', {
+      type: 'button',
+      class: filters.preset === id ? 'active' : null,
+      'aria-pressed': filters.preset === id ? 'true' : 'false',
+      onclick: () => {
+        if (filters.preset === id) return
+        filters.preset = id
+        if (id !== 'all') {
+          filters.action = ''
+          actionSelectNode.value = ''
+        }
+        renderPresets()
+        void load()
+      },
+    }, label)))
+  }
+  renderPresets()
 
   ctx.render([{ label: t('审计日志') }], [
     pageHead({
       title: t('审计日志'),
-      actions: [verify],
+      actions: [exportCsvBtn, exportJsonBtn, verify],
     }),
     integrity,
     panel({
       flush: true,
       body: [
         h('div', { class: 'toolbar' },
-          select(ACTION_GROUPS, '', value => { filters.action = value; void load() }, t('事件类型')),
+          presetHost,
+          searchBox(t('按关键词、对象或详情搜索'), value => {
+            filters.q = value
+            clearTimeout(searchTimer)
+            searchTimer = setTimeout(() => { void load() }, 250)
+          }),
+          actionSelectNode,
           select([['', t('全部人员')], ...users.map(user => [user.id, user.name])], '', value => { filters.actor = value; void load() }, t('操作人')),
-          select([['1', t('最近 24 小时')], ['7', t('最近 7 天')], ['30', t('最近 30 天')], ['', t('全部时间')]], '30', value => { filters.days = value; void load() }, t('时间范围')),
+          select([['', t('全部来源')], ['server', t('服务端')], ['client', t('客户端')]], '', value => { filters.source = value; void load() }, t('来源')),
+          select([['1', t('最近 24 小时')], ['7', t('最近 7 天')], ['30', t('最近 30 天')], ['custom', t('自定义日期')], ['', t('全部时间')]], '30', value => {
+            filters.days = value
+            customRangeHost.classList.toggle('hidden', value !== 'custom')
+            void load()
+          }, t('时间范围')),
+          customRangeHost,
           h('span', { class: 'spacer' }),
           result),
         tableHost,

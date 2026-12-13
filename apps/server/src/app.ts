@@ -11,26 +11,28 @@ import { createPublicKey } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
   API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, keyFingerprint, PROTOCOL_HEADER, PROTOCOL_VERSION,
-  validateProfileSpec, type AuditBatch, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
+  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsh-desktop-pro/protocol'
 import { appendAuditInTransaction, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { changePasswordPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
-import { hashPassword, validatePasswordStrength } from './password.ts'
+import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
 import { createComposer, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
-import { parseCsv, sendCsv } from './csv.ts'
+import { csvCell, parseCsv, sendCsv } from './csv.ts'
 import { isSerializationFailure, retryTransaction, type Db } from './db.ts'
 import { createGateway } from './gateway.ts'
+import { identityConfigFingerprint } from './identity/fingerprint.ts'
 import { createIdentitySources } from './identity/index.ts'
+import { IdentityError } from './identity/types.ts'
 import { createDirectorySync, type DirectorySync } from './identity/sync.ts'
 import {
   bearer, cookies, createRouter, HttpError, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
-import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, type LibrarySkill, type Market, type SkillDistribution } from './market.ts'
+import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, type LibrarySkill, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
 import { MCP_SECRET_MASK, redactMcpConfig, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { createMetering, localDay, type Metering } from './metering.ts'
 import { OFFICE_SKILLS_CATALOG_VERSION, OFFICE_SKILLS_SOURCE, OFFICE_STARTER_SKILLS, officeCatalogEntries } from './office-catalog.ts'
@@ -42,7 +44,7 @@ import { createClientReleaseStore, type ClientReleaseStore } from './client-rele
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
 import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { installProxy, PROXY_PREFIX } from './proxy.ts'
-import { createStore, ROLES, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type Role, type Store, type User } from './store.ts'
+import { createStore, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type User } from './store.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
   return { ...item, config: redactMcpConfig(item.config) } as T
@@ -87,6 +89,12 @@ export interface AppOptions {
   fetchImpl?: typeof fetch
 }
 
+export interface StartupSignInSummary {
+  methods: Array<{ id: string; source: 'env' | 'database' | 'bootstrap'; detail?: string }>
+  devLogin: boolean
+  hasFormal: boolean
+}
+
 export interface App {
   server: Server
   store: Store
@@ -98,6 +106,7 @@ export interface App {
   composer: Composer
   /** The upstream directory sync, when DSH_DIRECTORY is set. */
   directory: DirectorySync | undefined
+  signInSummary(): Promise<StartupSignInSummary>
   listen(): Promise<string>
   close(): Promise<void>
 }
@@ -219,8 +228,56 @@ export async function createApp(options: AppOptions): Promise<App> {
     oidc: activeOidcConfig(),
   })
 
+  interface IdentityProof { provider: string; configHash: string }
+  function identityProofs(directoryConfig: DirectoryConfig | undefined, oidcConfig: OidcConfig | undefined): IdentityProof[] {
+    return [
+      ...directoryConfig !== undefined ? [{ provider: directoryConfig.kind, configHash: identityConfigFingerprint(config.secret, directoryConfig) }] : [],
+      ...oidcConfig !== undefined ? [{ provider: 'oidc', configHash: identityConfigFingerprint(config.secret, oidcConfig) }] : [],
+    ]
+  }
+
+  async function recordIdentityVerification(provider: string, userId: string, configHash: string): Promise<void> {
+    await db.run(
+      `INSERT INTO auth_method_verifications (tenant_id, provider, user_id, config_hash, verified_at) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (tenant_id, provider, user_id) DO UPDATE SET config_hash = $4, verified_at = $5`,
+      [store.tenantId, provider, userId, configHash, Date.now()],
+    )
+  }
+
+  async function verifiedSsoAdminCount(proofs: readonly IdentityProof[], excludingAdminId?: string): Promise<number> {
+    if (proofs.length === 0) return 0
+    const params: string[] = [store.tenantId]
+    const matches = proofs.map((proof) => {
+      params.push(proof.provider, proof.configHash)
+      return '(v.provider = $' + String(params.length - 1) + ' AND v.config_hash = $' + String(params.length) + ')'
+    }).join(' OR ')
+    let sql = `SELECT COUNT(DISTINCT v.user_id) AS n
+      FROM auth_method_verifications v
+      JOIN users u ON u.tenant_id = v.tenant_id AND u.id = v.user_id
+      JOIN external_identities e ON e.tenant_id = v.tenant_id AND e.provider = v.provider AND e.user_id = v.user_id
+      WHERE v.tenant_id = $1 AND u.role = 'admin' AND u.status = 'active' AND (${matches})`
+    if (excludingAdminId !== undefined) {
+      params.push(excludingAdminId)
+      sql += ' AND v.user_id <> $' + String(params.length)
+    }
+    const row = await db.get<{ n: number }>(sql, params)
+    return Number(row?.n ?? 0)
+  }
+
   const initialIdentity = createIdentitySources(effectiveIdentityConfig(), fetchImpl)
-  const auth = createAuth(store, config, initialIdentity.signIn)
+  const auth = createAuth(store, config, initialIdentity.signIn, { identityVerified: recordIdentityVerification })
+  const initialTenant = await store.tenant()
+  const initialPasswordMode = passwordLoginModeOf(initialTenant)
+  const initialBootstrapOpen = await auth.bootstrapOpen()
+  if (
+    activeDirectoryConfig() === undefined
+    && activeOidcConfig() === undefined
+    && initialPasswordMode === 'off'
+    && !config.devLogin
+    && !initialBootstrapOpen
+  ) {
+    throw new Error('configure a sign-in: DSH_DIRECTORY (feishu, dingtalk, wecom), OIDC_ISSUER, DSH_PASSWORD_LOGIN=1, DSH_BOOTSTRAP_TOKEN for first-time console setup, or DSH_DEV_LOGIN=1 for evaluation')
+  }
   const market = createMarket(db, store.tenantId, config, fetchImpl, sealer)
   const runtimePacks = createRuntimePackStore(db, store.tenantId, config)
   const clientReleases = createClientReleaseStore(db, store.tenantId, config)
@@ -315,7 +372,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   function crossSiteDownload(req: { method?: string; headers: Record<string, string | string[] | undefined> }, pathname: string): boolean {
     const method = (req.method ?? 'GET').toUpperCase()
     if (method !== 'GET' && method !== 'HEAD') return false
-    if (pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment') return false
+    if (pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
     const site = req.headers['sec-fetch-site']
     return typeof site === 'string' && site === 'cross-site'
   }
@@ -347,7 +404,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const body: DiscoveryResponse = {
       protocol,
       organization: { id: tenant.id, name: tenant.name },
-      signIn: auth.signInMethods(tenant.password_login_enabled !== 0),
+      signIn: auth.signInMethods(passwordLoginModeOf(tenant), 'client'),
       keyFingerprint: keyFingerprint(publicKeys),
       ...discoveryBranding !== undefined && { branding: discoveryBranding },
     }
@@ -372,8 +429,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     const flow = await auth.startFlow('client', { redirect: redirectUri, state: url.searchParams.get('state') ?? '', challenge: url.searchParams.get('code_challenge') ?? '' })
     setCookie(res, AUTH_FLOW_COOKIE, sha256(flow.id), { secure: secureCookies, maxAge: 600 })
     const tenant = await store.tenant()
-    const passwordLogin = tenant.password_login_enabled !== 0
-    const methods = auth.signInMethods(passwordLogin)
+    const passwordMode = passwordLoginModeOf(tenant)
+    const passwordLogin = passwordMode === 'all'
+    const methods = auth.signInMethods(passwordMode, 'client')
     // One real provider and no local password / development login: go straight to it.
     if (methods.length === 1 && methods[0] !== undefined && methods[0].id !== 'dev' && methods[0].id !== 'password') { redirect(res, await auth.redirectTo(methods[0].id, flow)); return }
     sendHtml(res, 200, signInPage({ organization: tenant.name, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'client', lang, host: host() }))
@@ -416,11 +474,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     const lang = requestLang(ctx.req, ctx.url)
     if (result.kind === 'retry') {
       const tenant = await store.tenant()
-      const passwordLogin = tenant.password_login_enabled !== 0
+      const passwordMode = passwordLoginModeOf(tenant)
+      const passwordLogin = result.flow.kind === 'console' ? passwordMode !== 'off' : passwordMode === 'all'
       sendHtml(ctx.res, 401, signInPage({
         organization: tenant.name,
         flowId: result.flow.id,
-        methods: auth.signInMethods(passwordLogin),
+        methods: auth.signInMethods(passwordMode, result.flow.kind),
         devLogin: config.devLogin,
         passwordLogin,
         audience: result.flow.kind,
@@ -692,6 +751,67 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
+  router.get(API.account, async (ctx) => {
+    const { person, deviceId } = await device(ctx, { touchActivity: true })
+    const [tenant, layers, allProfiles, rows] = await Promise.all([
+      store.tenant(),
+      store.profilesFor(person),
+      store.profiles({ includeArchived: true }),
+      db.all<{ id: string; hostname: string; platform: string; arch: string; client_version: string; created_at: number; last_seen_at: number }>(
+        "SELECT id, hostname, platform, arch, client_version, created_at, last_seen_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at DESC, created_at DESC",
+        [store.tenantId, person.id],
+      ),
+    ])
+    const profileNames = new Map(allProfiles.map(item => [item.id, item.name]))
+    const payload: ClientAccountOverview = {
+      user: {
+        id: person.id,
+        name: person.name,
+        ...person.email !== null && { email: person.email },
+        hasPassword: person.has_password,
+      },
+      passwordLoginMode: passwordLoginModeOf(tenant),
+      profiles: layers.map(layer => ({
+        id: layer.id,
+        name: profileNames.get(layer.id) ?? layer.id,
+        version: layer.version,
+      })),
+      deviceLimit: {
+        max: Math.max(0, Number(tenant.max_devices_per_user ?? 1)),
+        policy: tenant.device_limit_policy === 'reject' ? 'reject' : 'kick_oldest',
+      },
+      currentDeviceId: deviceId,
+      devices: rows.map(row => ({
+        id: row.id,
+        hostname: row.hostname ?? '',
+        platform: row.platform ?? '',
+        arch: row.arch ?? '',
+        clientVersion: row.client_version ?? '',
+        createdAt: new Date(Number(row.created_at)).toISOString(),
+        lastSeenAt: new Date(Number(row.last_seen_at)).toISOString(),
+        current: row.id === deviceId,
+      })),
+    }
+    sendJson(ctx.res, 200, payload)
+  })
+
+  router.post(API.devices + '/:id/revoke', async (ctx) => {
+    const { person, deviceId } = await device(ctx, { touchActivity: true })
+    const targetId = ctx.params['id'] ?? ''
+    if (targetId === '' || targetId === deviceId) {
+      throw new HttpError(400, 'cannot_revoke_current_device')
+    }
+    const updated = await db.run(
+      "UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'active'",
+      [store.tenantId, targetId, person.id],
+    )
+    if (updated === 0) throw new HttpError(404, 'device_not_found')
+    await auth.revokeDeviceSessions(targetId, 'device_revoked')
+    await composer.revokeDeviceKey(targetId)
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'device.self_revoked', target: targetId, detail: { fromDevice: deviceId } })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
   router.get(API.desiredState, async (ctx) => {
     const { person, deviceId, protocol } = await device(ctx)
     const { signed, fingerprint } = await composer.signedFor(person, deviceId, composeCapabilities(protocol))
@@ -941,6 +1061,14 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     if (target.role === 'admin' && target.status === 'active' && (nextRole !== 'admin' || nextStatus !== 'active')) {
       if (await activeAdminCount() <= 1) throw new HttpError(409, 'last_admin', 'At least one active administrator must remain.')
+      const tenant = await store.tenant()
+      await assertFormalLoginRemains({
+        directory: activeDirectoryConfig(),
+        oidc: activeOidcConfig(),
+        passwordLoginMode: passwordLoginModeOf(tenant),
+        excludingPasswordAdminId: target.id,
+        excludingVerifiedAdminId: target.id,
+      })
     }
   }
 
@@ -950,8 +1078,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     const flow = await auth.startFlow('console')
     setCookie(res, AUTH_FLOW_COOKIE, sha256(flow.id), { secure: secureCookies, maxAge: 600 })
     const tenant = await store.tenant()
-    const passwordLogin = tenant.password_login_enabled !== 0
-    const methods = auth.signInMethods(passwordLogin)
+    const passwordMode = passwordLoginModeOf(tenant)
+    const passwordLogin = passwordMode !== 'off'
+    const methods = auth.signInMethods(passwordMode, 'console')
     const requestedIdp = url.searchParams.get('idp') ?? ''
     if (requestedIdp !== '' && requestedIdp !== 'dev' && requestedIdp !== 'password' && methods.some(method => method.id === requestedIdp)) {
       redirect(res, await auth.redirectTo(requestedIdp, flow))
@@ -961,7 +1090,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       redirect(res, await auth.redirectTo(methods[0].id, flow))
       return
     }
-    sendHtml(res, 200, signInPage({ organization: tenant.name, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'console', lang, host: host() }))
+    const preferredMethod = requestedIdp === 'password' || requestedIdp === 'dev' ? requestedIdp : undefined
+    sendHtml(res, 200, signInPage({ organization: tenant.name, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'console', lang, host: host(), ...preferredMethod !== undefined && { preferredMethod } }))
   })
 
   interface Admin { id: string; name: string; role: Role | 'bootstrap'; sessionId?: string; hasPassword?: boolean }
@@ -993,13 +1123,114 @@ export async function createApp(options: AppOptions): Promise<App> {
     const [open, hasAdmin, tenant, { admin: current }] = await Promise.all([
       auth.bootstrapOpen(), hasActiveAdmin(), store.tenant(), optionalAdmin(ctx, false),
     ])
-    sendJson(ctx.res, 200, { open, hasAdmin, authenticated: current !== undefined, organization: { name: tenant.name }, signIn: auth.signInMethods(tenant.password_login_enabled !== 0) })
+    const passwordLoginMode = passwordLoginModeOf(tenant)
+    sendJson(ctx.res, 200, {
+      open,
+      hasAdmin,
+      authenticated: current !== undefined,
+      organization: { name: tenant.name },
+      passwordLoginMode,
+      devLogin: config.devLogin,
+      signIn: auth.signInMethods(passwordLoginMode, 'console'),
+    })
+  })
+
+  async function discardLoginFlow(flowId: string): Promise<void> {
+    await db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND id = $2', [store.tenantId, flowId]).catch(() => undefined)
+  }
+
+  router.post('/admin/api/login/password', async (ctx) => {
+    const body = await readJsonObject(ctx.req)
+    const email = typeof body['email'] === 'string' ? body['email'] : ''
+    const password = typeof body['password'] === 'string' ? body['password'] : ''
+    const tenant = await store.tenant()
+    if (passwordLoginModeOf(tenant) === 'off') {
+      throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
+    }
+    if (email.trim() === '' || password === '') {
+      sendJson(ctx.res, 401, { error: 'invalid_credentials' })
+      return
+    }
+    const flow = await auth.startFlow('console')
+    let result: Awaited<ReturnType<Auth['passwordLogin']>>
+    try {
+      result = await auth.passwordLogin(flow.id, email, password)
+    } catch (error) {
+      await discardLoginFlow(flow.id)
+      throw error
+    }
+    if (result.kind === 'retry') {
+      await discardLoginFlow(flow.id)
+      const status = result.errorCode === 'account_locked' ? 429 : 401
+      sendJson(ctx.res, status, {
+        error: result.errorCode,
+        ...result.lockedMinutes !== undefined && { lockedMinutes: result.lockedMinutes },
+      })
+      return
+    }
+    if (result.kind === 'must_change_password') {
+      setCookie(ctx.res, AUTH_FLOW_COOKIE, sha256(result.flow.id), { secure: secureCookies, maxAge: 600 })
+      sendJson(ctx.res, 200, { status: 'must_change_password', flowId: result.flow.id, email: result.person.email ?? email.trim().toLowerCase() })
+      return
+    }
+    if (result.kind === 'refused') {
+      await discardLoginFlow(flow.id)
+      throw new HttpError(403, result.errorCode)
+    }
+    let cookie: string
+    try {
+      cookie = await auth.consoleSession(result.person, result.flow.id, { closeBootstrap: true })
+    } catch (error) {
+      await discardLoginFlow(flow.id)
+      throw error
+    }
+    setCookie(ctx.res, AUTH_FLOW_COOKIE, '', { secure: secureCookies, maxAge: 0 })
+    setCookie(ctx.res, CONSOLE_COOKIE, cookie, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
+    sendJson(ctx.res, 200, { status: 'ok' })
+  })
+
+  router.post('/admin/api/login/password/change', async (ctx) => {
+    const body = await readJsonObject(ctx.req)
+    const flowId = typeof body['flowId'] === 'string' ? body['flowId'] : ''
+    assertFlowCookie(ctx, flowId)
+    const newPassword = typeof body['newPassword'] === 'string' ? body['newPassword'] : ''
+    const confirmPassword = typeof body['confirmPassword'] === 'string' ? body['confirmPassword'] : ''
+    const result = await auth.completePasswordChange(flowId, newPassword, confirmPassword, 'console')
+    if (result.kind === 'retry') {
+      sendJson(ctx.res, 400, { error: result.errorCode })
+      return
+    }
+    const cookie = await auth.consoleSession(result.person, result.flow.id, { closeBootstrap: true })
+    setCookie(ctx.res, AUTH_FLOW_COOKIE, '', { secure: secureCookies, maxAge: 0 })
+    setCookie(ctx.res, CONSOLE_COOKIE, cookie, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
+    sendJson(ctx.res, 200, { status: 'ok' })
+  })
+
+  router.post('/admin/api/login/dev', async (ctx) => {
+    if (!config.devLogin) throw new HttpError(404, 'not_found')
+    const body = await readJsonObject(ctx.req)
+    const email = str(body['email'], 'email')
+    const flow = await auth.startFlow('console')
+    let done: Awaited<ReturnType<Auth['devLogin']>>
+    let cookie: string
+    try {
+      done = await auth.devLogin(flow.id, email)
+      if ('errorCode' in done) {
+        throw new HttpError(403, done.errorCode)
+      }
+      cookie = await auth.consoleSession(done.person, done.flow.id, { closeBootstrap: false })
+    } catch (error) {
+      await discardLoginFlow(flow.id)
+      throw error
+    }
+    setCookie(ctx.res, CONSOLE_COOKIE, cookie, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
+    sendJson(ctx.res, 200, { status: 'ok' })
   })
 
   router.post('/admin/api/session', async ({ req, res }) => {
     // The bootstrap token is only for the first administrator.
-    const body = await readJson(req) as { token?: unknown }
-    const session = await auth.bootstrapSession(typeof body.token === 'string' ? body.token : '')
+    const body = await readJsonObject(req)
+    const session = await auth.bootstrapSession(typeof body['token'] === 'string' ? body['token'] : '')
     setCookie(res, CONSOLE_COOKIE, 'bootstrap:' + session, { secure: secureCookies, maxAge: 8 * 3600 })
     await store.audit({ actorType: 'admin', actorId: 'bootstrap', action: 'console.login', detail: { method: 'bootstrap-token' } })
     sendJson(res, 200, { ok: true })
@@ -1014,9 +1245,98 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   // ---------- admin API ----------
 
+  async function authHealthSummary() {
+    const proofs = identityProofs(activeDirectoryConfig(), activeOidcConfig())
+    const [tenant, bootstrapOpen, activeAdminRow, passwordAdminRow, verifiedSsoAdmins] = await Promise.all([
+      store.tenant(),
+      auth.bootstrapOpen(),
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active'", [store.tenantId]),
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''", [store.tenantId]),
+      verifiedSsoAdminCount(proofs),
+    ])
+    const passwordLoginMode = passwordLoginModeOf(tenant)
+    return {
+      devLoginEnabled: config.devLogin,
+      bootstrapOpen,
+      passwordLoginMode,
+      formalSsoCount: proofs.length,
+      activeAdminCount: Number(activeAdminRow?.n ?? 0),
+      passwordAdminCount: Number(passwordAdminRow?.n ?? 0),
+      verifiedSsoAdminCount: verifiedSsoAdmins,
+    }
+  }
+
+  async function passwordAdminCount(excludingAdminId?: string): Promise<number> {
+    const row = excludingAdminId !== undefined
+      ? await db.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> '' AND id <> $2",
+          [store.tenantId, excludingAdminId],
+        )
+      : await db.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''",
+          [store.tenantId],
+        )
+    return Number(row?.n ?? 0)
+  }
+
+  async function assertFormalLoginRemains(next: {
+    directory?: DirectoryConfig
+    oidc?: OidcConfig
+    passwordLoginMode: PasswordLoginMode
+    excludingPasswordAdminId?: string
+    excludingVerifiedAdminId?: string
+  }): Promise<void> {
+    if (await auth.bootstrapOpen()) return
+    const proofs = identityProofs(next.directory, next.oidc)
+    const hasSso = proofs.length > 0
+    const hasPassword = next.passwordLoginMode !== 'off'
+    const passwordAdmins = hasPassword ? await passwordAdminCount(next.excludingPasswordAdminId) : 0
+    if (!hasSso) {
+      if (!hasPassword) {
+        throw new HttpError(409, 'last_sign_in_method', 'Cannot disable the last remaining formal sign-in method.')
+      }
+      if (passwordAdmins === 0) {
+        throw new HttpError(409, 'last_password_admin', 'Cannot remove the last active administrator who can still sign in with a password while no SSO provider is configured.')
+      }
+      return
+    }
+    // With no password fallback left, the organisation relies entirely on SSO.
+    // A saved SSO configuration is not proof that anyone can sign in with it:
+    // require an active administrator who completed that exact configuration's
+    // sign-in flow at least once.
+    if (!hasPassword || passwordAdmins === 0) {
+      const verifiedAdmins = await verifiedSsoAdminCount(proofs, next.excludingVerifiedAdminId)
+      if (verifiedAdmins === 0) {
+        throw new HttpError(409, 'sign_in_method_unverified', 'Cannot remove the last verified formal sign-in path. Keep a password fallback or another active administrator who has signed in with the current SSO configuration.')
+      }
+    }
+  }
+
+  /**
+   * Editing SSO is safe while a password fallback exists. Without one, do not
+   * let a save invalidate the last configuration somebody is proven to sign in
+   * with; re-enable the administrators-only password fallback before rotating it.
+   */
+  async function assertVerifiedSsoContinuity(next: {
+    directory?: DirectoryConfig
+    oidc?: OidcConfig
+    passwordLoginMode: PasswordLoginMode
+  }): Promise<void> {
+    if (await auth.bootstrapOpen()) return
+    const passwordAdmins = next.passwordLoginMode === 'off' ? 0 : await passwordAdminCount()
+    if (next.passwordLoginMode !== 'off' && passwordAdmins > 0) return
+    const currentVerified = await verifiedSsoAdminCount(identityProofs(activeDirectoryConfig(), activeOidcConfig()))
+    if (currentVerified === 0) return
+    const nextVerified = await verifiedSsoAdminCount(identityProofs(next.directory, next.oidc))
+    if (nextVerified === 0) {
+      throw new HttpError(409, 'sso_reverification_required', 'Cannot replace the last verified SSO configuration while password fallback is unavailable. Re-enable administrators-only password sign-in before changing it.')
+    }
+  }
+
   async function adminMe(me: Admin) {
-    const tenant = await store.tenant()
+    const [tenant, authHealth] = await Promise.all([store.tenant(), authHealthSummary()])
     const branding = tenantBranding(tenant)
+    const passwordLoginMode = passwordLoginModeOf(tenant)
     return {
       id: me.id,
       name: me.name,
@@ -1033,9 +1353,11 @@ export async function createApp(options: AppOptions): Promise<App> {
         deviceLimitPolicy: tenant.device_limit_policy,
         idleTimeoutEnabled: tenant.idle_timeout_enabled !== 0,
         idleTimeoutMinutes: tenant.idle_timeout_minutes,
-        passwordLoginEnabled: tenant.password_login_enabled !== 0,
+        passwordLoginEnabled: passwordLoginMode === 'all',
+        passwordLoginMode,
         ...branding !== undefined && { branding },
       },
+      authHealth,
       gateway: config.gateway.kind,
       gatewayCredential: config.gateway.credential,
       ...config.gateway.kind === 'direct' && {
@@ -1075,6 +1397,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       idleTimeoutEnabled?: unknown
       idleTimeoutMinutes?: unknown
       passwordLoginEnabled?: unknown
+      passwordLoginMode?: unknown
     }
     const brandingPatch = body.branding !== undefined && typeof body.branding === 'object' && body.branding !== null && !Array.isArray(body.branding)
       ? body.branding
@@ -1089,21 +1412,54 @@ export async function createApp(options: AppOptions): Promise<App> {
       && body.idleTimeoutEnabled === undefined
       && body.idleTimeoutMinutes === undefined
       && body.passwordLoginEnabled === undefined
+      && body.passwordLoginMode === undefined
     ) {
       throw new HttpError(400, 'invalid_organization_name')
     }
-    const updated = await store.updateTenant({
-      ...body.name !== undefined && { name: body.name },
-      ...body.allowPersonal !== undefined && { allowPersonal: body.allowPersonal },
-      ...brandingPatch !== undefined && { branding: brandingPatch },
-      ...body.maxDevicesPerUser !== undefined && { maxDevicesPerUser: body.maxDevicesPerUser },
-      ...body.deviceLimitPolicy !== undefined && { deviceLimitPolicy: body.deviceLimitPolicy },
-      ...body.idleTimeoutEnabled !== undefined && { idleTimeoutEnabled: body.idleTimeoutEnabled },
-      ...body.idleTimeoutMinutes !== undefined && { idleTimeoutMinutes: body.idleTimeoutMinutes },
-      ...body.passwordLoginEnabled !== undefined && { passwordLoginEnabled: body.passwordLoginEnabled },
-    })
+    const mutatesPasswordPolicy = body.passwordLoginMode !== undefined || body.passwordLoginEnabled !== undefined
+    const applyTenantPatch = async () => {
+      if (body.passwordLoginMode !== undefined) {
+        if (typeof body.passwordLoginMode !== 'string' || !(PASSWORD_LOGIN_MODES as readonly string[]).includes(body.passwordLoginMode)) {
+          throw new HttpError(400, 'invalid_password_login_mode')
+        }
+        if (body.passwordLoginMode === 'off') {
+          await assertFormalLoginRemains({
+            directory: activeDirectoryConfig(),
+            oidc: activeOidcConfig(),
+            passwordLoginMode: 'off',
+          })
+        }
+      } else if (body.passwordLoginEnabled !== undefined) {
+        if (typeof body.passwordLoginEnabled !== 'boolean') throw new HttpError(400, 'invalid_password_login_enabled')
+        if (!body.passwordLoginEnabled) {
+          const currentMode = passwordLoginModeOf(await store.tenant())
+          if (currentMode === 'admins_only') {
+            throw new HttpError(400, 'password_login_mode_required', 'passwordLoginMode is required when changing the administrators-only password policy.')
+          }
+          await assertFormalLoginRemains({
+            directory: activeDirectoryConfig(),
+            oidc: activeOidcConfig(),
+            passwordLoginMode: 'off',
+          })
+        }
+      }
+      return store.updateTenant({
+        ...body.name !== undefined && { name: body.name },
+        ...body.allowPersonal !== undefined && { allowPersonal: body.allowPersonal },
+        ...brandingPatch !== undefined && { branding: brandingPatch },
+        ...body.maxDevicesPerUser !== undefined && { maxDevicesPerUser: body.maxDevicesPerUser },
+        ...body.deviceLimitPolicy !== undefined && { deviceLimitPolicy: body.deviceLimitPolicy },
+        ...body.idleTimeoutEnabled !== undefined && { idleTimeoutEnabled: body.idleTimeoutEnabled },
+        ...body.idleTimeoutMinutes !== undefined && { idleTimeoutMinutes: body.idleTimeoutMinutes },
+        ...body.passwordLoginMode !== undefined
+          ? { passwordLoginMode: body.passwordLoginMode }
+          : body.passwordLoginEnabled !== undefined && { passwordLoginEnabled: body.passwordLoginEnabled },
+      })
+    }
+    const updated = mutatesPasswordPolicy ? await mutateIdentity(applyTenantPatch) : await applyTenantPatch()
     const allowPersonal = updated.allow_personal !== 0
     const branding = tenantBranding(updated)
+    const passwordLoginMode = passwordLoginModeOf(updated)
     await store.audit({
       actorType: 'admin',
       actorId: me.id,
@@ -1116,7 +1472,8 @@ export async function createApp(options: AppOptions): Promise<App> {
         deviceLimitPolicy: updated.device_limit_policy,
         idleTimeoutEnabled: updated.idle_timeout_enabled !== 0,
         idleTimeoutMinutes: updated.idle_timeout_minutes,
-        passwordLoginEnabled: updated.password_login_enabled !== 0,
+        passwordLoginEnabled: passwordLoginMode === 'all',
+        passwordLoginMode,
         hasBranding: branding !== undefined,
       },
     })
@@ -1129,7 +1486,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       deviceLimitPolicy: updated.device_limit_policy,
       idleTimeoutEnabled: updated.idle_timeout_enabled !== 0,
       idleTimeoutMinutes: updated.idle_timeout_minutes,
-      passwordLoginEnabled: updated.password_login_enabled !== 0,
+      passwordLoginEnabled: passwordLoginMode === 'all',
+      passwordLoginMode,
       branding: branding ?? null,
     })
   })
@@ -1207,11 +1565,23 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.delete('/admin/api/users/:id/password', async (ctx) => {
     const me = await admin(ctx)
     const id = ctx.params['id'] ?? ''
-    const person = await store.user(id)
-    if (person === undefined) throw new HttpError(404, 'user_not_found')
-    await store.clearUserPassword(id)
+    const person = await mutateIdentity(async () => {
+      const target = await store.user(id)
+      if (target === undefined) throw new HttpError(404, 'user_not_found')
+      if (target.role === 'admin' && target.status === 'active' && target.has_password) {
+        const tenant = await store.tenant()
+        await assertFormalLoginRemains({
+          directory: activeDirectoryConfig(),
+          oidc: activeOidcConfig(),
+          passwordLoginMode: passwordLoginModeOf(tenant),
+          excludingPasswordAdminId: id,
+        })
+      }
+      await store.clearUserPassword(id)
+      return (await store.user(id)) ?? target
+    })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'user.password_cleared', target: id })
-    sendJson(ctx.res, 200, (await store.user(id)) ?? person)
+    sendJson(ctx.res, 200, person)
   })
 
   router.post('/admin/api/users/:id/unlock', async (ctx) => {
@@ -1240,8 +1610,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       patch.email = normalized
     }
     if (body.attributes !== undefined) patch.attributes = normalizeUserAttributes(body.attributes)
-    await assertAdminChangeAllowed(me.id, before, patch.role ?? before.role, patch.status ?? before.status)
-    const person = await store.updateUser(id, patch)
+    const mutatesAdminAccess = patch.role !== undefined || patch.status !== undefined
+    const applyUserPatch = async () => {
+      const latest = mutatesAdminAccess ? ((await store.user(id)) ?? before) : before
+      await assertAdminChangeAllowed(me.id, latest, patch.role ?? latest.role, patch.status ?? latest.status)
+      return store.updateUser(id, patch)
+    }
+    const person = mutatesAdminAccess ? await mutateIdentity(applyUserPatch) : await applyUserPatch()
     const emailChanged = patch.email !== undefined && patch.email !== before.email
     if (emailChanged) await auth.revokeUserSessions(person.id)
     if (patch.status === 'disabled') await offboard(person.id)
@@ -1320,9 +1695,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (hadActiveAdmin && activeAdmins.size === 0) {
       throw new HttpError(409, 'last_admin', 'At least one active administrator must remain.')
     }
+    const generatePasswords = ctx.url.searchParams.get('generatePasswords') === '1'
     let created = 0
     let updated = 0
     const errors: string[] = []
+    const credentials: Array<{ name: string; email: string; password: string }> = []
     for (const [index, row] of rows.slice(1).entries()) {
       const name = row[column('name')]?.trim() ?? ''
       const email = row[column('email')]?.trim().toLowerCase() ?? ''
@@ -1354,7 +1731,12 @@ export async function createApp(options: AppOptions): Promise<App> {
         }
         const role: Role = rawRole === '' ? 'member' : rawRole as Role
         const departmentId = rawDept !== '' ? await store.departmentByPath(rawDept) : null
-        await store.createUser({ name, email, role, departmentId, ...Object.keys(rowAttrs).length > 0 && { attributes: rowAttrs } })
+        const createdUser = await store.createUser({ name, email, role, departmentId, ...Object.keys(rowAttrs).length > 0 && { attributes: rowAttrs } })
+        if (generatePasswords) {
+          const plain = generateInitialPassword()
+          await store.setUserPassword(createdUser.id, await hashPassword(plain), true)
+          credentials.push({ name, email, password: plain })
+        }
         created += 1
       } else {
         const patch: Parameters<Store['updateUser']>[1] = {}
@@ -1380,13 +1762,35 @@ export async function createApp(options: AppOptions): Promise<App> {
           }
         }
         if (Object.keys(patch).length > 0) {
-          await store.updateUser(existing.id, patch)
-          updated += 1
+          if (patch.role !== undefined) {
+            try {
+              await mutateIdentity(async () => {
+                const latest = (await store.user(existing.id)) ?? existing
+                await assertAdminChangeAllowed(me.id, latest, patch.role as Role, latest.status)
+                await store.updateUser(existing.id, patch)
+              })
+              updated += 1
+            } catch (error) {
+              if (error instanceof HttpError && error.status === 409) {
+                errors.push('row ' + String(index + 2) + ': ' + error.message)
+                continue
+              }
+              throw error
+            }
+          } else {
+            await store.updateUser(existing.id, patch)
+            updated += 1
+          }
         }
       }
     }
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'users.imported', detail: { created, updated, errors: errors.length } })
-    sendJson(ctx.res, 200, { created, updated, errors })
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'users.imported',
+      detail: { created, updated, errors: errors.length, ...credentials.length > 0 && { generatedPasswords: credentials.length } },
+    })
+    sendJson(ctx.res, 200, { created, updated, errors, ...generatePasswords && { credentials } })
   })
 
   router.get('/admin/api/departments', async (ctx) => { await admin(ctx, false); sendJson(ctx.res, 200, await store.departments()) })
@@ -1591,15 +1995,105 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
+  function parseAuditFilter(q: URLSearchParams) {
+    const number = (name: string): number | undefined => {
+      const raw = q.get(name)
+      if (raw === null || raw === '') return undefined
+      const parsed = Number(raw)
+      return Number.isFinite(parsed) ? parsed : undefined
+    }
+    const sourceRaw = q.get('source')
+    const source: 'server' | 'client' | undefined = sourceRaw === 'server' || sourceRaw === 'client' ? sourceRaw : undefined
+    const search = q.get('q') ?? ''
+    const riskOnly = q.get('risk') === '1'
+    return {
+      ...q.get('action') !== null && { action: q.get('action') ?? '' },
+      ...q.get('actor') !== null && { actorId: q.get('actor') ?? '' },
+      ...source !== undefined && { source },
+      ...search.trim() !== '' && { search: search.trim() },
+      ...riskOnly && { riskOnly: true },
+      ...number('since') !== undefined && { since: number('since') },
+      ...number('until') !== undefined && { until: number('until') },
+      ...number('limit') !== undefined && { limit: number('limit') },
+      ...number('before') !== undefined && { beforeSeq: number('before') },
+    }
+  }
+
   router.get('/admin/api/audit', async (ctx) => {
     await admin(ctx, false)
+    sendJson(ctx.res, 200, await queryAudit(db, store.tenantId, parseAuditFilter(ctx.url.searchParams)))
+  })
+  router.get('/admin/api/audit/export', async (ctx) => {
+    const me = await admin(ctx, false)
     const q = ctx.url.searchParams
-    const number = (name: string): number | undefined => (q.get(name) === null || q.get(name) === '' ? undefined : Number(q.get(name)))
-    sendJson(ctx.res, 200, await queryAudit(db, store.tenantId, {
-      ...q.get('action') !== null && { action: q.get('action') ?? '' }, ...q.get('actor') !== null && { actorId: q.get('actor') ?? '' },
-      ...number('since') !== undefined && { since: number('since') }, ...number('until') !== undefined && { until: number('until') },
-      ...number('limit') !== undefined && { limit: number('limit') }, ...number('before') !== undefined && { beforeSeq: number('before') },
-    }))
+    const format = q.get('format') === 'json' ? 'json' : 'csv'
+    const baseFilter = parseAuditFilter(q)
+    const maxRows = 10_000
+    const allEvents: Array<Record<string, unknown>> = []
+    let beforeSeq: number | undefined = baseFilter.beforeSeq
+    while (allEvents.length < maxRows) {
+      const page = await queryAudit(db, store.tenantId, { ...baseFilter, limit: Math.min(1_000, maxRows - allEvents.length), ...beforeSeq !== undefined && { beforeSeq } })
+      if (page.length === 0) break
+      allEvents.push(...page)
+      const lastSeq = Number(page.at(-1)?.['seq'])
+      if (page.length < 1_000 || !Number.isFinite(lastSeq)) break
+      beforeSeq = lastSeq
+    }
+    const [users, tenant, integrity] = await Promise.all([
+      store.users(),
+      store.tenant(),
+      format === 'json' ? verifyAudit(db, store.tenantId) : Promise.resolve(undefined),
+    ])
+    const people = new Map(users.map(u => [u.id, u.name]))
+    const dayTag = localDay(Date.now(), config.timeZone)
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'audit.exported',
+      detail: { format, rows: allEvents.length },
+    })
+    if (format === 'json') {
+      const file = 'dsh-audit-' + dayTag + '.json'
+      const body = JSON.stringify({
+        exportedAt: new Date().toISOString(),
+        organization: { id: tenant.id, name: tenant.name },
+        integrity,
+        count: allEvents.length,
+        events: allEvents,
+      }, undefined, 2) + '\n'
+      ctx.res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-disposition': 'attachment; filename="' + file + '"',
+      })
+      ctx.res.end(body)
+      return
+    }
+    const file = 'dsh-audit-' + dayTag + '.csv'
+    const header = ['seq', 'time', 'actor_type', 'actor_id', 'actor_name', 'action', 'target', 'source', 'detail', 'hash']
+    const lines = [
+      '\ufeff' + header.join(','),
+      ...allEvents.map((ev) => {
+        const actorId = typeof ev['actorId'] === 'string' ? ev['actorId'] : ''
+        const actorName = actorId === 'bootstrap' ? 'bootstrap' : (people.get(actorId) ?? '')
+        return [
+          ev['seq'],
+          new Date(Number(ev['at'])).toISOString(),
+          ev['actorType'] ?? '',
+          actorId,
+          actorName,
+          ev['action'] ?? '',
+          ev['target'] ?? '',
+          ev['source'] ?? 'server',
+          ev['detail'] === undefined ? '' : JSON.stringify(ev['detail']),
+          ev['hash'] ?? '',
+        ].map(csvCell).join(',')
+      }),
+    ]
+    ctx.res.writeHead(200, {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': 'attachment; filename="' + file + '"',
+    })
+    ctx.res.end(lines.join('\r\n') + '\r\n')
   })
   router.get('/admin/api/audit/verify', async (ctx) => { await admin(ctx, false); sendJson(ctx.res, 200, await verifyAudit(db, store.tenantId)) })
 
@@ -1635,50 +2129,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
-  router.get('/admin/api/identity', async (ctx) => {
-    await admin(ctx, false)
-    const dirCfg = activeDirectoryConfig()
-    const oidcCfg = activeOidcConfig()
-    const tenant = await store.tenant()
-    sendJson(ctx.res, 200, {
-      passwordLoginEnabled: tenant.password_login_enabled !== 0,
-      signIn: auth.signInMethods(tenant.password_login_enabled !== 0).map(method => ({ ...method, ...method.id !== 'dev' && method.id !== 'password' && { callbackUrl: auth.callbackUrl(method.id) } })),
-      callbacks: {
-        feishu: auth.callbackUrl('feishu'),
-        dingtalk: auth.callbackUrl('dingtalk'),
-        wecom: auth.callbackUrl('wecom'),
-        oidc: auth.callbackUrl('oidc'),
-      },
-      configured: {
-        directory: safeDirectorySummary(dirCfg, storedIdentity.directory === undefined && config.directory !== undefined),
-        oidc: safeOidcSummary(oidcCfg, storedIdentity.oidc === undefined && config.oidc !== undefined),
-      },
-      directory: directory === undefined ? null : {
-        source: directory.source,
-        intervalMinutes: directory.intervalMinutes,
-        maxDisablePercent: config.directorySync.maxDisablePercent,
-        running: directory.isRunning(),
-        runs: await directory.runs(20),
-        managed: (await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM users WHERE tenant_id = $1 AND source = $2 AND status = 'active'", [store.tenantId, directory.source]))?.count ?? 0,
-      },
-    })
-  })
-  router.put('/admin/api/identity/directory', async (ctx) => {
-    const me = await admin(ctx)
-    const body = await readJson(ctx.req) as Record<string, unknown>
+  function parseDirectoryPayload(body: Record<string, unknown>, prev: DirectoryConfig | undefined): DirectoryConfig {
     const kind = typeof body['kind'] === 'string' ? body['kind'] : ''
-    const prev = activeDirectoryConfig()
     const pick = (key: string, fallback = ''): string => {
       const value = typeof body[key] === 'string' ? body[key].trim() : ''
       return value !== '' ? value : fallback
     }
-    let nextDir: DirectoryConfig
     if (kind === 'feishu') {
       const appId = pick('appId')
       const appSecret = pick('appSecret', prev?.kind === 'feishu' ? prev.feishu.appSecret : '')
       if (appId === '' || appSecret === '') throw new HttpError(400, 'invalid_identity_config', 'App ID and App Secret are required')
       const lark = body['lark'] === true
-      nextDir = {
+      return {
         kind: 'feishu',
         feishu: {
           appId, appSecret,
@@ -1686,59 +2148,34 @@ export async function createApp(options: AppOptions): Promise<App> {
           accountsUrl: lark ? 'https://accounts.larksuite.com' : 'https://accounts.feishu.cn',
         },
       }
-    } else if (kind === 'dingtalk') {
+    }
+    if (kind === 'dingtalk') {
       const clientId = pick('clientId')
       const clientSecret = pick('clientSecret', prev?.kind === 'dingtalk' ? prev.dingtalk.clientSecret : '')
       const corpId = pick('corpId')
       if (clientId === '' || clientSecret === '' || corpId === '') throw new HttpError(400, 'invalid_identity_config', 'Client ID, Client Secret and Corp ID are required')
-      nextDir = {
+      return {
         kind: 'dingtalk',
         dingtalk: {
           clientId, clientSecret, corpId,
           apiUrl: 'https://api.dingtalk.com', oapiUrl: 'https://oapi.dingtalk.com', loginUrl: 'https://login.dingtalk.com',
         },
       }
-    } else if (kind === 'wecom') {
+    }
+    if (kind === 'wecom') {
       const corpId = pick('corpId')
       const agentId = pick('agentId')
       const secret = pick('secret', prev?.kind === 'wecom' ? prev.wecom.secret : '')
       if (corpId === '' || agentId === '' || secret === '') throw new HttpError(400, 'invalid_identity_config', 'Corp ID, Agent ID and Secret are required')
-      nextDir = {
+      return {
         kind: 'wecom',
         wecom: { corpId, agentId, secret, apiUrl: 'https://qyapi.weixin.qq.com', loginUrl: 'https://login.work.weixin.qq.com' },
       }
-    } else {
-      throw new HttpError(400, 'invalid_identity_config', 'kind must be feishu, dingtalk or wecom')
     }
-    // Switching providers is not a configuration edit: external ids and department
-    // trees do not translate automatically. Refuse it while legacy rows exist;
-    // otherwise the first sync of the new source can duplicate the whole organisation.
-    const legacy = await db.get<{ count: number }>(
-      'SELECT (SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) + (SELECT COUNT(*) FROM departments WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) AS count',
-      [store.tenantId, kind])
-    if ((legacy?.count ?? 0) > 0) {
-      throw new HttpError(409, 'identity_provider_switch', 'Refusing to switch directory provider while members or departments managed by the previous provider still exist.')
-    }
-    await mutateIdentity(async () => {
-      // Construct once before persisting, so malformed settings cannot leave the
-      // database ahead of the connectors actually in use.
-      createIdentitySources({ ...config, directory: nextDir, oidc: activeOidcConfig() }, fetchImpl)
-      await commitIdentity({ ...storedIdentity, directory: nextDir })
-    })
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.saved', target: kind })
-    sendJson(ctx.res, 200, { ok: true, directory: safeDirectorySummary(nextDir, false) })
-  })
-  router.delete('/admin/api/identity/directory', async (ctx) => {
-    const me = await admin(ctx)
-    const prevKind = storedIdentity.directory?.kind ?? config.directory?.kind ?? ''
-    await mutateIdentity(() => commitIdentity({ ...storedIdentity, directory: undefined }))
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.removed', target: prevKind })
-    sendJson(ctx.res, 200, { ok: true })
-  })
-  router.put('/admin/api/identity/oidc', async (ctx) => {
-    const me = await admin(ctx)
-    const body = await readJson(ctx.req) as Record<string, unknown>
-    const prev = activeOidcConfig()
+    throw new HttpError(400, 'invalid_identity_config', 'kind must be feishu, dingtalk or wecom')
+  }
+
+  function parseOidcPayload(body: Record<string, unknown>, prev: OidcConfig | undefined): OidcConfig {
     const issuerRaw = typeof body['issuer'] === 'string' ? body['issuer'].trim() : ''
     const clientId = typeof body['clientId'] === 'string' ? body['clientId'].trim() : ''
     const issuer = normalizeOidcIssuer(issuerRaw)
@@ -1760,7 +2197,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const captureExtraClaims = body['captureExtraClaims'] === true
     const matchAttribute = typeof body['matchAttribute'] === 'string' ? body['matchAttribute'].trim() : ''
     if (matchAttribute !== '' && !ATTRIBUTE_KEY_RE.test(matchAttribute)) throw new HttpError(400, 'invalid_oidc_claims', 'Invalid matchAttribute')
-    const nextOidc: OidcConfig = {
+    return {
       issuer, clientId, scopes, label, trustEmail: body['trustEmail'] === true, fetchUserInfo,
       ...nameClaim !== '' && { nameClaim },
       ...emailClaim !== '' && { emailClaim },
@@ -1769,23 +2206,144 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...matchAttribute !== '' && { matchAttribute },
       ...clientSecret !== undefined && clientSecret !== '' && { clientSecret },
     }
+  }
+
+  router.get('/admin/api/identity', async (ctx) => {
+    await admin(ctx, false)
+    const dirCfg = activeDirectoryConfig()
+    const oidcCfg = activeOidcConfig()
+    const [tenant, authHealth] = await Promise.all([store.tenant(), authHealthSummary()])
+    const passwordLoginMode = passwordLoginModeOf(tenant)
+    sendJson(ctx.res, 200, {
+      passwordLoginEnabled: passwordLoginMode === 'all',
+      passwordLoginMode,
+      authHealth,
+      signIn: auth.signInMethods(passwordLoginMode, 'console').map(method => ({ ...method, ...method.id !== 'dev' && method.id !== 'password' && { callbackUrl: auth.callbackUrl(method.id) } })),
+      callbacks: {
+        feishu: auth.callbackUrl('feishu'),
+        dingtalk: auth.callbackUrl('dingtalk'),
+        wecom: auth.callbackUrl('wecom'),
+        oidc: auth.callbackUrl('oidc'),
+      },
+      configured: {
+        directory: safeDirectorySummary(dirCfg, storedIdentity.directory === undefined && config.directory !== undefined),
+        oidc: safeOidcSummary(oidcCfg, storedIdentity.oidc === undefined && config.oidc !== undefined),
+      },
+      directory: directory === undefined ? null : {
+        source: directory.source,
+        intervalMinutes: directory.intervalMinutes,
+        maxDisablePercent: config.directorySync.maxDisablePercent,
+        running: directory.isRunning(),
+        runs: await directory.runs(20),
+        managed: (await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM users WHERE tenant_id = $1 AND source = $2 AND status = 'active'", [store.tenantId, directory.source]))?.count ?? 0,
+      },
+    })
+  })
+  router.post('/admin/api/identity/directory/test', async (ctx) => {
+    await admin(ctx)
+    const body = await readJsonObject(ctx.req)
+    const nextDir = parseDirectoryPayload(body, activeDirectoryConfig())
+    const built = createIdentitySources({ ...config, directory: nextDir, oidc: undefined }, fetchImpl)
+    const connector = built.signIn.find(item => item.id === nextDir.kind)
+    if (connector === undefined) throw new HttpError(400, 'invalid_identity_config')
+    try {
+      const result = await connector.test()
+      sendJson(ctx.res, 200, { ok: true, summary: result.summary, summaries: result.summaries })
+    } catch (error) {
+      if (error instanceof IdentityError) throw new HttpError(error.status, error.code, error.message)
+      throw error
+    }
+  })
+  router.put('/admin/api/identity/directory', async (ctx) => {
+    const me = await admin(ctx)
+    const body = await readJsonObject(ctx.req)
+    const nextDir = parseDirectoryPayload(body, activeDirectoryConfig())
+    const kind = nextDir.kind
+    // Switching providers is not a configuration edit: external ids and department
+    // trees do not translate automatically. Refuse it while legacy rows exist;
+    // otherwise the first sync of the new source can duplicate the whole organisation.
+    const legacy = await db.get<{ count: number }>(
+      'SELECT (SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) + (SELECT COUNT(*) FROM departments WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) AS count',
+      [store.tenantId, kind])
+    if ((legacy?.count ?? 0) > 0) {
+      throw new HttpError(409, 'identity_provider_switch', 'Refusing to switch directory provider while members or departments managed by the previous provider still exist.')
+    }
     await mutateIdentity(async () => {
+      await assertVerifiedSsoContinuity({
+        directory: nextDir,
+        oidc: activeOidcConfig(),
+        passwordLoginMode: passwordLoginModeOf(await store.tenant()),
+      })
+      // Construct once before persisting, so malformed settings cannot leave the
+      // database ahead of the connectors actually in use.
+      createIdentitySources({ ...config, directory: nextDir, oidc: activeOidcConfig() }, fetchImpl)
+      await commitIdentity({ ...storedIdentity, directory: nextDir })
+    })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.saved', target: kind })
+    sendJson(ctx.res, 200, { ok: true, directory: safeDirectorySummary(nextDir, false) })
+  })
+  router.delete('/admin/api/identity/directory', async (ctx) => {
+    const me = await admin(ctx)
+    const prevKind = storedIdentity.directory?.kind ?? config.directory?.kind ?? ''
+    await mutateIdentity(async () => {
+      await assertFormalLoginRemains({
+        directory: config.directory,
+        oidc: activeOidcConfig(),
+        passwordLoginMode: passwordLoginModeOf(await store.tenant()),
+      })
+      await commitIdentity({ ...storedIdentity, directory: undefined })
+    })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.removed', target: prevKind })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+  router.post('/admin/api/identity/oidc/test', async (ctx) => {
+    await admin(ctx)
+    const body = await readJsonObject(ctx.req)
+    const nextOidc = parseOidcPayload(body, activeOidcConfig())
+    const built = createIdentitySources({ ...config, directory: undefined, oidc: nextOidc }, fetchImpl)
+    const connector = built.signIn.find(item => item.id === 'oidc')
+    if (connector === undefined) throw new HttpError(400, 'invalid_identity_config')
+    try {
+      const result = await connector.test()
+      sendJson(ctx.res, 200, { ok: true, summary: result.summary, summaries: result.summaries })
+    } catch (error) {
+      if (error instanceof IdentityError) throw new HttpError(error.status, error.code, error.message)
+      throw error
+    }
+  })
+  router.put('/admin/api/identity/oidc', async (ctx) => {
+    const me = await admin(ctx)
+    const body = await readJsonObject(ctx.req)
+    const nextOidc = parseOidcPayload(body, activeOidcConfig())
+    await mutateIdentity(async () => {
+      await assertVerifiedSsoContinuity({
+        directory: activeDirectoryConfig(),
+        oidc: nextOidc,
+        passwordLoginMode: passwordLoginModeOf(await store.tenant()),
+      })
       createIdentitySources({ ...config, directory: activeDirectoryConfig(), oidc: nextOidc }, fetchImpl)
       await commitIdentity({ ...storedIdentity, oidc: nextOidc })
     })
     await store.audit({
-      actorType: 'admin', actorId: me.id, action: 'identity.oidc.saved', target: issuer,
+      actorType: 'admin', actorId: me.id, action: 'identity.oidc.saved', target: nextOidc.issuer,
       detail: {
-        scopes, fetchUserInfo, captureExtraClaims,
-        ...Object.keys(claimMappings).length > 0 && { mappedAttributes: Object.keys(claimMappings).sort() },
-        ...matchAttribute !== '' && { matchAttribute },
+        scopes: nextOidc.scopes, fetchUserInfo: nextOidc.fetchUserInfo, captureExtraClaims: nextOidc.captureExtraClaims === true,
+        ...nextOidc.claimMappings !== undefined && Object.keys(nextOidc.claimMappings).length > 0 && { mappedAttributes: Object.keys(nextOidc.claimMappings).sort() },
+        ...nextOidc.matchAttribute !== undefined && { matchAttribute: nextOidc.matchAttribute },
       },
     })
     sendJson(ctx.res, 200, { ok: true, oidc: safeOidcSummary(nextOidc, false) })
   })
   router.delete('/admin/api/identity/oidc', async (ctx) => {
     const me = await admin(ctx)
-    await mutateIdentity(() => commitIdentity({ ...storedIdentity, oidc: undefined }))
+    await mutateIdentity(async () => {
+      await assertFormalLoginRemains({
+        directory: activeDirectoryConfig(),
+        oidc: config.oidc,
+        passwordLoginMode: passwordLoginModeOf(await store.tenant()),
+      })
+      await commitIdentity({ ...storedIdentity, oidc: undefined })
+    })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.oidc.removed', target: 'oidc' })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -2158,9 +2716,38 @@ export async function createApp(options: AppOptions): Promise<App> {
     await serveTarball(ctx, scope + '/' + (ctx.params['name'] ?? ''), ctx.params['filename'] ?? '')
   })
 
+  async function profileSkillsForPerson(person: User): Promise<Map<string, string[]>> {
+    const [layers, allProfiles] = await Promise.all([store.profilesFor(person), store.profiles({ includeArchived: true })])
+    const profileNames = new Map(allProfiles.map(item => [item.id, item.name]))
+    const out = new Map<string, string[]>()
+    for (const layer of layers) {
+      const name = profileNames.get(layer.id) ?? layer.id
+      for (const skillId of layer.spec.skillLibrary ?? []) {
+        const list = out.get(skillId) ?? []
+        if (!list.includes(name)) list.push(name)
+        out.set(skillId, list)
+      }
+    }
+    return out
+  }
+
+  function clientSkillSubmission(item: SkillSubmissionRecord): ClientSkillSubmission {
+    return {
+      id: item.id,
+      skillId: item.skillId,
+      title: item.title,
+      ...item.description !== null && { description: item.description },
+      ...item.note !== null && { note: item.note },
+      status: item.status,
+      ...item.reviewNote !== null && { reviewNote: item.reviewNote },
+      createdAt: new Date(item.createdAt).toISOString(),
+      ...item.reviewedAt !== null && { reviewedAt: new Date(item.reviewedAt).toISOString() },
+    }
+  }
+
   router.get(API.skills, async (ctx) => {
     const { person } = await device(ctx, { touchActivity: true })
-    sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id) } satisfies SkillListResponse)
+    sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id, await profileSkillsForPerson(person)) } satisfies SkillListResponse)
   })
   router.put(API.skills + '/:id/subscription', async (ctx) => {
     const { person, deviceId, body: payload } = await device(ctx, { touchActivity: true })
@@ -2171,7 +2758,25 @@ export async function createApp(options: AppOptions): Promise<App> {
       await store.bumpRevision()
       await store.audit({ actorType: 'user', actorId: person.id, action: body.installed ? 'skill.installed' : 'skill.removed', target: id, detail: { device: deviceId } })
     }
-    sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id) } satisfies SkillListResponse)
+    sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id, await profileSkillsForPerson(person)) } satisfies SkillListResponse)
+  })
+  router.get(API.skillSubmissions, async (ctx) => {
+    const { person } = await device(ctx, { touchActivity: true })
+    const list = await market.mySkillSubmissions(person.id)
+    sendJson(ctx.res, 200, { submissions: list.map(clientSkillSubmission) } satisfies SkillSubmissionListResponse)
+  })
+  router.post(API.skillSubmissions, async (ctx) => {
+    const { person, deviceId, body: payload } = await device(ctx, { touchActivity: true })
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw new HttpError(400, 'invalid_skill')
+    const created = await market.submitSkill(person.id, payload as Record<string, unknown>)
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'skill.submission.created',
+      target: created.skillId,
+      detail: { submissionId: created.id, title: created.title, device: deviceId },
+    })
+    sendJson(ctx.res, 201, { submission: clientSkillSubmission(created) })
   })
 
   router.get(API.mcp, async (ctx) => {
@@ -2901,6 +3506,66 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
+  router.get('/admin/api/skill-submissions', async (ctx) => {
+    await admin(ctx, false)
+    const rawStatus = ctx.url.searchParams.get('status')
+    const status: SkillSubmissionStatus | undefined = rawStatus !== null && (SKILL_SUBMISSION_STATUSES as readonly string[]).includes(rawStatus)
+      ? rawStatus as SkillSubmissionStatus
+      : undefined
+    const [items, users] = await Promise.all([market.listSkillSubmissions(status), store.users()])
+    const userNames = new Map(users.map(u => [u.id, u.name]))
+    sendJson(ctx.res, 200, items.map(item => ({
+      ...item,
+      userName: userNames.get(item.userId) ?? item.userId,
+      reviewerName: item.reviewedBy === null ? null : (item.reviewedBy === 'bootstrap' ? 'bootstrap' : (userNames.get(item.reviewedBy) ?? item.reviewedBy)),
+    })))
+  })
+
+  router.post('/admin/api/skill-submissions/:id/approve', async (ctx) => {
+    const me = await admin(ctx)
+    const id = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const rawDist = body['distribution']
+    const distribution = typeof rawDist === 'string' && (SKILL_DISTRIBUTIONS as readonly string[]).includes(rawDist)
+      ? rawDist as SkillDistribution
+      : undefined
+    const title = typeof body['title'] === 'string' ? body['title'] : undefined
+    const description = typeof body['description'] === 'string' ? body['description'] : (body['description'] === null ? null : undefined)
+    const reviewNote = typeof body['reviewNote'] === 'string' ? body['reviewNote'] : null
+    const overwrite = body['overwrite'] === true
+    const result = await market.approveSkillSubmission(id, me.id, {
+      ...distribution !== undefined && { distribution },
+      ...title !== undefined && { title },
+      ...description !== undefined && { description },
+      reviewNote,
+      overwrite,
+    })
+    await store.bumpRevision()
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'skill.submission.approved',
+      target: result.skill.id,
+      detail: { submissionId: result.submission.id, distribution: result.skill.distribution, submittedBy: result.submission.userId },
+    })
+    sendJson(ctx.res, 200, result)
+  })
+
+  router.post('/admin/api/skill-submissions/:id/reject', async (ctx) => {
+    const me = await admin(ctx)
+    const id = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const rejected = await market.rejectSkillSubmission(id, me.id, body['reviewNote'])
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'skill.submission.rejected',
+      target: rejected.skillId,
+      detail: { submissionId: rejected.id, submittedBy: rejected.userId },
+    })
+    sendJson(ctx.res, 200, rejected)
+  })
+
   router.get('/admin/api/mcps', async (ctx) => {
     await admin(ctx, false)
     sendJson(ctx.res, 200, (await market.mcps()).map(redactMcp))
@@ -3018,6 +3683,22 @@ export async function createApp(options: AppOptions): Promise<App> {
   return {
     server, store, metering, market, runtimePacks, clientReleases, auth, composer,
     get directory() { return directory },
+    signInSummary: async () => {
+      const [tenant, bootstrapOpen] = await Promise.all([store.tenant(), auth.bootstrapOpen()])
+      const methods: StartupSignInSummary['methods'] = []
+      const dir = activeDirectoryConfig()
+      if (dir !== undefined) methods.push({ id: dir.kind, source: storedIdentity.directory !== undefined ? 'database' : 'env' })
+      if (activeOidcConfig() !== undefined) methods.push({ id: 'oidc', source: storedIdentity.oidc !== undefined ? 'database' : 'env' })
+      const mode = passwordLoginModeOf(tenant)
+      if (mode !== 'off') methods.push({ id: 'password', source: 'database', detail: mode })
+      if (config.devLogin) methods.push({ id: 'dev', source: 'env' })
+      if (bootstrapOpen) methods.push({ id: 'bootstrap', source: 'bootstrap' })
+      return {
+        methods,
+        devLogin: config.devLogin,
+        hasFormal: dir !== undefined || activeOidcConfig() !== undefined || mode !== 'off',
+      }
+    },
     listen: () => new Promise((resolve) => {
       server.listen(config.port, config.host, () => {
         const address = server.address()

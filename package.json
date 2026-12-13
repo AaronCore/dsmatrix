@@ -1,7 +1,7 @@
 {
   "name": "dsh-desktop-pro",
   "description": "让 Agent 安全常驻桌面的独立 DeepSeek Harness 客户端：官方 Web UI 原封不动，长任务常驻后台，开箱即订阅精选插件 / Independent desktop client that keeps dsh agents resident and secure: the official Web UI untouched, long tasks alive in the tray, a curated plugin index subscribed out of the box",
-  "version": "0.12.2",
+  "version": "0.13.0",
   "private": true,
   "type": "module",
   "main": ".build/main.mjs",
@@ -73,6 +73,7 @@
     "check:protocol": "node scripts/check-protocol.mjs",
     "check:enterprise": "node scripts/check-enterprise-reconcile.mjs",
     "check:server": "node scripts/check-server.mjs",
+    "check:role-workflows": "node scripts/check-role-workflows.mjs",
     "check:security": "node scripts/check-security-controls.mjs",
     "check:gateway": "node scripts/check-gateway.mjs",
     "check:mcp-gateway": "node scripts/check-mcp-gateway.mjs",
@@ -103,7 +104,7 @@
     "check:browser-admission": "node scripts/check-browser-admission.mjs",
     "check:lifecycle": "node scripts/check-lifecycle-races.cjs && node scripts/check-update-survivor.cjs && node scripts/check-quit-cancellation.cjs",
     "check:console-tokens": "node scripts/check-console-tokens.mjs",
-    "check:console": "node scripts/check-console-logic.mjs && node scripts/check-console-select.mjs"
+    "check:console": "node scripts/check-console-logic.mjs && node scripts/check-console-select.mjs && node scripts/check-console-login.mjs"
   },
   "devDependencies": {
     "@dsh-desktop-pro/protocol": "workspace:*",

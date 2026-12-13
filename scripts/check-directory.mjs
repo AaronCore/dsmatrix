@@ -206,6 +206,20 @@ try {
   // An existing member, added by hand before the directory was connected.
   const handmade = await app.store.createUser({ name: 'Zhang (CSV)', email: 'zhang@acme.example', role: 'admin' })
 
+  // Non-destructive connectivity probe on Feishu connector (success + 40004 permission hint) and HTTP payload validation.
+  const feishuProbe = createFeishu({ appId: 'cli_test', appSecret: 'feishu-secret', apiUrl: feishuApi.url, accountsUrl: feishuAccounts.url })
+  const feishuProbeOk = await feishuProbe.signIn.test()
+  assert.match(feishuProbeOk.summary, /验证通过/)
+  assert.match(feishuProbeOk.summaries?.en ?? '', /Feishu app credentials and directory permissions verified/)
+  const badDirTest = await fs1.admin('POST', '/admin/api/identity/directory/test', { kind: 'feishu', appId: '' })
+  assert.equal(badDirTest.status, 400)
+  const feishu40004Probe = createFeishu({ appId: 'cli_test', appSecret: 'feishu-secret', apiUrl: 'http://feishu.test', accountsUrl: 'http://accounts.test' }, async (url) => {
+    if (String(url).includes('/tenant_access_token/')) return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-feishu', expire: 7200 }))
+    return new Response(JSON.stringify({ code: 40004, msg: 'no dept authority error', error: { log_id: 'log-probe' } }), { status: 403 })
+  })
+  await assert.rejects(() => feishu40004Probe.signIn.test(), /飞书通讯录数据权限不足（40004）/)
+  console.log('✓ feishu: non-destructive test() verifies credentials, directory permissions, and 40004 diagnostics')
+
   const preview = (await fs1.admin('POST', '/admin/api/identity/directory/preview')).body
   assert.deepEqual([preview.departments.create.length, preview.users.create.length, preview.users.adopt.length], [3, 3, 1], 'the preview says what would happen')
   assert.equal((await app.store.users()).length, 1, 'a preview changes nothing')

@@ -150,7 +150,7 @@ flowchart LR
 | **文件模式** | 零服务端依赖，将签名的 `managed.json` 放置到系统目录即可下发模型地址、插件订阅、Skill 与工具策略 | 按 [企业部署指南](docs/enterprise.zh.md) 生成配置 |
 | **服务端模式** | 完整体验控制台、IM / OIDC / 账号密码登录、场景包、品牌白标、模型/MCP 代理、额度管控、客户端与运行时托管、设备与超时策略及链式审计（Docker Compose + PostgreSQL） | `docker compose -f deploy/docker-compose.yml up -d --build server` |
 
-部署前请在 [`deploy/`](deploy) 目录参照 [`deploy/.env.example`](deploy/.env.example) 配置环境变量（`DSH_PUBLIC_URL`、`DSH_SERVER_SECRET`、`POSTGRES_PASSWORD` 等；若无企业 SSO 需使用独立账号密码登录，可设置 `DSH_PASSWORD_LOGIN=1` 并在控制台启用）；[`deploy/docker-compose.yml`](deploy/docker-compose.yml) 已配置 `server-data` 持久卷用于保存服务端托管的桌面客户端安装包（`DSH_CLIENT_RELEASES_DIR=/data/client-releases`）与离线 Agent 运行时包（`DSH_RUNTIME_PACKS_DIR=/data/runtime-packs`）。也可以直接拉取独立发布的管理服务端容器镜像（对应 `console-v*` 标签）：
+部署前请在 [`deploy/`](deploy) 目录参照 [`deploy/.env.example`](deploy/.env.example) 配置环境变量（`DSH_PUBLIC_URL`、`DSH_SERVER_SECRET`、`POSTGRES_PASSWORD` 与首次初始化所需的 `DSH_BOOTSTRAP_TOKEN`；无需提前在 `.env` 填写 SSO，启动后可在控制台向导中完成企业 SSO 接入、连通性测试或切换账号密码三态策略）；[`deploy/docker-compose.yml`](deploy/docker-compose.yml) 已配置 `server-data` 持久卷用于保存服务端托管的桌面客户端安装包（`DSH_CLIENT_RELEASES_DIR=/data/client-releases`）与离线 Agent 运行时包（`DSH_RUNTIME_PACKS_DIR=/data/runtime-packs`）。也可以直接拉取独立发布的管理服务端容器镜像（对应 `console-v*` 标签）：
 
 ```bash
 docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
@@ -164,9 +164,9 @@ docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
 
 ### 独立版本与交付状态
 
-- **管理控制台与服务端（`console-v1.8.2`）**：采用独立版本号（`console-v*`）与容器镜像发布。`console-v1.8.2` 将场景包默认 Agent Python 运行时策略选项与说明文案对齐为自动本机优先（缺少时回退内置运行时）；`console-v1.8.1` 修复浏览器登录表单 `Referrer-Policy` 导致缺少 `Origin` 头的问题，并将评估登录与初始令牌关闭解耦；`console-v1.8.0` 新增单人同时在线设备数量管控（踢出最旧设备或拒绝新设备）、组织级静默超时自动退出（15–1440 分钟可配，后台轮询不续期）以及独立账号密码登录与完整密码策略（`scrypt` 哈希与恒定时间校验、8–128 位含字母与数字强校验、5 次连续失败锁定 15 分钟与管理员解锁、初始密码首次登录强制修改及自助改密，迁移 20）；`console-v1.7.0` 新增客户端安装包托管、更新策略与用量状态筛选（协议 v7）；`console-v1.6.0` 新增 Agent 离线 Python 运行时策略下发（`bundled` / `local-first`）、平台包 SHA-256 校验、内网 `/admin/api/runtime-packs` 与 `/v1/runtime-packs` 托管流式分发以及终端运行时状态上报（协议 v6）；`console-v1.5.1` 对齐 DSH 模型能力 schema（协议 v5）与 MCP 同步一致性；`console-v1.5.0` 交付场景包与 Skill 库单源互通、19 套场景模板、70 个预置开源 Skill、内网 npm 镜像与 `.tgz` 插件托管及 OIDC/MCP 身份头透传；`console-v1.4.0` 新增部门预置模板与品牌白标、`console-v1.3.0` 交付内置办公安全核心包、`console-v1.2.0` 交付软归档与乐观锁、`console-v1.1.0` 交付远程 MCP 代理与统一额度。详见[控制台更新日志](apps/console/CHANGELOG.md)。
-- **桌面客户端（`v0.12.2`）**：`v0.12.2` 优化离线 Agent 运行时体积与 Windows 预解压零拷贝激活、抽离独立子进程 Worker 模块、将企业默认 Python 策略对齐为自动本机优先、为企业请求接入 `net.fetch` 代理与流式回退保护，并修复窗口唤醒、多显示器恢复、托盘菜单签名及工作台提示关闭体验；`v0.12.1` 新增本地运行时网络代理（跟随系统 / 自定义 / 直连）与个人模式插件 npm 安装源配置（自动镜像与私有源保留、超时优化及凭据脱敏）；`v0.12.0` 对接设备并发驱逐与静默超时活跃心跳上报（感知系统空闲时间、锁屏与休眠状态），并加固 macOS 钥匙串静默探测与前置说明（拒绝访问时阻止降级明文存储凭据）；`v0.11.2` 新增企业托管更新与强制升级，统一 Agent 运行时管理界面，并内置 DSH Market Pro `1.26.0`；`v0.10.0` 在 Windows x64 / macOS arm64 安装包内离线集成签名 `Python 3.12.16` 及常用办公/数据处理库（支持按需导入、启动签名与树完整性校验、自动修复与只读加固部署），并适配协议 v6 企业运行时策略下发与状态上报；`v0.9.1` 收紧企业托管模型与插件策略并支持协议 v5 模型能力与组织更名实时同步；`v0.9.0` 新增原生 **「企业工作台」** 与 **组织品牌白标实时热同步**，`v0.8.2` 支持企业文件 / 服务端双模式。详见[客户端更新日志](CHANGELOG.md)。
-- **后续方向**：更细粒度的审计筛选与导出；员工自研 Skill 提交至公司 Skill 库审核上架流程。详见[路线图](docs/roadmap.md)。
+- **管理控制台与服务端（`console-v1.9.0`）**：采用独立版本号（`console-v*`）与容器镜像发布。`console-v1.9.0` 交付零配置初始化向导与单页登录、三态账号密码策略与 SSO 可用性证明防锁死（迁移 21/22）、CSV 批量导入随机初始密码与一次性分发清单、员工 Skill 投稿审核流（迁移 23）、员工自助设备管理接口，以及审计员只读体验优化、审计日志高级筛选（关键词/来源/日期/高危/工具拦截）与防跨站 CSV/JSON（含哈希链）合规导出；`console-v1.8.2` 将场景包默认 Agent Python 运行时策略选项与说明文案对齐为自动本机优先（缺少时回退内置运行时）；`console-v1.8.1` 修复浏览器登录表单 `Referrer-Policy` 导致缺少 `Origin` 头的问题，并将评估登录与初始令牌关闭解耦；`console-v1.8.0` 新增单人同时在线设备数量管控（踢出最旧设备或拒绝新设备）、组织级静默超时自动退出（15–1440 分钟可配，后台轮询不续期）以及独立账号密码登录与完整密码策略（`scrypt` 哈希与恒定时间校验、8–128 位含字母与数字强校验、5 次连续失败锁定 15 分钟与管理员解锁、初始密码首次登录强制修改及自助改密，迁移 20）；`console-v1.7.0` 新增客户端安装包托管、更新策略与用量状态筛选（协议 v7）；`console-v1.6.0` 新增 Agent 离线 Python 运行时策略下发（`bundled` / `local-first`）、平台包 SHA-256 校验、内网 `/admin/api/runtime-packs` 与 `/v1/runtime-packs` 托管流式分发以及终端运行时状态上报（协议 v6）；`console-v1.5.1` 对齐 DSH 模型能力 schema（协议 v5）与 MCP 同步一致性；`console-v1.5.0` 交付场景包与 Skill 库单源互通、19 套场景模板、70 个预置开源 Skill、内网 npm 镜像与 `.tgz` 插件托管及 OIDC/MCP 身份头透传；`console-v1.4.0` 新增部门预置模板与品牌白标、`console-v1.3.0` 交付内置办公安全核心包、`console-v1.2.0` 交付软归档与乐观锁、`console-v1.1.0` 交付远程 MCP 代理与统一额度。详见[控制台更新日志](apps/console/CHANGELOG.md)。
+- **桌面客户端（`v0.13.0`）**：`v0.13.0` 重构员工视角企业工作台概览并新增自助设备移除与本地密码修改、支持按场景包下发的 Skill 来源标识与员工投稿分享、补齐文件托管模式 Skill/MCP 只读浏览与统一桌面代理/插件源设置、支持粘贴整段通知智能提取加入地址与 `dsh-pro://join` 自定义协议唤起，并在桌面设置中展示版本更新日志；`v0.12.2` 优化离线 Agent 运行时体积与 Windows 预解压零拷贝激活、抽离独立子进程 Worker 模块、将企业默认 Python 策略对齐为自动本机优先、为企业请求接入 `net.fetch` 代理与流式回退保护，并修复窗口唤醒、多显示器恢复、托盘菜单签名及工作台提示关闭体验；`v0.12.1` 新增本地运行时网络代理（跟随系统 / 自定义 / 直连）与个人模式插件 npm 安装源配置（自动镜像与私有源保留、超时优化及凭据脱敏）；`v0.12.0` 对接设备并发驱逐与静默超时活跃心跳上报（感知系统空闲时间、锁屏与休眠状态），并加固 macOS 钥匙串静默探测与前置说明（拒绝访问时阻止降级明文存储凭据）；`v0.11.2` 新增企业托管更新与强制升级，统一 Agent 运行时管理界面，并内置 DSH Market Pro `1.26.0`；`v0.10.0` 在 Windows x64 / macOS arm64 安装包内离线集成签名 `Python 3.12.16` 及常用办公/数据处理库（支持按需导入、启动签名与树完整性校验、自动修复与只读加固部署），并适配协议 v6 企业运行时策略下发与状态上报；`v0.9.1` 收紧企业托管模型与插件策略并支持协议 v5 模型能力与组织更名实时同步；`v0.9.0` 新增原生 **「企业工作台」** 与 **组织品牌白标实时热同步**，`v0.8.2` 支持企业文件 / 服务端双模式。详见[客户端更新日志](CHANGELOG.md)。
+- **后续方向**：详见[路线图](docs/roadmap.md)。
 
 ---
 
@@ -207,7 +207,7 @@ docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
 
 ### 常见问题
 
-- **Q：没有飞书、钉钉、企业微信或 OIDC，能部署企业版吗？** 可以。通过环境变量 `DSH_PASSWORD_LOGIN=1` 启动服务端并在控制台「成员与组织 → 登录与通讯录」开启「账号密码登录」，即可纯离线或独立运行企业版，并具备强密码校验、5 次连续失败自动锁定 15 分钟与首次登录强制改密保护。
+- **Q：没有飞书、钉钉、企业微信或 OIDC，能部署企业版吗？** 可以。仅配置 `DSH_BOOTSTRAP_TOKEN`（或设置 `DSH_PASSWORD_LOGIN=1`）即可启动服务端，并在控制台「成员与组织 → 登录与通讯录」切换「账号密码登录」策略（关闭 / 仅管理员应急 / 全员启用），实现纯离线或独立运行，具备强密码校验、5 次连续失败自动锁定 15 分钟与首次登录强制改密保护；接入企业 SSO 时也可保留「仅管理员应急」作为 IdP 故障时的 Break-glass 入口。
 - **Q：个人用户能用吗？** 可以。没有企业配置时就是完整的个人桌面端，无需任何服务器。
 - **Q：企业模式会读取或改动我的个人数据吗？** 不会。企业模式使用独立数据目录，不读写个人 `~/.dsh`；在组织策略允许时切回个人模式，原有会话与插件仍完整保留。
 - **Q：纯内网环境可以使用内置与预置的开源 Skill 吗？** 可以。管理服务端已将 4 个 Anthropic 官方办公 Skill（Word / Excel / PPT / PDF）以及 70 个官方 IM（飞书 / 钉钉 / 企业微信）与 `skills.sh` 精选开源 Skill（共 74 个，全部 MIT / Apache-2.0 协议并附带 SHA-256 清单）随服务端镜像离线打包，启用与导入过程完全不访问外网或 GitHub。

@@ -2,8 +2,10 @@ import type {
   CompanyMcpItem,
   CompanyQuotaItem,
   CompanySkillItem,
+  CompanySkillSubmissionItem,
   ConnectionStatus,
   DesktopBridge,
+  EnterpriseAccountOverview,
   SnapshotSource,
   UpdateState,
 } from './types.ts'
@@ -20,6 +22,8 @@ export interface WorkbenchStoreState {
   skillsLoading: boolean
   skillsLoaded: boolean
   skillsError: string | null
+  skillSubmissions: CompanySkillSubmissionItem[]
+  skillSubmissionsLoaded: boolean
   mcps: CompanyMcpItem[]
   mcpsLoading: boolean
   mcpsLoaded: boolean
@@ -29,6 +33,9 @@ export interface WorkbenchStoreState {
   quotasLoading: boolean
   quotasLoaded: boolean
   quotasError: string | null
+  account: EnterpriseAccountOverview | null
+  accountLoading: boolean
+  accountError: string | null
 }
 
 function createStore<T>(initial: T): SnapshotSource<T> & { set(next: T): void; patch(partial: Partial<T>): void } {
@@ -74,6 +81,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     skillsLoading: false,
     skillsLoaded: false,
     skillsError: null,
+    skillSubmissions: [],
+    skillSubmissionsLoaded: false,
     mcps: [],
     mcpsLoading: false,
     mcpsLoaded: false,
@@ -83,13 +92,18 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     quotasLoading: false,
     quotasLoaded: false,
     quotasError: null,
+    account: null,
+    accountLoading: false,
+    accountError: null,
   })
 
   let disposed = false
   let statusGeneration = 0
   let skillsGeneration = 0
+  let submissionsGeneration = 0
   let mcpsGeneration = 0
   let quotasGeneration = 0
+  let accountGeneration = 0
 
   const refreshStatus = async (): Promise<ConnectionStatus | null> => {
     const gen = ++statusGeneration
@@ -162,12 +176,45 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     }
   }
 
+  const loadAccount = async (): Promise<void> => {
+    if (typeof bridge.connection.enterpriseAccount !== 'function') return
+    const gen = ++accountGeneration
+    store.patch({ accountLoading: true, accountError: null })
+    try {
+      const res = await bridge.connection.enterpriseAccount()
+      if (disposed || gen !== accountGeneration) return
+      if (!res.ok) throw new Error(res.error ?? 'Failed to load account info')
+      store.patch({ account: res.account ?? null, accountLoading: false, accountError: null })
+    } catch (error) {
+      if (disposed || gen !== accountGeneration) return
+      store.patch({ accountLoading: false, accountError: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  const loadSkillSubmissions = async (): Promise<void> => {
+    if (typeof bridge.connection.enterpriseSkillSubmissions !== 'function') return
+    const gen = ++submissionsGeneration
+    try {
+      const res = await bridge.connection.enterpriseSkillSubmissions()
+      if (disposed || gen !== submissionsGeneration) return
+      if (res.ok) {
+        store.patch({ skillSubmissions: res.submissions ?? [], skillSubmissionsLoaded: true })
+      }
+    } catch {
+      /* Submissions stay optional when talking to an older server. */
+    }
+  }
+
   const loadEnterpriseResources = async (): Promise<void> => {
     const snap = store.getSnapshot().status
     const ent = snap?.enterprise
     if (ent === undefined || ent.mode === 'personal') return
+    if (ent.mode === 'file') {
+      await Promise.all([loadSkills(), loadMcps()])
+      return
+    }
     if (ent.mode === 'server' && ent.user !== undefined) {
-      await Promise.all([loadSkills(), loadMcps(), loadQuotas()])
+      await Promise.all([loadSkills(), loadMcps(), loadQuotas(), loadAccount(), loadSkillSubmissions()])
     }
   }
 
@@ -183,9 +230,26 @@ export function createWorkbenchController(bridge: DesktopBridge) {
 
   const unsubStatus = bridge.connection.subscribe?.((next) => {
     if (disposed) return
-    const prevRevision = store.getSnapshot().status?.enterprise?.revision
+    const prevEnt = store.getSnapshot().status?.enterprise
+    const prevRevision = prevEnt?.revision
+    const nextEnt = next.enterprise
     store.patch({ status: next, statusError: null })
-    if (next.enterprise?.mode === 'server' && next.enterprise.user !== undefined && next.enterprise.revision !== prevRevision) {
+    if (nextEnt === undefined || nextEnt.mode === 'personal') {
+      if (prevEnt !== undefined && prevEnt.mode !== 'personal') {
+        store.patch({
+          skills: [], skillsLoaded: false, skillsError: null,
+          mcps: [], mcpsLoaded: false, mcpsError: null,
+          quotas: [], quotasLoaded: false, quotasError: null,
+          account: null, accountError: null,
+          skillSubmissions: [],
+        })
+      }
+      return
+    }
+    const modeChanged = prevEnt?.mode !== nextEnt.mode
+    if (nextEnt.mode === 'file' && (modeChanged || nextEnt.revision !== prevRevision)) {
+      void loadEnterpriseResources()
+    } else if (nextEnt.mode === 'server' && nextEnt.user !== undefined && (modeChanged || nextEnt.revision !== prevRevision)) {
       void loadEnterpriseResources()
     }
   })
@@ -209,8 +273,10 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     refreshStatus,
     refreshUpdate,
     loadSkills,
+    loadSkillSubmissions,
     loadMcps,
     loadQuotas,
+    loadAccount,
     loadEnterpriseResources,
     setActiveTab,
     setSidebarPinned,

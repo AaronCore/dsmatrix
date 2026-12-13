@@ -18,7 +18,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type CompanyMcpServer, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsh-desktop-pro/protocol'
+import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsh-desktop-pro/protocol'
 import type { ClientSettings } from '../client-settings.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
@@ -136,6 +136,60 @@ export interface JoinAddress {
 
 export type JoinAddressProblem = 'empty' | 'invalid' | 'bad-code' | 'needs-code'
 
+const TRAILING_JOIN_PUNCTUATION = /[。，、；：！？）】」』》"'`,.;:!?)>}]+$/u
+const LEADING_JOIN_PUNCTUATION = /^[（【「『《"'`<({]+/u
+
+function cleanJoinCandidate(raw: string): string {
+  let value = raw.trim()
+  let previous = ''
+  while (value !== previous) {
+    previous = value
+    value = value.replace(LEADING_JOIN_PUNCTUATION, '').replace(TRAILING_JOIN_PUNCTUATION, '').trim()
+  }
+  return value
+}
+
+/**
+ * Unwrap a `dsh-pro://join?...` deep-link or extract a join URL from a pasted
+ * IM notification message while preserving the `#key=` fingerprint check code.
+ */
+export function extractJoinAddressInput(input: string): string {
+  const trimmed = input.trim()
+  if (trimmed === '') return ''
+  // Custom protocol: dsh-pro://join?url=https%3A%2F%2F... or dsh-pro://join?server=...&key=...
+  const deepLinkMatch = /dsh-pro:\/\/join(?:[/?#][^\s]*)?/i.exec(trimmed)
+  if (deepLinkMatch !== null) {
+    try {
+      const link = new URL(cleanJoinCandidate(deepLinkMatch[0]))
+      if (link.hostname.toLowerCase() === 'join') {
+        const embedded = link.searchParams.get('url') ?? link.searchParams.get('address')
+        if (embedded !== null && embedded.trim() !== '') {
+          const cleanedEmbedded = cleanJoinCandidate(embedded)
+          if (!cleanedEmbedded.includes('#') && link.hash !== '') {
+            return cleanedEmbedded + link.hash
+          }
+          return cleanedEmbedded
+        }
+        const server = link.searchParams.get('server')
+        if (server !== null && server.trim() !== '') {
+          const key = link.searchParams.get('key')?.trim()
+          const cleanedServer = cleanJoinCandidate(server)
+          return key !== undefined && key !== '' ? cleanedServer.replace(/\/+$/, '') + '/#key=' + encodeURIComponent(key) : cleanedServer
+        }
+      }
+    } catch { /* fall through to normal parsing */ }
+  }
+  if (/^dsh-pro:\/\//i.test(trimmed)) {
+    return trimmed
+  }
+  // Multi-line or IM message containing an embedded http(s) URL (possibly with #key=...)
+  const httpMatch = /https?:\/\/[^\s<>"']+?(?=\s|$|[。，、；！？）】」』》])/iu.exec(trimmed)
+  if (httpMatch !== null) {
+    return cleanJoinCandidate(httpMatch[0])
+  }
+  return cleanJoinCandidate(trimmed)
+}
+
 /**
  * Read the address a person pasted. HTTPS needs nothing more. Plain HTTP —
  * common on internal networks — is accepted only with the check code from
@@ -144,7 +198,7 @@ export type JoinAddressProblem = 'empty' | 'invalid' | 'bad-code' | 'needs-code'
  * machine (127.0.0.1, localhost) is exempt, for trying the server out.
  */
 export function parseJoinAddress(input: string): JoinAddress | { problem: JoinAddressProblem } {
-  const text = input.trim()
+  const text = extractJoinAddressInput(input)
   if (text === '') return { problem: 'empty' }
   let url: URL
   try {
@@ -943,8 +997,20 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
-  /** The organisation's skill library as this person sees it (server mode, signed in). */
+  /** The organisation's skill library as this person sees it (server mode, or read-only list in file mode). */
   async function companySkills(): Promise<CompanySkill[]> {
+    const currentSource = source
+    if (currentSource.kind === 'file' && active()) {
+      const updatedAt = currentSource.state.issuedAt
+      return (currentSource.state.skills ?? []).map(skill => ({
+        id: skill.name,
+        title: skill.name,
+        distribution: 'everyone' as const,
+        version: currentSource.state.revision,
+        updatedAt,
+        installed: true,
+      }))
+    }
     const current = serverSession()
     if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能查看公司 Skill', 'Sign in to your organisation to see company skills'))
     return current.listSkills()
@@ -967,8 +1033,21 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return { skills, synced: reflected && syncedNow }
   }
 
-  /** The organisation's MCP library as this person sees it (server mode, signed in). */
+  /** The organisation's MCP library as this person sees it (server mode, or read-only list in file mode). */
   async function companyMcps(): Promise<CompanyMcpServer[]> {
+    const currentSource = source
+    if (currentSource.kind === 'file' && active()) {
+      const updatedAt = currentSource.state.issuedAt
+      return (currentSource.state.mcp ?? []).map(server => ({
+        id: server.name,
+        title: server.name,
+        transport: server.transport,
+        distribution: 'everyone' as const,
+        version: currentSource.state.revision,
+        updatedAt,
+        installed: true,
+      }))
+    }
     const current = serverSession()
     if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能查看公司 MCP', 'Sign in to your organisation to see company MCP servers'))
     return current.listMcps()
@@ -1146,11 +1225,50 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return current.listQuotas()
   }
 
+  /** Account overview: effective profiles, active devices, password status. */
+  async function companyAccount(): Promise<ClientAccountOverview> {
+    const current = serverSession()
+    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能查看账号与设备信息', 'Sign in to your organisation to view account and device information'))
+    return current.getAccount()
+  }
+
+  /** Self-revoke one of the current user's other devices. */
+  async function revokeOwnDevice(id: string): Promise<ClientAccountOverview> {
+    const current = serverSession()
+    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能管理设备', 'Sign in to your organisation to manage devices'))
+    await current.revokeDevice(id)
+    return current.getAccount()
+  }
+
+  /** Change the current user's local password (also signs out other devices). */
+  async function changeOwnPassword(currentPassword: string, newPassword: string): Promise<void> {
+    const current = serverSession()
+    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能修改密码', 'Sign in to your organisation to change your password'))
+    await current.changePassword(currentPassword, newPassword)
+  }
+
+  /** List skill submissions sent by the current employee. */
+  async function companySkillSubmissions(): Promise<ClientSkillSubmission[]> {
+    const current = serverSession()
+    if (!active() || current?.isSignedIn() !== true) return []
+    return current.listSkillSubmissions()
+  }
+
+  /** Submit a skill proposal to the organisation for administrator review. */
+  async function submitCompanySkill(input: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<ClientSkillSubmission[]> {
+    const current = serverSession()
+    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能提交 Skill 审核', 'Sign in to your organisation to submit skills'))
+    await current.submitSkill(input)
+    return current.listSkillSubmissions()
+  }
+
   return {
     get source() { return source },
     reloadManagedSource, active, dshHome, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
-    overlaySettings, status, diagnostics, signOut, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyQuotas, managedUpdates, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
+    overlaySettings, status, diagnostics, signOut, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyQuotas,
+    companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
+    managedUpdates, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     stop: () => {
       stopped = true
       if (pollTimer !== undefined) clearInterval(pollTimer)

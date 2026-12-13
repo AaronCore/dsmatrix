@@ -2631,36 +2631,49 @@ async function enterpriseAction(action: unknown): Promise<{ ok: boolean; error?:
  * the organisation. The native confirmation is the guard: whatever asked for
  * this, nothing happens until the person agrees in the client's own dialog.
  */
+let joiningOrganisation = false
+
 async function joinOrganisation(value: unknown): Promise<{ saved: boolean; error?: string }> {
   if (typeof value !== 'string') return { saved: false, error: 'invalid request' }
   const chinese = localeChinese()
-  const result = await enterprise.joinOrganisation(value, async (organization, server, check) => {
-    const host = new URL(server).host
-    const extra = check.plainHttp
-      ? (chinese
-        ? '\n\n这是内网 HTTP 地址：登录后会用加入地址里的校验码核对组织公钥，对不上就不会加入。登录信息在内网里不加密传输。'
-        : '\n\nThis is an HTTP address on your internal network: after sign-in the organisation\'s keys are checked against the code in the join address, and nothing is joined on a mismatch. Sign-in traffic is not encrypted on that network.')
-      : check.checked
-        ? (chinese ? '\n\n登录后会用加入地址里的校验码核对组织公钥。' : '\n\nAfter sign-in the organisation\'s keys are checked against the code in the join address.')
-        : ''
-    const answer = await showConfirmationDialog(activeDialogParent(), {
-      type: 'question',
-      title: 'DSH Desktop Pro',
-      buttons: [chinese ? '取消' : 'Cancel', chinese ? '登录并加入' : 'Sign In and Join'],
-      defaultId: 1,
-      cancelId: 0,
-      message: chinese ? '加入 ' + organization + '？' : 'Join ' + organization + '?',
-      detail: (chinese
-        ? '会在浏览器里打开 ' + host + ' 的登录页，用你的公司账号登录。登录成功后客户端重启，改用组织配置的模型、插件和工具权限；组织的数据和你个人的 ~/.dsh 分开存放。之后可以随时在桌面设置里离开。'
-        : 'Your browser opens the sign-in page at ' + host + ' for your organisation account. After you sign in, the client restarts with the models, plugins and tool permissions your organisation set up; its data is kept apart from your personal ~/.dsh. You can leave any time from Desktop settings.') + extra,
-    }, chinese, { icon: WINDOW_ICON_PNG, backgroundColor: windowBackgroundColor() })
-    return answer === 1
-  })
-  if (!result.ok) return { saved: false, ...result.error !== undefined && { error: result.error } }
-  onboardingPending = false
-  patchSettings({ onboardingCompleted: true })
-  restartApp()
-  return { saved: true }
+  if (joiningOrganisation) {
+    return {
+      saved: false,
+      error: chinese ? '正在进行加入组织流程，请先完成或取消当前操作。' : 'An organisation join flow is already in progress.',
+    }
+  }
+  joiningOrganisation = true
+  try {
+    const result = await enterprise.joinOrganisation(value, async (organization, server, check) => {
+      const host = new URL(server).host
+      const extra = check.plainHttp
+        ? (chinese
+          ? '\n\n这是内网 HTTP 地址：登录后会用加入地址里的校验码核对组织公钥，对不上就不会加入。登录信息在内网里不加密传输。'
+          : '\n\nThis is an HTTP address on your internal network: after sign-in the organisation\'s keys are checked against the code in the join address, and nothing is joined on a mismatch. Sign-in traffic is not encrypted on that network.')
+        : check.checked
+          ? (chinese ? '\n\n登录后会用加入地址里的校验码核对组织公钥。' : '\n\nAfter sign-in the organisation\'s keys are checked against the code in the join address.')
+          : ''
+      const answer = await showConfirmationDialog(activeDialogParent(), {
+        type: 'question',
+        title: 'DSH Desktop Pro',
+        buttons: [chinese ? '取消' : 'Cancel', chinese ? '登录并加入' : 'Sign In and Join'],
+        defaultId: 1,
+        cancelId: 0,
+        message: chinese ? '加入 ' + organization + '？' : 'Join ' + organization + '?',
+        detail: (chinese
+          ? '会在浏览器里打开 ' + host + ' 的登录页，用你的公司账号登录。登录成功后客户端重启，改用组织配置的模型、插件和工具权限；组织的数据和你个人的 ~/.dsh 分开存放。之后可以随时在桌面设置里离开。'
+          : 'Your browser opens the sign-in page at ' + host + ' for your organisation account. After you sign in, the client restarts with the models, plugins and tool permissions your organisation set up; its data is kept apart from your personal ~/.dsh. You can leave any time from Desktop settings.') + extra,
+      }, chinese, { icon: WINDOW_ICON_PNG, backgroundColor: windowBackgroundColor() })
+      return answer === 1
+    })
+    if (!result.ok) return { saved: false, ...result.error !== undefined && { error: result.error } }
+    onboardingPending = false
+    patchSettings({ onboardingCompleted: true })
+    restartApp()
+    return { saved: true }
+  } finally {
+    joiningOrganisation = false
+  }
 }
 
 async function enterpriseSkills(): Promise<{ ok: boolean; skills?: unknown; error?: string }> {
@@ -2704,6 +2717,101 @@ async function enterpriseQuotas(): Promise<{ ok: boolean; timeZone?: string; quo
     return { ok: true, ...await enterprise.companyQuotas() }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function enterpriseAccount(): Promise<{ ok: boolean; account?: unknown; error?: string }> {
+  try {
+    return { ok: true, account: await enterprise.companyAccount() }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function revokeEnterpriseDevice(value: unknown): Promise<{ ok: boolean; account?: unknown; error?: string }> {
+  if (typeof value !== 'string' || value.trim() === '') return { ok: false, error: 'invalid request' }
+  try {
+    return { ok: true, account: await enterprise.revokeOwnDevice(value.trim()) }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function changeEnterprisePassword(value: unknown): Promise<{ ok: boolean; error?: string }> {
+  const req = value !== null && typeof value === 'object' ? value as { currentPassword?: unknown; newPassword?: unknown } : {}
+  if (typeof req.currentPassword !== 'string' || typeof req.newPassword !== 'string') {
+    return { ok: false, error: localeChinese() ? '请完整填写当前密码和新密码' : 'Enter both your current password and new password' }
+  }
+  try {
+    await enterprise.changeOwnPassword(req.currentPassword, req.newPassword)
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function enterpriseSkillSubmissions(): Promise<{ ok: boolean; submissions?: unknown; error?: string }> {
+  try {
+    return { ok: true, submissions: await enterprise.companySkillSubmissions() }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function submitEnterpriseSkill(value: unknown): Promise<{ ok: boolean; submissions?: unknown; error?: string }> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, error: 'invalid request' }
+  }
+  const req = value as { skillId?: unknown; title?: unknown; description?: unknown; files?: unknown; note?: unknown }
+  if (typeof req.skillId !== 'string' || typeof req.title !== 'string' || req.files === null || typeof req.files !== 'object' || Array.isArray(req.files)) {
+    return { ok: false, error: localeChinese() ? '请填写 Skill 标识、名称与内容' : 'Provide skill ID, title, and files' }
+  }
+  const files: Record<string, string> = {}
+  for (const [k, v] of Object.entries(req.files as Record<string, unknown>)) {
+    if (typeof v === 'string') files[k] = v
+  }
+  try {
+    const submissions = await enterprise.submitCompanySkill({
+      skillId: req.skillId,
+      title: req.title,
+      ...typeof req.description === 'string' && req.description.trim() !== '' && { description: req.description.trim() },
+      files,
+      ...typeof req.note === 'string' && req.note.trim() !== '' && { note: req.note.trim() },
+    })
+    return { ok: true, submissions }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+const JOIN_DEEP_LINK_RE = /^dsh-pro:\/\/join(?:[/?#]|$)/i
+
+function findDeepLinkInArgv(argv: readonly string[]): string | undefined {
+  return argv.find(arg => JOIN_DEEP_LINK_RE.test(arg.trim()))
+}
+
+let pendingProtocolJoinUrl: string | undefined
+
+async function handleProtocolJoinUrl(rawUrl: string): Promise<void> {
+  if (!JOIN_DEEP_LINK_RE.test(rawUrl.trim())) return
+  if (!startupWindowOpened) {
+    pendingProtocolJoinUrl = rawUrl
+    return
+  }
+  if (joiningOrganisation) return
+  showMainWindow()
+  const result = await joinOrganisation(rawUrl)
+  if (!result.saved && result.error !== undefined && result.error !== '') {
+    const chinese = localeChinese()
+    const owner = activeDialogParent()
+    const options = {
+      type: 'warning' as const,
+      title: 'DSH Desktop Pro',
+      message: chinese ? '无法通过加入链接加入组织' : 'Could not join organisation',
+      detail: result.error,
+      buttons: [chinese ? '知道了' : 'OK'],
+    }
+    await (owner === null ? dialog.showMessageBox(options) : dialog.showMessageBox(owner, options)).catch(() => undefined)
   }
 }
 
@@ -2843,6 +2951,13 @@ const desktopIpc = createDesktopIpc({
   enterpriseMcps,
   setEnterpriseMcp,
   enterpriseQuotas,
+  enterpriseAccount,
+  revokeEnterpriseDevice,
+  changeEnterprisePassword,
+  enterpriseSkillSubmissions,
+  submitEnterpriseSkill,
+  requestNetworkProxySave,
+  requestPluginRegistrySave,
   setBundledMarketEnabled,
   validateDeepSeekKey: (key) => validateDeepSeekApiKey(typeof key === 'string' && key.length <= 512 ? key : ''),
   bridgeCaller,
@@ -3012,7 +3127,19 @@ if (!gotLock) {
   // A second launch can arrive before this one is ready. Startup opens the
   // window itself, so there is nothing to add — and creating one earlier would
   // run before `app` is ready and ahead of the session's permission handlers.
-  app.on('second-instance', () => { if (startupWindowOpened) showMainWindow() })
+  app.on('second-instance', (_event, argv) => {
+    if (startupWindowOpened) showMainWindow()
+    const deepLink = findDeepLinkInArgv(argv)
+    if (deepLink !== undefined) void handleProtocolJoinUrl(deepLink)
+  })
+  app.on('open-url', (event, url) => {
+    if (JOIN_DEEP_LINK_RE.test(url.trim())) {
+      event.preventDefault()
+      void handleProtocolJoinUrl(url)
+    }
+  })
+  const initialDeepLink = findDeepLinkInArgv(process.argv)
+  if (initialDeepLink !== undefined) pendingProtocolJoinUrl = initialDeepLink
 
   // Every webContents, including any the runtime or a dependency creates
   // later, inherits the same rule: nothing opens a second window, http(s)
@@ -3136,6 +3263,14 @@ if (!gotLock) {
     mainWindowRequested = true
     createWindow()
     startupWindowOpened = true
+    if (app.isPackaged) {
+      try { app.setAsDefaultProtocolClient('dsh-pro') } catch { /* OS protocol registration is best-effort */ }
+    }
+    if (pendingProtocolJoinUrl !== undefined) {
+      const queued = pendingProtocolJoinUrl
+      pendingProtocolJoinUrl = undefined
+      setTimeout(() => { void handleProtocolJoinUrl(queued) }, 300)
+    }
     const guiPathReady = restoreMacGuiPath()
     const systemProxyReady = refreshSystemProxy()
     desktopUpdater = updateController.createDesktopUpdater()

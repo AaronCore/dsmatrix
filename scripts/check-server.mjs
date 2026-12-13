@@ -611,7 +611,8 @@ try {
   console.log('✓ retention prunes old audit events behind a checkpoint, and the chain still verifies')
 
   // ---- the bootstrap token ends when an administrator signs in ----
-  const firstAdmin = (await admin('POST', '/admin/api/users', { name: 'Ada', email: 'ada@acme.example', role: 'admin' })).body
+  assert.equal((await admin('PATCH', '/admin/api/organization', { passwordLoginMode: 'admins_only' })).status, 200)
+  const firstAdmin = (await admin('POST', '/admin/api/users', { name: 'Ada', email: 'ada@acme.example', role: 'admin', password: 'AdaPass123', mustChangePassword: false })).body
   // Even via bootstrap, the only active administrator cannot be disabled or demoted.
   {
     const disableLast = await admin('PATCH', '/admin/api/users/' + firstAdmin.id, { status: 'disabled' })

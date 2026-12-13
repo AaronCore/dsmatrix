@@ -30,7 +30,7 @@ import { retryTransaction } from './db.ts'
 import { HttpError } from './http.ts'
 import { IdentityError, type SignedInIdentity, type SignInConnector } from './identity/types.ts'
 import { hashPassword, validatePasswordStrength, verifyPassword } from './password.ts'
-import type { Store, User } from './store.ts'
+import { passwordLoginModeOf, type PasswordLoginMode, type Store, type User } from './store.ts'
 
 const FLOW_TTL_MS = 10 * 60 * 1000
 const CODE_TTL_MS = 2 * 60 * 1000
@@ -93,7 +93,12 @@ export function isLoopbackRedirect(value: string): boolean {
   }
 }
 
-export function createAuth(store: Store, config: ServerConfig, initialConnectors: readonly SignInConnector[]) {
+export interface AuthHooks {
+  /** A person completed an external provider flow using this exact provider configuration. */
+  identityVerified?(provider: string, userId: string, configFingerprint: string): Promise<void>
+}
+
+export function createAuth(store: Store, config: ServerConfig, initialConnectors: readonly SignInConnector[], hooks: AuthHooks = {}) {
   let connectors: readonly SignInConnector[] = [...initialConnectors]
   let byId = new Map(connectors.map(connector => [connector.id, connector]))
 
@@ -107,10 +112,21 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     return config.publicUrl + '/v1/auth/' + idp + '/callback'
   }
 
-  function signInMethods(passwordLoginEnabled = false): Array<{ id: string; label: string; labels: { zh: string; en: string } }> {
+  function signInMethods(
+    passwordLoginMode: PasswordLoginMode = 'off',
+    audience: 'client' | 'console' = 'client',
+  ): Array<{ id: string; label: string; labels: { zh: string; en: string }; scope?: 'admins_only' | 'all' }> {
+    const includePassword = audience === 'console'
+      ? passwordLoginMode === 'all' || passwordLoginMode === 'admins_only'
+      : passwordLoginMode === 'all'
     return [
       ...connectors.map(connector => ({ id: connector.id, label: connector.label.en, labels: connector.label })),
-      ...passwordLoginEnabled ? [{ id: 'password', label: 'Email & password', labels: { zh: '账号密码', en: 'Email & password' } }] : [],
+      ...includePassword ? [{
+        id: 'password',
+        label: 'Email & password',
+        labels: { zh: '账号密码', en: 'Email & password' },
+        ...audience === 'console' && (passwordLoginMode === 'admins_only' || passwordLoginMode === 'all') && { scope: passwordLoginMode },
+      }] : [],
       ...config.devLogin ? [{ id: 'dev', label: 'Development login', labels: { zh: '开发登录', en: 'Development login' } }] : [],
     ]
   }
@@ -233,7 +249,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     let identity: SignedInIdentity
     try {
       identity = await source.complete(params, { nonce: current.idp_nonce, verifier: current.idp_verifier, redirectUri: callbackUrl(idp) })
-      return { flow: current, person: await resolvePerson(identity) }
+      return { flow: current, person: await resolvePerson(identity, source.configFingerprint) }
     } catch (error) {
       if (error instanceof IdentityError) {
         if (error.code === 'wrong_organization') await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider: idp, reason: 'wrong_organization' } })
@@ -247,7 +263,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     }
   }
 
-  async function resolvePerson(identity: SignedInIdentity): Promise<User> {
+  async function resolvePerson(identity: SignedInIdentity, configFingerprint?: string): Promise<User> {
     const { provider, subject, name } = identity
     let person = await store.userByIdentity(provider, subject)
     if (person === undefined && identity.directoryBound) {
@@ -300,6 +316,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         person = (await store.user(person.id)) ?? person
       }
     }
+    if (configFingerprint !== undefined) await hooks.identityVerified?.(provider, person.id, configFingerprint)
     return person
   }
 
@@ -320,8 +337,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   async function passwordLogin(flowId: string, rawEmail: string, password: string): Promise<PasswordLoginResult> {
     const tenant = await store.tenant()
-    if (tenant.password_login_enabled === 0) throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
+    const mode = passwordLoginModeOf(tenant)
+    if (mode === 'off') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     const current = await flow(flowId)
+    if (current.kind === 'client' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     await store.db.run('UPDATE login_flows SET pending_user_id = NULL WHERE tenant_id = $1 AND id = $2 AND pending_user_id IS NOT NULL', [store.tenantId, current.id])
     const email = rawEmail.trim().toLowerCase()
     if (email === '' || password === '') {
@@ -369,10 +388,13 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     })
   }
 
-  async function completePasswordChange(flowId: string, newPassword: string, confirmPassword: string): Promise<PasswordChangeFlowResult> {
+  async function completePasswordChange(flowId: string, newPassword: string, confirmPassword: string, expectedKind?: 'client' | 'console'): Promise<PasswordChangeFlowResult> {
     const tenant = await store.tenant()
-    if (tenant.password_login_enabled === 0) throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
+    const mode = passwordLoginModeOf(tenant)
+    if (mode === 'off') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     const current = await flow(flowId)
+    if (expectedKind !== undefined && current.kind !== expectedKind) throw new HttpError(400, 'login_state')
+    if (current.kind === 'client' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     if (current.pending_user_id === null) throw new HttpError(400, 'login_state')
     const record = await store.userAuthRecord(current.pending_user_id)
     if (record === undefined) throw new HttpError(400, 'login_state')

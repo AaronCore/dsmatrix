@@ -18,15 +18,21 @@ const NOISE_ACTIONS = new Set([
   'usage.exported',
 ])
 
-function createFirstAdminDialog(ctx) {
+function createFirstAdminDialog(ctx, options = {}) {
+  const showPassword = options.showPassword === true
   const nameError = h('div', { class: 'error', role: 'alert' })
   const emailError = h('div', { class: 'error', role: 'alert' })
+  const pwError = h('div', { class: 'error', role: 'alert' })
+  const confirmError = h('div', { class: 'error', role: 'alert' })
   const name = h('input', { autocomplete: 'off', placeholder: t('例如：张明'), oninput: () => setFieldError(name, nameError, '') })
   const email = h('input', { type: 'email', autocomplete: 'off', placeholder: 'admin@example.com', oninput: () => setFieldError(email, emailError, '') })
+  const pwInput = showPassword ? h('input', { type: 'password', autocomplete: 'new-password', placeholder: t('至少 8 位，含字母与数字'), oninput: () => setFieldError(pwInput, pwError, '') }) : null
+  const confirmInput = showPassword ? h('input', { type: 'password', autocomplete: 'new-password', placeholder: t('再次输入密码'), oninput: () => setFieldError(confirmInput, confirmError, '') }) : null
+  let mustChange = false
   return openDialog({
     title: t('新建首位管理员'),
-    compact: true,
-    isDirty: () => name.value.trim() !== '' || email.value.trim() !== '',
+    compact: !showPassword,
+    isDirty: () => name.value.trim() !== '' || email.value.trim() !== '' || (pwInput !== null && pwInput.value !== ''),
     build: (close) => {
       const save = button(t('新建管理员'), { kind: 'primary', onclick: () => busy(save, async () => {
         const trimmedName = name.value.trim()
@@ -34,20 +40,33 @@ function createFirstAdminDialog(ctx) {
         let firstInvalid = null
         if (setFieldError(name, nameError, trimmedName === '' ? t('请填写姓名') : '')) firstInvalid ??= name
         if (setFieldError(email, emailError, !EMAIL_RE.test(trimmedEmail) ? t('请填写正确的邮箱地址，例如 name@example.com') : '')) firstInvalid ??= email
+        let passwordPayload = null
+        if (showPassword && pwInput !== null && confirmInput !== null && (pwInput.value !== '' || confirmInput.value !== '')) {
+          const pw = pwInput.value
+          const weak = pw.length < 8 || pw.length > 128 || !/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw)
+          if (setFieldError(pwInput, pwError, weak ? t('密码须为 8–128 位，且同时包含英文字母与数字') : '')) firstInvalid ??= pwInput
+          if (setFieldError(confirmInput, confirmError, confirmInput.value !== pw ? t('两次输入的密码不一致') : '')) firstInvalid ??= confirmInput
+          passwordPayload = { password: pw, mustChangePassword: mustChange }
+        }
         if (firstInvalid) { firstInvalid.focus(); return }
-        await api('POST', '/admin/api/users', { name: trimmedName, email: trimmedEmail, role: 'admin' })
-        toast(tf('已新建管理员「{name}」，请退出并改用企业账号登录', { name: trimmedName }))
+        await api('POST', '/admin/api/users', { name: trimmedName, email: trimmedEmail, role: 'admin', ...passwordPayload })
+        toast(tf('已新建管理员「{name}」', { name: trimmedName }))
         close(true)
         ctx.refresh()
       }) })
-      for (const input of [name, email]) {
+      for (const input of [name, email, pwInput, confirmInput].filter(Boolean)) {
         input.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); save.click() } })
       }
       return {
         body: [
           field(t('姓名'), name, null, nameError),
-          field(t('邮箱'), email, t('须与后续登录控制台的企业邮箱一致'), emailError),
-        ],
+          field(t('邮箱'), email, t('须与后续登录控制台的邮箱一致'), emailError),
+          showPassword && field(t('初始登录密码（使用账号密码登录时必填）'), pwInput, t('密码须为 8–128 位，且同时包含英文字母与数字；若仅用企业 SSO 登录可留空'), pwError),
+          showPassword && field(t('确认密码'), confirmInput, null, confirmError),
+          showPassword && h('label', { class: 'check' },
+            h('input', { type: 'checkbox', checked: false, onchange: (e) => { mustChange = e.target.checked; e.target.closest('.check').classList.toggle('on', mustChange) } }),
+            h('div', {}, h('div', { class: 'check-title' }, t('首次登录强制修改密码')), h('div', { class: 'check-desc' }, t('如为本人使用可不勾选，直接用此密码登录控制台')))),
+        ].filter(Boolean),
         actions: [button(t('取消'), { onclick: () => close() }), save],
       }
     },
@@ -195,7 +214,11 @@ export async function render(ctx) {
   }
   const hasCostQuota = (quotas ?? []).some(item => item.quota.metric === 'cost')
 
-  const hasRealSso = (identity?.signIn ?? []).some(method => method.id !== 'dev')
+  const health = identity?.authHealth ?? ctx.me.authHealth ?? {}
+  const formalSsoCount = health.formalSsoCount ?? (identity?.signIn ?? []).filter(method => method.id !== 'dev' && method.id !== 'password').length
+  const passwordLoginMode = health.passwordLoginMode ?? ctx.me.organization.passwordLoginMode ?? (ctx.me.organization.passwordLoginEnabled ? 'all' : 'off')
+  const activeAdminCount = health.activeAdminCount ?? activeAdmins.length
+  const passwordAdminCount = health.passwordAdminCount ?? activeAdmins.filter(a => a.has_password).length
   const lastSync = identity?.directory?.runs?.[0] ?? null
 
   const lookup = {
@@ -210,30 +233,67 @@ export async function render(ctx) {
     sources: new Map((market.sources ?? []).map(source => [source.id, source.name || source.url])),
   }
 
-  const bootstrapBanner = ctx.me.role === 'bootstrap' && (activeAdmins.length === 0
-    ? h('div', { class: 'bootstrap-banner' },
-      h('div', { class: 'bootstrap-banner-text' },
-        h('div', { class: 'bootstrap-banner-title' }, t('当前使用初始令牌登录'), badge(t('临时会话'), 'warn plain')),
-        h('div', { class: 'bootstrap-banner-sub' }, hasRealSso
-          ? t('新建正式管理员并改用企业账号登录后，初始令牌将自动失效')
-          : t('新建正式管理员或接入企业通讯录后，改用正式账号登录即可停用初始令牌'))),
-      h('div', { class: 'bootstrap-banner-actions' },
-        button(t('新建管理员'), { kind: 'small primary', iconName: 'plus', onclick: () => createFirstAdminDialog(ctx) }),
-        !hasRealSso && h('a', { class: 'btn small', href: '#/identity' }, t('配置登录与通讯录'))))
-    : h('div', { class: 'bootstrap-banner' },
-      h('div', { class: 'bootstrap-banner-text' },
-        h('div', { class: 'bootstrap-banner-title' }, activeAdmins.length === 1
-          ? tf('已新建管理员「{name}」，请切换正式账号登录', { name: activeAdmins[0].name })
-          : tf('已有 {n} 位管理员，请切换正式账号登录', { n: activeAdmins.length }), badge(t('待切换'), 'plain')),
-        h('div', { class: 'bootstrap-banner-sub' }, t('使用正式管理员账号登录后，初始令牌将永久失效'))),
-      h('div', { class: 'bootstrap-banner-actions' },
-        button(t('退出并切换账号'), { kind: 'small primary', iconName: 'logout', onclick: (event) => busy(event.currentTarget, () => ctx.signOut()) }))))
+  const step1Done = formalSsoCount > 0 || passwordLoginMode !== 'off'
+  const step2Done = activeAdminCount > 0 && (formalSsoCount > 0 || passwordAdminCount > 0)
+  const readyToSwitch = step1Done && step2Done
+
+  const bootstrapBanner = ctx.me.role === 'bootstrap' && h('div', { class: 'bootstrap-wizard' },
+    h('div', { class: 'bootstrap-wizard-head' },
+      h('div', { class: 'bootstrap-banner-title' }, t('初始化向导（初始令牌临时会话）'), readyToSwitch ? badge(t('待验证正式登录'), 'warn plain') : badge(t('待完成'), 'warn plain')),
+      h('div', { class: 'bootstrap-banner-sub' }, t('正式管理员登录成功后初始令牌才会永久失效；若验证失败，可重新使用初始令牌登录恢复'))),
+    activeDevices.length > 0 && callout('warn', tf('当前已有 {n} 台员工设备在线，但控制台仍在使用临时初始令牌。请尽快完成下方交接，使用正式管理员账号登录以立即作废初始令牌。', { n: activeDevices.length })),
+    h('ol', { class: 'bootstrap-steps' },
+      h('li', { class: 'bootstrap-step' + (step1Done ? ' done' : '') },
+        h('span', { class: 'bootstrap-step-mark' }, step1Done ? icon('check') : '1'),
+        h('div', { class: 'bootstrap-step-body' },
+          h('div', { class: 'bootstrap-step-title' }, t('配置正式登录方式')),
+          h('div', { class: 'bootstrap-step-desc' }, step1Done
+            ? (formalSsoCount > 0 ? t('已接入企业 SSO（仍需真实登录验证）') : t('已启用账号密码登录'))
+            : t('接入飞书、钉钉、企业微信或 OIDC，或启用账号密码登录'))),
+        !step1Done && h('div', { class: 'bootstrap-step-actions' },
+          h('a', { class: 'btn small', href: '#/identity' }, t('配置企业 SSO')),
+          button(t('一键开启账号密码登录'), {
+            kind: 'small primary',
+            onclick: (event) => busy(event.currentTarget, async () => {
+              await api('PATCH', '/admin/api/organization', { passwordLoginMode: 'all' })
+              toast(t('已启用账号密码登录'))
+              ctx.refresh()
+            }),
+          }))),
+      h('li', { class: 'bootstrap-step' + (step2Done ? ' done' : '') },
+        h('span', { class: 'bootstrap-step-mark' }, step2Done ? icon('check') : '2'),
+        h('div', { class: 'bootstrap-step-body' },
+          h('div', { class: 'bootstrap-step-title' }, t('创建正式管理员账号')),
+          h('div', { class: 'bootstrap-step-desc' }, step2Done
+            ? tf('已有 {n} 位管理员账号；下一步将验证正式登录', { n: activeAdminCount })
+            : activeAdminCount === 0
+              ? t('创建首位管理员；如使用账号密码登录请同时设置初始密码')
+              : t('已有管理员账号；请确认其可通过所选方式登录（使用密码时需设置本地密码）'))),
+        !step2Done && h('div', { class: 'bootstrap-step-actions' },
+          activeAdminCount === 0
+            ? button(t('新建首位管理员'), { kind: 'small primary', iconName: 'plus', onclick: () => createFirstAdminDialog(ctx, { showPassword: passwordLoginMode !== 'off' || formalSsoCount === 0 }) })
+            : h('a', { class: 'btn small primary', href: activeAdmins[0] ? '#/members/' + activeAdmins[0].id : '#/members' }, t('为管理员设置密码')))),
+      h('li', { class: 'bootstrap-step' },
+        h('span', { class: 'bootstrap-step-mark' }, '3'),
+        h('div', { class: 'bootstrap-step-body' },
+          h('div', { class: 'bootstrap-step-title' }, t('验证正式管理员登录')),
+          h('div', { class: 'bootstrap-step-desc' }, readyToSwitch
+            ? t('退出后使用正式管理员账号登录；只有登录成功才会关闭初始令牌，失败时可重新使用初始令牌恢复')
+            : t('请先完成步骤 1 和步骤 2，再验证退出后能否用正式账号重新登录'))),
+        h('div', { class: 'bootstrap-step-actions' },
+          button(t('退出并使用正式账号登录'), {
+            kind: readyToSwitch ? 'small primary' : 'small',
+            iconName: 'logout',
+            disabled: !readyToSwitch,
+            onclick: (event) => busy(event.currentTarget, () => ctx.signOut()),
+          })))))
 
   const steps = [
     ...isDirect ? [{ done: catalog.models.length > 0, label: t('添加模型服务商与模型'), href: '#/models' }] : [],
     { done: activeUsers.length > 0, label: t('添加成员或接入企业通讯录'), href: '#/members' },
     { done: profiles.length > 0 && bindings.length > 0, label: t('新建并分配场景包'), href: profiles.length === 0 ? '#/profiles/templates' : profiles.length === 1 && bindings.length === 0 ? '#/profiles/' + profiles[0].id + '/assign' : '#/profiles' },
     { done: devices.length > 0, label: t('邀请员工接入设备'), href: '#/distribution' },
+    ...ctx.me.role === 'bootstrap' ? [{ done: false, label: t('交接给正式管理员并关闭初始令牌'), action: readyToSwitch ? () => ctx.signOut() : undefined, href: '#/identity' }] : [],
   ]
   const doneCount = steps.filter(step => step.done).length
   const setup = ctx.canWrite() && doneCount < steps.length && panel({
@@ -244,10 +304,15 @@ export async function render(ctx) {
     ].filter(Boolean),
     flush: true,
     body: h('ul', { class: 'setup-steps' }, steps.map(step => h('li', {},
-      h('a', { class: 'setup-step' + (step.done ? ' done' : ''), href: step.href },
-        h('span', { class: 'setup-mark' }, step.done && icon('check')),
-        h('span', { class: 'setup-label' }, step.label),
-        icon('chevron'))))),
+      step.action
+        ? h('button', { type: 'button', class: 'setup-step', onclick: () => { void step.action() } },
+          h('span', { class: 'setup-mark' }),
+          h('span', { class: 'setup-label' }, step.label),
+          icon('logout'))
+        : h('a', { class: 'setup-step' + (step.done ? ' done' : ''), href: step.href },
+          h('span', { class: 'setup-mark' }, step.done && icon('check')),
+          h('span', { class: 'setup-label' }, step.label),
+          icon('chevron'))))),
   })
 
   // ---------- Actionable health issues (shown only when something needs attention) ----------
@@ -317,8 +382,9 @@ export async function render(ctx) {
     })
   }
 
+  const writable = ctx.canWrite()
   const actionCenter = issues.length > 0 && panel({
-    title: t('待处理事项'),
+    title: writable ? t('待处理事项') : t('运行与合规关注项'),
     actions: [badge(tf('{n} 项', { n: issues.length }), 'warn')],
     flush: true,
     body: h('ul', { class: 'feed' }, issues.map(item => h('li', {},
@@ -327,7 +393,9 @@ export async function render(ctx) {
         h('div', { class: 'cell-title' }, item.title),
         item.sub && h('div', { class: 'cell-sub' }, item.sub)),
       item.time && h('div', { class: 'feed-time' }, item.time),
-      h('a', { class: 'btn small ghost', href: item.href }, item.actionLabel)))),
+      writable
+        ? h('a', { class: 'btn small ghost', href: item.href }, item.actionLabel)
+        : h('a', { class: 'btn small ghost', href: item.href }, t('查看'))))),
   })
 
   // ---------- Core operational KPIs (non-duplicative business signals) ----------
@@ -460,7 +528,7 @@ export async function render(ctx) {
   })
 
   const headerActions = []
-  if (joining) {
+  if (writable && joining) {
     headerActions.push(button(t('复制加入地址'), {
       iconName: 'copy',
       onclick: async () => {
@@ -468,7 +536,7 @@ export async function render(ctx) {
         toast(t('已复制员工加入地址'))
       },
     }))
-  } else if (ctx.canWrite()) {
+  } else if (writable) {
     headerActions.push(h('a', { class: bootstrapBanner ? 'btn' : 'btn primary', href: '#/distribution' }, icon('download'), t('员工接入')))
   }
 

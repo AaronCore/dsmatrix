@@ -119,13 +119,16 @@ cp .env.example .env
 docker compose up -d
 ```
 
-`.env` 里至少要填：`DSH_PUBLIC_URL`（员工电脑访问服务端的地址）、`DSH_SERVER_SECRET`（32 位以上随机字符，用来加密存储的 Key，**务必备份**）、`POSTGRES_PASSWORD`，以及一种登录方式。
+`.env` 里至少要填：`DSH_PUBLIC_URL`（员工电脑访问服务端的地址）、`DSH_SERVER_SECRET`（32 位以上随机字符，用来加密存储的 Key，**务必备份**）、`POSTGRES_PASSWORD`，以及首次初始化用的 `DSH_BOOTSTRAP_TOKEN`（或预先配置一种登录方式）。
 
-- **公司 SSO**：任意 OpenID Connect 提供方都可以，比如 Azure AD / Entra ID、Okta、Keycloak、Authing。在 IdP 里登记回调地址 `<DSH_PUBLIC_URL>/v1/auth/oidc/callback`，再填写 `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`。
+- **标准首次部署（推荐）**：只需设置 `DSH_BOOTSTRAP_TOKEN` 即可启动服务端，登录控制台后按总览页三步初始化向导接入企业 SSO（支持保存前「测试连接」）或开启账号密码登录，建好正式管理员并完成一次正式登录验证后，`DSH_BOOTSTRAP_TOKEN` 会永久失效，再从 `.env` 删除即可。
+- **公司 SSO**：任意 OpenID Connect 提供方都可以，比如 Azure AD / Entra ID、Okta、Keycloak、Authing。在 IdP 里登记回调地址 `<DSH_PUBLIC_URL>/v1/auth/oidc/callback`，再填写 `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`（也可在控制台直接配置）。
   - Issuer 必须使用 `https://`，且不能带凭据、查询参数或 fragment；`http://` 只允许指向 `localhost`、`127.0.0.0/8` 或 `::1` 的本机开发 IdP。
+  - OIDC「测试连接」只验证服务端到 Discovery 与 JWKS 的连通性，**不能**验证 Client Secret、Redirect URI 注册、scope 授权或完整登录流程；飞书 / 钉钉 / 企业微信测试也只覆盖应用凭证与通讯录权限。保存后必须完成一次真实管理员登录，才算验证 SSO 可用。
   - 成员第一次登录时靠邮箱认人，**只认 IdP 标明已验证（`email_verified`）的邮箱**；之后靠 IdP 的用户 ID 认人。有些 IdP（例如部分 Entra ID 配置）不发送 `email_verified`，如果你的 IdP 里邮箱只能由管理员设置，可以设 `OIDC_TRUST_EMAIL=1`；否则任何能在 IdP 注册账号的人都可能冒用成员的邮箱。
   - **工号与扩展属性采集**：支持自定义 `OIDC_SCOPES`（控制台可配），默认在登录时自动请求 `userinfo_endpoint` 与 `id_token` 合并；可通过 `OIDC_CLAIM_MAPPINGS`（如 `employee_id=employeeNumber`）显式映射，或开启「自动收录所有自定义声明」（`OIDC_CAPTURE_EXTRA_CLAIMS=1`）自动接收所有非保留标量字段。也支持可选的首次登录属性匹配（`OIDC_MATCH_ATTRIBUTE=employee_id`）。采集到的属性可在「MCP 库 → 服务端代理」中配置为请求头（如 `X-Employee-Id: {{user.attr.employee_id}}`），由服务端按当前调用人实时注入并覆盖客户端自带同名头，安全串接企业底层数据底座。
-- **试用**：`DSH_DEV_LOGIN=1` 会提供一个只填邮箱的登录页，**只能在内网试用时开**。
+- **账号密码登录（含管理员应急通道）**：在控制台「登录与通讯录」可在「关闭 / 仅管理员应急 / 全员启用」三态之间切换。搭配企业 SSO 时推荐选择「仅管理员应急」，普通员工客户端不显示密码入口，管理员在 IdP 故障时仍可通过本地密码应急登录控制台。初始令牌关闭后，如果要移除最后的密码应急通道，服务端会要求至少一名活跃管理员已经通过**当前 SSO 配置**成功登录；仅保存过 SSO 配置或连接测试通过不算数，修改 SSO 配置后也需要重新验证；如果密码应急通道已经不可用，服务端会阻止替换最后一个已验证的 SSO 配置，需先恢复「仅管理员应急」通道。存量纯 SSO 部署升级至包含迁移 22 的版本后，请先由至少一位活跃管理员通过当前 SSO 重新登录一次以回填验证记录。旧版布尔字段 `passwordLoginEnabled: true` 仍表示「全员启用」，但在「仅管理员应急」模式下写入 `false` 会被拒绝，自动化应改用三态字段 `passwordLoginMode`。
+- **本地开发 / 试用**：`DSH_DEV_LOGIN=1` 会提供一个只填邮箱的免密登录入口，**只能在本机或内网试用时开**，开启期间控制台全站顶部会持续显示不可关闭的高危告警横幅；免密登录不计入正式登录方式，也不会绕过防锁死保护。配置好并验证正式登录方式后，将 `DSH_DEV_LOGIN=0` 并重启即可。
 
 正式使用时请在前面加一层 HTTPS 反向代理。
 
@@ -221,7 +224,7 @@ DSH_TIMEZONE=Asia/Shanghai
 
 ### 控制台
 
-浏览器打开 `<DSH_PUBLIC_URL>/console/`。第一次登录用 `DSH_BOOTSTRAP_TOKEN`，它换来一个 8 小时的会话。建好管理员账号、这位管理员**第一次用 SSO 登录控制台后，初始令牌就永久失效**；之后把这个变量删掉即可。
+浏览器打开 `<DSH_PUBLIC_URL>/console/`。第一次登录用 `DSH_BOOTSTRAP_TOKEN`，它换来一个 8 小时的临时初始化会话。按总览页向导配置好正式登录方式（企业 SSO 或账号密码）并建好管理员账号，这位管理员**第一次通过正式方式（SSO 或本地密码）登录控制台后，初始令牌就永久失效**；之后把这个变量从 `.env` 删掉即可。
 
 - **成员**：导入 CSV（`name,email,department,role`，部门用 `/` 分隔层级，比如 `财务部/应付组`）、修改角色、停用或恢复、预览某个人实际会收到的配置。
 - **场景包**：用表单编辑一类人的配置（模型、工具权限、插件、Skill、更新与离线），也可以直接看和改 JSON；每次保存都是一个新版本，可以回滚到任意历史版本；绑定到全员、部门或个人。

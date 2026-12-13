@@ -16,10 +16,46 @@ export interface CompanySkillItem {
   id: string
   title: string
   description?: string
-  distribution: 'everyone' | 'optional'
+  distribution: 'everyone' | 'optional' | 'profile'
+  sourceProfiles?: string[]
   version: number
   updatedAt: string
   installed: boolean
+}
+
+export interface CompanySkillSubmissionItem {
+  id: string
+  skillId: string
+  title: string
+  description?: string
+  note?: string
+  status: 'pending' | 'approved' | 'rejected'
+  reviewNote?: string
+  createdAt: string
+  reviewedAt?: string
+}
+
+export interface EnterpriseAccountOverview {
+  user: {
+    id: string
+    name: string
+    email?: string
+    hasPassword: boolean
+  }
+  passwordLoginMode: 'off' | 'admins_only' | 'all'
+  profiles: Array<{ id: string; name: string; version: number }>
+  deviceLimit: { max: number; policy: 'kick_oldest' | 'reject' }
+  currentDeviceId: string
+  devices: Array<{
+    id: string
+    hostname: string
+    platform: string
+    arch: string
+    clientVersion: string
+    createdAt: string
+    lastSeenAt: string
+    current: boolean
+  }>
 }
 
 export interface CompanyMcpItem {
@@ -81,6 +117,11 @@ export interface ConnectionStatus {
   /** Resolved local path; absent for a configured remote caller. */
   dshDataHome?: string
   dshDataModeSelectable?: boolean
+  networkProxyMode?: 'system' | 'direct' | 'custom'
+  networkProxyUrl?: string
+  resolvedSystemProxy?: string
+  pluginRegistryMode?: 'auto' | 'npmmirror' | 'official' | 'custom'
+  pluginRegistryUrl?: string
   dshDataFallbackReason?: 'plugin-compatibility'
   dshDataFallbackPlugin?: string
   dshDataFallbackPlugins?: string[]
@@ -139,6 +180,44 @@ export const connection = {
     ipcRenderer.invoke('desktop:enterprise:mcp', mcp) as Promise<{ saved: boolean; mcps?: CompanyMcpItem[]; synced?: boolean; error?: string }>,
   enterpriseQuotas: (): Promise<{ ok: boolean; timeZone?: string; quotas?: CompanyQuotaItem[]; error?: string }> =>
     ipcRenderer.invoke('desktop:enterprise:quotas') as Promise<{ ok: boolean; timeZone?: string; quotas?: CompanyQuotaItem[]; error?: string }>,
+  enterpriseAccount: (): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }> =>
+    ipcRenderer.invoke('desktop:enterprise:account') as Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>,
+  revokeEnterpriseDevice: (id: string): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }> =>
+    ipcRenderer.invoke('desktop:enterprise:revoke-device', id) as Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>,
+  changeEnterprisePassword: (payload: { currentPassword: string; newPassword: string }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('desktop:enterprise:change-password', payload) as Promise<{ ok: boolean; error?: string }>,
+  enterpriseSkillSubmissions: (): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }> =>
+    ipcRenderer.invoke('desktop:enterprise:skill-submissions') as Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>,
+  submitEnterpriseSkill: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }> =>
+    ipcRenderer.invoke('desktop:enterprise:submit-skill', payload) as Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>,
+  setNetworkProxy: (payload: { mode: 'system' | 'direct' | 'custom'; url?: string }): Promise<{
+    saved: boolean
+    networkProxyMode?: string
+    networkProxyUrl?: string
+    resolvedSystemProxy?: string
+    applied?: boolean
+    error?: string
+  }> => ipcRenderer.invoke('desktop:network-proxy:set', payload) as Promise<{
+    saved: boolean
+    networkProxyMode?: string
+    networkProxyUrl?: string
+    resolvedSystemProxy?: string
+    applied?: boolean
+    error?: string
+  }>,
+  setPluginRegistry: (payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{
+    saved: boolean
+    pluginRegistryMode?: string
+    pluginRegistryUrl?: string
+    applied?: boolean
+    error?: string
+  }> => ipcRenderer.invoke('desktop:plugin-registry:set', payload) as Promise<{
+    saved: boolean
+    pluginRegistryMode?: string
+    pluginRegistryUrl?: string
+    applied?: boolean
+    error?: string
+  }>,
   setBundledMarketEnabled: (enabled: boolean): Promise<{ enabled: boolean }> =>
     ipcRenderer.invoke('desktop:market:set', enabled) as Promise<{ enabled: boolean }>,
   validateDeepSeekApiKey: (key: string): Promise<{ status: 'valid' | 'invalid' | 'unknown'; httpStatus?: number }> =>

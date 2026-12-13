@@ -256,6 +256,5 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     }
   }
   if (env['DSH_CONSOLE_DIR'] !== undefined) config.consoleDir = env['DSH_CONSOLE_DIR']
-  if (!config.devLogin && !config.passwordLogin && config.oidc === undefined && config.directory === undefined) throw new Error('configure a sign-in: DSH_DIRECTORY (feishu, dingtalk, wecom), OIDC_ISSUER, DSH_PASSWORD_LOGIN=1, or DSH_DEV_LOGIN=1 for evaluation')
   return config
 }

@@ -60,16 +60,13 @@ export function McpsTab({
     }
   }
 
-  if (mode !== 'server') {
-    return (
-      <div className="dsh_wb_inner">
-        <div className="dsh_wb_notice">{t('wb.skills.fileModeNote')}</div>
-      </div>
-    )
-  }
+  const readOnly = mode !== 'server'
 
   return (
     <div className="dsh_wb_inner">
+      {mode === 'file' && (
+        <div className="dsh_wb_notice" style={{ marginBottom: 12 }}>{t('wb.mcps.fileModeNote')}</div>
+      )}
       <div className="dsh_wb_toolbar">
         <div className="dsh_wb_searchWrap">
           <span className="dsh_wb_searchIcon"><SearchIcon /></span>
@@ -86,7 +83,7 @@ export function McpsTab({
             ['all', 'wb.filter.all'],
             ['stdio', 'wb.filter.stdio'],
             ['streamable-http', 'wb.filter.http'],
-            ['enabled', 'wb.filter.enabled'],
+            ...(!readOnly ? [['enabled', 'wb.filter.enabled'] as const] : []),
           ] as const).map(([key, labelKey]) => (
             <button
               key={key}
@@ -138,7 +135,7 @@ export function McpsTab({
                   <p className="dsh_wb_cardDesc">{mcp.description}</p>
                 )}
                 <div className="dsh_wb_cardFoot">
-                  {mcp.distribution === 'everyone' ? (
+                  {mcp.distribution === 'everyone' || readOnly ? (
                     <span className="dsh_wb_badge is-ok">{t('wb.mcps.everyoneBadge')}</span>
                   ) : (
                     <>

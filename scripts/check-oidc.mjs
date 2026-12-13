@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { identityConfigFingerprint } from '../apps/server/src/identity/fingerprint.ts'
 
 const requireFromServer = createRequire(new URL('../apps/server/package.json', import.meta.url))
 const { SignJWT, exportJWK, generateKeyPair } = await import(pathToFileURL(requireFromServer.resolve('jose')).href)
@@ -138,6 +139,16 @@ try {
 
   const alice = await signIn({ sub: 'alice-at-idp', email: 'alice@acme.example', email_verified: true })
   assert.equal(alice.signedIn, true, 'a verified e-mail finds the member')
+  const aliceUser = await app.store.userByEmail('alice@acme.example')
+  const verification = await app.store.db.get(
+    'SELECT config_hash FROM auth_method_verifications WHERE tenant_id = $1 AND provider = $2 AND user_id = $3',
+    [app.store.tenantId, 'oidc', aliceUser.id],
+  )
+  const initialOidcFingerprint = identityConfigFingerprint('x'.repeat(40), {
+    issuer, clientId: 'dsh-console', scopes: 'openid profile email employee', label: 'SSO', trustEmail: false, fetchUserInfo: true,
+    claimMappings: { employee_id: 'employeeNumber', dept_code: 'ext.deptCode' }, clientSecret: 'secret',
+  })
+  assert.equal(verification?.config_hash, initialOidcFingerprint, 'a successful OIDC sign-in records proof for the exact configuration used')
   const relinked = await signIn({ sub: 'alice-at-idp', email: 'changed@elsewhere.example', email_verified: false })
   assert.equal(relinked.signedIn, true, 'once linked, the provider subject identifies the member whatever the e-mail says')
   const secondSub = await signIn({ sub: 'alice-other-sub', email: 'alice@acme.example', email_verified: true })
@@ -237,9 +248,29 @@ try {
   config.oidc.trustEmail = savedTrust
   console.log('✓ matchAttribute conflict/ambiguity, strict UserInfo sub, and cross-token email verification guards verified')
 
-  // Console API round-trip for OIDC extended settings.
+  // Console API connectivity probe: succeeds against local IdP, fails cleanly on unreachable loopback.
   const boot = await fetch(base + '/admin/api/session', { method: 'POST', body: JSON.stringify({ token: 'boot-secret' }) })
   const cookie = boot.headers.get('set-cookie').split(';')[0]
+  const oidcTestOk = await fetch(base + '/admin/api/identity/oidc/test', {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ issuer, clientId: 'dsh-console' }),
+  })
+  assert.equal(oidcTestOk.status, 200)
+  const oidcTestBody = await oidcTestOk.json()
+  assert.equal(oidcTestBody.ok, true)
+  assert.match(oidcTestBody.summary, /Discovery 与 JWKS 连通性验证通过/)
+  assert.match(oidcTestBody.summaries?.en ?? '', /OIDC Discovery and JWKS connectivity verified/)
+  const oidcTestFail = await fetch(base + '/admin/api/identity/oidc/test', {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ issuer: 'http://127.0.0.1:1', clientId: 'dsh-console' }),
+  })
+  assert.equal(oidcTestFail.status, 502)
+  assert.equal((await oidcTestFail.json()).error, 'idp_unreachable')
+  console.log('✓ console /admin/api/identity/oidc/test verifies discovery & JWKS connectivity without claiming full sign-in validation')
+
+  // Console API round-trip for OIDC extended settings.
   const savedOidc = await fetch(base + '/admin/api/identity/oidc', {
     method: 'PUT',
     headers: { cookie, 'content-type': 'application/json' },

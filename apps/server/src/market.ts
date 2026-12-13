@@ -94,6 +94,24 @@ export interface LibrarySkill {
   updatedAt: number
 }
 
+export const SKILL_SUBMISSION_STATUSES = ['pending', 'approved', 'rejected'] as const
+export type SkillSubmissionStatus = typeof SKILL_SUBMISSION_STATUSES[number]
+
+export interface SkillSubmissionRecord {
+  id: string
+  userId: string
+  skillId: string
+  title: string
+  description: string | null
+  files: Record<string, string>
+  note: string | null
+  status: SkillSubmissionStatus
+  reviewNote: string | null
+  reviewedBy: string | null
+  createdAt: number
+  reviewedAt: number | null
+}
+
 export interface LibraryMcp {
   id: string
   title: string
@@ -863,17 +881,161 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return new Set((await db.all<{ skill_id: string }>('SELECT skill_id FROM skill_subscriptions WHERE tenant_id = $1 AND user_id = $2', [tenantId, userId])).map(row => row.skill_id))
   }
 
-  /** What the client's skill list shows one person. */
-  async function skillsForClient(userId: string) {
+  /** What the client's skill list shows one person, including profile-bound skills they actually receive. */
+  async function skillsForClient(userId: string, profileSkills?: Map<string, string[]>) {
     const mine = await subscribed(userId)
     return (await skills())
-      .filter(item => item.distribution !== 'profile')
-      .map(item => ({
-        id: item.id, title: item.title, ...item.description !== null && { description: item.description },
-        distribution: item.distribution === 'optional' ? 'optional' as const : 'everyone' as const,
-        version: item.version, updatedAt: new Date(item.updatedAt).toISOString(),
-        installed: item.distribution === 'everyone' || mine.has(item.id),
-      }))
+      .filter(item => item.distribution !== 'profile' || (profileSkills?.has(item.id) ?? false))
+      .map(item => {
+        const sourceProfiles = profileSkills?.get(item.id)
+        const enforcedByProfile = sourceProfiles !== undefined && sourceProfiles.length > 0
+        return {
+          id: item.id, title: item.title, ...item.description !== null && { description: item.description },
+          distribution: item.distribution === 'optional'
+            ? (enforcedByProfile ? 'profile' as const : 'optional' as const)
+            : item.distribution === 'profile'
+              ? 'profile' as const
+              : 'everyone' as const,
+          ...enforcedByProfile && { sourceProfiles },
+          version: item.version, updatedAt: new Date(item.updatedAt).toISOString(),
+          installed: item.distribution === 'everyone' || item.distribution === 'profile' || enforcedByProfile || mine.has(item.id),
+        }
+      })
+  }
+
+  interface SubmissionRow {
+    id: string; user_id: string; skill_id: string; title: string; description: string | null
+    files: string; note: string | null; status: string; review_note: string | null
+    reviewed_by: string | null; created_at: number; reviewed_at: number | null
+  }
+
+  function toSubmission(row: SubmissionRow): SkillSubmissionRecord {
+    const status: SkillSubmissionStatus = row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending'
+    return {
+      id: row.id,
+      userId: row.user_id,
+      skillId: row.skill_id,
+      title: row.title,
+      description: row.description,
+      files: JSON.parse(row.files) as Record<string, string>,
+      note: row.note,
+      status,
+      reviewNote: row.review_note,
+      reviewedBy: row.reviewed_by,
+      createdAt: Number(row.created_at),
+      reviewedAt: row.reviewed_at === null ? null : Number(row.reviewed_at),
+    }
+  }
+
+  const MAX_PENDING_SUBMISSIONS_PER_USER = 10
+  const MAX_PENDING_SUBMISSIONS_PER_TENANT = 100
+
+  async function submitSkill(userId: string, input: Record<string, unknown>): Promise<SkillSubmissionRecord> {
+    const rawId = typeof input['skillId'] === 'string' ? input['skillId'].trim() : ''
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(rawId)) {
+      throw new HttpError(400, 'invalid_skill', 'skillId must be lowercase letters, digits, ., _ or -')
+    }
+    const values = skillValues(rawId, { ...input, distribution: 'optional' })
+    const note = optionalText(input['note'], 'note', 500)
+    const id = newId('sub')
+    const now = Date.now()
+    await retryTransaction(db, async (tx) => {
+      const userCount = Number((await tx.get<{ n: number }>("SELECT COUNT(*) AS n FROM skill_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'", [tenantId, userId]))?.n ?? 0)
+      if (userCount >= MAX_PENDING_SUBMISSIONS_PER_USER) {
+        throw new HttpError(429, 'too_many_pending_submissions', 'Too many pending skill submissions for this account.')
+      }
+      const tenantCount = Number((await tx.get<{ n: number }>("SELECT COUNT(*) AS n FROM skill_submissions WHERE tenant_id = $1 AND status = 'pending'", [tenantId]))?.n ?? 0)
+      if (tenantCount >= MAX_PENDING_SUBMISSIONS_PER_TENANT) {
+        throw new HttpError(429, 'too_many_pending_submissions', 'Too many pending skill submissions waiting for review.')
+      }
+      await tx.run(
+        'INSERT INTO skill_submissions (id, tenant_id, user_id, skill_id, title, description, files, note, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+        [id, tenantId, userId, rawId, values.title, values.description, JSON.stringify(values.files), note, 'pending', now],
+      )
+    })
+    const saved = await skillSubmission(id)
+    if (saved === undefined) throw new Error('skill submission vanished after insert')
+    return saved
+  }
+
+  async function skillSubmission(id: string): Promise<SkillSubmissionRecord | undefined> {
+    const row = await db.get<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    return row === undefined ? undefined : toSubmission(row)
+  }
+
+  async function mySkillSubmissions(userId: string): Promise<SkillSubmissionRecord[]> {
+    const rows = await db.all<SubmissionRow>(
+      'SELECT * FROM skill_submissions WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at DESC LIMIT 50',
+      [tenantId, userId],
+    )
+    return rows.map(toSubmission)
+  }
+
+  async function listSkillSubmissions(status?: SkillSubmissionStatus): Promise<SkillSubmissionRecord[]> {
+    const rows = status === undefined
+      ? await db.all<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200', [tenantId])
+      : await db.all<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 AND status = $2 ORDER BY created_at DESC LIMIT 200', [tenantId, status])
+    return rows.map(toSubmission)
+  }
+
+  async function approveSkillSubmission(
+    id: string,
+    actor: string,
+    options: { distribution?: SkillDistribution; reviewNote?: string | null; title?: string; description?: string | null; overwrite?: boolean } = {},
+  ): Promise<{ submission: SkillSubmissionRecord; skill: LibrarySkill }> {
+    const current = await skillSubmission(id)
+    if (current === undefined) throw new HttpError(404, 'submission_not_found')
+    if (current.status !== 'pending') throw new HttpError(409, 'submission_already_reviewed')
+    const distribution: SkillDistribution = options.distribution !== undefined && (SKILL_DISTRIBUTIONS as readonly string[]).includes(options.distribution)
+      ? options.distribution
+      : 'optional'
+    const title = options.title !== undefined && options.title.trim() !== '' ? options.title.trim() : current.title
+    const description = options.description !== undefined ? options.description : current.description
+    const reviewNote = optionalText(options.reviewNote, 'reviewNote', 500)
+    const values = skillValues(current.skillId, { title, description, distribution, files: current.files })
+    const serialised = JSON.stringify(values.files)
+    const now = Date.now()
+    await retryTransaction(db, async (tx) => {
+      const updated = await tx.run(
+        "UPDATE skill_submissions SET status = 'approved', review_note = $1, reviewed_by = $2, reviewed_at = $3 WHERE tenant_id = $4 AND id = $5 AND status = 'pending'",
+        [reviewNote, actor, now, tenantId, id],
+      )
+      if (updated === 0) throw new HttpError(409, 'submission_already_reviewed')
+      const existing = await tx.get<SkillRow>('SELECT * FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, current.skillId])
+      if (existing !== undefined && options.overwrite !== true) {
+        throw new HttpError(409, 'skill_already_exists', 'A skill with this ID already exists; confirm overwrite to replace it.')
+      }
+      if (existing === undefined) {
+        await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8)',
+          [tenantId, current.skillId, values.title, values.description, values.distribution, serialised, actor, now])
+      } else {
+        const changed = existing.files !== serialised
+        await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, version = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
+          [values.title, values.description, values.distribution, serialised, existing.version + (changed ? 1 : 0), now, tenantId, current.skillId])
+        if (!(existing.distribution === 'optional' && values.distribution === 'optional')) {
+          await tx.run('DELETE FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, current.skillId])
+        }
+      }
+    })
+    const [next, published] = await Promise.all([skillSubmission(id), skill(current.skillId)])
+    if (next === undefined || published === undefined) throw new Error('skill submission vanished after approve')
+    return { submission: next, skill: published }
+  }
+
+  async function rejectSkillSubmission(id: string, actor: string, reviewNoteInput?: unknown): Promise<SkillSubmissionRecord> {
+    const current = await skillSubmission(id)
+    if (current === undefined) throw new HttpError(404, 'submission_not_found')
+    if (current.status !== 'pending') throw new HttpError(409, 'submission_already_reviewed')
+    const reviewNote = optionalText(reviewNoteInput, 'reviewNote', 500)
+    const now = Date.now()
+    const updated = await db.run(
+      "UPDATE skill_submissions SET status = 'rejected', review_note = $1, reviewed_by = $2, reviewed_at = $3 WHERE tenant_id = $4 AND id = $5 AND status = 'pending'",
+      [reviewNote, actor, now, tenantId, id],
+    )
+    if (updated === 0) throw new HttpError(409, 'submission_already_reviewed')
+    const next = await skillSubmission(id)
+    if (next === undefined) throw new Error('skill submission vanished after reject')
+    return next
   }
 
   /** Whether the call changed anything. */
@@ -1071,6 +1233,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     plugins, plugin, approve, update, block, remove, uploadPackage, packument, tarballMeta, tarballBlob,
     tokenBucket, tokenUser, indexUrl, registryUrl, index,
     skills, skill, createSkill, saveSkill, deleteSkill, skillsForClient, subscribe, subscribers,
+    submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, approveSkillSubmission, rejectSkillSubmission,
     mcps, mcp, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
     forPerson,
   }

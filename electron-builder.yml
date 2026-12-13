@@ -1,6 +1,10 @@
 appId: io.github.bruc3van.dsh-desktop
 productName: DSH Desktop Pro
 copyright: Copyright © 2026 bruc3van
+protocols:
+  - name: DSH Desktop Pro Join Link
+    schemes:
+      - dsh-pro
 
 directories:
   output: release

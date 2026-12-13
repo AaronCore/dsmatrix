@@ -23,7 +23,7 @@ import { hostTokensCss } from '../pages/tokens.ts'
 import {
   API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, pkceChallenge, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateDesiredState, validateEnrollment, verifyDocument,
-  type AuditEventInput, type CompanyMcpServer, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type QuotaListResponse, type StatusReport, type TokenResponse, type WatchResponse,
+  type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type QuotaListResponse, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type WatchResponse,
 } from '@dsh-desktop-pro/protocol'
 
 export interface SecretCodec {
@@ -214,11 +214,18 @@ async function skillList(response: Response, chinese?: () => boolean): Promise<C
   if (!Array.isArray(body?.skills)) throw new SessionError('invalid-response', malformedServerMessage(chinese, 'the skill list is malformed'))
   return body.skills.filter((item): item is CompanySkill => item !== null && typeof item === 'object'
     && typeof (item as CompanySkill).id === 'string' && typeof (item as CompanySkill).title === 'string' && typeof (item as CompanySkill).installed === 'boolean')
-    .map(item => ({
-      id: item.id, title: item.title.slice(0, 120), ...typeof item.description === 'string' && { description: item.description.slice(0, 500) },
-      distribution: item.distribution === 'optional' ? 'optional' : 'everyone', version: Number(item.version) || 1,
-      updatedAt: String(item.updatedAt), installed: item.installed,
-    }))
+    .map(item => {
+      const sourceProfiles = Array.isArray(item.sourceProfiles)
+        ? item.sourceProfiles.filter((name): name is string => typeof name === 'string' && name.trim() !== '').slice(0, 12)
+        : undefined
+      return {
+        id: item.id, title: item.title.slice(0, 120), ...typeof item.description === 'string' && { description: item.description.slice(0, 500) },
+        distribution: item.distribution === 'optional' ? 'optional' : item.distribution === 'profile' ? 'profile' : 'everyone',
+        ...sourceProfiles !== undefined && sourceProfiles.length > 0 && { sourceProfiles },
+        version: Number(item.version) || 1,
+        updatedAt: String(item.updatedAt), installed: item.installed,
+      }
+    })
 }
 
 /** Validate the employee-facing MCP list before the settings UI trusts it. */
@@ -553,7 +560,7 @@ export class ServerSession {
   }
 
   /** One authenticated API call, refreshing the access token once on a 401. */
-  private async call(method: string, path: string, body?: unknown, options: { proof?: boolean; query?: string; timeoutMs?: number } = {}): Promise<Response> {
+  private async call(method: string, path: string, body?: unknown, options: { proof?: boolean; query?: string; timeoutMs?: number; returnClientError?: boolean } = {}): Promise<Response> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const headers: Record<string, string> = {
         authorization: 'Bearer ' + await this.bearer(),
@@ -606,6 +613,9 @@ export class ServerSession {
         throw new SessionError('sign-in-required', accessRefusedMessage(this.options.chinese, 'forbidden: ' + String(reason.error ?? 'unknown')))
       }
       if (!response.ok) {
+        if (options.returnClientError === true && response.status >= 400 && response.status < 500) {
+          return response
+        }
         await drainResponse(response)
         throw new SessionError('network', serverUnavailableMessage(this.options.chinese, method + ' ' + path + ' answered HTTP ' + String(response.status)))
       }
@@ -741,6 +751,85 @@ export class ServerSession {
       throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the quota list is malformed'))
     }
     return { timeZone: body.timeZone, quotas: body.quotas }
+  }
+
+  /** Account overview: effective profiles, active devices, password status. */
+  async getAccount(): Promise<ClientAccountOverview> {
+    const response = await this.call('GET', API.account)
+    const body = await response.json().catch(() => undefined) as Partial<ClientAccountOverview> | undefined
+    if (body?.user === undefined || !Array.isArray(body.profiles) || !Array.isArray(body.devices)) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the account overview is malformed'))
+    }
+    return body as ClientAccountOverview
+  }
+
+  /** Self-revoke one of the current user's other active devices. */
+  async revokeDevice(id: string): Promise<void> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      throw new Error(zh(this.options.chinese, '设备 ID 无效', 'Invalid device id'))
+    }
+    const response = await this.call('POST', API.devices + '/' + id + '/revoke', undefined, { returnClientError: true })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({})) as { error?: string; message?: string }
+      if (err.error === 'cannot_revoke_current_device') {
+        throw new Error(zh(this.options.chinese, '当前设备不能在这里移除，请使用下方的「退出企业账号」或「离开组织」。', 'You cannot remove the current device here; use Sign out or Leave organisation below.'))
+      }
+      if (err.error === 'device_not_found') {
+        throw new Error(zh(this.options.chinese, '该设备已下线或不存在。', 'That device is no longer active.'))
+      }
+      throw new Error(err.message ?? zh(this.options.chinese, '移除设备失败，请稍后重试。', 'Could not remove that device. Try again.'))
+    }
+    await drainResponse(response)
+  }
+
+  /** Change the current user's local password (also signs out their other devices). */
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    const response = await this.call('POST', API.changePassword, { currentPassword, newPassword }, { returnClientError: true })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({})) as { error?: string; message?: string }
+      const map: Record<string, [string, string]> = {
+        invalid_current_password: ['当前密码不正确，请重新输入。', 'Current password is incorrect.'],
+        password_not_set: ['当前账号未设置本地密码，请联系管理员。', 'No local password is set for this account.'],
+        password_too_short: ['新密码长度至少为 8 位。', 'New password must be at least 8 characters.'],
+        password_too_long: ['新密码长度不能超过 128 位。', 'New password must be at most 128 characters.'],
+        password_too_weak: ['新密码须为 8–128 位，且同时包含字母和数字。', 'New password must be 8–128 characters and include both letters and digits.'],
+        password_unchanged: ['新密码不能与当前密码相同。', 'New password must differ from your current password.'],
+        account_locked: ['尝试失败次数过多，账号已暂时锁定，请稍后再试。', 'Too many failed attempts; account is temporarily locked.'],
+      }
+      const mapped = err.error !== undefined ? map[err.error] : undefined
+      throw new Error(mapped !== undefined ? zh(this.options.chinese, mapped[0], mapped[1]) : (err.message ?? zh(this.options.chinese, '修改密码失败，请稍后重试。', 'Could not change password.')))
+    }
+    await drainResponse(response)
+  }
+
+  /** List skill submissions sent by the current employee. */
+  async listSkillSubmissions(): Promise<ClientSkillSubmission[]> {
+    const response = await this.call('GET', API.skillSubmissions)
+    const body = await response.json().catch(() => undefined) as Partial<SkillSubmissionListResponse> | undefined
+    if (!Array.isArray(body?.submissions)) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the submission list is malformed'))
+    }
+    return body.submissions
+  }
+
+  /** Submit a skill proposal to the organisation for administrator review. */
+  async submitSkill(input: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<ClientSkillSubmission> {
+    const response = await this.call('POST', API.skillSubmissions, input, { returnClientError: true })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({})) as { error?: string; message?: string }
+      const map: Record<string, [string, string]> = {
+        invalid_skill: ['Skill 标识或内容格式有误：标识须以小写字母或数字开头，仅含小写字母、数字和 . _ -，并包含有效的 SKILL.md。', 'Invalid skill ID or content: ID must start with a lowercase letter/digit (only a-z, 0-9, ., _, -) and include a valid SKILL.md.'],
+        invalid_title: ['请填写有效的 Skill 名称（1–120 个字符）。', 'Please enter a valid skill title (1–120 characters).'],
+        too_many_pending_submissions: ['待审核的 Skill 投稿过多，请等待管理员处理后再提交。', 'Too many pending skill submissions; please wait for administrator review.'],
+      }
+      const mapped = err.error !== undefined ? map[err.error] : undefined
+      throw new Error(mapped !== undefined ? zh(this.options.chinese, mapped[0], mapped[1]) : (err.message ?? err.error ?? zh(this.options.chinese, '提交 Skill 审核失败，请检查填写内容。', 'Could not submit skill for review.')))
+    }
+    const body = await response.json().catch(() => undefined) as { submission?: ClientSkillSubmission } | undefined
+    if (body?.submission === undefined) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the submitted skill response is malformed'))
+    }
+    return body.submission
   }
 
   /** Revoke the refresh token on the server (best effort) and forget it locally. */

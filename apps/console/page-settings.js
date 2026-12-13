@@ -104,7 +104,7 @@ export async function renderDistribution(ctx) {
   if (identity.signIn.length === 0) gaps.push(h('a', { href: '#/identity' }, t('登录方式')))
   if (bindings.length === 0) gaps.push(h('a', { href: '#/profiles' }, t('已分配的场景包')))
 
-  const noticeText = tf('大家好：\n\n公司现已启用 DSH Desktop Pro 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 在电脑上安装并打开 DSH Desktop Pro。\n2. 打开「桌面设置 → 组织」，粘贴加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑。\n\n如有疑问，请联系 IT 支持。', { address: joining.address })
+  const noticeText = tf('大家好：\n\n公司现已启用 DSH Desktop Pro 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 在电脑上安装并打开 DSH Desktop Pro。\n2. 首次启动在欢迎页直接点击「加入组织」（若已在使用个人模式，请打开左侧「桌面设置 → 企业组织」），粘贴以下加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑（日常可在「企业工作台」查看模型、Skill、MCP 和额度）。\n\n如有疑问，请联系 IT 支持。', { address: joining.address })
 
   const modeSwitch = h('div', { class: 'filters' },
     h('div', { class: 'segmented', role: 'group', 'aria-label': t('接入方式') }, [
@@ -115,7 +115,7 @@ export async function renderDistribution(ctx) {
   const selfView = [
     panel({
       title: t('加入地址'),
-      description: t('员工在客户端「桌面设置 → 组织」中粘贴以下地址并登录即可加入'),
+      description: t('新安装可在欢迎页直接点击「加入组织」；个人模式用户可在「桌面设置 → 企业组织」粘贴地址（支持整段通知消息或 dsh-pro://join 链接）'),
       body: [
         h('div', { class: 'title-line' }, h('code', { class: 'mono' }, joining.address), copyButton(joining.address)),
         gaps.length > 0 && h('div', { class: 'notice warn' }, icon('alert'), h('div', {},

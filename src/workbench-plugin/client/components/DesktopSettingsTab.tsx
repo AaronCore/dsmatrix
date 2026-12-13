@@ -93,6 +93,237 @@ function updateSummaryText(state: UpdateState | null, t: TranslateFn): string {
   }
 }
 
+function NetworkProxySection({
+  status,
+  t,
+  bridge,
+  onRefreshStatus,
+}: {
+  status: ConnectionStatus
+  t: TranslateFn
+  bridge: DesktopBridge
+  onRefreshStatus: () => Promise<void>
+}) {
+  const baselineMode = status.networkProxyMode ?? 'system'
+  const baselineUrl = status.networkProxyUrl ?? ''
+  const [mode, setMode] = useState<'system' | 'direct' | 'custom'>(baselineMode)
+  const [url, setUrl] = useState(baselineUrl)
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<{ text: string; isError: boolean } | null>(null)
+  const prevModeRef = useRef(baselineMode)
+  const prevUrlRef = useRef(baselineUrl)
+
+  useEffect(() => {
+    if (prevModeRef.current !== baselineMode) {
+      prevModeRef.current = baselineMode
+      setMode(baselineMode)
+    }
+  }, [baselineMode])
+
+  useEffect(() => {
+    if (prevUrlRef.current !== baselineUrl) {
+      prevUrlRef.current = baselineUrl
+      setUrl(baselineUrl)
+    }
+  }, [baselineUrl])
+
+  if (typeof bridge.connection.setNetworkProxy !== 'function') return null
+
+  const save = async (nextMode: 'system' | 'direct' | 'custom', nextUrl?: string): Promise<void> => {
+    if (busy || typeof bridge.connection.setNetworkProxy !== 'function') return
+    setBusy(true)
+    setNote(null)
+    try {
+      const res = await bridge.connection.setNetworkProxy({ mode: nextMode, ...nextUrl !== undefined && { url: nextUrl } })
+      if (!res.saved) throw new Error(res.error ?? 'Failed to save proxy')
+      setNote({ text: t('set.proxy.saved'), isError: false })
+      await onRefreshStatus()
+    } catch (error) {
+      setMode(baselineMode)
+      setUrl(baselineUrl)
+      setNote({ text: error instanceof Error ? error.message : String(error), isError: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="dsh_wb_group">
+      <h3 className="dsh_wb_groupTitle">{t('set.proxy.title')}</h3>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_cardSection">
+          <p className="dsh_wb_caption" style={{ marginBottom: 10 }}>{t('set.proxy.hint')}</p>
+          <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.proxy.title')}>
+            {([
+              ['system', 'set.proxy.system'],
+              ['direct', 'set.proxy.direct'],
+              ['custom', 'set.proxy.custom'],
+            ] as const).map(([value, labelKey]) => (
+              <button
+                key={value}
+                type="button"
+                role="radio"
+                aria-checked={mode === value ? 'true' : 'false'}
+                className={`dsh_wb_segBtn ${mode === value ? 'is-selected' : ''}`}
+                disabled={busy}
+                onClick={() => {
+                  setMode(value)
+                  if (value !== 'custom') void save(value)
+                }}
+              >
+                {t(labelKey)}
+              </button>
+            ))}
+          </div>
+          {mode === 'system' && (
+            <p className="dsh_wb_caption" style={{ marginTop: 8 }}>
+              {status.resolvedSystemProxy !== undefined && status.resolvedSystemProxy !== ''
+                ? t('set.proxy.systemDetected', { url: status.resolvedSystemProxy })
+                : t('set.proxy.systemDirect')}
+            </p>
+          )}
+          {mode === 'custom' && (
+            <div className="dsh_wb_fieldRow" style={{ marginTop: 10 }}>
+              <input
+                type="text"
+                spellCheck={false}
+                className="dsh_wb_input"
+                value={url}
+                placeholder={t('set.proxy.customPlaceholder')}
+                onChange={(event) => { setUrl(event.target.value) }}
+              />
+              <button
+                type="button"
+                className="dsh_wb_btn is-primary"
+                disabled={busy}
+                onClick={() => { void save('custom', url.trim()) }}
+              >
+                {t('set.proxy.save')}
+              </button>
+            </div>
+          )}
+          {note !== null && (
+            <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} style={{ marginTop: 8 }} role="status">
+              {note.text}
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function PluginRegistrySection({
+  status,
+  t,
+  bridge,
+  onRefreshStatus,
+}: {
+  status: ConnectionStatus
+  t: TranslateFn
+  bridge: DesktopBridge
+  onRefreshStatus: () => Promise<void>
+}) {
+  const baselineMode = status.pluginRegistryMode ?? 'auto'
+  const baselineUrl = status.pluginRegistryUrl ?? ''
+  const [mode, setMode] = useState<'auto' | 'npmmirror' | 'official' | 'custom'>(baselineMode)
+  const [url, setUrl] = useState(baselineUrl)
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<{ text: string; isError: boolean } | null>(null)
+  const prevModeRef = useRef(baselineMode)
+  const prevUrlRef = useRef(baselineUrl)
+
+  useEffect(() => {
+    if (prevModeRef.current !== baselineMode) {
+      prevModeRef.current = baselineMode
+      setMode(baselineMode)
+    }
+  }, [baselineMode])
+
+  useEffect(() => {
+    if (prevUrlRef.current !== baselineUrl) {
+      prevUrlRef.current = baselineUrl
+      setUrl(baselineUrl)
+    }
+  }, [baselineUrl])
+
+  if (typeof bridge.connection.setPluginRegistry !== 'function') return null
+
+  const save = async (nextMode: 'auto' | 'npmmirror' | 'official' | 'custom', nextUrl?: string): Promise<void> => {
+    if (busy || typeof bridge.connection.setPluginRegistry !== 'function') return
+    setBusy(true)
+    setNote(null)
+    try {
+      const res = await bridge.connection.setPluginRegistry({ mode: nextMode, ...nextUrl !== undefined && { url: nextUrl } })
+      if (!res.saved) throw new Error(res.error ?? 'Failed to save plugin registry')
+      setNote({ text: t('set.registry.saved'), isError: false })
+      await onRefreshStatus()
+    } catch (error) {
+      setMode(baselineMode)
+      setUrl(baselineUrl)
+      setNote({ text: error instanceof Error ? error.message : String(error), isError: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <div className="dsh_wb_sectionDivider" />
+      <div className="dsh_wb_subhead">{t('set.registry.title')}</div>
+      <p className="dsh_wb_caption" style={{ marginBottom: 8 }}>{t('set.registry.hint')}</p>
+      <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.registry.title')}>
+        {([
+          ['auto', 'set.registry.auto'],
+          ['npmmirror', 'set.registry.npmmirror'],
+          ['official', 'set.registry.official'],
+          ['custom', 'set.registry.custom'],
+        ] as const).map(([value, labelKey]) => (
+          <button
+            key={value}
+            type="button"
+            role="radio"
+            aria-checked={mode === value ? 'true' : 'false'}
+            className={`dsh_wb_segBtn ${mode === value ? 'is-selected' : ''}`}
+            disabled={busy}
+            onClick={() => {
+              setMode(value)
+              if (value !== 'custom') void save(value)
+            }}
+          >
+            {t(labelKey)}
+          </button>
+        ))}
+      </div>
+      {mode === 'custom' && (
+        <div className="dsh_wb_fieldRow" style={{ marginTop: 10 }}>
+          <input
+            type="text"
+            spellCheck={false}
+            className="dsh_wb_input"
+            value={url}
+            placeholder={t('set.registry.customPlaceholder')}
+            onChange={(event) => { setUrl(event.target.value) }}
+          />
+          <button
+            type="button"
+            className="dsh_wb_btn is-primary"
+            disabled={busy}
+            onClick={() => { void save('custom', url.trim()) }}
+          >
+            {t('set.registry.save')}
+          </button>
+        </div>
+      )}
+      {note !== null && (
+        <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} style={{ marginTop: 8 }} role="status">
+          {note.text}
+        </p>
+      )}
+    </>
+  )
+}
+
 export function EnterpriseClientSettingsTab({
   useWorkbench,
   t,
@@ -112,7 +343,6 @@ export function EnterpriseClientSettingsTab({
   }
 
   const ent = status.enterprise
-  const showAccountGroup = ent !== undefined && (ent.personalAllowed === true || ent.mode === 'server')
   const updateText = updateSummaryText(update, t)
   const canInstallUpdate = update?.phase === 'available' || update?.phase === 'downloaded'
 
@@ -120,51 +350,31 @@ export function EnterpriseClientSettingsTab({
     <div className="dsh_wb_settingsInner">
       <p className="dsh_wb_cardDesc">{t('set.client.subtitle')}</p>
 
-      {showAccountGroup && (
+      {ent?.personalAllowed === true && (
         <div className="dsh_wb_group">
           <h3 className="dsh_wb_groupTitle">{t('wb.overview.actionsCard')}</h3>
           <div className="dsh_wb_groupCard">
-            {ent.personalAllowed === true && (
-              <div className="dsh_wb_groupRow">
-                <div className="dsh_wb_groupMain">
-                  <div className="dsh_wb_groupLabel">{t('wb.account.personalTitle')}</div>
-                  <div className="dsh_wb_groupHint">{t('wb.account.personalHint')}</div>
-                </div>
-                <div className="dsh_wb_groupControl">
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    disabled={actionBusy}
-                    onClick={() => { void onAction('use-personal') }}
-                  >
-                    {t('wb.overview.usePersonal')}
-                  </button>
-                </div>
+            <div className="dsh_wb_groupRow">
+              <div className="dsh_wb_groupMain">
+                <div className="dsh_wb_groupLabel">{t('wb.account.personalTitle')}</div>
+                <div className="dsh_wb_groupHint">{t('wb.account.personalHint')}</div>
               </div>
-            )}
-            {ent.mode === 'server' && (
-              <div className="dsh_wb_groupRow">
-                <div className="dsh_wb_groupMain">
-                  <div className="dsh_wb_groupLabel">
-                    {ent.joined === true ? t('wb.account.leaveTitle') : t('wb.account.signOutTitle')}
-                  </div>
-                  <div className="dsh_wb_groupHint">{t('wb.account.leaveHint')}</div>
-                </div>
-                <div className="dsh_wb_groupControl">
-                  <button
-                    type="button"
-                    className="dsh_wb_btn is-danger"
-                    disabled={actionBusy}
-                    onClick={() => { void onAction('sign-out') }}
-                  >
-                    {ent.joined === true ? t('wb.overview.leaveOrg') : t('wb.overview.signOut')}
-                  </button>
-                </div>
+              <div className="dsh_wb_groupControl">
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={actionBusy}
+                  onClick={() => { void onAction('use-personal') }}
+                >
+                  {t('wb.overview.usePersonal')}
+                </button>
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}
+
+      <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
 
       <AgentRuntimeSection
         agentRuntime={status.agentRuntime}
@@ -226,6 +436,34 @@ export function EnterpriseClientSettingsTab({
           </div>
         </div>
       </div>
+
+      {ent?.mode === 'server' && (
+        <div className="dsh_wb_group">
+          <h3 className="dsh_wb_groupTitle">{t('wb.overview.dangerCard')}</h3>
+          <div className="dsh_wb_groupCard">
+            <div className="dsh_wb_groupRow">
+              <div className="dsh_wb_groupMain">
+                <div className="dsh_wb_groupLabel">
+                  {ent.joined === true ? t('wb.account.leaveTitle') : t('wb.account.signOutTitle')}
+                </div>
+                <div className="dsh_wb_groupHint">
+                  {ent.joined === true ? t('wb.account.leaveHint') : t('wb.account.signOutHint')}
+                </div>
+              </div>
+              <div className="dsh_wb_groupControl">
+                <button
+                  type="button"
+                  className="dsh_wb_btn is-danger"
+                  disabled={actionBusy}
+                  onClick={() => { void onAction('sign-out') }}
+                >
+                  {ent.joined === true ? t('wb.overview.leaveOrg') : t('wb.overview.signOut')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -852,9 +1090,13 @@ export function PersonalDesktopPage({
                         {marketError ?? (t('set.market.savedNote') + (status.marketRestartAvailable === true ? t('set.market.savedRestartHint') : ''))}
                       </p>
                     )}
+
+                    <PluginRegistrySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
                   </div>
                 </div>
               </div>
+
+              <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
             </>
           )}
 

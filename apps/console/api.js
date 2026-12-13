@@ -24,6 +24,7 @@ export async function api(method, path, body) {
     error.code = data?.error
     if (data !== null && typeof data === 'object' && 'currentVersion' in data) error.currentVersion = data.currentVersion
     if (data !== null && typeof data === 'object' && Array.isArray(data.profiles)) error.profiles = data.profiles
+    if (data !== null && typeof data === 'object' && 'lockedMinutes' in data) error.lockedMinutes = data.lockedMinutes
     throw error
   }
   return data
@@ -84,6 +85,16 @@ const KNOWN_ERRORS = {
   invalid_idle_timeout_enabled: t('静默超时开关无效'),
   invalid_idle_timeout_minutes: t('静默超时时长须为 15–1440 分钟的整数'),
   invalid_password_login_enabled: t('账号密码登录开关无效'),
+  invalid_password_login_mode: t('账号密码登录策略无效'),
+  password_login_mode_required: t('当前处于「仅管理员应急」模式，请使用三态密码登录策略明确变更，避免旧字段误降级'),
+  last_sign_in_method: t('至少需保留一种正式登录方式，无法关闭当前唯一的登录方式'),
+  last_password_admin: t('当前未配置企业 SSO，不能移除最后一位仍可凭本地密码登录的活跃管理员'),
+  sign_in_method_unverified: t('不能移除最后一个已验证的正式登录路径；请保留密码应急通道，或确保仍有活跃管理员已通过当前 SSO 配置成功登录'),
+  sso_reverification_required: t('密码应急通道不可用，不能替换最后一个已验证的 SSO 配置；请先启用「仅管理员应急」密码登录并设置管理员密码'),
+  invalid_credentials: t('邮箱或密码错误'),
+  not_an_administrator: t('只有管理员和审计员可以打开控制台'),
+  user_disabled: t('该账号已被停用，请联系组织管理员'),
+  password_mismatch: t('两次输入的新密码不一致'),
   email_required_for_password: t('设置密码前请先为成员配置邮箱'),
   password_too_weak: t('密码须为 8–128 位，且同时包含英文字母与数字'),
   invalid_current_password: t('当前密码不正确'),
@@ -147,6 +158,10 @@ function describeError(code, status) {
     invalid_distribution: t('请选择下发方式'),
     invalid_skill: t('Skill 配置有误，请检查后重试'),
     skill_not_found: t('未找到该 Skill'),
+    skill_already_exists: t('公司 Skill 库中已存在同名 Skill，如需替换请确认覆盖'),
+    too_many_pending_submissions: t('待审核的 Skill 投稿数量已达上限，请先处理现有投稿'),
+    submission_not_found: t('未找到该 Skill 投稿记录'),
+    submission_already_reviewed: t('该 Skill 投稿已审核处理，请刷新查看最新状态'),
     preset_skill_not_found: t('未找到该预置 Skill'),
     invalid_preset_ids: t('请选择要导入的预置 Skill'),
     unknown_preset_skill: t('包含未知的预置 Skill，请刷新页面后重试'),
@@ -218,6 +233,7 @@ const ACTIONS = {
   'device.joined': t('通过客户端加入了组织'),
   'device.left': t('退出了组织'),
   'device.revoked': t('吊销了设备'),
+  'device.self_revoked': t('员工自助移除了旧设备'),
   'desired-state.served': t('设备拉取了最新配置'),
   'desired-state.applied': t('设备已应用配置'),
   'desired-state.partial': t('设备仅部分应用配置'),
@@ -251,6 +267,7 @@ const ACTIONS = {
   'quota.updated': t('编辑了额度规则'),
   'quota.deleted': t('删除了额度规则'),
   'usage.exported': t('导出了用量明细'),
+  'audit.exported': t('导出了审计日志'),
   'market.source.added': t('添加了插件来源'),
   'market.source.removed': t('删除了插件来源'),
   'market.plugin.approved': t('上架了插件'),
@@ -265,6 +282,9 @@ const ACTIONS = {
   'skill.deleted': t('删除了 Skill'),
   'skill.installed': t('安装了公司 Skill'),
   'skill.removed': t('移除了公司 Skill'),
+  'skill.submission.created': t('提交了公司 Skill 投稿'),
+  'skill.submission.approved': t('审核通过并上架了 Skill 投稿'),
+  'skill.submission.rejected': t('驳回了 Skill 投稿'),
   'office-skills.seeded': t('启用了内置办公 Skill 核心包'),
   'preset-skills.seeded': t('导入了预置精选 Skill'),
   'mcp.created': t('添加了 MCP 服务'),

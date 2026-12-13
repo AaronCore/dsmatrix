@@ -151,7 +151,7 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       `ALTER TABLE devices ADD COLUMN applied_fingerprint TEXT`,
       // The refresh token a session used before its current one: seeing it again means it was copied.
       `ALTER TABLE sessions ADD COLUMN prev_refresh_hash TEXT`,
-      // Set when an administrator first signs in through the identity provider; the bootstrap token stops working.
+      // Set when an administrator first signs in through a formal method (SSO or password); the bootstrap token stops working.
       `ALTER TABLE tenants ADD COLUMN bootstrap_closed_at BIGINT`,
       // Where the audit chain starts after old events were pruned.
       `CREATE TABLE IF NOT EXISTS audit_checkpoints (
@@ -363,6 +363,37 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'ALTER TABLE users ADD COLUMN locked_until BIGINT',
       // Pending user for forced initial password change inside an active login flow.
       'ALTER TABLE login_flows ADD COLUMN pending_user_id TEXT',
+    ],
+  },
+  {
+    id: 21,
+    statements: [
+      'ALTER TABLE tenants ADD COLUMN admin_password_login_enabled INTEGER NOT NULL DEFAULT 0',
+    ],
+  },
+  {
+    id: 22,
+    statements: [
+      // One successful external sign-in proves the exact provider configuration
+      // in use at that moment. The anti-lockout guard relies on these proofs,
+      // not merely on a provider configuration existing.
+      `CREATE TABLE IF NOT EXISTS auth_method_verifications (
+        tenant_id TEXT NOT NULL, provider TEXT NOT NULL, user_id TEXT NOT NULL, config_hash TEXT NOT NULL, verified_at BIGINT NOT NULL,
+        PRIMARY KEY (tenant_id, provider, user_id))`,
+      'CREATE INDEX IF NOT EXISTS auth_method_verifications_user ON auth_method_verifications (tenant_id, user_id)',
+    ],
+  },
+  {
+    id: 23,
+    statements: [
+      // Employee-contributed skills awaiting administrator review before entering the organisation skill library.
+      `CREATE TABLE IF NOT EXISTS skill_submissions (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        skill_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT,
+        files TEXT NOT NULL, note TEXT, status TEXT NOT NULL,
+        review_note TEXT, reviewed_by TEXT, created_at BIGINT NOT NULL, reviewed_at BIGINT)`,
+      'CREATE INDEX IF NOT EXISTS skill_submissions_tenant_status ON skill_submissions (tenant_id, status, created_at)',
+      'CREATE INDEX IF NOT EXISTS skill_submissions_user ON skill_submissions (tenant_id, user_id, created_at)',
     ],
   },
 ]

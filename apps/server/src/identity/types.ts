@@ -48,9 +48,13 @@ export interface SignInConnector {
   /** URL segment and provider key: `oidc`, `feishu`, `dingtalk`, `wecom`. */
   readonly id: string
   readonly label: { zh: string; en: string }
+  /** Fingerprint of the exact provider configuration this connector uses. */
+  readonly configFingerprint?: string
   authorizeUrl(input: AuthorizeInput): Promise<string>
   /** The provider's redirect came back with these query parameters. */
   complete(params: URLSearchParams, input: CompleteInput): Promise<SignedInIdentity>
+  /** Non-destructive connectivity and credential probe. */
+  test(): Promise<{ summary: string; summaries: { zh: string; en: string } }>
 }
 
 /** A department as the directory has it; IDs are the directory's own. */
