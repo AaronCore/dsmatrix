@@ -44,6 +44,8 @@ interface Options {
   getWebUiEverLoaded: () => boolean
   confirmClose: () => Promise<boolean>
   stopRuntimeForUpdate: () => Promise<void>
+  hideWindowsForUpdate?: () => void
+  restoreWindowsAfterFailedUpdate?: () => void
   /** An organisation's update settings: an intranet feed, auto-check, or mandatory upgrade. */
   managedUpdates?: () => ManagedUpdatePolicy | undefined
   /** Invoked when a previously active mandatory update block is lifted (e.g. policy rolled back or unpublished). */
@@ -62,6 +64,8 @@ export function createUpdateController(services: Options) {
    * Cleared only when the installer turns out not to have started at all.
    */
   let installerHandoff = false
+  let handoffEpoch = 0
+  let installInFlight = false
 
 
   function loadUpdatePersistence(): { dismissedVersion?: string; lastCheckedAt?: number } {
@@ -249,6 +253,7 @@ export function createUpdateController(services: Options) {
 
   let updatePromptWindow: BrowserWindow | null = null
   let updatePromptMandatory = false
+  let hidUpdatePromptForHandoff = false
 
   function paintUpdatePromptState(state: UpdateState): void {
     const prompt = updatePromptWindow
@@ -272,7 +277,7 @@ export function createUpdateController(services: Options) {
   async function showUpdateAvailableDialog(info: UpdateInfo, mandatory = false): Promise<boolean> {
     const mainWindow = services.getMainWindow()
     const desktopUpdater = services.getDesktopUpdater()
-    if (devFlag('DSH_DESKTOP_SKIP_UPDATE_PROMPT')) return false
+    if (installerHandoff || devFlag('DSH_DESKTOP_SKIP_UPDATE_PROMPT')) return false
     if (updatePromptWindow !== null && !updatePromptWindow.isDestroyed()) {
       if (mandatory && !updatePromptMandatory) {
         const previous = updatePromptWindow
@@ -325,7 +330,7 @@ export function createUpdateController(services: Options) {
         })
         .catch(() => { })
         .finally(() => {
-          if (!initialRevealDone && !prompt.isDestroyed()) {
+          if (!initialRevealDone && !installerHandoff && !prompt.isDestroyed()) {
             initialRevealDone = true
             showDesktopWindow(prompt, true)
           }
@@ -412,7 +417,7 @@ export function createUpdateController(services: Options) {
   async function handleManualUpdateCheck(prompt: boolean): Promise<void> {
     const mainWindow = services.getMainWindow()
     const desktopUpdater = services.getDesktopUpdater()
-    if (desktopUpdater === undefined) return
+    if (installerHandoff || desktopUpdater === undefined) return
     const busyPhase = desktopUpdater.getState().phase
     if (installInProgress(busyPhase)) {
       if (!prompt || devFlag('DSH_DESKTOP_SKIP_UPDATE_PROMPT')) return
@@ -531,6 +536,7 @@ export function createUpdateController(services: Options) {
         installerHandoff = false
         desktopUpdater?.recoverInstallerFailure(code)
         launchWindow()
+        restoreWindowsAfterFailedHandoff()
         return
       }
       // The installer finished (or handed off cleanly via elevated RunAs); quit regardless.
@@ -542,18 +548,27 @@ export function createUpdateController(services: Options) {
   async function installDesktopUpdate(): Promise<{ started: boolean; error?: string }> {
     const desktopUpdater = services.getDesktopUpdater()
     if (desktopUpdater === undefined) return { started: false, error: 'updater not ready' }
-    const result = await desktopUpdater.install()
-    // The installer never ran (a failed spawn, a declined elevation), so nothing
-    // is going to sweep this process tree and nothing is going to quit. Lift the
-    // suppression and give the client its runtime back rather than leaving a
-    // working app with no service behind it.
-    if (!result.started && installerHandoff) {
-      installerHandoff = false
-      console.warn('[desktop] the installer did not start; restoring the local runtime')
-      launchWindow()
+    if (installerHandoff || installInFlight) {
+      return { started: false, error: localeChinese() ? '更新正在进行中' : 'An update is already in progress' }
     }
-    if (result.started && process.platform === 'darwin' && !devFlag('DSH_DESKTOP_UPDATE_DRY_RUN')) app.quit()
-    return result
+    installInFlight = true
+    const priorEpoch = handoffEpoch
+    try {
+      const result = await desktopUpdater.install()
+      // Only restore if this call actually entered installer handoff and the
+      // installer then failed to start; a busy rejection from an earlier active
+      // handoff must never revive the runtime or reopen windows.
+      if (!result.started && installerHandoff && handoffEpoch !== priorEpoch) {
+        installerHandoff = false
+        console.warn('[desktop] the installer did not start; restoring the local runtime')
+        launchWindow()
+        restoreWindowsAfterFailedHandoff()
+      }
+      if (result.started && process.platform === 'darwin' && !devFlag('DSH_DESKTOP_UPDATE_DRY_RUN')) app.quit()
+      return result
+    } finally {
+      installInFlight = false
+    }
   }
 
 
@@ -776,8 +791,25 @@ export function createUpdateController(services: Options) {
 
   async function beginInstallerHandoff(): Promise<void> {
     if (!await services.confirmClose()) throw new Error('Update cancelled: settings changes have not been discarded')
+    handoffEpoch++
     installerHandoff = true
+    hidUpdatePromptForHandoff = false
+    if (updatePromptWindow !== null && !updatePromptWindow.isDestroyed() && updatePromptWindow.isVisible()) {
+      hidUpdatePromptForHandoff = true
+      updatePromptWindow.hide()
+    }
+    services.hideWindowsForUpdate?.()
     await services.stopRuntimeForUpdate()
+  }
+
+
+  function restoreWindowsAfterFailedHandoff(): void {
+    services.restoreWindowsAfterFailedUpdate?.()
+    const restorePrompt = hidUpdatePromptForHandoff
+    hidUpdatePromptForHandoff = false
+    if (restorePrompt && updatePromptWindow !== null && !updatePromptWindow.isDestroyed()) {
+      showDesktopWindow(updatePromptWindow, true)
+    }
   }
 
 

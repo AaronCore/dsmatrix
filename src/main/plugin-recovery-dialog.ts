@@ -43,7 +43,15 @@ export function showConfirmationDialog(owner: BrowserWindow | null, options: Mes
   return showClientDialog(owner, options, [], chinese, appearance, true)
 }
 
+let clientDialogsSuppressed = false
+
+export function setClientDialogSuppressed(suppressed: boolean): void {
+  clientDialogsSuppressed = suppressed
+}
+
 function showClientDialog(owner: BrowserWindow | null, options: MessageBoxOptions, plugins: string[], chinese: boolean, appearance: Pick<BrowserWindowConstructorOptions, 'icon' | 'backgroundColor'>, confirmation: boolean): Promise<number> {
+  const cancelResponse = options.cancelId ?? (options.buttons?.length ?? 1) - 1
+  if (clientDialogsSuppressed) return Promise.resolve(cancelResponse)
   return new Promise(resolve => {
     const parent = visibleDialogParent(owner) ?? undefined
     const area = (parent ? screen.getDisplayMatching(parent.getBounds()) : screen.getPrimaryDisplay()).workAreaSize
@@ -58,7 +66,7 @@ function showClientDialog(owner: BrowserWindow | null, options: MessageBoxOption
       webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
     })
     prompt.setMenu(null)
-    let response = options.cancelId ?? (options.buttons?.length ?? 1) - 1
+    let response = cancelResponse
     const act = (url: string): void => {
       const match = /^dsh-plugin-recovery:(\d+)$/.exec(url)
       if (!match) return
@@ -80,8 +88,11 @@ function showClientDialog(owner: BrowserWindow | null, options: MessageBoxOption
     void prompt.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(pluginRecoveryPage(options, plugins, chinese, confirmation)))
       .then(async () => {
         if (prompt.isDestroyed()) return
+        if (clientDialogsSuppressed) { prompt.close(); return }
         await prompt.webContents.executeJavaScript('document.getElementById("default-action")?.focus()')
-        if (!prompt.isDestroyed()) showDesktopWindow(prompt, true)
+        if (prompt.isDestroyed()) return
+        if (clientDialogsSuppressed) { prompt.close(); return }
+        showDesktopWindow(prompt, true)
       })
       .catch(() => { if (!prompt.isDestroyed()) prompt.close() })
   })

@@ -300,6 +300,7 @@ try {
   assert.deepEqual([...installerSpawnCall.args], [...WINDOWS_SILENT_INSTALLER_ARGS, WINDOWS_INSTALLER_READY_ARG_PREFIX + readyMarker1])
   assert.deepEqual([...installerSpawnCall.args].slice(0, 3), ['--updated', '/S', '--force-run'])
   let recoveredWindows = 0
+  let restoredWindows = 0
   let quitCalls = 0
   let armedQuitTimeouts = 0
   const { createUpdateController } = load('update-controller', { electron: { app: { isPackaged: true, quit() { quitCalls++ } } } }, {
@@ -310,7 +311,9 @@ try {
     },
   })
   const controller = createUpdateController({ getDesktopUpdater: () => updater,
-    launchWindow: () => recoveredWindows++, localeChinese: () => false })
+    launchWindow: () => recoveredWindows++,
+    restoreWindowsAfterFailedUpdate: () => restoredWindows++,
+    localeChinese: () => false })
   controller.scheduleQuitAfterWindowsInstall()
   // While installerOutcome() watches the outer NSIS process, no wall-clock quit
   // timer is armed: a user can take arbitrarily long on a UAC prompt and a
@@ -322,6 +325,7 @@ try {
   await turn()
   assert.equal(quitCalls, 0)
   assert.equal(recoveredWindows, 1)
+  assert.equal(restoredWindows, 1)
   assert.equal(updater.getState().phase, 'error')
   assert.match(updater.getState().error ?? '', /管理员授权/)
 
@@ -334,8 +338,120 @@ try {
   fs.writeFileSync(readyMarker2, '1')
   await new Promise((resolve) => setTimeout(resolve, 250))
   assert.equal(quitCalls, 1)
+  assert.equal(restoredWindows, 1)
   assert.equal(fs.existsSync(readyMarker2), false)
   installer.emit('exit', 0, null)
+
+  // Handoff hides windows before stopping the local runtime and restores them
+  // when starting the installer fails.
+  const handoffOrder = []
+  let handoffUpdater
+  const failDir = fs.mkdtempSync(join(tmpdir(), 'dsh-handoff-fail-'))
+  const handoffController = createUpdateController({
+    loadSettings: () => ({}),
+    patchSettings() {},
+    desktopClientVersion: () => '0.13.0',
+    clientHome: () => failDir,
+    getMainWindow: () => null,
+    mainWindowShowsRemote: () => false,
+    refreshTrayMenu() {},
+    localeChinese: () => true,
+    loadingIconTag: () => '',
+    windowIcon: () => ({}),
+    windowBackgroundColor: () => '#ffffff',
+    getDesktopUpdater: () => handoffUpdater,
+    openExternal() {},
+    launchWindow: () => handoffOrder.push('launch'),
+    getQuitting: () => false,
+    getWebUiEverLoaded: () => true,
+    confirmClose: async () => true,
+    hideWindowsForUpdate: () => handoffOrder.push('hide'),
+    restoreWindowsAfterFailedUpdate: () => handoffOrder.push('restore'),
+    stopRuntimeForUpdate: async () => { handoffOrder.push('stop') },
+  })
+  try {
+    const { DesktopUpdater: FailUpdater } = load('updater', {
+      electron: { shell: {} },
+      'node:child_process': {
+        spawn: () => {
+          const err = new Error('missing installer')
+          err.code = 'ENOENT'
+          throw err
+        },
+      },
+    }, { process: fakeProcess })
+    const controllerUpdater = handoffController.createDesktopUpdater()
+    // Exercise the real onBeforeInstall callback wired by createDesktopUpdater.
+    handoffUpdater = new FailUpdater({
+      currentVersion: '0.13.0',
+      feedUrl: 'https://example.invalid/latest.json',
+      platform: 'win32',
+      arch: 'x64',
+      packaged: true,
+      downloadDir: failDir,
+      loadPersistence: () => ({}),
+      savePersistence() {},
+      dryRun: false,
+      onBeforeInstall: controllerUpdater.options.onBeforeInstall,
+    })
+    handoffUpdater.info = { availableVersion: '2.0.0', fileName: 'dsh-desktop-pro-2.0.0-win-x64.exe', sha256: createHash('sha256').update(payload).digest('hex') }
+    handoffUpdater.downloadToFile = async (_info, destination) => fs.writeFileSync(destination, payload)
+    const failedInstall = await handoffController.installDesktopUpdate()
+    assert.equal(failedInstall.started, false)
+    assert.equal(handoffController.isInstallerHandoff(), false)
+    assert.deepEqual(handoffOrder, ['hide', 'stop', 'launch', 'restore'])
+
+    // Once installer handoff is active, a duplicate installDesktopUpdate() must
+    // return busy without clearing handoff, restarting runtime, or restoring windows.
+    handoffOrder.length = 0
+    const { DesktopUpdater: LiveUpdater } = load('updater', {
+      electron: { shell: {} },
+      'node:child_process': {
+        spawn: () => {
+          const child = new EventEmitter()
+          child.unref = () => {}
+          queueMicrotask(() => child.emit('spawn'))
+          return child
+        },
+      },
+    }, { process: fakeProcess })
+    handoffUpdater = new LiveUpdater({
+      currentVersion: '0.13.0',
+      feedUrl: 'https://example.invalid/latest.json',
+      platform: 'win32',
+      arch: 'x64',
+      packaged: true,
+      downloadDir: failDir,
+      loadPersistence: () => ({}),
+      savePersistence() {},
+      dryRun: false,
+      onBeforeInstall: controllerUpdater.options.onBeforeInstall,
+    })
+    handoffUpdater.info = { availableVersion: '2.0.0', fileName: 'dsh-desktop-pro-2.0.0-win-x64.exe', sha256: createHash('sha256').update(payload).digest('hex') }
+    handoffUpdater.downloadToFile = async (_info, destination) => fs.writeFileSync(destination, payload)
+    const liveInstall = await handoffController.installDesktopUpdate()
+    assert.equal(liveInstall.started, true)
+    assert.equal(handoffController.isInstallerHandoff(), true)
+    const duplicateInstall = await handoffController.installDesktopUpdate()
+    assert.equal(duplicateInstall.started, false)
+    assert.equal(handoffController.isInstallerHandoff(), true)
+    assert.deepEqual(handoffOrder, ['hide', 'stop'])
+
+    // Client dialog suppression immediately resolves with cancelId during handoff.
+    const { showConfirmationDialog, setClientDialogSuppressed } = load('plugin-recovery-dialog', {
+      electron: {
+        app: { isPackaged: true },
+        BrowserWindow: class { constructor() { throw new Error('must not create window while suppressed') } },
+        screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1280, height: 800 } }) },
+      },
+    })
+    setClientDialogSuppressed(true)
+    const suppressedAnswer = await showConfirmationDialog(null, { title: 'Test', message: 'msg', buttons: ['Cancel', 'OK'], cancelId: 0 }, false)
+    assert.equal(suppressedAnswer, 0)
+    setClientDialogSuppressed(false)
+  } finally {
+    fs.rmSync(failDir, { recursive: true, force: true })
+  }
 
   // Elevated fallback on EACCES: preserve silent flags and --dsh-ready-file via
   // absolute PowerShell path with -PassThru; DSH_ELEVATED_STARTED resolves

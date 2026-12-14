@@ -28,7 +28,7 @@ import {
 import { brandWindowTitle, createMainWindowFactory, type MainSurface } from './main-window.ts'
 import { buildApplicationMenu, buildDockMenu, buildLinuxApplicationMenu, buildTrayMenu, trayMenuSignature } from './native-menus.ts'
 import { createPluginRecoveryController } from './plugin-recovery-controller.ts'
-import { showConfirmationDialog } from './plugin-recovery-dialog.ts'
+import { setClientDialogSuppressed, showConfirmationDialog } from './plugin-recovery-dialog.ts'
 import { createSettingsCommands } from './settings-commands.ts'
 import { createSettingsServer } from './settings-server.ts'
 import { createUpdateController } from './update-controller.ts'
@@ -177,6 +177,7 @@ const enterprise = createEnterpriseController({
   },
   // The browser holds the user's attention after sign-in; take it back.
   focusApp: () => {
+    if (isInstallerHandoff()) return
     if (process.platform === 'darwin' && !backgroundTestWindows) app.focus({ steal: true })
     if (mainWindow !== null && !mainWindow.isDestroyed()) {
       showDesktopWindow(mainWindow, true)
@@ -1252,14 +1253,16 @@ const browserAdmission = createBrowserAdmission({
 })
 let navigationEpoch = 0
 function loadMainWindow(url: string, force = false): void {
+  if (isInstallerHandoff()) return
   const epoch = ++navigationEpoch
   void browserAdmission.select(url).then((selected) => {
-    if (selected && epoch === navigationEpoch && !isQuitting()) navigateMainWindow(url, force)
+    if (selected && epoch === navigationEpoch && !isQuitting() && !isInstallerHandoff()) navigateMainWindow(url, force)
   }).catch((error: unknown) => {
     console.warn('[desktop] browser admission failed: ' + sanitizeRuntimeOutput(String(error)))
   })
 }
 function navigateMainWindow(url: string, force: boolean): void {
+  if (isInstallerHandoff()) return
   if (mainWindow === null) createWindow()
   if (mainWindow === null) return
   if (appOrigin(mainWindow.webContents.getURL()) === appOrigin(url)) {
@@ -1277,6 +1280,7 @@ function navigateMainWindow(url: string, force: boolean): void {
 
 /** The small connection-settings window (menu → "Web UI 连接…"). */
 function openSettingsWindow(): void {
+  if (isInstallerHandoff()) return
   if (settingsWindow !== null) {
     showDesktopWindow(settingsWindow, true)
     return
@@ -1361,6 +1365,7 @@ function desktopSettingsMenuLabel(): string | undefined {
 
 /** Route tray/menu actions into the unified built-in Desktop/Enterprise surface when available, falling back to the standalone window during startup/errors. */
 function openDesktopSurface(tab?: WorkbenchNavigateTab): void {
+  if (isInstallerHandoff()) return
   if (workbenchMounted.mounted && workbenchMounted.hasSidebar && mainWindow !== null && !mainWindow.isDestroyed() && mainSurface === 'page') {
     showMainWindow()
     mainWindow.webContents.send('desktop:navigate', { target: 'workbench', tab })
@@ -1397,7 +1402,10 @@ function createTray(): void {
   // Moving the window to a display with different scaling, or changing the
   // scaling itself, changes the notification-area slot size. Without this the
   // icon rendered for the old slot stays and gets stretched by the shell.
-  if (process.platform === 'win32') screen.on('display-metrics-changed', refreshTrayImage)
+  if (process.platform === 'win32') {
+    screen.off('display-metrics-changed', refreshTrayImage)
+    screen.on('display-metrics-changed', refreshTrayImage)
+  }
   refreshTrayMenu()
 }
 
@@ -1825,6 +1833,7 @@ function permissionGranted(contents: Electron.WebContents | null, permission: st
 /** False until startup has created its window; see the `second-instance` handler. */
 let startupWindowOpened = false
 function showMainWindow(): void {
+  if (isInstallerHandoff()) return
   if (mainWindow === null || mainWindow.isDestroyed()) {
     mainWindow = null
     launchWindow()
@@ -1943,6 +1952,7 @@ function showClientNotice(copy: {
   address: string
   action: string
 }): void {
+  if (isInstallerHandoff()) return
   const pageUrl = clientNoticePageUrl(copy)
   if (clientNoticeWindow !== null && !clientNoticeWindow.isDestroyed()) {
     void clientNoticeWindow.loadURL(pageUrl).catch(() => { clientNoticeWindow?.close() })
@@ -1981,7 +1991,7 @@ function showClientNotice(copy: {
         notice.setContentSize(width, Math.max(240, Math.min(420, height)))
       })
       .catch(() => {})
-      .finally(() => { if (!notice.isDestroyed()) showDesktopWindow(notice, true) })
+      .finally(() => { if (!notice.isDestroyed() && !isInstallerHandoff()) showDesktopWindow(notice, true) })
   }
   notice.webContents.on('did-finish-load', fitToContent)
   notice.on('closed', () => { if (clientNoticeWindow === notice) clientNoticeWindow = null })
@@ -2241,7 +2251,7 @@ function completeOnboardingPersonal(): void {
 
 /** Open the window at the CURRENT target, waiting for local readiness if needed. */
 function launchWindow(generation = connection.generation, force = false): void {
-  if (generation !== connection.generation || isQuitting()) return
+  if (generation !== connection.generation || isQuitting() || isInstallerHandoff()) return
   mainWindowRequested = true
   if (mainWindow === null) createWindow()
   if (onboardingPending) {
@@ -2578,6 +2588,7 @@ function showEnterpriseGate(readiness: Exclude<Readiness, { kind: 'ready' }>): v
 
 /** Tray action: a support bundle with names and states, never secrets. */
 async function exportDiagnostics(): Promise<void> {
+  if (isInstallerHandoff()) return
   const chinese = localeChinese()
   const result = await dialog.showSaveDialog({
     title: chinese ? '导出诊断信息' : 'Export Diagnostics',
@@ -2793,6 +2804,7 @@ function findDeepLinkInArgv(argv: readonly string[]): string | undefined {
 let pendingProtocolJoinUrl: string | undefined
 
 async function handleProtocolJoinUrl(rawUrl: string): Promise<void> {
+  if (isInstallerHandoff()) return
   if (!JOIN_DEEP_LINK_RE.test(rawUrl.trim())) return
   if (!startupWindowOpened) {
     pendingProtocolJoinUrl = rawUrl
@@ -2821,6 +2833,7 @@ async function handleProtocolJoinUrl(rawUrl: string): Promise<void> {
  * Nothing is deleted — the organisation's data home waits for the return.
  */
 async function switchPersonalMode(personal: boolean, confirm = true): Promise<void> {
+  if (isInstallerHandoff()) return
   const organization = enterprise.personalOption()
   if (organization === undefined) return
   const chinese = localeChinese()
@@ -2844,6 +2857,7 @@ async function switchPersonalMode(personal: boolean, confirm = true): Promise<vo
 }
 
 async function signOutOfOrganisation(): Promise<void> {
+  if (isInstallerHandoff()) return
   const chinese = localeChinese()
   const status = enterprise.status()
   const leaving = status.joined === true
@@ -3019,6 +3033,54 @@ function isInstallerHandoff(): boolean {
 }
 
 
+let hiddenWindowsForUpdate: { windows: { window: BrowserWindow; minimized: boolean }[]; hadTray: boolean } | null = null
+let reopenSettingsAfterFailedUpdate = false
+
+function hideWindowsForUpdate(): void {
+  setClientDialogSuppressed(true)
+  const prompt = updateController.getUpdatePromptWindow()
+  const windows: { window: BrowserWindow; minimized: boolean }[] = []
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win === prompt || win.isDestroyed() || !win.isVisible()) continue
+    windows.push({ window: win, minimized: win.isMinimized() })
+    win.hide()
+  }
+  const hadTray = tray !== null && !tray.isDestroyed()
+  if (hadTray && tray !== null) {
+    if (process.platform === 'win32') screen.off('display-metrics-changed', refreshTrayImage)
+    tray.destroy()
+    tray = null
+  }
+  hiddenWindowsForUpdate = { windows, hadTray }
+}
+
+function restoreWindowsAfterFailedUpdate(): void {
+  setClientDialogSuppressed(false)
+  const record = hiddenWindowsForUpdate
+  hiddenWindowsForUpdate = null
+  const reopenSettings = reopenSettingsAfterFailedUpdate
+  reopenSettingsAfterFailedUpdate = false
+  if (record !== null) {
+    if (record.hadTray && (tray === null || tray.isDestroyed())) createTray()
+    for (const entry of record.windows) {
+      if (entry.window.isDestroyed()) continue
+      if (entry.minimized) {
+        entry.window.showInactive()
+        entry.window.minimize()
+      } else {
+        showDesktopWindow(entry.window, true)
+      }
+    }
+  }
+  if (reopenSettings && (settingsWindow === null || settingsWindow.isDestroyed())) {
+    openSettingsWindow()
+  }
+  if ((record === null || record.windows.length === 0) && !reopenSettings && mainWindowRequested && mainWindow !== null && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    showDesktopWindow(mainWindow, true)
+  }
+}
+
+
 const updateController = createUpdateController({
   loadSettings,
   patchSettings,
@@ -3036,8 +3098,16 @@ const updateController = createUpdateController({
   launchWindow,
   getQuitting: isQuitting,
   getWebUiEverLoaded: () => webUiEverLoaded,
-  confirmClose: confirmSettingsClose,
+  confirmClose: async () => {
+    reopenSettingsAfterFailedUpdate = false
+    const hadSettings = settingsWindow !== null && !settingsWindow.isDestroyed() && settingsWindow.isVisible()
+    const allowed = await confirmSettingsClose()
+    if (allowed && hadSettings) reopenSettingsAfterFailedUpdate = true
+    return allowed
+  },
   stopRuntimeForUpdate: () => connection.stop(true),
+  hideWindowsForUpdate,
+  restoreWindowsAfterFailedUpdate,
   managedUpdates: () => enterprise.managedUpdates(),
   onMandatoryUpdateCleared: () => {
     if (!haltedForMandatoryUpdate) return

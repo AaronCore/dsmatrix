@@ -145,6 +145,7 @@ export function createMainWindowFactory(options: Options) {
     trackWindowState(mainWindow, stateStore.save)
     guardWindowVisibility(mainWindow, screen)
     mainWindow.once('ready-to-show', () => {
+      if (isInstallerHandoff()) return
       if (maximized && !backgroundTestWindows) mainWindow?.maximize()
       if (mainWindow !== null) showDesktopWindow(mainWindow)
       if (maximized && !backgroundTestWindows && mainWindow && !mainWindow.isMaximized()) mainWindow.maximize()
