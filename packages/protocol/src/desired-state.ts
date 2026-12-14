@@ -128,6 +128,10 @@ export interface AgentRuntimePackageSpec {
   url?: string
 }
 
+export interface CuaPolicy {
+  disabled?: boolean
+}
+
 export interface AgentRuntimePolicy {
   /** Defaults to `'bundled'` in enterprise mode. */
   python?: AgentRuntimePythonMode
@@ -192,6 +196,8 @@ export interface DesiredState {
   branding?: EnterpriseBranding
   /** Offline Agent runtime (Python + office libraries) policy and pinned packages. */
   agentRuntime?: AgentRuntimePolicy
+  /** Computer Use Agent (CUA) desktop automation toggle. */
+  cua?: CuaPolicy
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -370,10 +376,19 @@ function parseAgentRuntime(value: unknown, path: string): AgentRuntimePolicy {
   return out
 }
 
+function parseCua(value: unknown, path: string): CuaPolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['disabled'])
+  const out: CuaPolicy = {}
+  const disabled = optionalBoolean(raw['disabled'], path + '.disabled')
+  if (disabled !== undefined) out.disabled = disabled
+  return out
+}
+
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime'])
+    'credentials', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSH Desktop Pro')
   const organization = record(doc['organization'], '$.organization')
@@ -535,6 +550,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['agentRuntime'] !== undefined) {
     state.agentRuntime = parseAgentRuntime(doc['agentRuntime'], '$.agentRuntime')
+  }
+  if (doc['cua'] !== undefined) {
+    state.cua = parseCua(doc['cua'], '$.cua')
   }
   return state
 }

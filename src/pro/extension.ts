@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import {
   BrowserWindow,
   app,
@@ -9,7 +11,9 @@ import {
   dialog,
   ipcMain,
   nativeTheme,
+  safeStorage,
   session,
+  shell,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from 'electron'
@@ -17,7 +21,9 @@ import { dump } from 'js-yaml'
 import {
   buildDeviceAgentRuntimeReport,
   cleanupLegacyAgentRuntime,
+  currentRuntimePlatformKey,
   inspectLegacyAgentRuntime,
+  installEnterpriseCustomRuntime,
   resolveEffectiveAgentRuntime,
   type AgentRuntimeState,
 } from './agent-runtime/index.ts'
@@ -30,7 +36,16 @@ import {
 } from './bundled-market/index.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
 import { dshHomeForMode, normalizeDshDataMode, type DshDataMode } from './data-home.ts'
+import { createEnterpriseController } from './enterprise/controller.ts'
+import {
+  DESKTOP_PLUGIN_POLICY_ENV,
+  serializeDesktopPluginPolicy,
+  writeDesktopPluginPolicyFile,
+} from './enterprise/plugin-policy-cache.ts'
+import { applyDesiredState } from './enterprise/reconcile.ts'
+import type { SecretCodec } from './enterprise/server-session.ts'
 import { PRO_IPC } from './ipc-channels.ts'
+import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
   applySessionProxy,
   buildPluginManagerOverlayConfig,
@@ -47,6 +62,12 @@ import {
   writeRuntimeNetworkOverlayPatch,
 } from './network/index.ts'
 import {
+  FILES_AND_FOLDERS_SETTINGS_URL,
+  createMacFolderAccessController,
+  type ProtectedFolder,
+} from './security/mac-folder-access.ts'
+import { openMacKeychain } from './security/mac-keychain.ts'
+import {
   renderEnterpriseLoginHtml,
   renderErrorHtml,
   renderOnboardingHtml,
@@ -54,6 +75,8 @@ import {
 } from './shell-pages/index.ts'
 import { ProTrayAndDockController } from './tray-and-dock.ts'
 import { ProUpdater, toDesktopUpdatePresentation, type HostUpdateControl } from './updater/index.ts'
+
+const runExecFile = promisify(execFile)
 
 export interface ProBeforeBootOptions {
   readonly defaultPrimaryRuntime: string
@@ -154,6 +177,7 @@ function shellPreloadPath(): string {
 function resolveResourceDirs(): {
   readonly resourcesDir: string
   readonly workbenchPluginDir: string
+  readonly policyPluginFile: string | undefined
   readonly iconsDir: string
   readonly bundledMarketDir: string | undefined
   readonly bundledOverlayFile: string | undefined
@@ -168,6 +192,14 @@ function resolveResourceDirs(): {
     : existsSync(join(devWorkbench, 'package.json'))
       ? devWorkbench
       : packagedWorkbench
+
+  const packagedPolicy = join(resourcesDir, 'policy-plugin.mjs')
+  const devPolicy = join(process.cwd(), '.build', 'policy-plugin.mjs')
+  const policyPluginFile = existsSync(packagedPolicy)
+    ? packagedPolicy
+    : existsSync(devPolicy)
+      ? devPolicy
+      : undefined
 
   const packagedIcons = join(resourcesDir, 'pro-icons')
   const devIcons = join(process.cwd(), 'resources')
@@ -192,7 +224,7 @@ function resolveResourceDirs(): {
       ? devOverlay
       : undefined
 
-  return { resourcesDir, workbenchPluginDir, iconsDir, bundledMarketDir, bundledOverlayFile }
+  return { resourcesDir, workbenchPluginDir, policyPluginFile, iconsDir, bundledMarketDir, bundledOverlayFile }
 }
 
 function readPackageVersion(): string {
@@ -208,6 +240,25 @@ function readPackageVersion(): string {
     // fallback to Electron app.getVersion()
   }
   return app.getVersion()
+}
+
+function buildSecretCodec(dshRuntimeDir: string | undefined): SecretCodec {
+  if (process.platform === 'darwin' && dshRuntimeDir && existsSync(join(dshRuntimeDir, 'package.json'))) {
+    try {
+      const keychain = openMacKeychain(dshRuntimeDir)
+      if (keychain.needsAuthorization(app.name)) {
+        throw new Error('macOS Keychain requires interactive authorization')
+      }
+    } catch {
+      // Fall back to safeStorage availability check below
+    }
+  }
+  const osProtected = safeStorage.isEncryptionAvailable()
+  return {
+    encrypted: osProtected,
+    seal: (plain) => (osProtected ? safeStorage.encryptString(plain).toString('base64') : plain),
+    open: (sealed) => (osProtected ? safeStorage.decryptString(Buffer.from(sealed, 'base64')) : sealed),
+  }
 }
 
 export function createProExtension(): ProExtensionHooks {
@@ -234,9 +285,100 @@ export function createProExtension(): ProExtensionHooks {
     return raw ? raw : undefined
   }
 
+  const enterprise = createEnterpriseController({
+    clientHome,
+    managedDir: process.env.DSH_DESKTOP_MANAGED_DIR?.trim()
+      || (process.platform === 'darwin'
+        ? '/Library/Application Support/DSH Desktop Pro'
+        : process.platform === 'win32'
+          ? join(process.env.ProgramData || 'C:\\ProgramData', 'DSH Desktop Pro')
+          : '/etc/dsh-desktop-pro'),
+    clientVersion: desktopVersion,
+    chinese: isChineseLocale,
+    policyPluginPath: () => resolveResourceDirs().policyPluginFile,
+    secrets: () => buildSecretCodec(activeRuntimeAnchor ? dirname(dirname(dirname(activeRuntimeAnchor))) : undefined),
+    openBrowser: async (url) => {
+      await shell.openExternal(url)
+    },
+    focusApp: () => {
+      bridgeContext?.focusPrimaryWindow()
+    },
+    runPluginCommand: async (args, cmdOptions) => {
+      const cliEntry = activeRuntimeAnchor ? join(dirname(activeRuntimeAnchor), 'lib', 'bin.js') : ''
+      if (!cliEntry || !existsSync(cliEntry)) {
+        return { ok: false, output: 'bundled dsh CLI entry is unavailable' }
+      }
+      const targetHome = cmdOptions?.dshHome ?? enterprise.dshHome()
+      try {
+        const { stdout, stderr } = await runExecFile(process.execPath, ['--expose-internals', cliEntry, ...args], {
+          cwd: targetHome,
+          env: {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: '1',
+            DSH_HOME: targetHome,
+          },
+          timeout: 180_000,
+        })
+        return { ok: true, output: `${stdout}${stderr}` }
+      } catch (error) {
+        const err = error as { stdout?: string; stderr?: string; message?: string }
+        return { ok: false, output: `${err.stdout ?? ''}${err.stderr ?? ''}${err.message ?? ''}` }
+      }
+    },
+    dshVersion: () => activeBundledDshVersion,
+    agentRuntimeReport: () => (activeAgentRuntime ? buildDeviceAgentRuntimeReport(activeAgentRuntime) : undefined),
+    onStatusChanged: () => {
+      syncPolicySnapshot()
+      broadcastStatus()
+    },
+    log: (line) => {
+      console.info(line)
+    },
+  })
+
+  const policyFilePath = join(clientHome, 'desktop-plugin-policy.json')
+  const syncPolicySnapshot = (): string => {
+    const policy = serializeDesktopPluginPolicy(enterprise.active() ? enterprise.currentDesiredState() : undefined)
+    return writeDesktopPluginPolicyFile(policyFilePath, policy)
+  }
+
+  const macFolderAccess = createMacFolderAccessController({
+    platform: process.platform,
+    home: userHome,
+    dshHome: () => activeDshHome ?? join(userHome, '.dsh'),
+    managesRuntime: () => true,
+    chinese: isChineseLocale,
+    dismissed: () => settingsStore.loadSettings().macFolderAccessHintDismissed ?? [],
+    dismiss: (folders: readonly ProtectedFolder[]) => {
+      const current = settingsStore.loadSettings().macFolderAccessHintDismissed ?? []
+      settingsStore.patchSettings({ macFolderAccessHintDismissed: [...new Set([...current, ...folders])] })
+    },
+    ask: async (msg) => {
+      const parent = bridgeContext?.getMainWindow()
+      const opts = {
+        type: 'warning' as const,
+        title: isChineseLocale() ? '文件夹访问权限受限' : 'Folder Access Blocked',
+        message: msg.message,
+        detail: msg.detail,
+        buttons: msg.buttons,
+        defaultId: 0,
+        cancelId: 1,
+        checkboxLabel: msg.checkboxLabel,
+      }
+      const res = parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, opts)
+        : await dialog.showMessageBox(opts)
+      return { response: res.response, checkboxChecked: res.checkboxChecked }
+    },
+    openSettings: () => {
+      void shell.openExternal(FILES_AND_FOLDERS_SETTINGS_URL)
+    },
+  })
+
   const computeEffectiveDshHome = (settings: ClientSettings, fallback: string): string => {
     const envOverride = readDshEnvOverride()
     if (envOverride !== undefined) return envOverride
+    if (enterprise.active()) return enterprise.dshHome()
     const mode = settings.dshDataMode ?? 'shared'
     return dshHomeForMode(mode, userHome, clientHome) || fallback
   }
@@ -262,6 +404,7 @@ export function createProExtension(): ProExtensionHooks {
         ...(next.lastCheckedAt !== undefined ? { updateLastCheckedAt: next.lastCheckedAt } : {}),
       })
     },
+    managedPolicy: () => enterprise.managedUpdates(),
     hostControl: () => bridgeContext?.setHostUpdateControl,
     stopRuntimeForUpdate: async () => {
       await bridgeContext?.restartHost()
@@ -281,12 +424,14 @@ export function createProExtension(): ProExtensionHooks {
   const buildStatusSnapshot = (): Record<string, unknown> => {
     const settings = settingsStore.loadSettings()
     const dshHome = activeDshHome ?? computeEffectiveDshHome(settings, join(userHome, '.dsh'))
-    const dshDataModeSelectable = readDshEnvOverride() === undefined
-    const dshDataMode: DshDataMode = normalizeDshDataMode(settings.dshDataMode)
+    const dshDataModeSelectable = readDshEnvOverride() === undefined && !enterprise.active()
+    const dshDataMode: DshDataMode = enterprise.active() ? 'isolated' : normalizeDshDataMode(settings.dshDataMode)
+    const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
     const runtimeState = activePrimaryRuntimeDir
       ? resolveEffectiveAgentRuntime({
         clientHome,
         bundledPrimaryRuntime: activePrimaryRuntimeDir,
+        policy: runtimePolicy,
         preferredMode: toPythonMode(settings.agentPythonSource),
       })
       : activeAgentRuntime
@@ -297,13 +442,14 @@ export function createProExtension(): ProExtensionHooks {
       dshHome,
       profileName: 'desktop',
     })
+    const entStatus = enterprise.status()
 
     return {
-      mode: 'local',
+      mode: enterprise.active() ? 'enterprise' : 'local',
       targetUrl: hostState.url ?? '',
       desktopVersion,
       dshVersion: activeBundledDshVersion,
-      canSwitch: true,
+      canSwitch: !enterprise.active(),
       ...(hostState.pid !== undefined ? { childPid: hostState.pid } : {}),
       ...(hostState.lastError !== undefined ? { lastError: hostState.lastError } : {}),
       runtimeSource: 'bundled',
@@ -338,11 +484,11 @@ export function createProExtension(): ProExtensionHooks {
           bundledVersion: report.bundledVersion,
           trust: report.trust,
           officeLibraries: report.officeLibraries,
-          sourceLocked: false,
+          sourceLocked: enterprise.active(),
           canImport: false,
         },
       } : {}),
-      enterprise: { mode: 'personal', joined: false },
+      enterprise: entStatus,
     }
   }
 
@@ -364,11 +510,49 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
+  const exportEnterpriseDiagnostics = async (): Promise<{ ok: boolean; error?: string }> => {
+    const payload = JSON.stringify(enterprise.diagnostics(), null, 2)
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      defaultPath: `dsh-enterprise-diagnostics-${Date.now()}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    })
+    if (canceled || !filePath) return { ok: false }
+    writeAtomicFile(filePath, `${payload}\n`)
+    return { ok: true }
+  }
+
   const syncTray = (): void => {
     if (!bridgeContext) return
     const settings = settingsStore.loadSettings()
     const { iconsDir } = resolveResourceDirs()
     const updateInfo = updater.getState().info
+    const entStatus = enterprise.status()
+    const personalOpt = enterprise.personalOption()
+    const switchMode = enterprise.active() && personalOpt
+      ? {
+        zh: '切换到个人模式',
+        en: 'Switch to Personal Mode',
+        click: () => {
+          void enterprise.choosePersonal(true).then(() => { app.relaunch(); app.quit() })
+        },
+      }
+      : !enterprise.active() && entStatus.available
+        ? {
+          zh: `切回 ${entStatus.available}`,
+          en: `Return to ${entStatus.available}`,
+          click: () => {
+            void enterprise.choosePersonal(false).then(() => { app.relaunch(); app.quit() })
+          },
+        }
+        : undefined
+    const signOut = entStatus.mode === 'server'
+      ? {
+        leaves: entStatus.joined === true,
+        click: () => {
+          void enterprise.signOut().then(() => { app.relaunch(); app.quit() })
+        },
+      }
+      : undefined
     trayController.sync({
       chinese: isChineseLocale(),
       enabled: settings.trayIconEnabled !== false,
@@ -378,6 +562,9 @@ export function createProExtension(): ProExtensionHooks {
         showWindow: () => { bridgeContext?.focusPrimaryWindow() },
         openSettings: () => { sendNavigate('connection') },
         checkUpdates: () => { void openUpdatePrompt(true) },
+        ...(enterprise.active() ? { exportDiagnostics: () => { void exportEnterpriseDiagnostics() } } : {}),
+        ...(switchMode !== undefined ? { switchMode } : {}),
+        ...(signOut !== undefined ? { signOut } : {}),
         restart: () => { void bridgeContext?.restartHost() },
         quit: () => { app.quit() },
       },
@@ -422,18 +609,24 @@ export function createProExtension(): ProExtensionHooks {
         settled = true
         resolveChoice(value)
       }
-      const chooseHandler = (_event: IpcMainInvokeEvent, choice: unknown): boolean => {
+      ipcMain.handleOnce(PRO_IPC.shellOnboardingChoose, (_event: IpcMainInvokeEvent, choice: unknown) => {
         if (typeof choice === 'string') {
           settle(choice)
           if (!win.isDestroyed()) win.close()
           return true
         }
         return false
-      }
-      ipcMain.handleOnce(PRO_IPC.shellOnboardingChoose, chooseHandler)
+      })
+      ipcMain.handleOnce(PRO_IPC.shellEnterpriseSwitchPersonal, async () => {
+        await enterprise.choosePersonal(true)
+        settle('personal')
+        if (!win.isDestroyed()) win.close()
+        return true
+      })
       win.once('closed', () => {
         if (shellWindow === win) shellWindow = undefined
         ipcMain.removeHandler(PRO_IPC.shellOnboardingChoose)
+        ipcMain.removeHandler(PRO_IPC.shellEnterpriseSwitchPersonal)
         settle(null)
       })
       void win.loadURL(`dsh-app://shell/${route}`)
@@ -489,6 +682,32 @@ export function createProExtension(): ProExtensionHooks {
         await dialog.showMessageBox(box)
       }
     }
+  }
+
+  const handleJoinOrganisation = async (serverInput: string): Promise<{ saved: boolean; error?: string }> => {
+    const result = await enterprise.joinOrganisation(serverInput, async (org, server, check) => {
+      const zh = isChineseLocale()
+      const note = !check.checked
+        ? (zh ? '（无校验码，请确认地址正确）' : ' (no verification code; confirm the URL)')
+        : check.plainHttp
+          ? (zh ? '（HTTP 明文连接）' : ' (plain HTTP)')
+          : ''
+      const res = await dialog.showMessageBox({
+        type: 'question',
+        title: zh ? '加入企业组织' : 'Join Organisation',
+        message: zh ? `确认加入「${org}」？` : `Join "${org}"?`,
+        detail: `${server}${note}`,
+        buttons: [zh ? '继续并在浏览器登录' : 'Continue in Browser', zh ? '取消' : 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+      })
+      return res.response === 0
+    })
+    if (result.ok) {
+      broadcastStatus()
+      return { saved: true }
+    }
+    return { saved: false, error: result.error }
   }
 
   const registerIpcHandlers = (): void => {
@@ -560,13 +779,15 @@ export function createProExtension(): ProExtensionHooks {
       const nextEnabled = enabled !== false
       settingsStore.patchSettings({ bundledMarketDisabled: !nextEnabled })
       const dshHome = activeDshHome ?? computeEffectiveDshHome(settingsStore.loadSettings(), join(userHome, '.dsh'))
-      if (nextEnabled) {
-        clearBundledMarketUninstallRecord(dshHome, 'desktop')
-        const { bundledMarketDir } = resolveResourceDirs()
-        const runtimeAnchor = activeRuntimeAnchor || join(app.getAppPath(), 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-        seatBundledMarketForDesktop({ dshHome, profileName: 'desktop', pluginDir: bundledMarketDir, runtimeAnchor })
-      } else {
-        withdrawBundledPlugin(dshHome, 'desktop')
+      if (!enterprise.active()) {
+        if (nextEnabled) {
+          clearBundledMarketUninstallRecord(dshHome, 'desktop')
+          const { bundledMarketDir } = resolveResourceDirs()
+          const runtimeAnchor = activeRuntimeAnchor || join(app.getAppPath(), 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+          seatBundledMarketForDesktop({ dshHome, profileName: 'desktop', pluginDir: bundledMarketDir, runtimeAnchor })
+        } else {
+          withdrawBundledPlugin(dshHome, 'desktop')
+        }
       }
       broadcastStatus()
       return { enabled: nextEnabled }
@@ -580,8 +801,8 @@ export function createProExtension(): ProExtensionHooks {
     })
     ipcMain.handle(PRO_IPC.connectionSetDataMode, (event, mode: unknown) => {
       assertProductSender(event)
-      if (readDshEnvOverride() !== undefined) {
-        return { saved: false, dshDataMode: 'shared', error: 'DSH_HOME override is active' }
+      if (readDshEnvOverride() !== undefined || enterprise.active()) {
+        return { saved: false, dshDataMode: 'isolated', error: 'Data directory mode is fixed' }
       }
       const nextMode = normalizeDshDataMode(mode)
       settingsStore.patchSettings({ dshDataMode: nextMode })
@@ -647,29 +868,156 @@ export function createProExtension(): ProExtensionHooks {
       assertProductSender(event)
       updater.dismiss()
     })
-    ipcMain.handle(PRO_IPC.enterpriseAction, (event) => {
+    ipcMain.handle(PRO_IPC.enterpriseAction, async (event, action: unknown) => {
       assertProductSender(event)
-      return { ok: false, error: isChineseLocale() ? '企业模式将在下一步配置接入后启用' : 'Organisation mode is not configured' }
+      try {
+        if (action === 'sync') {
+          await enterprise.checkNow()
+          broadcastStatus()
+          return { ok: true }
+        }
+        if (action === 'diagnostics') {
+          return await exportEnterpriseDiagnostics()
+        }
+        if (action === 'sign-out') {
+          await enterprise.signOut()
+          app.relaunch()
+          app.quit()
+          return { ok: true }
+        }
+        if (action === 'use-personal' || action === 'use-organisation') {
+          const ok = await enterprise.choosePersonal(action === 'use-personal')
+          if (ok) {
+            app.relaunch()
+            app.quit()
+          }
+          return { ok }
+        }
+        return { ok: false, error: 'Unsupported action' }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
     })
-    ipcMain.handle(PRO_IPC.enterpriseJoin, (event) => {
+    ipcMain.handle(PRO_IPC.enterpriseJoin, async (event, server: unknown) => {
       assertProductSender(event)
-      return { saved: false, error: isChineseLocale() ? '企业服务端地址未配置' : 'Organisation server not configured' }
+      if (typeof server !== 'string') return { saved: false, error: 'Invalid server URL' }
+      const result = await handleJoinOrganisation(server)
+      if (result.saved) {
+        app.relaunch()
+        app.quit()
+      }
+      return result
     })
-    for (const entChannel of [PRO_IPC.enterpriseSkills, PRO_IPC.enterpriseMcps, PRO_IPC.enterpriseQuotas, PRO_IPC.enterpriseAccount, PRO_IPC.enterpriseSkillSubmissions]) {
-      ipcMain.handle(entChannel, (event) => {
-        assertProductSender(event)
-        return { ok: false, error: 'Organisation mode is inactive' }
-      })
-    }
-    for (const entWrite of [PRO_IPC.enterpriseSetSkill, PRO_IPC.enterpriseSetMcp, PRO_IPC.enterpriseRevokeDevice, PRO_IPC.enterpriseChangePassword, PRO_IPC.enterpriseSubmitSkill]) {
-      ipcMain.handle(entWrite, (event) => {
-        assertProductSender(event)
-        return { ok: false, saved: false, error: 'Organisation mode is inactive' }
-      })
-    }
+    ipcMain.handle(PRO_IPC.enterpriseSkills, async (event) => {
+      assertProductSender(event)
+      try {
+        return { ok: true, skills: await enterprise.companySkills() }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseSetSkill, async (event, payload: unknown) => {
+      assertProductSender(event)
+      const p = (payload && typeof payload === 'object' ? payload : {}) as { id?: unknown; installed?: unknown }
+      if (typeof p.id !== 'string' || typeof p.installed !== 'boolean') return { saved: false, error: 'Invalid request' }
+      try {
+        const res = await enterprise.setCompanySkill(p.id, p.installed)
+        return { saved: true, skills: res.skills, synced: res.synced }
+      } catch (error) {
+        return { saved: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseMcps, async (event) => {
+      assertProductSender(event)
+      try {
+        return { ok: true, mcps: await enterprise.companyMcps() }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseSetMcp, async (event, payload: unknown) => {
+      assertProductSender(event)
+      const p = (payload && typeof payload === 'object' ? payload : {}) as { id?: unknown; installed?: unknown }
+      if (typeof p.id !== 'string' || typeof p.installed !== 'boolean') return { saved: false, error: 'Invalid request' }
+      try {
+        const res = await enterprise.setCompanyMcp(p.id, p.installed)
+        return { saved: true, mcps: res.mcps, synced: res.synced }
+      } catch (error) {
+        return { saved: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseQuotas, async (event) => {
+      assertProductSender(event)
+      try {
+        const q = await enterprise.companyQuotas()
+        return { ok: true, timeZone: q.timeZone, quotas: q.quotas }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseAccount, async (event) => {
+      assertProductSender(event)
+      try {
+        return { ok: true, account: await enterprise.companyAccount() }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseRevokeDevice, async (event, id: unknown) => {
+      assertProductSender(event)
+      if (typeof id !== 'string') return { ok: false, error: 'Invalid device ID' }
+      try {
+        return { ok: true, account: await enterprise.revokeOwnDevice(id) }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseChangePassword, async (event, payload: unknown) => {
+      assertProductSender(event)
+      const p = (payload && typeof payload === 'object' ? payload : {}) as { currentPassword?: unknown; newPassword?: unknown }
+      if (typeof p.currentPassword !== 'string' || typeof p.newPassword !== 'string') {
+        return { ok: false, error: 'Invalid password payload' }
+      }
+      try {
+        await enterprise.changeOwnPassword(p.currentPassword, p.newPassword)
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseSkillSubmissions, async (event) => {
+      assertProductSender(event)
+      try {
+        return { ok: true, submissions: await enterprise.companySkillSubmissions() }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseSubmitSkill, async (event, payload: unknown) => {
+      assertProductSender(event)
+      const p = (payload && typeof payload === 'object' ? payload : {}) as {
+        skillId?: unknown; title?: unknown; description?: unknown; files?: unknown; note?: unknown
+      }
+      if (typeof p.skillId !== 'string' || typeof p.title !== 'string' || !p.files || typeof p.files !== 'object') {
+        return { ok: false, error: 'Invalid skill submission' }
+      }
+      try {
+        const submissions = await enterprise.submitCompanySkill({
+          skillId: p.skillId,
+          title: p.title,
+          ...(typeof p.description === 'string' ? { description: p.description } : {}),
+          files: p.files as Record<string, string>,
+          ...(typeof p.note === 'string' ? { note: p.note } : {}),
+        })
+        return { ok: true, submissions }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
     ipcMain.on(PRO_IPC.workbenchMounted, (event) => {
       try {
         assertProductSender(event)
+        void macFolderAccess.onWebUiLoaded()
       } catch {
         // ignore unowned sender notifications
       }
@@ -712,17 +1060,47 @@ export function createProExtension(): ProExtensionHooks {
       const hasSettingsFile = settingsStore.hasSettingsFile()
       const loaded = settingsStore.loadWithLegacyCheck()
       resolvedSystemProxy = await refreshSystemProxy(loaded.settings)
+
+      if (enterprise.active()) {
+        const readiness = await enterprise.prepare(true)
+        if (readiness.kind === 'blocked') {
+          await dialog.showMessageBox({
+            type: 'error',
+            title: readiness.title,
+            message: readiness.reason,
+          })
+          if (readiness.personalAllowed === true) {
+            await enterprise.choosePersonal(true)
+          } else {
+            app.quit()
+          }
+        }
+      }
+
       const dshHome = computeEffectiveDshHome(loaded.settings, options.defaultDshHome)
       activeDshHome = dshHome
+      const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
+      const platformKey = currentRuntimePlatformKey()
+      const customPkg = platformKey ? runtimePolicy?.packages?.[platformKey] : undefined
+      if (customPkg?.url && customPkg.sha256) {
+        await installEnterpriseCustomRuntime({
+          clientHome,
+          version: customPkg.sha256.slice(0, 12),
+          url: customPkg.url,
+          sha256: customPkg.sha256,
+        }).catch((err: unknown) => { console.warn('[pro] custom agent runtime install failed:', err) })
+      }
       activeAgentRuntime = resolveEffectiveAgentRuntime({
         clientHome,
         bundledPrimaryRuntime: options.defaultPrimaryRuntime,
+        policy: runtimePolicy,
         preferredMode: toPythonMode(loaded.settings.agentPythonSource),
       })
+
       if (shouldShowOnboarding({
         hasSettingsFile,
         onboardingCompleted: loaded.settings.onboardingCompleted,
-        enterpriseActive: false,
+        enterpriseActive: enterprise.active(),
         joinable: true,
         skipOnboarding: process.env.DSH_PRO_SKIP_ONBOARDING === '1',
       })) {
@@ -737,11 +1115,38 @@ export function createProExtension(): ProExtensionHooks {
         primaryRuntime: activeAgentRuntime.effectivePrimaryRuntime,
       }
     },
-    afterApplyRelease(options) {
+    async afterApplyRelease(options) {
       activeDshHome = options.dshHome
       activeBundledDshVersion = options.bundledDshVersion
       activeRuntimeAnchor = options.runtimeAnchor
       const settings = settingsStore.loadSettings()
+
+      migrateWebProfileToDesktop({
+        dshHome: options.dshHome,
+        mode: enterprise.active()
+          ? 'enterprise'
+          : (settings.dshDataMode === 'isolated' ? 'personal-isolated' : 'personal-shared'),
+      })
+
+      if (enterprise.active()) {
+        const cached = enterprise.currentDesiredState()
+        const { policyPluginFile } = resolveResourceDirs()
+        if (cached !== undefined) {
+          applyDesiredState(cached, {
+            dshHome: options.dshHome,
+            ...(policyPluginFile !== undefined ? { policyPluginPath: policyPluginFile } : {}),
+            chinese: isChineseLocale,
+          })
+        }
+        syncPolicySnapshot()
+        enterprise.startPolling(() => {
+          syncTray()
+          broadcastStatus()
+        })
+        await enterprise.afterRuntimeReady().catch(() => undefined)
+        return
+      }
+
       const { bundledMarketDir } = resolveResourceDirs()
       seatBundledMarketForDesktop({
         dshHome: options.dshHome,
@@ -750,14 +1155,13 @@ export function createProExtension(): ProExtensionHooks {
         runtimeAnchor: options.runtimeAnchor,
         disabled: settings.bundledMarketDisabled === true,
       })
-      return Promise.resolve()
     },
     hostLaunchOptions(base) {
       const settings = settingsStore.loadSettings()
       const dshHome = activeDshHome ?? computeEffectiveDshHome(settings, join(userHome, '.dsh'))
       const profileDir = join(dshHome, 'profiles', 'desktop')
       const networkConfig = buildPluginManagerOverlayConfig({
-        enterpriseActive: false,
+        enterpriseActive: enterprise.active(),
         chinese: isChineseLocale(),
         registryMode: settings.pluginRegistryMode ?? 'auto',
         registryUrl: settings.pluginRegistryUrl,
@@ -783,12 +1187,16 @@ export function createProExtension(): ProExtensionHooks {
         if (!patchFiles.includes(existing)) patchFiles.push(existing)
       }
 
-      const env = runtimeNetworkEnv({
-        proxyMode: settings.networkProxyMode ?? 'system',
-        proxyUrl: settings.networkProxyUrl,
-        systemProxy: resolvedSystemProxy,
-        baseEnv: { ...base.environment, DSH_HOME: dshHome },
-      })
+      const policySnapshotPath = enterprise.active() ? syncPolicySnapshot() : undefined
+      const env = {
+        ...runtimeNetworkEnv({
+          proxyMode: settings.networkProxyMode ?? 'system',
+          proxyUrl: settings.networkProxyUrl,
+          systemProxy: resolvedSystemProxy,
+          baseEnv: { ...base.environment, DSH_HOME: dshHome },
+        }),
+        ...(policySnapshotPath !== undefined ? { [DESKTOP_PLUGIN_POLICY_ENV]: policySnapshotPath } : {}),
+      }
       return {
         environment: env,
         primaryRuntime: activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime,
@@ -808,8 +1216,9 @@ export function createProExtension(): ProExtensionHooks {
     brandingAndBridge(context) {
       bridgeContext = context
       pendingUpdatePresentation = context.onUpdatePresentation
+      const entBranding = enterprise.active() ? enterprise.status().branding : undefined
       app.setAboutPanelOptions({
-        applicationName: 'DSH Desktop Pro',
+        applicationName: entBranding?.appName ?? 'DSH Desktop Pro',
         applicationVersion: desktopVersion,
         version: '',
         copyright: '',
@@ -857,6 +1266,8 @@ export function createProExtension(): ProExtensionHooks {
       }
     },
     dispose() {
+      enterprise.stop()
+      macFolderAccess.dispose()
       trayController.dispose()
       pendingUpdatePresentation = undefined
       bridgeContext = undefined

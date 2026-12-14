@@ -23,13 +23,15 @@ async function bundleAndImport(relPath, outName) {
 }
 
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
     bundleAndImport('src/pro/agent-runtime/index.ts', 'agent-runtime'),
     bundleAndImport('src/pro/bundled-market/index.ts', 'bundled-market'),
     bundleAndImport('src/pro/shell-pages/index.ts', 'shell-pages'),
+    bundleAndImport('src/pro/enterprise/reconcile.ts', 'enterprise-reconcile'),
+    bundleAndImport('src/pro/enterprise/plugin-policy-cache.ts', 'enterprise-policy-cache'),
   ])
 
   assert.equal(dataHomeMod.dshHomeForMode('shared', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh')
@@ -123,6 +125,31 @@ try {
 
   assert.ok(shellMod.renderOnboardingHtml({ chinese: true, dark: false }).includes('pro-shell:onboarding-choose'))
   assert.ok(shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' }).includes('pro-shell:error-action'))
+
+  assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('ui-cua'))
+  assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('cua-runtime'))
+  const entHome = join(scratch, 'ent-dsh-home')
+  mkdirSync(join(entHome, 'profiles', 'desktop'), { recursive: true })
+  const entState = {
+    schema: 'dsh-enterprise-desired-state',
+    version: 1,
+    revision: 7,
+    issuedAt: '2026-01-01T00:00:00Z',
+    organization: { id: 'acme', name: 'Acme' },
+    plugins: { blocked: ['bad-plugin'], required: [{ name: 'corp-plugin', spec: 'corp-plugin@1.0.0' }] },
+    cua: { disabled: true },
+  }
+  const applied = reconcileMod.applyDesiredState(entState, { dshHome: entHome })
+  assert.equal(applied.changed, true)
+  const homePatch = readFileSync(join(entHome, 'cordis.patch.yml'), 'utf8')
+  assert.ok(homePatch.includes('id: ui-cua') && homePatch.includes('disabled: true'))
+  assert.ok(homePatch.includes('id: cua-runtime') && homePatch.includes('disabled: true'))
+  const serializedPolicy = policyCacheMod.serializeDesktopPluginPolicy(entState)
+  const policyOutFile = policyCacheMod.writeDesktopPluginPolicyFile(join(scratch, 'plugin-policy.json'), serializedPolicy)
+  const parsedPolicy = JSON.parse(readFileSync(policyOutFile, 'utf8'))
+  assert.equal(parsedPolicy.available, true)
+  assert.ok(parsedPolicy.lockedIds.includes('ui-cua'))
+  assert.deepEqual(parsedPolicy.blocked, ['bad-plugin'])
 
   console.log('✓ check-pro-extensions ok')
 } finally {

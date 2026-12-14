@@ -229,3 +229,12 @@ assert.deepEqual(mergedUpdates.updates, {
 })
 assert.equal(validateProfileSpec(mergedUpdates).ok, true)
 console.log('✓ mandatory client update policy (force/minVersion) validation and profile merge verified')
+
+const cuaDoc = validateDesiredState({ ...base, cua: { disabled: true } })
+assert.equal(cuaDoc.ok, true)
+assert.equal(cuaDoc.value.cua?.disabled, true)
+assert.equal(validateDesiredState({ ...base, cua: { disabled: 'yes' } }).ok, false)
+const cuaMerged = mergeProfiles([{ cua: { disabled: true } }, { cua: { disabled: false } }])
+assert.equal(cuaMerged.cua?.disabled, true)
+assert.equal(validateProfileSpec(cuaMerged).ok, true)
+console.log('✓ CUA policy validation and restrictive merge verified')

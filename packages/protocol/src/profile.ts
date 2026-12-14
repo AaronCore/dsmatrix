@@ -15,13 +15,13 @@
 import { DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, MCP_NAME, SKILL_NAME, validateDesiredState, type DesiredState } from './desired-state.ts'
 import { array, asResult, string, type Result } from './validation.ts'
 
-export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'tools' | 'updates' | 'offline' | 'agentRuntime'> & {
+export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'tools' | 'updates' | 'offline' | 'agentRuntime' | 'cua'> & {
   /** Library IDs resolved by the server before composing a device document. */
   skillLibrary?: string[]
   mcpLibrary?: string[]
 }
 
-const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'agentRuntime'] as const
+const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'agentRuntime', 'cua'] as const
 
 /** Validate an authored profile with the desired-state rules for the same fields. */
 export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
@@ -125,6 +125,13 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
         next.packages = { ...merged.agentRuntime?.packages, ...layer.agentRuntime.packages }
       }
       merged.agentRuntime = next
+    }
+    if (layer.cua !== undefined) {
+      if (layer.cua.disabled === true) {
+        merged.cua = { disabled: true }
+      } else if (merged.cua === undefined) {
+        merged.cua = { ...layer.cua }
+      }
     }
   }
   const selection = merged.models?.default

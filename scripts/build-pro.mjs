@@ -38,7 +38,7 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
       outfile: join(BUILD_DIR, 'pro-shell-preload.cjs'),
     }),
     build({
-      entryPoints: [join(ROOT_DIR, 'src', 'main', 'enterprise', 'policy-plugin.ts')],
+      entryPoints: [join(ROOT_DIR, 'src', 'pro', 'enterprise', 'policy-plugin.ts')],
       bundle: true,
       platform: 'node',
       format: 'esm',
