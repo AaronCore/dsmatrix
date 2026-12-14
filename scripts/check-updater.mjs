@@ -172,7 +172,7 @@ for (const chinese of [true, false]) {
   const win = decodeURIComponent(renderUpdatePromptPageUrl(info, chinese, '', copy, 'win32'))
   const linux = decodeURIComponent(renderUpdatePromptPageUrl(info, chinese, '', copy, 'linux'))
   if (!mac.includes(chinese ? '中断本地正在运行的任务' : 'interrupts running local tasks')
-    || !win.includes(chinese ? '将打开安装程序' : 'The installer will open')
+    || !win.includes(chinese ? '自动安装更新并重启' : 'install the update and restart automatically')
     || !linux.includes(chinese ? '手动替换原文件' : 'replace the original file manually')) {
     throw new Error('Update prompt must explain the correct platform installation behavior')
   }

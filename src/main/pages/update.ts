@@ -95,7 +95,7 @@ export function renderUpdatePromptPageUrl(info: UpdateInfo, chinese: boolean, ic
     : platform === 'linux' ? (info.fileName?.toLowerCase().endsWith('.deb')
       ? (chinese ? '下载并校验 DEB 后，请退出客户端，用 sudo apt install ./文件名.deb 安装新版，再重新打开。下载不会中断任务。' : 'After downloading and verifying the DEB, quit, install it with sudo apt install ./filename.deb, then reopen. Downloading leaves tasks active.')
       : (chinese ? '下载并校验 AppImage 后，请退出客户端，手动替换原文件，再重新打开。下载不会中断正在运行的任务。' : 'After downloading and verifying the AppImage, quit, replace the original file manually, then reopen it. Downloading leaves running tasks active.'))
-    : chinese ? '下载完成后将打开安装程序。' : 'The installer will open when the download finishes.'
+    : chinese ? '下载并验证后，应用将自动安装更新并重启。这会中断本地正在运行的任务。' : 'The app will install the update and restart automatically after verification. This interrupts running local tasks.'
   const hint = mandatory
     ? (chinese ? '组织管理员已启用强制升级，升级完成后方可继续使用。' : 'Your organisation requires this update before you can continue. ') + platformHint
     : platformHint

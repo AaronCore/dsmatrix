@@ -4,7 +4,7 @@ import { preflightMacUpdate, prepareMacUpdate } from './mac-update.ts'
 import { mainContentHeightScript } from './window-content.ts'
 import { showDesktopWindow, useNativeWindowModals, visibleDialogParent } from './window-presentation.ts'
 import { app, BrowserWindow, dialog, net, shell } from 'electron'
-import { statSync } from 'node:fs'
+import { existsSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { type ClientSettings } from './client-settings.ts'
 import { devFlag } from './development-options.ts'
@@ -225,8 +225,8 @@ export function createUpdateController(services: Options) {
         releases: '打开发布页',
         checking: '正在检查更新…',
         downloading: '正在下载新版本…',
-        installing: process.platform === 'darwin' ? '正在验证并准备更新，随后将自动重启…' : '正在启动安装程序…',
-        restart: process.platform === 'darwin' ? '即将退出并自动重启…' : '请安装新版本后重新打开应用',
+        installing: process.platform === 'linux' ? '正在启动安装程序…' : '正在验证并准备更新，随后将自动重启…',
+        restart: process.platform === 'linux' ? '请安装新版本后重新打开应用' : '即将退出并自动重启…',
       }
     }
     return {
@@ -241,8 +241,8 @@ export function createUpdateController(services: Options) {
       releases: 'Open the releases page',
       checking: 'Checking for updates…',
       downloading: 'Downloading the new version…',
-      installing: process.platform === 'darwin' ? 'Verifying and preparing the update; the app will restart…' : 'Starting the installer…',
-      restart: process.platform === 'darwin' ? 'The app will quit and restart automatically…' : 'Install the new copy, then reopen the app',
+      installing: process.platform === 'linux' ? 'Starting the installer…' : 'Verifying and preparing the update; the app will restart…',
+      restart: process.platform === 'linux' ? 'Install the new copy, then reopen the app' : 'The app will quit and restart automatically…',
     }
   }
 
@@ -472,25 +472,60 @@ export function createUpdateController(services: Options) {
 
 
   /**
-   * Hand this process tree over to the Windows installer. Quitting waits
-   * briefly on one thing first: an installer that starts and then dies
-   * immediately (a SmartScreen refusal, another installer holding its mutex)
-   * leaves the runtime stopped and, without this watch, an app that has
-   * already quit — no error, no way back. A quick non-zero exit is caught and
-   * recovered; an installer still running past the watch owns the machine from
-   * here, and the client quits as before. The ShellExecute fallback (a spawn
-   * that needed elevation) has no handle to watch: it reports a clean handoff
-   * and this quits immediately.
+   * Hand this process tree over to the Windows installer. While
+   * installerOutcome() watches the outer NSIS process, quitting waits for the
+   * installer's ready marker (written in customPrepareUpgrade once any UAC
+   * elevation has succeeded) or an installer exit with no wall-clock timeout:
+   * a per-machine UAC prompt can remain open arbitrarily long, and quitting on
+   * a timer would drop a later 1223 cancellation before the local runtime can
+   * be restored. A short fallback timer is armed only when no process handle is
+   * available to watch.
    */
   function scheduleQuitAfterWindowsInstall(): void {
     const desktopUpdater = services.getDesktopUpdater()
     if (process.platform !== 'win32' || devFlag('DSH_DESKTOP_UPDATE_DRY_RUN')) return
-    const timer = setTimeout(() => { app.quit() }, 5_000)
-    timer.unref()
+    const readyMarker = desktopUpdater?.installerReadyMarker()
     const outcome = desktopUpdater?.installerOutcome()
-    if (outcome === undefined) return
+    let settled = false
+    let readyPoll: ReturnType<typeof setInterval> | undefined
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+    const cleanup = (): void => {
+      if (fallbackTimer !== undefined) {
+        clearTimeout(fallbackTimer)
+        fallbackTimer = undefined
+      }
+      if (readyPoll !== undefined) {
+        clearInterval(readyPoll)
+        readyPoll = undefined
+      }
+      if (readyMarker !== undefined) {
+        try { unlinkSync(readyMarker) } catch { /* Marker may not exist yet or was already removed. */ }
+      }
+    }
+    const quitOnce = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      app.quit()
+    }
+    if (outcome === undefined) {
+      fallbackTimer = setTimeout(quitOnce, 5_000)
+      fallbackTimer.unref()
+      return
+    }
+    if (readyMarker !== undefined) {
+      const checkReady = (): void => {
+        if (!existsSync(readyMarker)) return
+        quitOnce()
+      }
+      readyPoll = setInterval(checkReady, 150)
+      readyPoll.unref()
+      checkReady()
+    }
     void outcome.then(({ code }) => {
-      clearTimeout(timer)
+      if (settled) return
+      settled = true
+      cleanup()
       if (code !== null && code !== 0) {
         console.warn('[desktop] the Windows installer exited early with code ' + String(code) + '; restoring the local runtime')
         installerHandoff = false
@@ -498,7 +533,7 @@ export function createUpdateController(services: Options) {
         launchWindow()
         return
       }
-      // The installer finished (or left cleanly) on its own; quit regardless.
+      // The installer finished (or handed off cleanly via elevated RunAs); quit regardless.
       app.quit()
     })
   }

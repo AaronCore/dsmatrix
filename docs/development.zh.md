@@ -6,7 +6,7 @@
 
 ## 从源码运行
 
-源码开发需要 Node.js `^22.19.0 || >=24.0.0` 和 [pnpm](https://pnpm.io/)；不需要另外安装 `dsh`。
+源码开发需要 Node.js `^22.19.0 || >=24.0.0` 和 [pnpm](https://pnpm.io/)；不需要另外安装 `dsh`。在 Windows 上打包 NSIS 安装包（`pnpm run dist`）还需要 Visual Studio Build Tools 及 MSVC x86 C++ 工具集（`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`），用于编译静默升级原生辅助程序。
 
 ```sh
 git clone https://github.com/bruc3van/dsh-desktop-pro.git

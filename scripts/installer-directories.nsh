@@ -105,6 +105,13 @@ Var dshRecoveryStopped
   DetailPrint "应用文件已解压 / Application files extracted"
 !macroend
 
+!macro dshRemoveDirectoryTree TARGET
+  Push $R9
+  !insertmacro dshToExtendedPath "${TARGET}" $R9
+  RMDir /r "$R9"
+  Pop $R9
+!macroend
+
 ; Leftovers of an installer that was killed or lost power: a staging directory
 ; is never the only copy of anything, a backup is only when the installation
 ; itself is missing.
@@ -120,7 +127,7 @@ Var dshRecoveryStopped
     ${If} "${REQUIRE_INSTALL}" == ""
     ${OrIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
       DetailPrint "删除上次未完成安装的残留 / Removing leftovers of an interrupted install: $2\$1"
-      RMDir /r "\\?\$2\$1"
+      !insertmacro dshRemoveDirectoryTree "$2\$1"
     ${EndIf}
     FindNext $0 $1
   ${Loop}
@@ -219,6 +226,7 @@ Function .onGUIEnd
 FunctionEnd
 
 Function dshCleanupDirectories
+  !insertmacro dshCloseRestartBanner
   ${If} $dshRecoveryStopped == "1"
     Return
   ${EndIf}
@@ -231,7 +239,7 @@ FunctionEnd
 Function dshRollbackDirectories
   SetOutPath $PLUGINSDIR
   ${If} $dshNewMoved == "1"
-    RMDir /r "\\?\$dshFinalDirectory"
+    !insertmacro dshRemoveDirectoryTree "$dshFinalDirectory"
     StrCpy $dshNewMoved ""
   ${EndIf}
   ${If} $dshOldMoved == "1"
@@ -239,13 +247,13 @@ Function dshRollbackDirectories
     ${If} $dshRestoreError != 0
       ; Another process holds the final path: keep the complete backup.
       DetailPrint "旧版本备份保留在 / The previous version is kept at: $dshOldDirectory"
-      RMDir /r "\\?\$dshNewDirectory"
+      !insertmacro dshRemoveDirectoryTree "$dshNewDirectory"
       Return
     ${EndIf}
     StrCpy $dshOldMoved ""
   ${EndIf}
   ${If} $dshNewDirectory != ""
-    RMDir /r "\\?\$dshNewDirectory"
+    !insertmacro dshRemoveDirectoryTree "$dshNewDirectory"
   ${EndIf}
   StrCpy $INSTDIR $dshFinalDirectory
 FunctionEnd
@@ -297,7 +305,7 @@ FunctionEnd
   StrCpy $dshNewDirectory ""
   ${If} $dshOldMoved == "1"
     DetailPrint "正在删除旧版本 / Removing the previous version"
-    RMDir /r "\\?\$dshOldDirectory"
+    !insertmacro dshRemoveDirectoryTree "$dshOldDirectory"
     StrCpy $dshOldMoved ""
   ${EndIf}
 !macroend

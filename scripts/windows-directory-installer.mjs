@@ -32,10 +32,16 @@
  */
 
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  HELPER_BUILD_SCRIPT,
+  INSTALLER_HELPER_SOURCE,
+  RESTART_STATUS_SOURCE,
+  buildWindowsInstallerHelpers,
+} from './build-windows-installer-helper.mjs'
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
 const BEFORE_PACK = 'scripts/windows-directory-installer.mjs'
@@ -98,7 +104,17 @@ export function directoryInstallSection(source) {
   \${EndIf}
 !macroend
 `)
-  result = replaceOnce(result, '!insertmacro setLinkVars\n', '!insertmacro setLinkVars\n!insertmacro dshStageApplication\n')
+  result = replaceOnce(result, '!insertmacro setLinkVars\n', '!insertmacro setLinkVars\n!insertmacro dshStageApplication\n!insertmacro dshSignalInstallerReady\n')
+  // Silent per-machine upgrades skip the outer installSection via UAC_RunElevated,
+  // so the elevated inner instance must still run CHECK_APP_RUNNING.
+  result = replaceOnce(result, `\
+  \${ifNot} \${UAC_IsInnerInstance}
+    !insertmacro CHECK_APP_RUNNING
+  \${endif}`, `\
+  \${ifNot} \${UAC_IsInnerInstance}
+  \${orIf} \${Silent}
+    !insertmacro CHECK_APP_RUNNING
+  \${endif}`)
   result = replaceOnce(result, '!insertmacro installApplicationFiles\n',
     'Call dshPromoteDirectories\n${If} ${Errors}\n  SetErrorLevel 2\n  Quit\n${EndIf}\n')
   // Staging writes the icon into the new directory instead.
@@ -158,6 +174,41 @@ export function directoryMultiUserUi(source) {
 }
 
 /**
+ * Silent per-machine upgrades elevate via UAC_RunElevated. Return non-zero
+ * when the user cancels UAC (1223) so the desktop client can restore its
+ * runtime instead of quitting on a false success, and never block silent mode
+ * on an elevation error MessageBox without /SD.
+ * @param {string} source pristine installer.nsi
+ */
+export function directorySilentElevation(source) {
+  return replaceOnce(source.replaceAll('\r\n', '\n'), `\
+              \${Switch} $0
+                \${Case} 0
+                  \${Break}
+                \${Case} 1223 ;user aborted
+                  \${Break}
+                \${Default}
+                  MessageBox mb_IconStop|mb_TopMost|mb_SetForeground "Unable to elevate, error $0"
+                  \${Break}
+              \${EndSwitch}`, `\
+              \${Switch} $0
+                \${Case} 0
+                  \${If} $1 != 1
+                  \${AndIf} $1 != 2
+                    SetErrorLevel 2
+                  \${EndIf}
+                  \${Break}
+                \${Case} 1223 ;user aborted
+                  SetErrorLevel 1223
+                  \${Break}
+                \${Default}
+                  MessageBox mb_IconStop|mb_TopMost|mb_SetForeground "Unable to elevate, error $0" /SD IDOK
+                  SetErrorLevel 2
+                  \${Break}
+              \${EndSwitch}`)
+}
+
+/**
  * Adapt every template for one script and point the script at the copies.
  * @param {string} script installer.nsi as NsisTarget passes it
  * @param {string} directory where the adapted copies go
@@ -167,7 +218,7 @@ export async function adaptInstallerScript(script, directory, options = {}) {
   const templates = options.templates ?? join(appBuilderLibDir(), 'templates', 'nsis')
   const write = options.write ?? ((path, text) => writeFile(path, text, 'utf8'))
   const read = path => readFile(path, 'utf8')
-  let adapted = script.replaceAll('\r\n', '\n')
+  let adapted = directorySilentElevation(script)
 
   const section = join(directory, 'installSection.nsh')
   await write(section, directoryInstallSection(await read(join(templates, 'installSection.nsh'))))
@@ -206,10 +257,28 @@ export function installWindowsDirectoryInstaller() {
     const tool = join(directory, '7za.exe')
     await copyFile(sourceTool, tool)
     await this.packager.signIf(tool)
+    const helperDll = join(directory, 'installer-helper.dll')
+    const statusExe = join(directory, 'restart-status.exe')
+    const latestSourceMtime = Math.max(
+      statSync(INSTALLER_HELPER_SOURCE).mtimeMs,
+      statSync(RESTART_STATUS_SOURCE).mtimeMs,
+      statSync(HELPER_BUILD_SCRIPT).mtimeMs,
+    )
+    const needsHelperBuild = !existsSync(helperDll)
+      || !existsSync(statusExe)
+      || statSync(helperDll).mtimeMs < latestSourceMtime
+      || statSync(statusExe).mtimeMs < latestSourceMtime
+    if (needsHelperBuild) {
+      buildWindowsInstallerHelpers(directory)
+    }
+    await this.packager.signIf(helperDll)
+    await this.packager.signIf(statusExe)
     const adapted = await adaptInstallerScript(source, directory)
     // The 7-Zip toolset keeps LICENSE.txt and COPYING beside bin/7za.exe.
     return '!define DSH_SEVENZIP_PATH "' + tool + '"\n'
       + '!define DSH_SEVENZIP_LICENSE_DIR "' + dirname(dirname(sourceTool)) + '"\n'
+      + '!define DSH_INSTALLER_HELPER_DLL "' + helperDll + '"\n'
+      + '!define DSH_RESTART_STATUS_EXE "' + statusExe + '"\n'
       + await compute.call(this, adapted, ...args)
   }
 }
@@ -223,12 +292,26 @@ export async function checkWindowsDirectoryInstaller() {
   if (!builderYml.includes('beforePack: ' + BEFORE_PACK)) failures.push('electron-builder.yml does not hook ' + BEFORE_PACK)
   if (!builderYml.includes('include: ' + INCLUDE_PATH)) failures.push('electron-builder.yml does not include ' + INCLUDE_PATH)
 
+  if (!existsSync(INSTALLER_HELPER_SOURCE)) failures.push('missing Windows installer helper source: ' + INSTALLER_HELPER_SOURCE)
+  if (!existsSync(RESTART_STATUS_SOURCE)) failures.push('missing Windows installer status source: ' + RESTART_STATUS_SOURCE)
+
   const installerNsh = readFileSync(join(APP_DIR, INCLUDE_PATH), 'utf8')
   for (const requirement of [
     'ShowInstDetails show',
     'installer-directories.nsh',
     '!macro customPrepareUpgrade',
     '!macro customInstallModeLeave',
+    '!macro customCheckAppRunning',
+    '!macro dshToExtendedPath',
+    '!macro dshSignalInstallerReady',
+    'InstallerSignalReady',
+    '!macro dshShowRestartBanner',
+    '!macro dshCloseRestartBanner',
+    'DSH_INSTALLER_HELPER_DLL',
+    'DSH_RESTART_STATUS_EXE',
+    'InstallerFindProcess',
+    'InstallerStartStatusApp',
+    'InstallerStopStatusApp',
     '!macro dshRestoreUnchangedInstallTarget',
     '!insertmacro dshFinishDirectories',
     // Without these a failed legacy uninstall reaches electron-builder's own
@@ -253,23 +336,33 @@ export async function checkWindowsDirectoryInstaller() {
       templates,
       write: async (path, text) => { written.set(path, text) },
     })
+    if (!adapted.includes('SetErrorLevel 1223')) {
+      failures.push('adapted installer.nsi does not propagate UAC cancellation as exit code 1223')
+    }
+    if (!adapted.includes('${If} $1 != 1') || !adapted.includes('${AndIf} $1 != 2')) {
+      failures.push('adapted installer.nsi does not guard UAC_RunElevated non-elevated $1 results')
+    }
+    if (!adapted.includes('Unable to elevate, error $0" /SD IDOK')) {
+      failures.push('adapted installer.nsi leaves elevation error MessageBox without /SD IDOK')
+    }
     for (const name of ['installSection.nsh', 'allowOnlyOneInstallerInstance.nsh', 'installUtil.nsh', 'assistedInstaller.nsh']) {
       if (!adapted.includes(`!include "X:\\adapted\\${name}"`) && !adapted.includes(`!include "X:\\adapted/${name}"`)) {
         failures.push('installer.nsi does not include the adapted ' + name)
       }
     }
     const section = [...written].find(([path]) => path.endsWith('installSection.nsh'))?.[1] ?? ''
-    for (const marker of ['SetDetailsPrint both', '!insertmacro dshStageApplication', 'Call dshPromoteDirectories',
-      '!insertmacro dshExtractPayload', '!insertmacro customPrepareUpgrade']) {
+    for (const marker of ['SetDetailsPrint both', '!insertmacro dshStageApplication', '!insertmacro dshSignalInstallerReady',
+      'Call dshPromoteDirectories', '!insertmacro dshExtractPayload', '!insertmacro customPrepareUpgrade', '${orIf} ${Silent}']) {
       if (!section.includes(marker)) failures.push('adapted installSection.nsh lacks ' + marker)
     }
     if (section.includes('!insertmacro installApplicationFiles')) {
       failures.push('adapted installSection.nsh still merges files into $INSTDIR')
     }
-    // Staging must run before the running-app check and the old uninstaller.
-    if (section.indexOf('dshStageApplication') > section.indexOf('CHECK_APP_RUNNING')
+    // Staging must run before signaling ready, the running-app check and the old uninstaller.
+    if (section.indexOf('dshStageApplication') > section.indexOf('dshSignalInstallerReady')
+      || section.indexOf('dshSignalInstallerReady') > section.indexOf('CHECK_APP_RUNNING')
       || section.indexOf('dshStageApplication') > section.indexOf('!insertmacro uninstallOldVersion SHELL_CONTEXT')) {
-      failures.push('adapted installSection.nsh stages after the app check or the old uninstaller')
+      failures.push('adapted installSection.nsh has invalid ordering around staging / ready marker / app check')
     }
     for (const [path, text] of written) {
       if (!/(allowOnlyOneInstallerInstance|installUtil)\.nsh$/.test(path)) continue
@@ -286,6 +379,15 @@ export async function checkWindowsDirectoryInstaller() {
     try {
       directoryInstallSection(source)
       failures.push('a template with a ' + what + ' anchor was adapted anyway')
+    } catch (error) {
+      if (!describe(error).includes('template changed')) throw error
+    }
+  }
+  const elevationAnchor = '              ${Switch} $0\n                ${Case} 0\n                  ${Break}\n                ${Case} 1223 ;user aborted\n                  ${Break}\n                ${Default}\n                  MessageBox mb_IconStop|mb_TopMost|mb_SetForeground "Unable to elevate, error $0"\n                  ${Break}\n              ${EndSwitch}'
+  for (const [what, source] of [['missing', 'nothing here\n'], ['duplicated', elevationAnchor + '\n' + elevationAnchor]]) {
+    try {
+      directorySilentElevation(source)
+      failures.push('directorySilentElevation accepted a ' + what + ' anchor')
     } catch (error) {
       if (!describe(error).includes('template changed')) throw error
     }

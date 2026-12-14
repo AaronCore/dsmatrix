@@ -101,6 +101,10 @@ jobs:
       - name: 校验 NSIS 目录替换安装器接线 / Verify NSIS directory-installer wiring
         run: pnpm run check:nsis-installer
 
+      - name: 编译并验证 Windows NSIS 原生辅助程序 / Build and test Windows NSIS native helpers
+        if: runner.os == 'Windows'
+        run: pnpm run check:nsis-helper
+
       - name: 类型检查 / Typecheck
         run: pnpm run typecheck
 

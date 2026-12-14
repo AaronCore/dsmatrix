@@ -273,8 +273,21 @@ try {
   console.log('✓ failed child-record write and failed Windows tree kill preserve a blocking reservation; wrapper is never killed alone')
 
   let installer
-  const { DesktopUpdater, pruneOldInstallers } = load('updater', { electron: { shell: {} }, 'node:child_process': {
-    spawn() { installer = new EventEmitter(); installer.unref = () => {}; queueMicrotask(() => installer.emit('spawn')); return installer },
+  let installerSpawnCall
+  const {
+    DesktopUpdater,
+    WINDOWS_INSTALLER_READY_ARG_PREFIX,
+    WINDOWS_SILENT_INSTALLER_ARGS,
+    pruneOldInstallers,
+    windowsPowerShellPath,
+  } = load('updater', { electron: { shell: {} }, 'node:child_process': {
+    spawn(command, args, options) {
+      installerSpawnCall = { command, args, options }
+      installer = new EventEmitter()
+      installer.unref = () => {}
+      queueMicrotask(() => installer.emit('spawn'))
+      return installer
+    },
   } })
   const updater = new DesktopUpdater({ currentVersion: '1.0.0', feedUrl: 'https://example.invalid', platform: 'win32', arch: 'x64',
     packaged: true, downloadDir: work, loadPersistence: () => ({}), savePersistence() {}, dryRun: false })
@@ -282,21 +295,142 @@ try {
   updater.info = { availableVersion: '2.0.0', fileName: 'dsh-desktop-pro-2.0.0-win-x64.exe', sha256: createHash('sha256').update(payload).digest('hex') }
   updater.downloadToFile = async (_info, destination) => fs.writeFileSync(destination, payload)
   assert.equal((await updater.install()).started, true)
+  const readyMarker1 = updater.installerReadyMarker()
+  assert.equal(typeof readyMarker1, 'string')
+  assert.deepEqual([...installerSpawnCall.args], [...WINDOWS_SILENT_INSTALLER_ARGS, WINDOWS_INSTALLER_READY_ARG_PREFIX + readyMarker1])
+  assert.deepEqual([...installerSpawnCall.args].slice(0, 3), ['--updated', '/S', '--force-run'])
   let recoveredWindows = 0
-  const { createUpdateController } = load('update-controller', { electron: { app: { isPackaged: true, quit() {} } } }, { process: fakeProcess })
+  let quitCalls = 0
+  let armedQuitTimeouts = 0
+  const { createUpdateController } = load('update-controller', { electron: { app: { isPackaged: true, quit() { quitCalls++ } } } }, {
+    process: fakeProcess,
+    setTimeout(fn, delay, ...rest) {
+      armedQuitTimeouts++
+      return setTimeout(fn, delay, ...rest)
+    },
+  })
   const controller = createUpdateController({ getDesktopUpdater: () => updater,
     launchWindow: () => recoveredWindows++, localeChinese: () => false })
   controller.scheduleQuitAfterWindowsInstall()
-  installer.emit('exit', 1, null)
+  // While installerOutcome() watches the outer NSIS process, no wall-clock quit
+  // timer is armed: a user can take arbitrarily long on a UAC prompt and a
+  // later 1223 cancellation still restores the local runtime.
+  assert.equal(armedQuitTimeouts, 0)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(quitCalls, 0)
+  installer.emit('exit', 1223, null)
   await turn()
+  assert.equal(quitCalls, 0)
   assert.equal(recoveredWindows, 1)
   assert.equal(updater.getState().phase, 'error')
+  assert.match(updater.getState().error ?? '', /管理员授权/)
+
+  // Retry succeeds; writing the ready marker (installer past UAC) triggers
+  // an immediate clean quit and deletes the marker.
   assert.equal((await updater.install()).started, true, 'retry must no longer short-circuit as busy')
+  const readyMarker2 = updater.installerReadyMarker()
+  assert.equal(typeof readyMarker2, 'string')
+  controller.scheduleQuitAfterWindowsInstall()
+  fs.writeFileSync(readyMarker2, '1')
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(quitCalls, 1)
+  assert.equal(fs.existsSync(readyMarker2), false)
   installer.emit('exit', 0, null)
-  for (const name of ['dsh-desktop-pro-1.0.0-win-x64.exe', 'dsh-desktop-pro-1.0.0-linux-amd64.deb', 'unrelated.txt']) fs.writeFileSync(join(work, name), 'fixture')
+
+  // Elevated fallback on EACCES: preserve silent flags and --dsh-ready-file via
+  // absolute PowerShell path with -PassThru; DSH_ELEVATED_STARTED resolves
+  // handoff while keeping installerOutcome() open for the real installer exit
+  // code; exit 1223 cancels cleanly; policy block (exit 2) or missing
+  // PowerShell fails closed; hanging RunAs times out; non-elevation ENOENT fails directly.
+  const expectedPs = windowsPowerShellPath()
+  for (const mode of ['elevated-ok', 'elevated-fail-after-start', 'elevated-cancel', 'powershell-policy', 'powershell-missing', 'elevated-timeout', 'direct-enoent']) {
+    const calls = []
+    let shellOpens = 0
+    let killed = 0
+    let psProc
+    const prevTimeout = process.env.DSH_DESKTOP_UPDATE_ELEVATE_TIMEOUT_MS
+    if (mode === 'elevated-timeout') process.env.DSH_DESKTOP_UPDATE_ELEVATE_TIMEOUT_MS = '50'
+    try {
+      const { DesktopUpdater: FallbackUpdater } = load('updater', {
+        electron: { shell: { openPath: async () => { shellOpens++; return '' } } },
+        'node:child_process': {
+          spawn(command, args, options) {
+            calls.push({ command, args, options })
+            const proc = new EventEmitter()
+            proc.stdout = new EventEmitter()
+            proc.stdout.destroy = () => {}
+            proc.unref = () => {}
+            proc.kill = () => { killed++ }
+            if (calls.length === 1) {
+              const code = mode === 'direct-enoent' ? 'ENOENT' : 'EACCES'
+              queueMicrotask(() => proc.emit('error', Object.assign(new Error(code), { code })))
+            } else {
+              psProc = proc
+              if (mode === 'powershell-missing') {
+                queueMicrotask(() => proc.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' })))
+              } else if (mode === 'elevated-ok' || mode === 'elevated-fail-after-start') {
+                queueMicrotask(() => proc.stdout.emit('data', 'DSH_ELEVATED_STARTED\r\n'))
+              } else if (mode === 'elevated-cancel') {
+                queueMicrotask(() => proc.emit('exit', 1223, null))
+              } else if (mode === 'powershell-policy') {
+                queueMicrotask(() => proc.emit('exit', 2, null))
+              }
+            }
+            return proc
+          },
+        },
+      })
+      const fb = new FallbackUpdater({ currentVersion: '1.0.0', feedUrl: 'https://example.invalid', platform: 'win32', arch: 'x64',
+        packaged: true, downloadDir: work, loadPersistence: () => ({}), savePersistence() {}, dryRun: false,
+        allowEnvOverrides: mode === 'elevated-timeout' })
+      fb.info = { availableVersion: '2.0.0', fileName: 'dsh-desktop-pro-2.0.0-win-x64.exe', sha256: createHash('sha256').update(payload).digest('hex') }
+      fb.downloadToFile = async (_info, destination) => fs.writeFileSync(destination, payload)
+      const outcome = await fb.install()
+      assert.deepEqual([...calls[0].args].slice(0, 3), ['--updated', '/S', '--force-run'])
+      assert.ok(calls[0].args[3].startsWith(WINDOWS_INSTALLER_READY_ARG_PREFIX))
+      if (mode === 'direct-enoent') {
+        assert.equal(calls.length, 1)
+        assert.equal(outcome.started, false)
+        assert.equal(shellOpens, 0)
+        continue
+      }
+      assert.equal(calls.length, 2)
+      assert.equal(calls[1].command, expectedPs)
+      assert.equal(calls[1].options.env.DSH_ELEVATE_EXE, join(work, 'dsh-desktop-pro-2.0.0-win-x64.exe'))
+      assert.ok(calls[1].options.env.DSH_INSTALLER_READY_FILE)
+      assert.ok(calls[1].args.join(' ').includes("'--updated','/S','--force-run'"))
+      assert.ok(calls[1].args.join(' ').includes(WINDOWS_INSTALLER_READY_ARG_PREFIX))
+      assert.ok(calls[1].args.join(' ').includes('-PassThru'))
+      assert.equal(shellOpens, 0)
+      if (mode === 'elevated-ok') {
+        assert.equal(outcome.started, true)
+        psProc.emit('exit', 0, null)
+        assert.equal((await fb.installerOutcome()).code, 0)
+      } else if (mode === 'elevated-fail-after-start') {
+        assert.equal(outcome.started, true)
+        psProc.emit('exit', 2, null)
+        assert.equal((await fb.installerOutcome()).code, 2)
+      } else if (mode === 'elevated-cancel') {
+        assert.equal(outcome.started, false)
+        assert.match(outcome.error ?? '', /管理员授权/)
+      } else if (mode === 'elevated-timeout') {
+        assert.equal(outcome.started, false)
+        assert.match(outcome.error ?? '', /超时/)
+        assert.equal(killed, 1)
+      } else {
+        assert.equal(outcome.started, false)
+        assert.match(outcome.error ?? '', /静默模式/)
+      }
+    } finally {
+      if (prevTimeout === undefined) delete process.env.DSH_DESKTOP_UPDATE_ELEVATE_TIMEOUT_MS
+      else process.env.DSH_DESKTOP_UPDATE_ELEVATE_TIMEOUT_MS = prevTimeout
+    }
+  }
+  for (const name of ['dsh-desktop-pro-1.0.0-win-x64.exe', 'dsh-desktop-pro-1.0.0-linux-amd64.deb', '.installer-ready-00000000-0000-0000-0000-000000000000', 'unrelated.txt']) fs.writeFileSync(join(work, name), 'fixture')
   pruneOldInstallers(work, updater.info.fileName)
   assert.equal(fs.existsSync(join(work, 'dsh-desktop-pro-1.0.0-win-x64.exe')), false)
   assert.equal(fs.existsSync(join(work, 'dsh-desktop-pro-1.0.0-linux-amd64.deb')), false)
+  assert.equal(fs.existsSync(join(work, '.installer-ready-00000000-0000-0000-0000-000000000000')), false)
   assert.equal(fs.existsSync(join(work, updater.info.fileName)), true)
   assert.equal(fs.existsSync(join(work, 'unrelated.txt')), true)
   console.log('✓ failed installer can be retried, and cleanup retains current installer and unrelated files')

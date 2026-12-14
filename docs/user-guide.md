@@ -93,7 +93,7 @@ Release builds check GitHub Releases after startup and do not repeat automatic c
 
 The update window shows download, verification, and the next action. Failed downloads can be retried, and downloads can continue after the window closes.
 
-On macOS, the client can replace and restart an app installed in a writable directory. It attempts to restore the previous app if replacement fails. Updates interrupt client-managed local tasks.
+On Windows, after downloading and verifying the installer, the client performs a silent in-place update with a status banner and restarts automatically; per-machine installations prompt for elevation once, and declining elevation or an early installer failure restores the local runtime. On macOS, the client can replace and restart an app installed in a writable directory and attempts to restore the previous app if replacement fails. Updates on both platforms interrupt client-managed local tasks.
 
 On Linux, updates download and verify the current package format (DEB or AppImage), then reveal the file. For DEB, quit the client and run `sudo apt install ./actual-filename.deb`; for AppImage, replace the original file. Tasks keep running during the download. Use **DSH Desktop Pro → Quit** or `Ctrl+Q` to exit, finish installing the update for your package format, and reopen it. Closing the main window only hides it; it does not quit the client. Verified downloads remain reusable after a client restart.
 

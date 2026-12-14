@@ -96,12 +96,13 @@ function Get-SwapSiblings([string]$Target) {
 }
 
 # Run the installer silently and watch which directories it creates.
-function Invoke-WatchedInstall([string]$Target) {
+function Invoke-WatchedInstall([string]$Target, [string[]]$ExtraArgs = @()) {
   $parent = Split-Path -Parent $Target
   $leaf = Split-Path -Leaf $Target
   $result = [ordered]@{ ExitCode = $null; Seconds = 0.0; SawStaging = $false; SawTempCopy = $false }
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  $process = Start-Process -FilePath $installerFile.FullName -ArgumentList @('/S', "/D=$Target") -PassThru
+  $args = @($ExtraArgs) + @('/S', "/D=$Target")
+  $process = Start-Process -FilePath $installerFile.FullName -ArgumentList $args -PassThru
   $deadline = (Get-Date).AddSeconds(900)
   while (-not $process.HasExited) {
     if (@(Get-ChildItem -LiteralPath $parent -Directory -Filter "$leaf.new-*" -ErrorAction SilentlyContinue).Count -gt 0) {
@@ -239,8 +240,12 @@ try {
       foreach ($name in $stale) {
         Set-Content -LiteralPath (Join-Path $installDir $name) -Value 'stale'
       }
-      $second = Invoke-WatchedInstall $installDir
-      $count = Assert-SwappedInstall $second $installDir 'reinstall into the same directory'
+      $readyMarker = Join-Path $backup 'installer-ready.marker'
+      $second = Invoke-WatchedInstall $installDir @('--updated', "--dsh-ready-file=$readyMarker")
+      if (-not (Test-Path -LiteralPath $readyMarker)) {
+        throw "silent --updated reinstall did not signal --dsh-ready-file ($readyMarker)"
+      }
+      $count = Assert-SwappedInstall $second $installDir 'reinstall into the same directory (--updated)'
       $registered = (Get-ItemProperty -Path $productKey -Name InstallLocation).InstallLocation
       if ($registered -ne $installDir) { throw "InstallLocation mismatch: expected $installDir, got $registered" }
       Write-Step 'stale files of the replaced installation are gone'

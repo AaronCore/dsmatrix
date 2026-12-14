@@ -173,6 +173,7 @@ const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000
 const PROGRESS_EMIT_MIN_INTERVAL_MS = 100
 const SPAWN_TIMEOUT_MS = 15_000
+const DEFAULT_ELEVATED_SPAWN_TIMEOUT_MS = 120_000
 /** An installer larger than this is not a plausible release asset; matches the server's 2048 MiB ceiling. */
 const MAX_DOWNLOAD_BYTES = 2048 * 1024 * 1024
 export const AUTO_CHECK_DELAY_MS = 4_000
@@ -442,6 +443,7 @@ export function parseUpdateFeed(raw: unknown): UpdateFeed {
 export class DesktopUpdater {
   private phase: UpdaterPhase = 'idle'
   private installerExit: { promise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>; resolve: (outcome: { code: number | null; signal: NodeJS.Signals | null }) => void } | undefined
+  private installerReadyFile: string | undefined
   private info: UpdateInfo | null = null
   private progress: UpdateProgress | null = null
   private error: string | null = null
@@ -453,6 +455,7 @@ export class DesktopUpdater {
   private readonly allowEnvOverrides: boolean
   private readonly downloadIdleTimeoutMs: number
   private readonly downloadTimeoutMs: number
+  private readonly elevatedSpawnTimeoutMs: number
 
   constructor(private readonly options: DesktopUpdaterOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch
@@ -462,6 +465,8 @@ export class DesktopUpdater {
       'DSH_DESKTOP_UPDATE_DOWNLOAD_IDLE_MS', DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS, this.allowEnvOverrides)
     this.downloadTimeoutMs = envMs(
       'DSH_DESKTOP_UPDATE_DOWNLOAD_MS', DEFAULT_DOWNLOAD_TIMEOUT_MS, this.allowEnvOverrides)
+    this.elevatedSpawnTimeoutMs = envMs(
+      'DSH_DESKTOP_UPDATE_ELEVATE_TIMEOUT_MS', DEFAULT_ELEVATED_SPAWN_TIMEOUT_MS, this.allowEnvOverrides)
     this.syncDismissedFromStore()
   }
 
@@ -469,20 +474,39 @@ export class DesktopUpdater {
    * Resolves when a launched installer exits while this process is still
    * alive. A Windows installer that starts and then dies immediately is the
    * one failure a "spawn succeeded" handoff would otherwise miss; the caller
-   * races this against its quit timer and restores the runtime on a quick
-   * non-zero exit.
+   * watches this alongside the ready marker and restores the runtime on a
+   * non-zero exit (including a declined UAC prompt).
    */
   installerOutcome(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined {
     return this.installerExit?.promise
+  }
+
+  /**
+   * Marker file path created by the Windows installer once elevation (if any)
+   * has succeeded and the install section is running.
+   */
+  installerReadyMarker(): string | undefined {
+    return this.installerReadyFile
   }
 
   /** A launched installer failed while the desktop is still able to recover. */
   recoverInstallerFailure(code: number): void {
     if (this.phase !== 'installing') return
     this.installerExit = undefined
+    this.clearInstallerReadyMarker()
     this.progress = null
-    this.error = '安装程序退出（代码 ' + String(code) + '），可以重试更新'
+    // Win32 ERROR_CANCELLED (1223) comes back from NSIS UAC_RunElevated when the user declines elevation.
+    this.error = code === 1223
+      ? '已取消管理员授权，可以重试更新'
+      : '安装程序退出（代码 ' + String(code) + '），可以重试更新'
     this.setPhase('error')
+  }
+
+  private clearInstallerReadyMarker(): void {
+    const marker = this.installerReadyFile
+    this.installerReadyFile = undefined
+    if (marker === undefined) return
+    try { unlinkSync(marker) } catch { /* Marker may not have been created or was already removed. */ }
   }
 
   private isMandatory(availableVersion?: string): boolean {
@@ -688,7 +712,11 @@ export class DesktopUpdater {
 
       this.setPhase('installing')
       await this.options.onBeforeInstall?.()
+      let readyMarkerFile: string | undefined
       if (this.options.platform === 'win32') {
+        this.clearInstallerReadyMarker()
+        readyMarkerFile = join(this.options.downloadDir, '.installer-ready-' + randomUUID())
+        this.installerReadyFile = readyMarkerFile
         let resolveOutcome: (outcome: { code: number | null; signal: NodeJS.Signals | null }) => void = () => {}
         this.installerExit = {
           promise: new Promise((resolve) => { resolveOutcome = resolve }),
@@ -699,6 +727,9 @@ export class DesktopUpdater {
         await this.options.installMac(destination, info.availableVersion)
       } else await launchInstaller(destination, this.options.platform, (code, signal) => {
         this.installerExit?.resolve({ code, signal })
+      }, {
+        readyMarkerFile,
+        elevatedSpawnTimeoutMs: this.elevatedSpawnTimeoutMs,
       })
       if (this.options.platform === 'darwin') {
         this.setPhase('restartRequired')
@@ -706,6 +737,8 @@ export class DesktopUpdater {
       }
       return { started: true }
     } catch (err) {
+      this.clearInstallerReadyMarker()
+      this.installerExit = undefined
       this.progress = null
       this.error = describeFetchError(err)
       this.setPhase('error')
@@ -1048,17 +1081,112 @@ async function sha256File(path: string): Promise<string> {
   return hash.digest('hex')
 }
 
+interface WindowsLaunchOptions {
+  readyMarkerFile?: string
+  elevatedSpawnTimeoutMs?: number
+}
+
 async function launchInstaller(
   filePath: string,
   platform: NodeJS.Platform,
   onExit?: (code: number | null, signal: NodeJS.Signals | null) => void,
+  windowsOptions?: WindowsLaunchOptions,
 ): Promise<void> {
   if (platform === 'win32') {
-    await spawnWindowsInstaller(filePath, onExit)
+    await spawnWindowsInstaller(filePath, onExit, windowsOptions)
     return
   }
   const opened = await shell.openPath(filePath)
   if (opened !== '') throw new Error(opened)
+}
+
+export const WINDOWS_SILENT_INSTALLER_ARGS = ['--updated', '/S', '--force-run'] as const
+export const WINDOWS_INSTALLER_READY_ARG_PREFIX = '--dsh-ready-file='
+
+export function windowsPowerShellPath(): string {
+  return join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+type ElevatedLaunchOutcome =
+  | { status: 'started' }
+  | { status: 'exited-zero' }
+  | { status: 'failed'; error: string }
+  | { status: 'unavailable' }
+
+const ELEVATED_STARTED_MARKER = 'DSH_ELEVATED_STARTED'
+
+function shouldAttemptWindowsElevation(error: NodeJS.ErrnoException): boolean {
+  const code = error.code
+  return code === undefined || code === 'EACCES' || code === 'EPERM' || code === 'UNKNOWN'
+}
+
+/**
+ * Elevate while preserving silent upgrade arguments; shell.openPath drops CLI flags
+ * and cannot be observed for cancellation. Paths travel via the environment so
+ * PowerShell never parses quotes or metacharacters in them, and the ready marker
+ * is forwarded on the command line so it survives UAC elevation boundaries.
+ * Start-Process -PassThru lets PowerShell announce when elevation succeeded and
+ * then stay attached to WaitForExit so the real installer exit code reaches onExit.
+ */
+function spawnWindowsElevatedInstaller(
+  filePath: string,
+  baseArgs: readonly string[],
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void,
+  windowsOptions?: WindowsLaunchOptions,
+): Promise<ElevatedLaunchOutcome> {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (outcome: ElevatedLaunchOutcome): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(outcome)
+    }
+    const argList = baseArgs.map((item) => "'" + item.replaceAll("'", "''") + "'").join(',')
+    const command =
+      '$a = @(' + argList + '); '
+      + 'if ($env:DSH_INSTALLER_READY_FILE) { $a += (\'"' + WINDOWS_INSTALLER_READY_ARG_PREFIX + '\' + $env:DSH_INSTALLER_READY_FILE.Replace(\'"\', \'\\"\') + \'"\') }; '
+      + 'try { '
+      + '$p = Start-Process -FilePath $env:DSH_ELEVATE_EXE -ArgumentList $a -Verb RunAs -PassThru -ErrorAction Stop; '
+      + '[Console]::Out.WriteLine(\'' + ELEVATED_STARTED_MARKER + '\'); [Console]::Out.Flush(); '
+      + '$p.WaitForExit(); exit $p.ExitCode '
+      + '} catch { if ($_.Exception.NativeErrorCode -eq 1223) { exit 1223 } exit 2 }'
+    const env: NodeJS.ProcessEnv = { ...process.env, DSH_ELEVATE_EXE: filePath }
+    if (windowsOptions?.readyMarkerFile !== undefined) {
+      env.DSH_INSTALLER_READY_FILE = windowsOptions.readyMarkerFile
+    }
+    const child = spawn(
+      windowsPowerShellPath(),
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command],
+      { env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    )
+    const timeoutMs = windowsOptions?.elevatedSpawnTimeoutMs ?? DEFAULT_ELEVATED_SPAWN_TIMEOUT_MS
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* The child may already have exited. */ }
+      finish({ status: 'failed', error: '管理员授权超时，可以重试更新' })
+    }, timeoutMs)
+    let stdoutBuffer = ''
+    let handoffStarted = false
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      if (handoffStarted) return
+      stdoutBuffer += String(chunk)
+      if (!stdoutBuffer.includes(ELEVATED_STARTED_MARKER)) return
+      handoffStarted = true
+      try { child.stdout?.destroy() } catch { /* Stream may already be closed. */ }
+      child.unref()
+      finish({ status: 'started' })
+    })
+    child.on('error', () => { finish({ status: 'unavailable' }) })
+    child.once('exit', (code, signal) => {
+      if (handoffStarted) {
+        onExit?.(code, signal)
+        return
+      }
+      if (code === 0) finish({ status: 'exited-zero' })
+      else if (code === 1223) finish({ status: 'failed', error: '已取消管理员授权，可以重试更新' })
+      else finish({ status: 'unavailable' })
+    })
+  })
 }
 
 /**
@@ -1066,19 +1194,26 @@ async function launchInstaller(
  * asks for elevation or a security product holds the file, and the failure
  * arrives as an 'error' event on a child nobody listens to: an unhandled error
  * in the main process, and a button that looks dead. Wait for the spawn to
- * actually happen, and fall back to ShellExecute (shell.openPath), which can
- * raise the UAC prompt instead of failing on it.
+ * actually happen, pass the ready marker on the command line so it survives
+ * NSIS UAC_RunElevated, prefer an elevated ShellExecute that preserves silent
+ * flags, and fail closed (restoring the local runtime) if silent elevation is
+ * unavailable rather than opening an unmonitored interactive wizard.
  */
 function spawnWindowsInstaller(
   filePath: string,
   onExit?: (code: number | null, signal: NodeJS.Signals | null) => void,
+  windowsOptions?: WindowsLaunchOptions,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     // 'error' can fire after a successful spawn as well (a failed kill, for
     // one), and the fallback below launches a real installer — so the handler
     // stays attached, to keep late errors from going unhandled, but acts once.
     let settled = false
-    const child = spawn(filePath, [], { detached: true, stdio: 'ignore' })
+    const args: string[] = [...WINDOWS_SILENT_INSTALLER_ARGS]
+    if (windowsOptions?.readyMarkerFile !== undefined) {
+      args.push(WINDOWS_INSTALLER_READY_ARG_PREFIX + windowsOptions.readyMarkerFile)
+    }
+    const child = spawn(filePath, args, { detached: true, stdio: 'ignore' })
     // Node answers a spawn with one event or the other, so this only exists so
     // that "no answer at all" cannot park the updater in `installing` forever
     // — where it refuses every later check and install.
@@ -1098,26 +1233,30 @@ function spawnWindowsInstaller(
       child.unref()
       resolve()
     })
-    child.on('error', (spawnError: Error) => {
+    child.on('error', (spawnError: NodeJS.ErrnoException) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      shell.openPath(filePath).then(
-        (opened) => {
-          if (opened === '') {
-            // ShellExecute handoff: no process handle exists to watch, so the
-            // early-exit watch has nothing to observe. Report a clean handoff
-            // so the caller quits promptly (as it did before the watch
-            // existed) instead of lingering on its timer while the UAC prompt
-            // is on screen.
-            onExit?.(0, null)
-            resolve()
-          } else {
-            reject(new Error(opened + '（' + spawnError.message + '）'))
-          }
-        },
-        () => { reject(spawnError) },
-      )
+      if (!shouldAttemptWindowsElevation(spawnError)) {
+        reject(spawnError)
+        return
+      }
+      void spawnWindowsElevatedInstaller(filePath, WINDOWS_SILENT_INSTALLER_ARGS, onExit, windowsOptions).then((elevated) => {
+        if (elevated.status === 'started') {
+          resolve()
+          return
+        }
+        if (elevated.status === 'exited-zero') {
+          onExit?.(0, null)
+          resolve()
+          return
+        }
+        if (elevated.status === 'failed') {
+          reject(new Error(elevated.error + '（' + spawnError.message + '）'))
+          return
+        }
+        reject(new Error('无法以静默模式提权启动安装程序，请手动运行已下载的安装包（' + spawnError.message + '）'))
+      })
     })
   })
 }
@@ -1126,7 +1265,9 @@ function spawnWindowsInstaller(
 export function pruneOldInstallers(directory: string, keep: string): void {
   try {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (!entry.isFile() || entry.name === keep || !/^dsh-desktop-[\w.+-]+\.(?:exe|dmg|appimage|deb)$/i.test(entry.name)) continue
+      const isOldInstaller = /^dsh-desktop-[\w.+-]+\.(?:exe|dmg|appimage|deb)$/i.test(entry.name)
+      const isStaleReadyMarker = /^\.installer-ready-[0-9a-f-]+$/i.test(entry.name)
+      if (!entry.isFile() || entry.name === keep || (!isOldInstaller && !isStaleReadyMarker)) continue
       try { unlinkSync(join(directory, entry.name)) } catch { /* A running installer may still hold the file. */ }
     }
   } catch { /* Cleanup must not prevent a verified update. */ }

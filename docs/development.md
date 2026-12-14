@@ -6,7 +6,7 @@ This document collects the developer-facing content moved out of the README: run
 
 ## Run from source
 
-Source development requires Node.js `^22.19.0 || >=24.0.0` and [pnpm](https://pnpm.io/). A separate `dsh` installation is not required.
+Source development requires Node.js `^22.19.0 || >=24.0.0` and [pnpm](https://pnpm.io/). A separate `dsh` installation is not required. Packaging the Windows NSIS installer (`pnpm run dist` on Windows) also requires Visual Studio Build Tools with the MSVC x86 C++ toolset (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`) to compile the native silent-upgrade helpers.
 
 ```sh
 git clone https://github.com/bruc3van/dsh-desktop-pro.git

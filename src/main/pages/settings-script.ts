@@ -67,9 +67,9 @@ export function renderSettingsPageScript(chinese: boolean): string {
     + 'else if(u.phase==="downloading")line=' + t('下载中', 'Downloading') + '+((u.progress&&u.progress.percent)?" "+u.progress.percent+"%":"…")'
     + '+(u.progress&&u.progress.downloaded?" · "+(u.progress.downloaded/1048576).toFixed(1)'
     + '+(u.progress.total?"/"+(u.progress.total/1048576).toFixed(1):"")+" MB":"");'
-    + 'else if(u.phase==="installing")line=' + t('正在启动安装程序', 'Starting the installer') + ';'
+    + 'else if(u.phase==="installing")line=' + t('正在安装更新…', 'Installing update…') + ';'
     + 'else if(u.phase==="downloaded")line=linuxDownloadInstructions(u.info?.fileName,' + JSON.stringify(chinese) + ');'
-    + 'else if(u.phase==="restartRequired")line=' + t('请安装后重新打开', 'Install it, then reopen') + ';'
+    + 'else if(u.phase==="restartRequired")line=' + t('即将退出并自动重启', 'Quitting to restart automatically') + ';'
     // The reason, not the phase, decides: a refusal publishes only a reason.
     + 'const failed=u.phase==="error"||u.error;'
     + 'if(failed)line=' + t('更新失败：', 'Update failed: ') + '+(u.error||' + t('未知错误', 'unknown error') + ');'

@@ -12,11 +12,36 @@
 ; customHeader keeps the list open. Silent installs (`/S`) never show a dialog:
 ; every MessageBox here carries an /SD default.
 !include LogicLib.nsh
+; Defining customCheckAppRunning causes allowOnlyOneInstallerInstance.nsh to
+; skip these two declarations, which _CHECK_APP_RUNNING still relies on as our
+; fallback path.
+!include "getProcessInfo.nsh"
+Var pid
 
 ; A nonempty recovered path identifies an existing installation in the selected
 ; install context. The assisted installer template checks it before adding
 ; APP_FILENAME to an unchanged directory; an explicit directory choice still
 ; keeps electron-builder's normal "selected parent\product name" behaviour.
+; Convert a local or UNC path into its Windows extended-length form so long
+; trees (> MAX_PATH) and UNC shares (`\\server\share` -> `\\?\UNC\server\share`)
+; both work reliably with RMDir.
+!macro dshToExtendedPath INPUT OUTPUT
+  Push $0
+  StrCpy $0 "${INPUT}" 4
+  ${If} $0 == "\\?\"
+    StrCpy ${OUTPUT} "${INPUT}"
+  ${Else}
+    StrCpy $0 "${INPUT}" 2
+    ${If} $0 == "\\"
+      StrCpy $0 "${INPUT}" "" 2
+      StrCpy ${OUTPUT} "\\?\UNC\$0"
+    ${Else}
+      StrCpy ${OUTPUT} "\\?\${INPUT}"
+    ${EndIf}
+  ${EndIf}
+  Pop $0
+!macroend
+
 !ifndef BUILD_UNINSTALLER
 Var /GLOBAL dshRecoveredInstallDir
 Var /GLOBAL dshOriginalInstallDir
@@ -32,6 +57,197 @@ Var /GLOBAL dshPerMachineOriginalInstallDir
 ; under the old name: a same-directory upgrade no longer runs the previous
 ; uninstaller, which is what used to delete it.
 Var /GLOBAL dshRenamedUpgrade
+; Job Object handle owning the silent-upgrade status window process. Closing it
+; (or exiting the installer) terminates the window reliably.
+Var /GLOBAL dshRestartStatusJob
+; Theme ("dark" | "light" | "auto") captured in the initiating desktop user's
+; MediumIL context during customInit, then copied across UAC_RunElevated.
+Var /GLOBAL dshUserTheme
+
+!macro dshEnsureHelperDll
+  InitPluginsDir
+  ${IfNot} ${FileExists} "$PLUGINSDIR\dsh-installer-helper.dll"
+    File /oname=$PLUGINSDIR\dsh-installer-helper.dll "${DSH_INSTALLER_HELPER_DLL}"
+  ${EndIf}
+!macroend
+
+!macro dshEnsureStatusExe
+  InitPluginsDir
+  ${IfNot} ${FileExists} "$PLUGINSDIR\dsh-restart-status.exe"
+    File /oname=$PLUGINSDIR\dsh-restart-status.exe "${DSH_RESTART_STATUS_EXE}"
+  ${EndIf}
+!macroend
+
+; Notify the waiting desktop client once staging has succeeded and the
+; installer is about to enter CHECK_APP_RUNNING and swap directories. Keeping
+; this after dshStageApplication lets the client recover its local runtime if
+; extraction or target validation fails.
+!macro dshSignalInstallerReady
+  ${If} ${Silent}
+  ${AndIf} ${isUpdated}
+    Push $0
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${Else}
+      StrCpy $0 0
+    ${EndIf}
+    Push $1
+    Push $3
+    Push $6
+    Push $7
+    !insertmacro dshEnsureHelperDll
+    StrCpy $3 "$PLUGINSDIR\dsh-installer-helper.dll"
+    StrCpy $6 0
+    System::Call 'kernel32::LoadLibraryW(w r3) p.r6'
+    ${If} $6 != 0
+    ${AndIf} $6 != "error"
+      StrCpy $7 0
+      System::Call 'kernel32::GetProcAddress(p r6, m "InstallerSignalReady") p.r7'
+      ${If} $7 != 0
+      ${AndIf} $7 != "error"
+        StrCpy $1 -1
+        System::Call '::$7() i.r1 ?c'
+        ${If} $1 == -1
+          DetailPrint "Warning: failed to create installer ready marker file"
+        ${EndIf}
+      ${EndIf}
+      System::Call 'kernel32::FreeLibrary(p r6)'
+    ${EndIf}
+    Pop $7
+    Pop $6
+    Pop $3
+    Pop $1
+    ${If} $0 == 1
+      SetErrors
+    ${Else}
+      ClearErrors
+    ${EndIf}
+    Pop $0
+  ${EndIf}
+!macroend
+
+!macro dshShowRestartBanner
+  ${If} $dshRestartStatusJob == ""
+  ${OrIf} $dshRestartStatusJob == "0"
+  ${OrIf} $dshRestartStatusJob == "error"
+    Push $0
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${Else}
+      StrCpy $0 0
+    ${EndIf}
+    Push $1
+    Push $2
+    Push $3
+    Push $4
+    Push $5
+    Push $6
+    Push $7
+    Push $8
+    !insertmacro dshEnsureHelperDll
+    !insertmacro dshEnsureStatusExe
+    ${If} ${UAC_IsInnerInstance}
+      !insertmacro UAC_AsUser_GetGlobalVar $dshUserTheme
+    ${EndIf}
+    StrCpy $8 $dshUserTheme
+    ${If} $8 == ""
+      StrCpy $8 "auto"
+    ${EndIf}
+    ${If} $LANGUAGE == 2052
+    ${OrIf} $LANGUAGE == 4100
+      StrCpy $2 "正在安装更新，更新完成后将自动重启应用。"
+    ${ElseIf} $LANGUAGE == 1028
+    ${OrIf} $LANGUAGE == 3076
+    ${OrIf} $LANGUAGE == 5124
+      StrCpy $2 "正在安裝更新，更新完成後將自動重新啟動應用程式。"
+    ${Else}
+      StrCpy $2 "Installing update. The app will restart automatically once finished."
+    ${EndIf}
+    StrCpy $1 0
+    StrCpy $3 "$PLUGINSDIR\dsh-installer-helper.dll"
+    StrCpy $4 "$PLUGINSDIR\dsh-restart-status.exe"
+    StrCpy $5 "$EXEPATH"
+    StrCpy $6 0
+    System::Call 'kernel32::LoadLibraryW(w r3) p.r6'
+    ${If} $6 != 0
+    ${AndIf} $6 != "error"
+      StrCpy $7 0
+      System::Call 'kernel32::GetProcAddress(p r6, m "InstallerStartStatusApp") p.r7'
+      ${If} $7 != 0
+      ${AndIf} $7 != "error"
+        System::Call '::$7(w r4, w r5, i $LANGUAGE, w r8, w r2) p.r1 ?c'
+      ${EndIf}
+      System::Call 'kernel32::FreeLibrary(p r6)'
+    ${EndIf}
+    ${If} $1 != ""
+    ${AndIf} $1 != "0"
+    ${AndIf} $1 != "error"
+      StrCpy $dshRestartStatusJob $1
+    ${EndIf}
+    Pop $8
+    Pop $7
+    Pop $6
+    Pop $5
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
+    ${If} $0 == 1
+      SetErrors
+    ${Else}
+      ClearErrors
+    ${EndIf}
+    Pop $0
+  ${EndIf}
+!macroend
+
+!macro dshCloseRestartBanner
+  ${If} $dshRestartStatusJob != ""
+  ${AndIf} $dshRestartStatusJob != "0"
+  ${AndIf} $dshRestartStatusJob != "error"
+    Push $0
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${Else}
+      StrCpy $0 0
+    ${EndIf}
+    Push $1
+    Push $3
+    Push $6
+    Push $7
+    StrCpy $1 0
+    StrCpy $3 "$PLUGINSDIR\dsh-installer-helper.dll"
+    StrCpy $6 0
+    ${If} ${FileExists} "$3"
+      System::Call 'kernel32::LoadLibraryW(w r3) p.r6'
+    ${EndIf}
+    ${If} $6 != 0
+    ${AndIf} $6 != "error"
+      StrCpy $7 0
+      System::Call 'kernel32::GetProcAddress(p r6, m "InstallerStopStatusApp") p.r7'
+      ${If} $7 != 0
+      ${AndIf} $7 != "error"
+        System::Call '::$7(p $dshRestartStatusJob) ?c'
+        StrCpy $1 1
+      ${EndIf}
+      System::Call 'kernel32::FreeLibrary(p r6)'
+    ${EndIf}
+    ${If} $1 != 1
+      System::Call 'kernel32::CloseHandle(p $dshRestartStatusJob)'
+    ${EndIf}
+    StrCpy $dshRestartStatusJob ""
+    Pop $7
+    Pop $6
+    Pop $3
+    Pop $1
+    ${If} $0 == 1
+      SetErrors
+    ${Else}
+      ClearErrors
+    ${EndIf}
+    Pop $0
+  ${EndIf}
+!macroend
 !endif
 
 !include "${__FILEDIR__}\..\scripts\installer-directories.nsh"
@@ -156,6 +372,17 @@ FunctionEnd
   StrCpy $dshExplicitInstallDir ""
   StrCpy $dshPerUserRecoveredInstallDir ""
   StrCpy $dshPerMachineRecoveredInstallDir ""
+  StrCpy $dshUserTheme "auto"
+  ClearErrors
+  ReadRegDWORD $R6 HKCU "Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" "AppsUseLightTheme"
+  ${IfNot} ${Errors}
+    ${If} $R6 == 0
+      StrCpy $dshUserTheme "dark"
+    ${Else}
+      StrCpy $dshUserTheme "light"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
   ReadRegStr $dshPerUserOriginalInstallDir HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
   ReadRegStr $dshPerMachineOriginalInstallDir HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
   StrCpy $dshRenamedUpgrade "false"
@@ -247,7 +474,54 @@ FunctionEnd
   DetailPrint "Removing $INSTDIR"
   ; Move out of $INSTDIR so it can be removed.
   SetOutPath $TEMP
-  RMDir /r "\\?\$INSTDIR"
+  Push $R5
+  Push $R6
+  Push $R7
+  Push $R8
+  Push $R9
+  !insertmacro dshToExtendedPath "$INSTDIR" $R9
+  StrCpy $R5 0
+  StrCpy $R8 0
+  ${Do}
+    ClearErrors
+    RMDir /r "$R9"
+    StrCpy $R8 0
+    FindFirst $R6 $R7 "$INSTDIR\*.*"
+    ${DoWhile} $R7 != ""
+      ${If} $R7 != "."
+      ${AndIf} $R7 != ".."
+      ${AndIf} $R7 != "${UNINSTALL_FILENAME}"
+        StrCpy $R8 1
+        ${ExitDo}
+      ${EndIf}
+      FindNext $R6 $R7
+    ${Loop}
+    FindClose $R6
+    ${If} $R8 == 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+    ${If} $R5 >= 10
+      ${ExitDo}
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+  ${If} $R8 != 0
+    DetailPrint "Failed to remove all files from $INSTDIR"
+    Pop $R9
+    Pop $R8
+    Pop $R7
+    Pop $R6
+    Pop $R5
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+  ClearErrors
+  Pop $R9
+  Pop $R8
+  Pop $R7
+  Pop $R6
+  Pop $R5
 !macroend
 
 ; multiUserUi reloads InstallLocation when its mode page is left. Correct an
@@ -258,10 +532,105 @@ FunctionEnd
   !endif
 !macroend
 
+; During an in-app update (--updated), poll the install directory tree so the
+; outgoing Electron process and any bundled helper processes can exit cleanly
+; instead of being force-killed while releasing handles. Fall back to
+; electron-builder's default check if processes remain after 10 s, if the helper
+; cannot confirm absence, or during manual installs/uninstalls.
+!macro customCheckAppRunning
+  !ifndef BUILD_UNINSTALLER
+    Push $0
+    Push $1
+    Push $3
+    Push $4
+    Push $5
+    Push $6
+    Push $7
+    Push $R1
+    Push $R2
+    ${If} ${Errors}
+      StrCpy $1 1
+    ${Else}
+      StrCpy $1 0
+    ${EndIf}
+    StrCpy $R2 0
+    ${If} ${isUpdated}
+      !insertmacro dshEnsureHelperDll
+      StrCpy $3 "$PLUGINSDIR\dsh-installer-helper.dll"
+      StrCpy $4 0
+      System::Call 'kernel32::LoadLibraryW(w r3) p.r4'
+      ${If} $4 != 0
+      ${AndIf} $4 != "error"
+        StrCpy $5 0
+        System::Call 'kernel32::GetProcAddress(p r4, m "InstallerFindProcess") p.r5'
+        ${If} $5 != 0
+        ${AndIf} $5 != "error"
+          StrCpy $6 "$INSTDIR"
+          StrCpy $7 "${APP_EXECUTABLE_FILENAME}"
+          StrCpy $R1 0
+          ${Do}
+            StrCpy $0 -1
+            System::Call '::$5(w r6, w r7) i.r0 ?c'
+            ${If} $0 == 1
+              StrCpy $R2 1
+              ${ExitDo}
+            ${EndIf}
+            ${If} $0 != 0
+              ${ExitDo}
+            ${EndIf}
+            IntOp $R1 $R1 + 1
+            ${If} $R1 >= 40
+              ${ExitDo}
+            ${EndIf}
+            Sleep 250
+          ${Loop}
+        ${EndIf}
+        System::Call 'kernel32::FreeLibrary(p r4)'
+      ${EndIf}
+    ${EndIf}
+    ${If} $1 == 1
+      SetErrors
+    ${Else}
+      ClearErrors
+    ${EndIf}
+    ${If} $R2 != 1
+      Pop $R2
+      Pop $R1
+      Pop $7
+      Pop $6
+      Pop $5
+      Pop $4
+      Pop $3
+      Pop $1
+      Pop $0
+      !insertmacro IS_POWERSHELL_AVAILABLE
+      !insertmacro _CHECK_APP_RUNNING
+    ${Else}
+      Pop $R2
+      Pop $R1
+      Pop $7
+      Pop $6
+      Pop $5
+      Pop $4
+      Pop $3
+      Pop $1
+      Pop $0
+    ${EndIf}
+  !else
+    !insertmacro IS_POWERSHELL_AVAILABLE
+    !insertmacro _CHECK_APP_RUNNING
+  !endif
+!macroend
+
 ; Called only when the install section starts (after the user clicks Install,
 ; and in silent installs). Do not repair persistent state merely by opening and
 ; then cancelling the wizard.
 !macro customPrepareUpgrade
+  ${If} ${Silent}
+  ${AndIf} ${isUpdated}
+  ${AndIf} ${isForceRun}
+    !insertmacro dshShowRestartBanner
+  ${EndIf}
   ; Silent all-users upgrades can call setInstallModePerAllUsers again after
   ; customInit. Restore that unchanged registry value before $appExe/SetOutPath
   ; capture $INSTDIR, while preserving an explicit /D= target.
@@ -305,6 +674,8 @@ FunctionEnd
     ClearErrors
     System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
   ${EndIf}
+  ; Close the silent-upgrade banner right before installSection launches the new app.
+  !insertmacro dshCloseRestartBanner
 !macroend
 
 !macro customHeader
