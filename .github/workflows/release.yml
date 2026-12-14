@@ -231,6 +231,16 @@ jobs:
         shell: bash
         run: sudo mdutil -a -i off || true
 
+      - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/dsh-desktop-cache
+            .build/downloads
+          key: dsh-pkg-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-macos-cua-helper.mjs', 'scripts/stage-bundled-market.mjs') }}
+          restore-keys: |
+            dsh-pkg-${{ runner.os }}-${{ matrix.target }}-
+
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
 
@@ -251,6 +261,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           DSH_PRO_RELEASE: "1"
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-desktop-cache
           DSH_MAC_SIGN_REQUIRED: ${{ runner.os == 'macOS' && '1' || '' }}
           DSH_MAC_SIGN_P12_BASE64: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_BASE64 || '' }}
           DSH_MAC_SIGN_P12_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_PASSWORD || '' }}

@@ -1,7 +1,16 @@
 import { cpSync, existsSync, lstatSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export type DshDataMode = 'shared' | 'isolated'
+
+export function resolveClientHome(env: Record<string, string | undefined> = process.env, userHome = homedir()): string {
+  const configured = env.DSH_DESKTOP_HOME?.trim() || env.DSH_DESKTOP_CLIENT_HOME?.trim()
+  if (configured) return configured
+  const nextHome = join(userHome, '.bruc3van-dsh-desktop')
+  migrateLegacyClientHome(join(userHome, '.dsh-desktop'), nextHome)
+  return nextHome
+}
 
 export function normalizeDshDataMode(value: unknown): DshDataMode {
   return value === 'isolated' ? 'isolated' : 'shared'

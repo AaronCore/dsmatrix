@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { buildProArtifacts } from './build-pro.mjs'
+import { stageBundledMarket } from './stage-bundled-market.mjs'
 import { stageMacOSCuaHelper } from './stage-macos-cua-helper.mjs'
 import { applyUpstreamPatches } from './upstream-apply.mjs'
 
@@ -27,6 +28,7 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
 
   applyUpstreamPatches()
   await buildProArtifacts()
+  await stageBundledMarket()
   if (target.startsWith('mac-')) {
     await stageMacOSCuaHelper()
   }

@@ -35,7 +35,7 @@ import {
   withdrawBundledPlugin,
 } from './bundled-market/index.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
-import { dshHomeForMode, normalizeDshDataMode, type DshDataMode } from './data-home.ts'
+import { dshHomeForMode, normalizeDshDataMode, resolveClientHome, type DshDataMode } from './data-home.ts'
 import { createEnterpriseController } from './enterprise/controller.ts'
 import {
   DESKTOP_PLUGIN_POLICY_ENV,
@@ -43,7 +43,6 @@ import {
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
 import { applyDesiredState } from './enterprise/reconcile.ts'
-import type { SecretCodec } from './enterprise/server-session.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
@@ -66,7 +65,7 @@ import {
   createMacFolderAccessController,
   type ProtectedFolder,
 } from './security/mac-folder-access.ts'
-import { openMacKeychain } from './security/mac-keychain.ts'
+import { createPlatformSecretCodecManager, defaultOpenMacKeychain } from './security/secret-codec.ts'
 import {
   renderEnterpriseLoginHtml,
   renderErrorHtml,
@@ -139,6 +138,7 @@ export interface ProExtensionHooks {
   brandingAndBridge(context: ProBrandingBridgeContext): {
     handleShellRequest(request: Request): Response | undefined
   }
+  onFatalError?(error: unknown, source: string): boolean
   dispose(): void
 }
 
@@ -242,28 +242,24 @@ function readPackageVersion(): string {
   return app.getVersion()
 }
 
-function buildSecretCodec(dshRuntimeDir: string | undefined): SecretCodec {
-  if (process.platform === 'darwin' && dshRuntimeDir && existsSync(join(dshRuntimeDir, 'package.json'))) {
-    try {
-      const keychain = openMacKeychain(dshRuntimeDir)
-      if (keychain.needsAuthorization(app.name)) {
-        throw new Error('macOS Keychain requires interactive authorization')
-      }
-    } catch {
-      // Fall back to safeStorage availability check below
+function resolveKeychainRuntimeRoot(runtimeAnchor: string): string {
+  const candidates = [
+    runtimeAnchor ? dirname(dirname(dirname(runtimeAnchor))) : '',
+    join(app.getAppPath(), 'dsh'),
+    app.getAppPath(),
+    process.cwd(),
+  ]
+  for (const candidate of candidates) {
+    if (candidate && existsSync(join(candidate, 'package.json'))) {
+      return candidate
     }
   }
-  const osProtected = safeStorage.isEncryptionAvailable()
-  return {
-    encrypted: osProtected,
-    seal: (plain) => (osProtected ? safeStorage.encryptString(plain).toString('base64') : plain),
-    open: (sealed) => (osProtected ? safeStorage.decryptString(Buffer.from(sealed, 'base64')) : sealed),
-  }
+  return process.cwd()
 }
 
 export function createProExtension(): ProExtensionHooks {
   const userHome = homedir()
-  const clientHome = process.env.DSH_DESKTOP_CLIENT_HOME?.trim() || join(userHome, '.dsh-desktop')
+  const clientHome = resolveClientHome(process.env, userHome)
   const settingsStore = createClientSettingsStore(clientHome)
   const trayController = new ProTrayAndDockController()
   const desktopVersion = readPackageVersion()
@@ -278,12 +274,44 @@ export function createProExtension(): ProExtensionHooks {
   let ipcRegistered = false
   let pendingUpdatePresentation: ((presentation: ReturnType<typeof toDesktopUpdatePresentation>) => void) | undefined
   const pendingDeepLinks: string[] = []
+  let drainingDeepLinks = false
+  let pendingLegacyConnectNotice = false
+  let fatalErrorShowing = false
   let shellWindow: BrowserWindow | undefined
+  let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
+  let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string } = {}
+  const managedSessions = new Set<Electron.Session>()
 
   const readDshEnvOverride = (): string | undefined => {
     const raw = process.env.DSH_HOME?.trim()
     return raw ? raw : undefined
   }
+
+  const secretCodec = createPlatformSecretCodecManager({
+    platform: process.platform,
+    isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+    encryptString: (plain) => safeStorage.encryptString(plain),
+    decryptString: (cipher) => safeStorage.decryptString(cipher),
+    applicationName: app.isPackaged ? app.getName() : 'Electron',
+    chinese: isChineseLocale,
+    openKeychain: () => defaultOpenMacKeychain(resolveKeychainRuntimeRoot(activeRuntimeAnchor)),
+    confirmAuthorization: async (opts) => {
+      const parent = bridgeContext?.getMainWindow()
+      const box = {
+        type: 'question' as const,
+        title: opts.title,
+        message: opts.message,
+        detail: opts.detail,
+        buttons: [...opts.buttons],
+        defaultId: opts.defaultId,
+        cancelId: opts.cancelId,
+      }
+      const res = parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, box)
+        : await dialog.showMessageBox(box)
+      return res.response
+    },
+  })
 
   const enterprise = createEnterpriseController({
     clientHome,
@@ -296,7 +324,7 @@ export function createProExtension(): ProExtensionHooks {
     clientVersion: desktopVersion,
     chinese: isChineseLocale,
     policyPluginPath: () => resolveResourceDirs().policyPluginFile,
-    secrets: () => buildSecretCodec(activeRuntimeAnchor ? dirname(dirname(dirname(activeRuntimeAnchor))) : undefined),
+    secrets: () => secretCodec(),
     openBrowser: async (url) => {
       await shell.openExternal(url)
     },
@@ -383,13 +411,21 @@ export function createProExtension(): ProExtensionHooks {
     return dshHomeForMode(mode, userHome, clientHome) || fallback
   }
 
-  const refreshSystemProxy = async (settings: ClientSettings): Promise<string | undefined> => {
+  const applyProxyToAllSessions = async (settings: ClientSettings): Promise<string | undefined> => {
     const mode = settings.networkProxyMode ?? 'system'
-    await applySessionProxy(session.defaultSession, mode, settings.networkProxyUrl)
+    const targets = new Set<Electron.Session>([session.defaultSession, ...managedSessions])
+    await Promise.all([...targets].map((sess) => applySessionProxy(sess, mode, settings.networkProxyUrl)))
     if (mode !== 'system') return undefined
     const raw = await session.defaultSession.resolveProxy('https://registry.npmjs.org').catch(() => '')
     return parseElectronProxyResult(raw)
   }
+
+  const onSessionCreated = (created: Electron.Session): void => {
+    managedSessions.add(created)
+    const current = settingsStore.loadSettings()
+    void applySessionProxy(created, current.networkProxyMode ?? 'system', current.networkProxyUrl).catch(() => undefined)
+  }
+  app.on('session-created', onSessionCreated)
 
   const updater = new ProUpdater({
     currentVersion: desktopVersion,
@@ -582,16 +618,89 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const openShellModal = async (route: string): Promise<string | null> => {
+  const renderShellRouteHtml = (route: string): string | undefined => {
+    const dark = nativeTheme.shouldUseDarkColors
+    const chinese = isChineseLocale()
+    if (route === 'onboarding') return renderOnboardingHtml({ chinese, dark })
+    if (route === 'error') {
+      return renderErrorHtml({
+        chinese,
+        dark,
+        title: activeShellError.title,
+        message: activeShellError.message || (chinese ? '运行环境初始化失败' : 'Failed to initialize runtime'),
+        detail: activeShellError.detail,
+      })
+    }
+    if (route === 'enterprise') {
+      return renderEnterpriseLoginHtml({
+        chinese,
+        dark,
+        serverUrl: activeShellEnterprise.serverUrl,
+        orgName: activeShellEnterprise.orgName,
+        error: activeShellEnterprise.error,
+      })
+    }
+    if (route === 'update') {
+      const state = updater.getState()
+      return renderUpdateDialogHtml({
+        chinese,
+        dark,
+        currentVersion: state.currentVersion,
+        availableVersion: state.info?.availableVersion ?? desktopVersion,
+        notes: state.info?.notes,
+        mandatory: state.mandatory,
+        percent: state.progress?.percent,
+        phase: state.phase,
+        error: state.error ?? undefined,
+      })
+    }
+    return undefined
+  }
+
+  const disableThirdPartyPluginsSafely = (): void => {
+    const settings = settingsStore.loadSettings()
+    const dshHome = activeDshHome ?? computeEffectiveDshHome(settings, join(userHome, '.dsh'))
+    const patchPath = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml')
+    if (existsSync(patchPath)) {
+      const backupPath = `${patchPath}.backup-${String(Date.now())}`
+      renameSync(patchPath, backupPath)
+      writeAtomicFile(patchPath, '[]\n')
+    }
+    if (enterprise.active()) {
+      const cached = enterprise.currentDesiredState()
+      const { policyPluginFile } = resolveResourceDirs()
+      if (cached !== undefined) {
+        applyDesiredState(cached, {
+          dshHome,
+          ...(policyPluginFile !== undefined ? { policyPluginPath: policyPluginFile } : {}),
+          chinese: isChineseLocale,
+        })
+      }
+    }
+  }
+
+  const openShellModal = async (route: 'onboarding' | 'error' | 'enterprise' | 'update'): Promise<string | null> => {
     const parent = bridgeContext?.getMainWindow()
     if (shellWindow && !shellWindow.isDestroyed()) {
       shellWindow.focus()
       return null
     }
+    const useCustomProtocol = bridgeContext !== undefined
+    const tempHtmlPath = join(clientHome, '.shell-pages', `${route}.html`)
+    const loadCurrentRoute = (win: BrowserWindow): void => {
+      if (useCustomProtocol) {
+        void win.loadURL(`dsh-app://shell/pro/${route}`)
+        return
+      }
+      const html = renderShellRouteHtml(route) ?? ''
+      writeAtomicFile(tempHtmlPath, html)
+      void win.loadFile(tempHtmlPath)
+    }
+
     return await new Promise((resolveChoice) => {
       const win = new BrowserWindow({
         width: 560,
-        height: 440,
+        height: 460,
         resizable: false,
         modal: parent !== undefined && !parent.isDestroyed(),
         ...(parent !== undefined && !parent.isDestroyed() ? { parent } : {}),
@@ -609,7 +718,23 @@ export function createProExtension(): ProExtensionHooks {
         settled = true
         resolveChoice(value)
       }
-      ipcMain.handleOnce(PRO_IPC.shellOnboardingChoose, (_event: IpcMainInvokeEvent, choice: unknown) => {
+      const assertModalSender = (event: IpcMainInvokeEvent): void => {
+        if (event.sender !== win.webContents) {
+          throw new Error('pro-shell: rejected IPC from unknown modal sender')
+        }
+      }
+
+      const channels = [
+        PRO_IPC.shellOnboardingChoose,
+        PRO_IPC.shellErrorAction,
+        PRO_IPC.shellEnterpriseConnect,
+        PRO_IPC.shellEnterpriseSwitchPersonal,
+        PRO_IPC.shellUpdateInstall,
+        PRO_IPC.shellUpdateLater,
+      ]
+
+      ipcMain.handle(PRO_IPC.shellOnboardingChoose, (event: IpcMainInvokeEvent, choice: unknown) => {
+        assertModalSender(event)
         if (typeof choice === 'string') {
           settle(choice)
           if (!win.isDestroyed()) win.close()
@@ -617,19 +742,141 @@ export function createProExtension(): ProExtensionHooks {
         }
         return false
       })
-      ipcMain.handleOnce(PRO_IPC.shellEnterpriseSwitchPersonal, async () => {
-        await enterprise.choosePersonal(true)
+      ipcMain.handle(PRO_IPC.shellErrorAction, async (event: IpcMainInvokeEvent, action: unknown) => {
+        assertModalSender(event)
+        if (action === 'reset-proxy') {
+          settingsStore.patchSettings({ networkProxyMode: 'system' }, ['networkProxyUrl'])
+          resolvedSystemProxy = await applyProxyToAllSessions(settingsStore.loadSettings())
+          settle('reset-proxy')
+          if (!win.isDestroyed()) win.close()
+          if (bridgeContext) {
+            await bridgeContext.restartHost()
+          } else {
+            app.relaunch()
+            app.quit()
+          }
+          return true
+        }
+        if (action === 'disable-plugins') {
+          disableThirdPartyPluginsSafely()
+          settle('disable-plugins')
+          if (!win.isDestroyed()) win.close()
+          app.relaunch()
+          app.quit()
+          return true
+        }
+        if (action === 'diagnostics-or-switch') {
+          const zh = isChineseLocale()
+          if (enterprise.active() && enterprise.personalOption()) {
+            const answer = await dialog.showMessageBox(win, {
+              type: 'question',
+              title: zh ? '故障恢复' : 'Recovery Options',
+              message: zh ? '选择恢复方式' : 'Choose recovery option',
+              buttons: [
+                zh ? '导出诊断包' : 'Export Diagnostics',
+                zh ? '切换到个人模式' : 'Switch to Personal Mode',
+                zh ? '取消' : 'Cancel',
+              ],
+              defaultId: 0,
+              cancelId: 2,
+            })
+            if (answer.response === 1) {
+              await enterprise.choosePersonal(true)
+              settle('personal')
+              if (!win.isDestroyed()) win.close()
+              app.relaunch()
+              app.quit()
+              return true
+            }
+            if (answer.response !== 0) return false
+          }
+          await exportEnterpriseDiagnostics()
+          return true
+        }
+        return false
+      })
+      ipcMain.handle(PRO_IPC.shellEnterpriseConnect, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
+        assertModalSender(event)
+        const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
+        if (enterprise.active() && (trimmed === '' || trimmed === activeShellEnterprise.serverUrl)) {
+          const nextReadiness = await enterprise.prepare(true)
+          if (nextReadiness.kind === 'ready') {
+            settle('enterprise')
+            if (!win.isDestroyed()) win.close()
+            if (bridgeContext) {
+              app.relaunch()
+              app.quit()
+            }
+            return { ok: true }
+          }
+          const errMsg = nextReadiness.kind === 'sign-in' || nextReadiness.kind === 'blocked'
+            ? (nextReadiness.reason ?? (isChineseLocale() ? '企业认证未完成' : 'Organisation sign-in did not finish'))
+            : undefined
+          activeShellEnterprise = { ...activeShellEnterprise, error: errMsg }
+          loadCurrentRoute(win)
+          return { ok: false, error: errMsg }
+        }
+        if (!trimmed) {
+          activeShellEnterprise = { ...activeShellEnterprise, error: isChineseLocale() ? '请输入企业服务地址或加入链接' : 'Enter an organisation server URL or join link' }
+          loadCurrentRoute(win)
+          return { ok: false }
+        }
+        const joined = await handleJoinOrganisation(trimmed)
+        if (joined.saved) {
+          settle('enterprise')
+          if (!win.isDestroyed()) win.close()
+          if (bridgeContext) {
+            app.relaunch()
+            app.quit()
+          }
+          return { ok: true }
+        }
+        activeShellEnterprise = { ...activeShellEnterprise, serverUrl: trimmed, error: joined.error }
+        loadCurrentRoute(win)
+        return { ok: false, error: joined.error }
+      })
+      ipcMain.handle(PRO_IPC.shellEnterpriseSwitchPersonal, async (event: IpcMainInvokeEvent) => {
+        assertModalSender(event)
+        const ok = await enterprise.choosePersonal(true)
+        if (!ok) {
+          activeShellEnterprise = {
+            ...activeShellEnterprise,
+            error: isChineseLocale() ? '组织策略禁止切换到个人模式' : 'Your organisation policy does not allow switching to Personal Mode',
+          }
+          loadCurrentRoute(win)
+          return false
+        }
         settle('personal')
         if (!win.isDestroyed()) win.close()
         return true
       })
+      ipcMain.handle(PRO_IPC.shellUpdateInstall, async (event: IpcMainInvokeEvent) => {
+        assertModalSender(event)
+        try {
+          await updater.downloadAndInstall()
+          settle('install')
+          if (!win.isDestroyed()) win.close()
+          return { ok: true }
+        } catch (error) {
+          loadCurrentRoute(win)
+          return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+      })
+      ipcMain.handle(PRO_IPC.shellUpdateLater, (event: IpcMainInvokeEvent) => {
+        assertModalSender(event)
+        updater.dismiss()
+        settle('later')
+        if (!win.isDestroyed()) win.close()
+        return true
+      })
+
       win.once('closed', () => {
         if (shellWindow === win) shellWindow = undefined
-        ipcMain.removeHandler(PRO_IPC.shellOnboardingChoose)
-        ipcMain.removeHandler(PRO_IPC.shellEnterpriseSwitchPersonal)
+        for (const ch of channels) ipcMain.removeHandler(ch)
+        rmSync(tempHtmlPath, { force: true })
         settle(null)
       })
-      void win.loadURL(`dsh-app://shell/${route}`)
+      loadCurrentRoute(win)
     })
   }
 
@@ -740,7 +987,7 @@ export function createProExtension(): ProExtensionHooks {
         ...(mode === 'custom' && normalizedUrl !== undefined ? { networkProxyUrl: normalizedUrl } : {}),
       })
       const next = settingsStore.loadSettings()
-      resolvedSystemProxy = await refreshSystemProxy(next)
+      resolvedSystemProxy = await applyProxyToAllSessions(next)
       broadcastStatus()
       return {
         saved: true,
@@ -1032,6 +1279,43 @@ export function createProExtension(): ProExtensionHooks {
     })
   }
 
+  const drainPendingDeepLinks = async (): Promise<void> => {
+    if (drainingDeepLinks || !bridgeContext) return
+    drainingDeepLinks = true
+    try {
+      while (pendingDeepLinks.length > 0) {
+        const nextUrl = pendingDeepLinks.shift()
+        if (!nextUrl) continue
+        if (nextUrl.startsWith('dsh-pro://onboarding-enterprise')) {
+          activeShellEnterprise = {}
+          await openShellModal('enterprise')
+          continue
+        }
+        if (nextUrl.startsWith('dsh-pro://')) {
+          const result = await handleJoinOrganisation(nextUrl)
+          if (result.saved) {
+            app.relaunch()
+            app.quit()
+            return
+          }
+          if (result.error) {
+            const zh = isChineseLocale()
+            const parent = bridgeContext?.getMainWindow()
+            const box = {
+              type: 'error' as const,
+              title: zh ? '加入企业组织失败' : 'Failed to Join Organisation',
+              message: result.error,
+            }
+            if (parent && !parent.isDestroyed()) await dialog.showMessageBox(parent, box)
+            else await dialog.showMessageBox(box)
+          }
+        }
+      }
+    } finally {
+      drainingDeepLinks = false
+    }
+  }
+
   return {
     version: desktopVersion,
     currentDshHome: () => activeDshHome,
@@ -1045,12 +1329,16 @@ export function createProExtension(): ProExtensionHooks {
           if (url.startsWith('dsh-pro://')) {
             pendingDeepLinks.push(url)
             focusPrimaryWindow()
+            void drainPendingDeepLinks()
           }
         })
       },
       onSecondInstance(argv, _workingDirectory, focusPrimaryWindow) {
         const deepLink = argv?.find((arg) => arg.startsWith('dsh-pro://'))
-        if (deepLink) pendingDeepLinks.push(deepLink)
+        if (deepLink) {
+          pendingDeepLinks.push(deepLink)
+          void drainPendingDeepLinks()
+        }
         focusPrimaryWindow()
       },
     },
@@ -1059,10 +1347,25 @@ export function createProExtension(): ProExtensionHooks {
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
       const hasSettingsFile = settingsStore.hasSettingsFile()
       const loaded = settingsStore.loadWithLegacyCheck()
-      resolvedSystemProxy = await refreshSystemProxy(loaded.settings)
+      if (loaded.migratedFromLegacyConnect && loaded.settings.legacyConnectNoticeShown !== true) {
+        settingsStore.patchSettings({ legacyConnectNoticeShown: true })
+        pendingLegacyConnectNotice = true
+      }
+      resolvedSystemProxy = await applyProxyToAllSessions(loaded.settings)
 
       if (enterprise.active()) {
-        const readiness = await enterprise.prepare(true)
+        let readiness = await enterprise.prepare(false)
+        if (readiness.kind === 'sign-in') {
+          activeShellEnterprise = {
+            serverUrl: readiness.server,
+            orgName: readiness.organization,
+            error: readiness.reason,
+          }
+          await openShellModal('enterprise')
+          if (enterprise.active()) {
+            readiness = await enterprise.prepare(false)
+          }
+        }
         if (readiness.kind === 'blocked') {
           await dialog.showMessageBox({
             type: 'error',
@@ -1227,6 +1530,25 @@ export function createProExtension(): ProExtensionHooks {
       registerIpcHandlers()
       syncTray()
 
+      if (pendingLegacyConnectNotice) {
+        pendingLegacyConnectNotice = false
+        const zh = isChineseLocale()
+        const parent = context.getMainWindow()
+        const noticeBox = {
+          type: 'info' as const,
+          title: 'DSH Desktop Pro',
+          message: zh ? '已切换为官方内置桌面运行时' : 'Switched to Official Built-in Desktop Runtime',
+          detail: zh
+            ? '新版 DSH Desktop Pro 已升级为官方桌面内核架构，原有的自定义地址/连接模式设置已不再使用；你的工作区、对话与凭据已保留。'
+            : 'DSH Desktop Pro now uses the official built-in desktop runtime. Legacy custom Web UI connection settings are no longer used; your workspaces, sessions, and credentials have been preserved.',
+        }
+        if (parent && !parent.isDestroyed()) void dialog.showMessageBox(parent, noticeBox)
+        else void dialog.showMessageBox(noticeBox)
+      }
+      if (pendingDeepLinks.length > 0) {
+        void drainPendingDeepLinks()
+      }
+
       return {
         handleShellRequest(request) {
           let parsed: URL
@@ -1236,36 +1558,32 @@ export function createProExtension(): ProExtensionHooks {
             return undefined
           }
           if (parsed.protocol !== 'dsh-app:' || parsed.hostname !== 'shell') return undefined
-          const dark = nativeTheme.shouldUseDarkColors
-          const chinese = isChineseLocale()
-          let html: string | undefined
-          if (parsed.pathname === '/pro/onboarding') {
-            html = renderOnboardingHtml({ chinese, dark })
-          } else if (parsed.pathname === '/pro/error') {
-            const msg = parsed.searchParams.get('message') ?? (chinese ? '运行环境初始化失败' : 'Failed to initialize runtime')
-            html = renderErrorHtml({ chinese, dark, message: msg })
-          } else if (parsed.pathname === '/pro/enterprise') {
-            html = renderEnterpriseLoginHtml({ chinese, dark })
-          } else if (parsed.pathname === '/pro/update') {
-            const state = updater.getState()
-            html = renderUpdateDialogHtml({
-              chinese,
-              dark,
-              currentVersion: state.currentVersion,
-              availableVersion: state.info?.availableVersion ?? desktopVersion,
-              notes: state.info?.notes,
-              mandatory: state.mandatory,
-              percent: state.progress?.percent,
-              phase: state.phase,
-              error: state.error ?? undefined,
-            })
+          const route = parsed.pathname.replace(/^\/pro\//, '/').slice(1)
+          if (route === 'error' && parsed.searchParams.has('message')) {
+            activeShellError = {
+              message: parsed.searchParams.get('message') ?? activeShellError.message,
+              ...(parsed.searchParams.get('detail') ? { detail: parsed.searchParams.get('detail') ?? undefined } : {}),
+            }
           }
+          const html = renderShellRouteHtml(route)
           if (html === undefined) return undefined
           return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
         },
       }
     },
+    onFatalError(error, source) {
+      if (source !== 'host' && source !== 'web-boot' && source !== 'backend') return false
+      if (fatalErrorShowing) return true
+      fatalErrorShowing = true
+      const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
+      const message = error instanceof Error ? error.message : String(error)
+      activeShellError = { message, detail }
+      void openShellModal('error').finally(() => { fatalErrorShowing = false })
+      return true
+    },
     dispose() {
+      app.off('session-created', onSessionCreated)
+      managedSessions.clear()
       enterprise.stop()
       macFolderAccess.dispose()
       trayController.dispose()

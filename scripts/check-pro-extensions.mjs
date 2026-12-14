@@ -23,7 +23,7 @@ async function bundleAndImport(relPath, outName) {
 }
 
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, secretCodecMod, ipcChannelsMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
@@ -32,10 +32,64 @@ try {
     bundleAndImport('src/pro/shell-pages/index.ts', 'shell-pages'),
     bundleAndImport('src/pro/enterprise/reconcile.ts', 'enterprise-reconcile'),
     bundleAndImport('src/pro/enterprise/plugin-policy-cache.ts', 'enterprise-policy-cache'),
+    bundleAndImport('src/pro/security/secret-codec.ts', 'security-secret-codec'),
+    bundleAndImport('src/pro/ipc-channels.ts', 'ipc-channels'),
   ])
 
   assert.equal(dataHomeMod.dshHomeForMode('shared', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh')
   assert.equal(dataHomeMod.dshHomeForMode('isolated', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh-desktop/dsh')
+
+  const resolveRoot = join(scratch, 'resolve-home')
+  mkdirSync(resolveRoot, { recursive: true })
+  assert.equal(
+    dataHomeMod.resolveClientHome({ DSH_DESKTOP_HOME: '/custom/pro-home' }, resolveRoot),
+    '/custom/pro-home',
+  )
+  assert.equal(
+    dataHomeMod.resolveClientHome({ DSH_DESKTOP_CLIENT_HOME: '/compat/pro-home' }, resolveRoot),
+    '/compat/pro-home',
+  )
+  const legacyClientHome = join(resolveRoot, '.dsh-desktop')
+  mkdirSync(legacyClientHome, { recursive: true })
+  writeFileSync(join(legacyClientHome, 'settings.json'), JSON.stringify({ connectionMode: 'smart', trayIconEnabled: false }), 'utf8')
+  const resolvedDefaultHome = dataHomeMod.resolveClientHome({}, resolveRoot)
+  assert.equal(resolvedDefaultHome, join(resolveRoot, '.bruc3van-dsh-desktop'))
+  assert.equal(existsSync(join(resolvedDefaultHome, 'settings.json')), true)
+
+  const unavailableCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'darwin',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSH Desktop Pro',
+    chinese: () => true,
+    openKeychain: () => { throw new Error('keychain locked') },
+  })
+  await assert.rejects(() => Promise.resolve(unavailableCodec()), secretCodecMod.MacKeychainAccessError)
+
+  const cancelledCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'darwin',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSH Desktop Pro',
+    chinese: () => false,
+    openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => true }),
+    confirmAuthorization: async () => 0,
+  })
+  await assert.rejects(() => Promise.resolve(cancelledCodec()), secretCodecMod.MacKeychainAccessError)
+
+  const deniedSafeStorageCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'darwin',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSH Desktop Pro',
+    chinese: () => false,
+    openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => false }),
+  })
+  await assert.rejects(() => Promise.resolve(deniedSafeStorageCodec()), secretCodecMod.MacKeychainAccessError)
+  await assert.rejects(() => Promise.resolve(deniedSafeStorageCodec()), secretCodecMod.MacKeychainAccessError)
 
   const clientHome = join(scratch, 'client-home')
   mkdirSync(clientHome, { recursive: true })
@@ -123,8 +177,22 @@ try {
   assert.equal(inspected.state, 'registered')
   assert.equal(inspected.owned, true)
 
-  assert.ok(shellMod.renderOnboardingHtml({ chinese: true, dark: false }).includes('pro-shell:onboarding-choose'))
-  assert.ok(shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' }).includes('pro-shell:error-action'))
+  const onboardingHtml = shellMod.renderOnboardingHtml({ chinese: true, dark: false })
+  const errorHtml = shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' })
+  const enterpriseHtml = shellMod.renderEnterpriseLoginHtml({ chinese: true, dark: false })
+  const updateHtml = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '0.13.1', availableVersion: '0.14.0', phase: 'available' })
+  assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingChoose))
+  assert.ok(errorHtml.includes(ipcChannelsMod.PRO_IPC.shellErrorAction))
+  assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseConnect))
+  assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseSwitchPersonal))
+  assert.ok(updateHtml.includes(ipcChannelsMod.PRO_IPC.shellUpdateInstall))
+  assert.ok(updateHtml.includes(ipcChannelsMod.PRO_IPC.shellUpdateLater))
+  for (const ch of ipcChannelsMod.PRO_SHELL_ALLOWED_CHANNELS) {
+    assert.ok(
+      onboardingHtml.includes(ch) || errorHtml.includes(ch) || enterpriseHtml.includes(ch) || updateHtml.includes(ch),
+      `shell page button must invoke ${ch}`,
+    )
+  }
 
   assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('ui-cua'))
   assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('cua-runtime'))

@@ -162,6 +162,7 @@ export async function runSmoke() {
     proOverlay,
     join(resources, 'policy-plugin.mjs'),
     join(resources, 'workbench-plugin', 'package.json'),
+    join(resources, 'bundled-plugins', 'dsh-market-pro', 'package.json'),
     join(resources, 'NOTICE'),
     join(resources, 'pro-icons'),
     join(primaryRuntime, 'runtime.json'),

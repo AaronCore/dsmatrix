@@ -186,6 +186,15 @@ jobs:
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         shell: bash
         run: bash scripts/setup-linux-ci.sh
+      - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/dsh-desktop-cache
+            .build/downloads
+          key: dsh-pkg-${{ runner.os }}-linux-x64-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-bundled-market.mjs') }}
+          restore-keys: |
+            dsh-pkg-${{ runner.os }}-linux-x64-
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
@@ -195,6 +204,7 @@ jobs:
       - name: 打包未签名 Linux 目录产物 / Package unsigned Linux unpacked directory
         env:
           DSH_DESKTOP_UNSIGNED: "1"
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-desktop-cache
         run: node scripts/package-desktop.mjs linux-x64 --dir
 
   package-macos:
@@ -224,6 +234,15 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/dsh-desktop-cache
+            .build/downloads
+          key: dsh-pkg-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-macos-cua-helper.mjs', 'scripts/stage-bundled-market.mjs') }}
+          restore-keys: |
+            dsh-pkg-${{ runner.os }}-${{ matrix.target }}-
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
@@ -236,6 +255,7 @@ jobs:
       - name: 打包并冒烟验证 macOS 应用 / Package and smoke macOS desktop app
         env:
           DSH_DESKTOP_UNSIGNED: "1"
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-desktop-cache
         run: node scripts/package-desktop.mjs ${{ matrix.target }} --dir && node scripts/smoke-upstream-desktop.mjs
 
   package-windows:
@@ -266,6 +286,15 @@ jobs:
               Write-Host "could not exclude ${path}: $($_.Exception.Message)"
             }
           }
+      - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}\dsh-desktop-cache
+            .build/downloads
+          key: dsh-pkg-${{ runner.os }}-win-x64-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-bundled-market.mjs') }}
+          restore-keys: |
+            dsh-pkg-${{ runner.os }}-win-x64-
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
@@ -275,4 +304,5 @@ jobs:
       - name: 打包未签名 Windows 目录产物 / Package unsigned Windows unpacked directory
         env:
           DSH_DESKTOP_UNSIGNED: "1"
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-desktop-cache
         run: node scripts/package-desktop.mjs win-x64 --dir
