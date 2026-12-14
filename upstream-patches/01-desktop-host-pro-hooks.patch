@@ -1,0 +1,81 @@
+diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
+index 5e6fea219f..20c4609e70 100644
+--- a/apps/desktop-host/src/index.ts
++++ b/apps/desktop-host/src/index.ts
+@@ -45,7 +45,10 @@ async function main(): Promise<void> {
+   const { values, positionals: [pnpm, nodeBin] } = parseArgs({
+     args: process.argv.slice(5),
+     allowPositionals: true,
+-    options: { 'frame-receiver-path': { type: 'string' } },
++    options: {
++      'frame-receiver-path': { type: 'string' },
++      'patch-file': { type: 'string', multiple: true },
++    },
+   })
+   const receiverPath = values['frame-receiver-path']
+   if (receiverPath !== undefined && !isAbsolute(receiverPath)) throw new Error('--frame-receiver-path must be absolute')
+@@ -58,7 +61,7 @@ async function main(): Promise<void> {
+     environment: loadLayeredEnv('dsh'),
+     profile: 'desktop',
+     resolvedProfile: { profile, installAnchor },
+-    patchFiles: [],
++    patchFiles: values['patch-file'] ?? [],
+     args: ['--no-open', '--host', '127.0.0.1', '--port', '0'],
+     ...(pnpm === undefined ? {} : {
+       packageManager: {
+diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
+index 3eac24036c..f00d30ef8c 100644
+--- a/apps/desktop/src/host-process.ts
++++ b/apps/desktop/src/host-process.ts
+@@ -1,6 +1,7 @@
+ /** Electron Node-mode child lifecycle for the shared Web application. */
+ 
+ import { spawn, type ChildProcess, type Serializable } from 'node:child_process'
++import { existsSync } from 'node:fs'
+ import { DesktopParentAuthentication } from './parent-authentication.ts'
+ import { join } from 'node:path'
+ import { z } from 'zod'
+@@ -210,6 +211,8 @@ export interface DesktopHostProcessOptions {
+   readonly onPluginOperation?: (record: PluginOperationRecord) => void
+   /** Feature exchanges attached before the spawned Host sends its first message. */
+   readonly channels?: readonly DesktopHostChannel[]
++  /** Additional Cordis overlay patch files applied above profile and home patches. */
++  readonly patchFiles?: readonly string[]
+ }
+ 
+ /** One Web backend running under the Electron executable in Node mode. */
+@@ -255,6 +258,12 @@ export class DesktopHostProcess {
+     if (this.child !== undefined) return this.readyPromise
+     const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
+     const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
++    const resourceOverlay = typeof process.resourcesPath === 'string'
++      ? join(process.resourcesPath, 'pro-overlay.patch.yml')
++      : undefined
++    const patchFiles = this.options.patchFiles ?? (
++      resourceOverlay !== undefined && existsSync(resourceOverlay) ? [resourceOverlay] : []
++    )
+     const child = spawn(this.node, [
+       '--expose-internals',
+       ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
+@@ -265,6 +274,7 @@ export class DesktopHostProcess {
+       primaryRuntime ?? '',
+       ...packageManager === undefined ? [] : [packageManager.pnpm, packageManager.nodeBin],
+       ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
++      ...patchFiles.flatMap(file => ['--patch-file', file]),
+     ], {
+       cwd: this.projectDir,
+       env: desktopNodeEnvironment(this.node, undefined, environment),
+diff --git a/packages/subprocess/subprocess/src/index.ts b/packages/subprocess/subprocess/src/index.ts
+index b134ffb6c1..6575937ffe 100644
+--- a/packages/subprocess/subprocess/src/index.ts
++++ b/packages/subprocess/subprocess/src/index.ts
+@@ -73,7 +73,8 @@ export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
+ export function scrubbedParentEnv(): Record<string, string> {
+   const env: Record<string, string> = {}
+   for (const [key, value] of Object.entries(process.env)) {
+-    if (value !== undefined && !SENSITIVE_ENV_PATTERN.test(key) && !key.toUpperCase().startsWith(DSH_ENV_PREFIX)) env[key] = value
++    const upper = key.toUpperCase()
++    if (value !== undefined && !SENSITIVE_ENV_PATTERN.test(key) && !upper.startsWith(DSH_ENV_PREFIX) && upper !== 'ELECTRON_RUN_AS_NODE') env[key] = value
+   }
+   // A child Node ignores the inherited proxy variables unless the flag this adds is set, so an MCP
+   // stdio server or subagent CLI would connect directly while its parent proxies. The same overlay

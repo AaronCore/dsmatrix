@@ -144,6 +144,9 @@ function installOfficeNodePackages(runtimeRoot, manifest) {
     rmSync(nodeModules, { recursive: true, force: true })
     mkdirSync(nodeModules, { recursive: true })
     cpSync(join(stageDir, 'node_modules'), nodeModules, { recursive: true, dereference: true })
+    rmSync(join(nodeModules, '.bin'), { recursive: true, force: true })
+    rmSync(join(nodeModules, '.pnpm'), { recursive: true, force: true })
+    rmSync(join(nodeModules, '.modules.yaml'), { force: true })
 
     const requiredModules = Object.keys(packManifest.dependencies)
     const verifyCode = `const { createRequire } = require('node:module'); const req = createRequire(${JSON.stringify(join(nodeModules, '_probe.js'))}); for (const name of ${JSON.stringify(requiredModules)}) { req.resolve(name); }`

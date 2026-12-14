@@ -1,0 +1,6 @@
+- id: remote-config
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true

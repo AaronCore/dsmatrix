@@ -1,0 +1,206 @@
+import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const ROOT_DIR = resolve(import.meta.dirname, '..')
+const UPSTREAM_DESKTOP_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop')
+
+function assert(condition, message) {
+  if (!condition) throw new Error(`smoke-upstream-desktop: ${message}`)
+}
+
+function defaultAppBundle() {
+  const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8'))
+  const archDir = process.arch === 'arm64' ? 'mac-arm64' : 'mac'
+  return {
+    appPath: join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', `mac-${process.arch}`, 'unsigned-artifacts', archDir, 'DSH Desktop Pro.app'),
+    expectedVersion: process.env.DSH_PRO_APP_VERSION?.trim() || pkg.version,
+  }
+}
+
+function readPlistJson(plistPath) {
+  const stdout = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], { encoding: 'utf8' })
+  return JSON.parse(stdout)
+}
+
+function findCuaHelperBundles(dshUnpackedRoot) {
+  const base = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-macos', 'native', 'bin')
+  const bundles = []
+  for (const archDir of readdirSync(base)) {
+    const archPath = join(base, archDir)
+    const currentPath = join(archPath, 'current.json')
+    if (!existsSync(currentPath)) continue
+    const { bundle } = JSON.parse(readFileSync(currentPath, 'utf8'))
+    const appPath = join(archPath, bundle, 'DSH Computer Use.app')
+    if (existsSync(appPath)) bundles.push(appPath)
+  }
+  return bundles
+}
+
+async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay }) {
+  const subprocessEntry = pathToFileURL(join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-subprocess', 'lib', 'index.js')).href
+  const probeScript = [
+    `const { scrubbedParentEnv } = await import(${JSON.stringify(subprocessEntry)});`,
+    "const scrubbed = scrubbedParentEnv();",
+    "if (Object.hasOwn(scrubbed, 'ELECTRON_RUN_AS_NODE')) {",
+    "  throw new Error('ELECTRON_RUN_AS_NODE leaked in scrubbedParentEnv');",
+    '}',
+    "console.log('subprocess-env-ok');",
+  ].join('\n')
+
+  const scratch = mkdtempSync(join(tmpdir(), 'dsh-pro-smoke-'))
+  try {
+    const probePath = join(scratch, 'probe.mjs')
+    writeFileSync(probePath, probeScript, 'utf8')
+    const probeOut = execFileSync(electronBin, ['--expose-internals', probePath], {
+      cwd: scratch,
+      encoding: 'utf8',
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    })
+    assert(probeOut.includes('subprocess-env-ok'), 'ELECTRON_RUN_AS_NODE check failed')
+
+    const dshHome = join(scratch, 'dsh-home')
+    const profileDir = join(dshHome, 'profiles', 'desktop')
+    mkdirSync(profileDir, { recursive: true })
+
+    const hostEntry = join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
+    const officialBundlesEntry = pathToFileURL(join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-official-bundles', 'lib', 'index.js')).href
+    const initBundlesScript = `import { PROFILE_TEMPLATES } from ${JSON.stringify(officialBundlesEntry)}; console.log(JSON.stringify([...PROFILE_TEMPLATES.web.bundles, '@deepseek-ai/dsh-desktop-host']));`
+    const initScriptPath = join(scratch, 'bundles.mjs')
+    writeFileSync(initScriptPath, initBundlesScript, 'utf8')
+    const bundlesJson = execFileSync(electronBin, ['--expose-internals', initScriptPath], {
+      cwd: scratch,
+      encoding: 'utf8',
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    }).trim()
+    writeFileSync(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ name: '@deepseek-ai/dsh-desktop-runtime', private: true, version: '0.0.0', dsh: { profile: { bundles: JSON.parse(bundlesJson) } } }),
+      'utf8',
+    )
+    const secret = randomBytes(32).toString('base64url')
+    const ready = await new Promise((resolveReady, rejectReady) => {
+      const child = spawn(
+        electronBin,
+        ['--expose-internals', hostEntry, dshRoot, profileDir, primaryRuntime, '--patch-file', proOverlay],
+        {
+          cwd: profileDir,
+          env: {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: '1',
+            DSH_HOME: dshHome,
+            HOME: scratch,
+            DSH_CLIENT_VERSION: '0.3.0-rc.2',
+          },
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        },
+      )
+      let stderr = ''
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        rejectReady(new Error(`desktop-host timed out waiting for ready; stderr=${stderr}`))
+      }, 45_000)
+
+      child.on('message', (msg) => {
+        if (!msg || typeof msg !== 'object') return
+        if (msg.type === 'starting') {
+          child.send({ type: 'desktop-auth', secret })
+        } else if (msg.type === 'ready') {
+          clearTimeout(timer)
+          child.send({ type: 'shutdown' })
+          setTimeout(() => child.kill('SIGTERM'), 1000).unref()
+          resolveReady(msg)
+        } else if (msg.type === 'fatal') {
+          clearTimeout(timer)
+          child.kill('SIGKILL')
+          rejectReady(new Error(`desktop-host fatal: ${msg.message}\n${msg.diagnostic ?? stderr}`))
+        }
+      })
+      child.on('exit', (code) => {
+        if (code && code !== 0) {
+          clearTimeout(timer)
+          rejectReady(new Error(`desktop-host exited early with ${code}; stderr=${stderr}`))
+        }
+      })
+    })
+    assert(typeof ready.url === 'string' && ready.url.startsWith('http://127.0.0.1:'), `unexpected host url: ${String(ready.url)}`)
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+export async function runSmoke() {
+  if (process.platform !== 'darwin') {
+    throw new Error('smoke-upstream-desktop currently targets macOS unpacked bundle')
+  }
+  const { appPath, expectedVersion } = defaultAppBundle()
+  assert(existsSync(appPath), `missing app bundle at ${appPath}`)
+
+  const contents = join(appPath, 'Contents')
+  const resources = join(contents, 'Resources')
+  const electronBin = join(contents, 'MacOS', 'DSH Desktop Pro')
+  assert(existsSync(electronBin), `missing executable at ${electronBin}`)
+
+  const plist = readPlistJson(join(contents, 'Info.plist'))
+  assert(plist.CFBundleIdentifier === 'io.github.bruc3van.dsh-desktop', `unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`)
+  assert(plist.CFBundleName === 'DSH Desktop Pro', `unexpected CFBundleName: ${plist.CFBundleName}`)
+  assert(plist.CFBundleShortVersionString === expectedVersion, `unexpected CFBundleShortVersionString: ${plist.CFBundleShortVersionString} !== ${expectedVersion}`)
+  const schemes = (plist.CFBundleURLTypes ?? []).flatMap((item) => item.CFBundleURLSchemes ?? [])
+  assert(schemes.includes('dsh-pro') && !schemes.includes('dsh'), `unexpected URL schemes: ${JSON.stringify(schemes)}`)
+
+  const proOverlay = join(resources, 'pro-overlay.patch.yml')
+  const primaryRuntime = join(resources, 'runtime', 'primary-runtime')
+  const dshRoot = join(resources, 'app.asar', 'dsh')
+  const dshUnpackedRoot = join(resources, 'app.asar.unpacked', 'dsh')
+  const frameForwarding = join(resources, 'app.asar.unpacked', 'lib', 'native', `darwin-${process.arch}`, 'frame-forwarding.node')
+  const cuaAnimator = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-animations', 'native', 'bin', `darwin-${process.arch}`, 'dsh-cua-animator')
+  for (const required of [
+    proOverlay,
+    join(resources, 'policy-plugin.mjs'),
+    join(resources, 'workbench-plugin', 'package.json'),
+    join(resources, 'NOTICE'),
+    join(resources, 'pro-icons'),
+    join(primaryRuntime, 'runtime.json'),
+    dshUnpackedRoot,
+    frameForwarding,
+    cuaAnimator,
+  ]) {
+    assert(existsSync(required), `missing packaged resource: ${required}`)
+  }
+
+  const overlayContent = readFileSync(proOverlay, 'utf8')
+  for (const disabledId of ['remote-config', 'desktop-product-telemetry', 'product-analytics']) {
+    assert(overlayContent.includes(`id: ${disabledId}`) && overlayContent.includes('disabled: true'), `overlay missing disabled entry ${disabledId}`)
+  }
+
+  const runtimeManifest = JSON.parse(readFileSync(join(primaryRuntime, 'runtime.json'), 'utf8'))
+  for (const pkg of ['defusedxml', 'pdfplumber', 'reportlab', 'matplotlib']) {
+    assert(Object.hasOwn(runtimeManifest.pythonPackages, pkg), `primary-runtime missing ${pkg}`)
+  }
+
+  const pythonBin = join(primaryRuntime, 'dependencies', 'python', 'bin', 'python3')
+  execFileSync(
+    pythonBin,
+    ['-I', '-B', '-c', 'import defusedxml, pdfplumber, reportlab, matplotlib, numpy, pandas, docx, pptx, openpyxl, PIL, lxml, xlsxwriter, pypdf'],
+    { env: { PATH: '' }, stdio: 'pipe' },
+  )
+
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', appPath], { stdio: 'pipe' })
+  const helperBundles = findCuaHelperBundles(dshUnpackedRoot)
+  assert(helperBundles.length === 2, `expected 2 DSH Computer Use.app helper bundles, found ${helperBundles.length}`)
+  for (const helper of helperBundles) {
+    execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', helper], { stdio: 'pipe' })
+    execFileSync('/usr/bin/xcrun', ['stapler', 'validate', helper], { stdio: 'pipe' })
+  }
+
+  await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay })
+  console.log(`smoke-upstream-desktop ok (app=${appPath}, version=${expectedVersion}, helpers=${helperBundles.length})`)
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  await runSmoke()
+}

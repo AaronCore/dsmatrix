@@ -130,7 +130,8 @@ function checkNoUpstreamImportsInPro() {
       }
       if (!/\.(ts|tsx|mts|cts|js|mjs|cjs)$/u.test(entry.name)) continue
       const content = readFileSync(fullPath, 'utf8')
-      if (content.includes('upstream/deepseek-harness') || /['"]@deepseek-ai\//u.test(content)) {
+      const hasUpstreamImport = /(?:^|\n)\s*import\s+(?:type\s+)?(?:[^'"\n;]+\bfrom\s+)?['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)|(?:^|\n)\s*export\s+(?:type\s+)?(?:\*|\{[^}\n]+\})\s+from\s+['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)|\b(?:import|require)\s*\(\s*['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)/u.test(content)
+      if (hasUpstreamImport) {
         throw new Error(`src/pro isolation violation in ${fullPath}: must not import upstream packages`)
       }
     }

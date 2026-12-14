@@ -1,0 +1,131 @@
+diff --git a/apps/desktop/electron-builder.config.mjs b/apps/desktop/electron-builder.config.mjs
+index 4b2a131627..82c1df8934 100644
+--- a/apps/desktop/electron-builder.config.mjs
++++ b/apps/desktop/electron-builder.config.mjs
+@@ -1,5 +1,20 @@
+ /** Ordinary release entry; qualification imports the environment-independent factory. */
++import { existsSync } from 'node:fs'
++import { resolve } from 'node:path'
++import { pathToFileURL } from 'node:url'
+ import { createElectronBuilderConfig } from './scripts/electron-builder-config.mjs'
+ 
++const proRoot = process.env.DSH_PRO_ROOT ? resolve(process.env.DSH_PRO_ROOT) : resolve(import.meta.dirname, '..', '..', '..', '..')
++const proOverlayPath = resolve(proRoot, 'scripts', 'pro-builder-overlay.mjs')
++const hasProOverlay = existsSync(proOverlayPath)
++if (hasProOverlay && !process.env.DSH_DESKTOP_APP_ID) {
++  process.env.DSH_DESKTOP_APP_ID = 'io.github.bruc3van.dsh-desktop'
++}
++
++const baseConfig = createElectronBuilderConfig()
++const finalConfig = hasProOverlay
++  ? (await import(pathToFileURL(proOverlayPath).href)).applyProBuilderOverlay(baseConfig, process.env)
++  : baseConfig
++
+ export { createElectronBuilderConfig }
+-export default createElectronBuilderConfig()
++export default finalConfig
+diff --git a/apps/desktop/scripts/desktop-build-paths.mjs b/apps/desktop/scripts/desktop-build-paths.mjs
+index ee631a782b..f4d4d764ea 100644
+--- a/apps/desktop/scripts/desktop-build-paths.mjs
++++ b/apps/desktop/scripts/desktop-build-paths.mjs
+@@ -106,13 +106,15 @@ export function preparedElectronExecutable(directory, platform) {
+  */
+ export function unpackedDesktopPaths(artifacts, target) {
+   assertSupportedTarget(target)
++  const productName = process.env.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'
++  const linuxExecutable = process.env.DSH_PRO_LINUX_EXECUTABLE?.trim() || 'deepseek-harness'
+   if (target === 'win-x64' || target === 'linux-x64') {
+     const windows = target === 'win-x64'
+     const root = join(artifacts, windows ? 'win-unpacked' : 'linux-unpacked')
+-    return { executable: join(root, windows ? 'DeepSeek Harness.exe' : 'deepseek-harness'), resources: join(root, 'resources') }
++    return { executable: join(root, windows ? `${productName}.exe` : linuxExecutable), resources: join(root, 'resources') }
+   }
+-  const root = join(artifacts, target === 'mac-arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app', 'Contents')
+-  return { executable: join(root, 'MacOS', 'DeepSeek Harness'), resources: join(root, 'Resources') }
++  const root = join(artifacts, target === 'mac-arm64' ? 'mac-arm64' : 'mac', `${productName}.app`, 'Contents')
++  return { executable: join(root, 'MacOS', productName), resources: join(root, 'Resources') }
+ }
+ 
+ /**
+diff --git a/apps/desktop/scripts/desktop-package-environment.mjs b/apps/desktop/scripts/desktop-package-environment.mjs
+index 48a66b457a..0e2852f288 100644
+--- a/apps/desktop/scripts/desktop-package-environment.mjs
++++ b/apps/desktop/scripts/desktop-package-environment.mjs
+@@ -133,7 +133,7 @@ export function validateDesktopPackageEnvironment(environment, target, options =
+     }
+     return
+   }
+-  if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)
++  if (!options.unsigned) resolveDesktopPolicyEnvironment(environment)
+   if (target.platform === 'darwin') resolveMacOSPackageSettings(environment)
+   else resolveWindowsPackageSettings(environment)
+   if (options.unsigned) return
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 8061e5493e..bd20da1705 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -68,7 +68,7 @@ export function createElectronBuilderConfig(
+   if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
+   const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
+   const packagesWindows = resolvedPlatform === 'win32'
+-  const policy = !packagesWindows && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
++  const policy = unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
+   if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
+   const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
+   if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
+diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
+index 0142f9d745..978325d412 100644
+--- a/apps/desktop/scripts/package-target.ts
++++ b/apps/desktop/scripts/package-target.ts
+@@ -1,7 +1,7 @@
+ /** Build one release target with matching Electron and dsh architecture. */
+ 
+-import { spawn } from 'node:child_process'
+-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
++import { spawn, execFileSync } from 'node:child_process'
++import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+ import { parseArgs } from 'node:util'
+ import { join, resolve } from 'node:path'
+ import {
+@@ -350,7 +350,7 @@ async function main(): Promise<void> {
+   if (invocation.skipNotarization) {
+     process.stdout.write('desktop package: skipping notarization and stapling; internal debugging only, not qualified for distribution or update publishing\n')
+   }
+-  const environment = (target.platform !== 'win32' && invocation.unsigned)
++  const environment = invocation.unsigned
+     ? localUnsignedPackageEnvironment()
+     : loadDesktopPackageEnvironment(target.platform, process.env, APP_ROOT, {
+       unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
+@@ -441,11 +441,19 @@ export async function packageTarget(
+   const artifactsRoot = desktopArtifactOutput(buildPaths, invocation).directory
+   const buildEnv = withoutWindowsSigningEnvironment(withoutDesktopUploadCredentials(
+     desktopElectronBuilderEnvironment(environment, invocation.unsigned)))
++  const proRoot = process.env.DSH_PRO_ROOT ? resolve(process.env.DSH_PRO_ROOT) : resolve(REPOSITORY_ROOT, '..', '..')
++  const proExtendScript = join(proRoot, 'scripts', 'extend-primary-runtime.mjs')
++  const proBuilderOverlay = join(proRoot, 'scripts', 'pro-builder-overlay.mjs')
+   const targetEnv: NodeJS.ProcessEnv = {
+     ...buildEnv,
+     DSH_DESKTOP_MACOS_SKIP_NOTARIZATION: invocation.skipNotarization ? '1' : '0',
+     DSH_DESKTOP_TARGET_PLATFORM: target.platform,
+     DSH_DESKTOP_TARGET_ARCH: target.arch,
++    ...(existsSync(proBuilderOverlay) ? {
++      DSH_PRO_ROOT: proRoot,
++      DSH_PRO_PRODUCT_NAME: process.env.DSH_PRO_PRODUCT_NAME ?? 'DSH Desktop Pro',
++      DSH_PRO_LINUX_EXECUTABLE: process.env.DSH_PRO_LINUX_EXECUTABLE ?? 'dsh-desktop',
++    } : {}),
+   }
+   const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
+   const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, invocation.unsigned)
+@@ -549,6 +557,12 @@ export async function packageTarget(
+     await pack()
+     await prepareRuntime()
+   }
++  if (existsSync(proExtendScript) && target.platform === process.platform && target.arch === process.arch) {
++    execFileSync(process.execPath, [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')], {
++      stdio: 'inherit',
++      env: downloadEnv,
++    })
++  }
+   if (signPrimaryRuntime) await execute(['run', 'sign:primary-runtime'], electronBuilderEnv)
+   await execute(['run', 'prepare:packages'], targetEnv)
+   await execute(['run', 'prepare:dsh', ...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])], downloadEnv)
