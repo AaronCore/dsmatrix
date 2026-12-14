@@ -329,3 +329,43 @@ index 7911b46c5b..9e6c871491 100644
 +  application.on('second-instance', (_event, argv, workingDirectory) => { focusOwner(argv, workingDirectory) })
    return true
  }
+diff --git a/apps/desktop/tests/preload-app.spec.ts b/apps/desktop/tests/preload-app.spec.ts
+index e216554b56..78719be0d8 100644
+--- a/apps/desktop/tests/preload-app.spec.ts
++++ b/apps/desktop/tests/preload-app.spec.ts
+@@ -314,32 +314,10 @@ it.each(['dsh-app://app/?next', 'dsh-app://app/#part', 'https://example.com/'])(
+ })
+ 
+ 
+-it('exposes channel choices and scoped subscriptions without exposing updater objects', async () => {
++it('omits upstream channel switching and platform overlay APIs under Pro preload', async () => {
+   vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
+   await import('../src/preload-app.ts')
+   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+-  await api.updates.channels.get()
+-  await api.updates.channels.set('stable')
+-  expect(electron.ipcRenderer.invoke.mock.calls).toEqual([[DESKTOP_IPC.updatesChannelGet], [DESKTOP_IPC.updatesChannelSet, 'stable']])
+-  const listener = vi.fn()
+-  const dispose = api.updates.channels.subscribe(listener)
+-  const handler = electron.ipcRenderer.on.mock.calls.find(([channel]) => channel === DESKTOP_IPC.updatesChannelChanged)?.[1] as
+-    (event: unknown, state: unknown) => void
+-  const state = { channel: 'stable', unlocked: false, changing: false }
+-  handler({}, state)
+-  expect(listener).toHaveBeenCalledWith(state)
+-  dispose()
+-  expect(electron.ipcRenderer.off).toHaveBeenCalledWith(DESKTOP_IPC.updatesChannelChanged, handler)
+-})
+-
+-
+-it('exposes nightly confirmation separately from public channel selection', async () => {
+-  vi.stubGlobal('location', new URL('dsh-app://app/'))
+-  await import('../src/preload-app.ts')
+-  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+-  await api.updates.channels.set('develop')
+-  await api.updates.channels.unlockNightly()
+-  expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
+-    [DESKTOP_IPC.updatesChannelSet, 'develop'], [DESKTOP_IPC.updatesChannelUnlock],
+-  ])
++  expect(api.updates.channels).toBeUndefined()
++  expect(electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshPlatform')).toBeUndefined()
+ })

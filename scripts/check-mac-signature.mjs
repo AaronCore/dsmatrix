@@ -36,6 +36,7 @@ function findApp() {
   const searchRoots = [
     join(APP_DIR, 'release'),
     join(APP_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop', '.desktop-build', 'targets', `mac-${process.arch}`, 'artifacts'),
+    join(APP_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop', '.desktop-build', 'targets', `mac-${process.arch}`, 'unsigned-artifacts'),
   ]
   const candidates = searchRoots.flatMap((root) => (
     existsSync(root)

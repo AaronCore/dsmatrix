@@ -39,7 +39,8 @@ function normalizeExtraEntries(existing) {
 export function applyProBuilderOverlay(baseConfig, env = process.env) {
   const proVersion = resolveProAppVersion(env)
   const unsigned = env.DSH_DESKTOP_UNSIGNED === '1'
-  const artifactSuffix = unsigned ? '-unsigned' : ''
+  const releaseMode = env.DSH_PRO_RELEASE === '1'
+  const artifactSuffix = releaseMode || !unsigned ? '' : '-unsigned'
 
   const proFiles = [
     ...(existsSync(join(BUILD_DIR, 'pro-extension.mjs'))

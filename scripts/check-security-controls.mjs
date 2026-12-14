@@ -15,8 +15,8 @@ import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { identityConfigFingerprint } from '../apps/server/src/identity/fingerprint.ts'
-import { createEnterpriseController } from '../src/main/enterprise/controller.ts'
-import { PLAIN_CODEC, ServerSession, SessionError } from '../src/main/enterprise/server-session.ts'
+import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
+import { PLAIN_CODEC, ServerSession, SessionError } from '../src/pro/enterprise/server-session.ts'
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-security-check-'))
 const upstream = createServer((req, res) => {

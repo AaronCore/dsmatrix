@@ -1,17 +1,15 @@
 /**
- * Verification for `.build/workbench-plugin`, overlay YAML generation,
- * `--patch` spawn args, and SVG logo sanitization.
+ * Verification for `.build/workbench-plugin`, SVG logo sanitization, and Agent runtime copy helpers.
  * @module desktop/scripts/check-workbench-plugin
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { build } from 'esbuild'
-import { load as parseYaml } from 'js-yaml'
 import { logoToSafeImageUrl, validateSafeLogoSvg } from '@dsh-desktop-pro/protocol'
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
@@ -37,64 +35,6 @@ console.log('✓ .build/workbench-plugin artifacts and ModuleLoader handshake ve
 
 const tempDir = mkdtempSync(join(tmpdir(), 'dsh-workbench-plugin-check-'))
 try {
-  const helperOut = join(tempDir, 'workbench-plugin.mjs')
-  await build({
-    entryPoints: [join(APP_DIR, 'src', 'main', 'workbench-plugin.ts')],
-    bundle: true,
-    platform: 'node',
-    format: 'esm',
-    outfile: helperOut,
-    logLevel: 'silent',
-  })
-  const helper = await import(pathToFileURL(helperOut).href)
-  const winPath = 'C:\\Program Files\\DSH Desktop Pro\\resources\\workbench-plugin\\lib\\index.js'
-  const yaml = helper.renderWorkbenchPatchYaml(winPath)
-  const parsed = parseYaml(yaml)
-  assert.ok(Array.isArray(parsed) && parsed.length === 1)
-  assert.equal(parsed[0].insert[0].id, helper.WORKBENCH_PLUGIN_ID)
-  assert.equal(parsed[0].insert[0].name, 'C:/Program Files/DSH Desktop Pro/resources/workbench-plugin/lib/index.js')
-
-  const written = helper.writeWorkbenchOverlayPatch(tempDir, winPath)
-  assert.equal(readFileSync(written, 'utf8'), yaml)
-
-  assert.equal(helper.runtimeSupportsWorkbenchPatch(undefined), false)
-  assert.equal(helper.runtimeSupportsWorkbenchPatch(''), false)
-  assert.equal(helper.runtimeSupportsWorkbenchPatch('0.2.2-rc.5'), true)
-  assert.equal(helper.runtimeSupportsWorkbenchPatch('0.2.3-alpha.3'), true)
-  assert.equal(helper.runtimeSupportsWorkbenchPatch('0.1.5'), false)
-  console.log('✓ overlay YAML formatting, Windows path normalization, and runtime version gate verified')
-
-  // Verify brandWindowTitle treats replacement patterns ($&, $1) literally.
-  const mainWinOut = join(tempDir, 'main-window.mjs')
-  await build({
-    entryPoints: [join(APP_DIR, 'src', 'main', 'main-window.ts')],
-    bundle: true,
-    platform: 'node',
-    format: 'esm',
-    plugins: [{
-      name: 'stub-electron',
-      setup(pluginBuild) {
-        pluginBuild.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub-electron' }))
-        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-electron' }, () => ({
-          contents: 'export const BrowserWindow = {}; export const Menu = {}; export const clipboard = {}; export const dialog = {}; export const nativeImage = {}; export const screen = {}; export const shell = {}; export const app = { isPackaged: false, setActivationPolicy() {} };',
-          loader: 'js',
-        }))
-      },
-    }],
-    outfile: mainWinOut,
-    logLevel: 'silent',
-  })
-  const mainWin = await import(pathToFileURL(mainWinOut).href)
-  assert.equal(mainWin.brandWindowTitle('DeepSeek Harness - Chat', 'ACME $& $1'), 'ACME $& $1 - Chat')
-
-  const observerSource = readFileSync(join(APP_DIR, 'src', 'main', 'preload', 'settings-observer.ts'), 'utf8')
-  const watchFn = observerSource.slice(observerSource.indexOf('export function watchSettingsDialog'))
-  const teardownAt = watchFn.lastIndexOf('return () => {')
-  if (teardownAt < 0 || !watchFn.slice(teardownAt, teardownAt + 600).includes('setWorkbenchPluginMounted(false)')) {
-    throw new Error('watchSettingsDialog teardown must call setWorkbenchPluginMounted(false)')
-  }
-  console.log('✓ settings observer teardown clears workbenchPluginMounted')
-
   const cleanSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0%" stop-color="#000"/></linearGradient></defs><circle fill="url(#g)" cx="12" cy="12" r="10"/></svg>'
   assert.equal(validateSafeLogoSvg('  ' + cleanSvg + '  '), cleanSvg)
   assert.ok(logoToSafeImageUrl('<svg viewBox="0 0 24 24"><rect width="20" height="20"/></svg>')?.startsWith('data:image/svg+xml;charset=utf-8,'))
@@ -404,27 +344,18 @@ try {
   assert.ok(entQuotaToastJson.includes('wb.footer.quotaExhaustedTitle') && entQuotaToastJson.includes('dsh_wb_toastClose'), 'quota-exhausted toast must offer a close button')
   footerProps.hooks.workbench.patch({ quotas: [] })
 
-  // Verify standalone settings script serializes formatAgentRuntimeError & describeAgentRuntime cleanly with valid syntax.
-  const settingsScriptOut = join(tempDir, 'settings-script.mjs')
+  // Verify pure Agent runtime copy helpers formatAgentRuntimeError & describeAgentRuntime.
+  const copyOut = join(tempDir, 'agent-runtime-copy.mjs')
   await build({
-    entryPoints: [join(APP_DIR, 'src', 'main', 'pages', 'settings-script.ts')],
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'agent-runtime-copy.ts')],
     bundle: true,
     platform: 'node',
     format: 'esm',
-    outfile: settingsScriptOut,
+    outfile: copyOut,
     logLevel: 'silent',
   })
-  const { renderSettingsPageScript } = await import(pathToFileURL(settingsScriptOut).href)
+  const helpers = await import(pathToFileURL(copyOut).href)
   for (const zhFlag of [true, false]) {
-    const scriptText = renderSettingsPageScript(zhFlag)
-    assert.ok(scriptText.includes('const formatAgentRuntimeError='), 'standalone settings script must serialize formatAgentRuntimeError')
-    assert.ok(scriptText.includes('const describeAgentRuntime='), 'standalone settings script must serialize describeAgentRuntime')
-    new vm.Script(scriptText)
-    const helperEnd = scriptText.indexOf('const $ =')
-    assert.ok(helperEnd > 0, 'standalone settings script must define helper functions before DOM wiring')
-    const helpers = new vm.Script(
-      scriptText.slice(0, helperEnd) + '; ({ formatAgentRuntimeError, describeAgentRuntime })',
-    ).runInNewContext({})
     assert.equal(typeof helpers.formatAgentRuntimeError, 'function')
     assert.equal(typeof helpers.describeAgentRuntime, 'function')
 
@@ -478,27 +409,19 @@ try {
     )
   }
 
-  // Verify settings.ts HTML DOM IDs cover every $("...") lookup in settings-script.ts.
-  const settingsPageOut = join(tempDir, 'settings-page.mjs')
-  const emptyElectronStub = join(tempDir, 'electron-empty.mjs')
-  writeFileSync(emptyElectronStub, 'export const app = {}; export const net = {}; export const shell = {};\n')
+  // Verify standalone shell-pages HTML renderers compile cleanly.
+  const shellPagesOut = join(tempDir, 'shell-pages.mjs')
   await build({
-    entryPoints: [join(APP_DIR, 'src', 'main', 'pages', 'settings.ts')],
+    entryPoints: [join(APP_DIR, 'src', 'pro', 'shell-pages', 'index.ts')],
     bundle: true,
     platform: 'node',
     format: 'esm',
-    alias: { electron: emptyElectronStub },
-    outfile: settingsPageOut,
+    outfile: shellPagesOut,
     logLevel: 'silent',
   })
-  const { renderSettingsPageHtml } = await import(pathToFileURL(settingsPageOut).href)
-  const settingsHtml = renderSettingsPageHtml(true, '')
-  const settingsScriptText = renderSettingsPageScript(true)
-  const htmlIds = new Set([...settingsHtml.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]))
-  const referencedIds = new Set([...settingsScriptText.matchAll(/\$\("([^"]+)"\)/g)].map(m => m[1]))
-  for (const id of referencedIds) {
-    assert.ok(htmlIds.has(id), 'settings.ts HTML missing DOM id referenced by settings-script.ts: ' + id)
-  }
+  const shellPages = await import(pathToFileURL(shellPagesOut).href)
+  assert.ok(shellPages.renderOnboardingHtml({ chinese: true, dark: false }).includes('DSH Desktop Pro'))
+  assert.ok(shellPages.renderErrorHtml({ chinese: false, dark: true, message: 'boom' }).includes('boom'))
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })

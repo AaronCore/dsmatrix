@@ -14,22 +14,22 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
 import { generateOrganizationKey, signDocument } from '@dsh-desktop-pro/protocol'
-import { applyDesiredState, LEDGER_FILE, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, removeManagedConfiguration } from '../src/main/enterprise/reconcile.ts'
-import { createEnterpriseController } from '../src/main/enterprise/controller.ts'
-import { PLAIN_CODEC } from '../src/main/enterprise/server-session.ts'
-import { loadManagedSource } from '../src/main/enterprise/managed-source.ts'
-import { planPluginSync, pluginRegistries, removeManagedPlugins, runPluginSync, syncManagedPlugins } from '../src/main/enterprise/plugin-sync.ts'
-import { assertManagedMcpEdit, createGuard, DEFAULT_MESSAGE, installManagedMcpGuard, maskableNames } from '../src/main/enterprise/policy-plugin.ts'
-import { createPluginPolicyReader } from '../src/main/enterprise/plugin-policy-cache.ts'
+import { applyDesiredState, LEDGER_FILE, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, removeManagedConfiguration } from '../src/pro/enterprise/reconcile.ts'
+import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
+import { PLAIN_CODEC } from '../src/pro/enterprise/server-session.ts'
+import { loadManagedSource } from '../src/pro/enterprise/managed-source.ts'
+import { planPluginSync, pluginRegistries, removeManagedPlugins, runPluginSync, syncManagedPlugins } from '../src/pro/enterprise/plugin-sync.ts'
+import { assertManagedMcpEdit, createGuard, DEFAULT_MESSAGE, installManagedMcpGuard, maskableNames } from '../src/pro/enterprise/policy-plugin.ts'
+import { createPluginPolicyReader } from '../src/pro/enterprise/plugin-policy-cache.ts'
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-enterprise-reconcile-'))
 const TEMPLATE = '# Your patch layer\n[]\n'
 let homes = 0
 function home({ patch = TEMPLATE, credentials, bundles = ['@deepseek-ai/dsh-base'], dependencies = {} } = {}) {
   const dir = join(work, 'h' + String(++homes))
-  mkdirSync(join(dir, 'profiles', 'web'), { recursive: true })
-  writeFileSync(join(dir, 'profiles', 'web', 'cordis.patch.yml'), patch)
-  writeFileSync(join(dir, 'profiles', 'web', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies, dsh: { profile: { bundles } } }, null, 2))
+  mkdirSync(join(dir, 'profiles', 'desktop'), { recursive: true })
+  writeFileSync(join(dir, 'profiles', 'desktop', 'cordis.patch.yml'), patch)
+  writeFileSync(join(dir, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies, dsh: { profile: { bundles } } }, null, 2))
   if (credentials !== undefined) writeFileSync(join(dir, '.credentials.yaml'), credentials, { mode: 0o600 })
   return dir
 }
@@ -73,7 +73,7 @@ try {
     assert.match(credentials, /DSH_ORG_KEY: sk-1/)
     assert.match(credentials, /MY_OWN_KEY: mine/, 'the person\'s own credential stays')
     assert.match(credentials, /client-connection\/browser-session/, 'records stay')
-    assert.ok(JSON.parse(read(dir, 'profiles', 'web', 'package.json')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'))
+    assert.ok(JSON.parse(read(dir, 'profiles', 'desktop', 'package.json')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'))
     const managedPatch = read(dir, 'cordis.patch.yml')
     for (const row of ['ui-settings-account', 'ui-account-notifications', 'deepseek-account']) {
       assert.match(managedPatch, new RegExp('id: "?' + row + '"?[\\s\\S]{0,80}disabled: true'), row + ' is disabled')
@@ -96,7 +96,7 @@ try {
     assert.match(read(dir, '.credentials.yaml'), /MY_OWN_KEY/)
     assert.equal(existsSync(join(dir, 'skills', 'acme', 'ref')), false, 'stale skill files go')
     assert.equal(read(dir, 'skills', 'acme', 'SKILL.md'), 'v2')
-    assert.equal(JSON.parse(read(dir, 'profiles', 'web', 'package.json')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'), false)
+    assert.equal(JSON.parse(read(dir, 'profiles', 'desktop', 'package.json')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'), false)
     const narrowerPatch = read(dir, 'cordis.patch.yml')
     assert.match(narrowerPatch, /id: ui-settings-account[\s\S]{0,80}disabled: true/, 'account rows stay hidden while managed')
     for (const id of ['ui-settings-models', 'llm-deepseek', 'llm-deepseek-account', 'llm-pi-ai']) {
@@ -111,7 +111,7 @@ try {
     assert.equal(existsSync(join(dir, 'skills', 'acme')), false)
     assert.equal(existsSync(join(dir, LEDGER_FILE)), false)
     assert.match(read(dir, '.credentials.yaml'), /MY_OWN_KEY/)
-    assert.equal(read(dir, 'profiles', 'web', 'cordis.patch.yml'), TEMPLATE, 'the patch layer returns to the user template')
+    assert.equal(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE, 'the patch layer returns to the user template')
     assert.doesNotMatch(read(dir, 'cordis.patch.yml'), /ui-settings-models|llm-pi-ai|web-search-deepseek/)
     console.log('✓ a narrower document and a wipe remove only what the client wrote')
   }
@@ -136,13 +136,13 @@ try {
       ],
     }
     assert.deepEqual(applyDesiredState(mcpState, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
-    const patch = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const patch = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.match(patch, /personal:/, 'personal static MCP entries survive the wholesale servers-map replacement')
     assert.match(patch, /enterprise:/, 'enterprise MCP is written')
     assert.match(patch, /command: enterprise-shared/, 'enterprise wins a same-named entry')
     assert.equal((patch.match(/--volume/g) ?? []).length, 2, 'repeated flags survive')
     applyDesiredState({ ...base, revision: 2 }, { dshHome: dir, policyPluginPath: policy })
-    const removed = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const removed = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.doesNotMatch(removed, /enterprise-shared|mcp\.acme\.example/, 'removed enterprise MCP entries leave with the managed block')
     assert.match(removed, /personal:/, 'personal entries remain when enterprise MCP is removed')
     console.log('✓ enterprise MCP entries merge by name with personal static entries and retract cleanly')
@@ -168,8 +168,8 @@ try {
     const dir = home()
     const stateWithMcp = { ...state, mcp: [{ name: 'corp-mcp', transport: 'streamable-http', url: 'https://mcp.acme.example/mcp' }] }
     assert.deepEqual(applyDesiredState(stateWithMcp, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
-    const patchFile = join(dir, 'profiles', 'web', 'cordis.patch.yml')
-    const current = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const patchFile = join(dir, 'profiles', 'desktop', 'cordis.patch.yml')
+    const current = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const userSettings = [
       '- id: ui-theme',
       '  config:',
@@ -184,7 +184,7 @@ try {
 
     const nextState = { ...stateWithMcp, revision: 2, tools: { deny: ['bash', 'pwsh'] } }
     assert.deepEqual(applyDesiredState(nextState, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
-    const updated = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const updated = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const blockStart = updated.indexOf(MANAGED_BLOCK_START)
     assert.ok(blockStart > 0, 'user entries are placed before the managed block')
     const beforeBlock = updated.slice(0, blockStart)
@@ -201,7 +201,7 @@ try {
     )
     writeFileSync(patchFile, withExtraSetting)
     removeManagedConfiguration({ dshHome: dir })
-    const afterRemove = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const afterRemove = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.doesNotMatch(afterRemove, new RegExp(MANAGED_BLOCK_START + '|' + MANAGED_BLOCK_END))
     assert.doesNotMatch(afterRemove, /ui-settings-account|llm-deepseek|dsh-desktop-pro-policy/)
     assert.match(afterRemove, /id:\s*ui-theme/)
@@ -212,8 +212,8 @@ try {
   }
   {
     const dir = home({ bundles: ['a', 'dsh-purge'], dependencies: { a: '1.0.0', 'dsh-purge': '1.0.0' } })
-    mkdirSync(join(dir, 'profiles', 'web', 'node_modules', 'a'), { recursive: true })
-    writeFileSync(join(dir, 'profiles', 'web', 'node_modules', 'a', 'package.json'), JSON.stringify({ version: '1.0.0' }))
+    mkdirSync(join(dir, 'profiles', 'desktop', 'node_modules', 'a'), { recursive: true })
+    writeFileSync(join(dir, 'profiles', 'desktop', 'node_modules', 'a', 'package.json'), JSON.stringify({ version: '1.0.0' }))
     const plan = planPluginSync({ ...base, plugins: { required: [{ name: 'a', spec: 'a@1.0.0' }, { name: 'b', spec: 'b@2.0.0' }], blocked: ['dsh-purge'] } }, dir)
     assert.deepEqual(plan, { install: [{ name: 'b', spec: 'b@2.0.0' }], remove: ['dsh-purge'] })
     const upgrade = planPluginSync({ ...base, plugins: { required: [{ name: 'a', spec: 'a@1.1.0' }] } }, dir)
@@ -232,9 +232,9 @@ try {
     }, { registries: regs, chinese: () => true })
     assert.deepEqual(problems, [])
     assert.deepEqual(calls, [
-      ['plugin', '--profile', 'web', 'remove', 'bad', '--config.registry=https://primary.example/'],
-      ['plugin', '--profile', 'web', 'add', 'pkg@1.0.0', '--registry=https://primary.example/'],
-      ['plugin', '--profile', 'web', 'add', 'pkg@1.0.0', '--registry=https://fallback.example/'],
+      ['plugin', '--profile', 'desktop', 'remove', 'bad', '--config.registry=https://primary.example/'],
+      ['plugin', '--profile', 'desktop', 'add', 'pkg@1.0.0', '--registry=https://primary.example/'],
+      ['plugin', '--profile', 'desktop', 'add', 'pkg@1.0.0', '--registry=https://fallback.example/'],
     ])
     const gitFail = await runPluginSync({ install: [{ name: 'g', spec: 'git+https://git.internal/a/b.git#' + 'a'.repeat(40) }], remove: [] }, async () => ({
       ok: false, output: 'fatal: unable to access https://git.internal/a/b.git/: Could not resolve host',
@@ -417,7 +417,7 @@ try {
       defaultModel: 'DeepSeek Chat',
       deniedTools: ['bash', 'terminal_open', 'terminal_close', 'web_fetch'],
     })
-    const { formatDeniedTools } = await import('../src/main/enterprise/tool-labels.ts')
+    const { formatDeniedTools } = await import('../src/pro/enterprise/tool-labels.ts')
     assert.equal(formatDeniedTools(st.policy.deniedTools, true), '运行 Bash 命令、终端会话、打开网页')
     assert.equal(formatDeniedTools(st.policy.deniedTools, false), 'Run Bash command, Terminal sessions, Fetch web pages')
     ctrl.stop()
@@ -462,9 +462,9 @@ try {
     const emptyManaged = join(work, 'backoff-managed')
     mkdirSync(entRoot, { recursive: true })
     mkdirSync(emptyManaged, { recursive: true })
-    mkdirSync(join(entRoot, 'dsh', 'profiles', 'web'), { recursive: true })
-    writeFileSync(join(entRoot, 'dsh', 'profiles', 'web', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
-    writeFileSync(join(entRoot, 'dsh', 'profiles', 'web', 'cordis.patch.yml'), TEMPLATE)
+    mkdirSync(join(entRoot, 'dsh', 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
+    writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
     const kp = generateKeyPairSync('ed25519')
     writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: baseUrl, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
@@ -542,9 +542,9 @@ try {
     const emptyManaged = join(work, 'revision-replay-managed')
     mkdirSync(entRoot, { recursive: true })
     mkdirSync(emptyManaged, { recursive: true })
-    mkdirSync(join(entRoot, 'dsh', 'profiles', 'web'), { recursive: true })
-    writeFileSync(join(entRoot, 'dsh', 'profiles', 'web', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
-    writeFileSync(join(entRoot, 'dsh', 'profiles', 'web', 'cordis.patch.yml'), TEMPLATE)
+    mkdirSync(join(entRoot, 'dsh', 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
+    writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
     const kp = generateKeyPairSync('ed25519')
     writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: baseUrl, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
@@ -575,7 +575,7 @@ try {
       assert.equal(ctrl.status().revision, 5, 'cache keeps the newer revision')
       assert.equal(JSON.parse(readFileSync(join(entRoot, 'state.json'), 'utf8')).state.revision, 5)
       assert.equal(read(join(entRoot, 'dsh'), 'skills', 'policy', 'SKILL.md'), 'revision-five', 'disk is not rolled back to the older document')
-      const patches = read(join(entRoot, 'dsh'), 'profiles', 'web', 'cordis.patch.yml') + '\n' + (existsSync(join(entRoot, 'dsh', 'cordis.patch.yml')) ? read(join(entRoot, 'dsh'), 'cordis.patch.yml') : '')
+      const patches = read(join(entRoot, 'dsh'), 'profiles', 'desktop', 'cordis.patch.yml') + '\n' + (existsSync(join(entRoot, 'dsh', 'cordis.patch.yml')) ? read(join(entRoot, 'dsh'), 'cordis.patch.yml') : '')
       assert.doesNotMatch(patches, /- pwsh/)
       assert.match(patches, /- bash/)
       assert.ok(logs.some(line => line.includes('ignored revision 3 older than 5')), 'the older document is logged as ignored')
@@ -711,8 +711,8 @@ try {
     assert.deepEqual(brokenGitPlan.install, [{ name: 'dsh-identity-proxy', spec: gitSpec }], 'Git plugin missing node_modules is scheduled for reinstall')
 
     // Once installed on disk, syncManagedPlugins adopts it into the ledger.
-    mkdirSync(join(dir, 'profiles', 'web', 'node_modules', 'dsh-identity-proxy'), { recursive: true })
-    writeFileSync(join(dir, 'profiles', 'web', 'node_modules', 'dsh-identity-proxy', 'package.json'), JSON.stringify({ version: '1.0.0' }))
+    mkdirSync(join(dir, 'profiles', 'desktop', 'node_modules', 'dsh-identity-proxy'), { recursive: true })
+    writeFileSync(join(dir, 'profiles', 'desktop', 'node_modules', 'dsh-identity-proxy', 'package.json'), JSON.stringify({ version: '1.0.0' }))
     const syncCalls = []
     assert.deepEqual(await syncManagedPlugins(
       { ...base, plugins: { required: [{ name: 'dsh-identity-proxy', spec: gitSpec }, { name: 'second-req', spec: 'second-req@1.0.0' }] } },
@@ -720,12 +720,12 @@ try {
       async (args) => {
         syncCalls.push(args)
         if (args[3] === 'add' && args[4] === 'second-req@1.0.0') {
-          const pkg = JSON.parse(read(dir, 'profiles', 'web', 'package.json'))
+          const pkg = JSON.parse(read(dir, 'profiles', 'desktop', 'package.json'))
           pkg.dependencies['second-req'] = '1.0.0'
           pkg.dsh.profile.bundles.push('second-req')
-          writeFileSync(join(dir, 'profiles', 'web', 'package.json'), JSON.stringify(pkg, null, 2))
-          mkdirSync(join(dir, 'profiles', 'web', 'node_modules', 'second-req'), { recursive: true })
-          writeFileSync(join(dir, 'profiles', 'web', 'node_modules', 'second-req', 'package.json'), JSON.stringify({ version: '1.0.0' }))
+          writeFileSync(join(dir, 'profiles', 'desktop', 'package.json'), JSON.stringify(pkg, null, 2))
+          mkdirSync(join(dir, 'profiles', 'desktop', 'node_modules', 'second-req'), { recursive: true })
+          writeFileSync(join(dir, 'profiles', 'desktop', 'node_modules', 'second-req', 'package.json'), JSON.stringify({ version: '1.0.0' }))
         }
         return { ok: true, output: 'ok' }
       },
@@ -740,16 +740,16 @@ try {
       async (args) => {
         removeCalls.push(args)
         if (args[4] === 'second-req') return { ok: false, output: 'EBUSY locked' }
-        const pkg = JSON.parse(read(dir, 'profiles', 'web', 'package.json'))
+        const pkg = JSON.parse(read(dir, 'profiles', 'desktop', 'package.json'))
         Reflect.deleteProperty(pkg.dependencies, args[4])
         pkg.dsh.profile.bundles = pkg.dsh.profile.bundles.filter(b => b !== args[4])
-        writeFileSync(join(dir, 'profiles', 'web', 'package.json'), JSON.stringify(pkg, null, 2))
+        writeFileSync(join(dir, 'profiles', 'desktop', 'package.json'), JSON.stringify(pkg, null, 2))
         return { ok: true, output: 'ok' }
       },
     )
     assert.equal(partialProblems.length, 1, 'failed removal reports one problem')
     assert.ok(!removeCalls.some(args => args.includes('orphan-only')), 'orphan bundle without dependency is pruned directly without pnpm remove')
-    const afterPartialPkg = JSON.parse(read(dir, 'profiles', 'web', 'package.json'))
+    const afterPartialPkg = JSON.parse(read(dir, 'profiles', 'desktop', 'package.json'))
     assert.equal(afterPartialPkg.dsh.profile.bundles.includes('orphan-only'), false, 'orphan bundle removed from manifest')
     assert.equal(afterPartialPkg.dsh.profile.bundles.includes('dsh-identity-proxy'), false, 'withdrawn required plugin removed')
     assert.deepEqual(JSON.parse(read(dir, LEDGER_FILE)).requiredPlugins, ['second-req'], 'failed withdrawal stays in ledger for retry')
@@ -758,10 +758,10 @@ try {
     const wipeTargets = []
     assert.deepEqual(await removeManagedPlugins(dir, async (args, target) => {
       wipeTargets.push(target?.dshHome)
-      const pkg = JSON.parse(read(dir, 'profiles', 'web', 'package.json'))
+      const pkg = JSON.parse(read(dir, 'profiles', 'desktop', 'package.json'))
       Reflect.deleteProperty(pkg.dependencies, args[4])
       pkg.dsh.profile.bundles = pkg.dsh.profile.bundles.filter(b => b !== args[4])
-      writeFileSync(join(dir, 'profiles', 'web', 'package.json'), JSON.stringify(pkg, null, 2))
+      writeFileSync(join(dir, 'profiles', 'desktop', 'package.json'), JSON.stringify(pkg, null, 2))
       return { ok: true, output: 'ok' }
     }), [])
     assert.deepEqual(wipeTargets, [dir], 'plugin command runner receives explicit enterprise dshHome target')
@@ -770,15 +770,15 @@ try {
     // If a remove command exits 0 without actually removing the dependency from package.json,
     // pruneOrphanBundle returns false without throwing and keeps the plugin in the ledger for retry.
     const stuckDir = home({ bundles: ['stuck-pkg'], dependencies: { 'stuck-pkg': '1.0.0' } })
-    mkdirSync(join(stuckDir, 'profiles', 'web', 'node_modules', 'stuck-pkg'), { recursive: true })
-    writeFileSync(join(stuckDir, 'profiles', 'web', 'node_modules', 'stuck-pkg', 'package.json'), JSON.stringify({ version: '1.0.0' }))
+    mkdirSync(join(stuckDir, 'profiles', 'desktop', 'node_modules', 'stuck-pkg'), { recursive: true })
+    writeFileSync(join(stuckDir, 'profiles', 'desktop', 'node_modules', 'stuck-pkg', 'package.json'), JSON.stringify({ version: '1.0.0' }))
     assert.deepEqual(await syncManagedPlugins({ ...base, plugins: { required: [{ name: 'stuck-pkg', spec: 'stuck-pkg@1.0.0' }] } }, stuckDir, async () => ({ ok: true, output: '' })), [])
     const stuckProblems = await syncManagedPlugins({ ...base, revision: 2, plugins: { required: [] } }, stuckDir, async () => ({ ok: true, output: '' }))
     assert.equal(stuckProblems.length, 1, 'uncleaned manifest after ok remove reports a problem instead of silently clearing ledger')
     assert.deepEqual(JSON.parse(read(stuckDir, LEDGER_FILE)).requiredPlugins, ['stuck-pkg'])
 
     // Unreadable/corrupted package.json must preserve the requiredPlugins ledger (never wipe it silently).
-    writeFileSync(join(stuckDir, 'profiles', 'web', 'package.json'), '{broken')
+    writeFileSync(join(stuckDir, 'profiles', 'desktop', 'package.json'), '{broken')
     const corruptSyncProblems = await syncManagedPlugins({ ...base, revision: 3, plugins: { required: [] } }, stuckDir, async () => ({ ok: true, output: '' }))
     assert.equal(corruptSyncProblems.length, 1, 'corrupted manifest reports a sync problem')
     assert.deepEqual(JSON.parse(read(stuckDir, LEDGER_FILE)).requiredPlugins, ['stuck-pkg'], 'sync preserves ledger when manifest is unreadable')
@@ -802,8 +802,8 @@ try {
     assert.deepEqual(policyRow?.config?.managedMcps, ['corp-docs'], 'policy plugin receives managedMcps in locked home patch')
 
     // Simulate ConfigEditor.edit() adding a personal MCP into the managed block's mcp-manager row.
-    const patchPath = join(dir, 'profiles', 'web', 'cordis.patch.yml')
-    const beforeEdit = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const patchPath = join(dir, 'profiles', 'desktop', 'cordis.patch.yml')
+    const beforeEdit = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const edited = beforeEdit.replace(
       '        enabled: true\n',
       '        enabled: true\n      my-personal:\n        transport: stdio\n        command: npx\n        args:\n          - my-mcp\n',
@@ -813,11 +813,11 @@ try {
 
     // Subsequent sync keeps personal MCP alongside corp-docs.
     applyDesiredState({ ...withCorpMcp, revision: 2 }, { dshHome: dir, policyPluginPath: policy })
-    assert.match(read(dir, 'profiles', 'web', 'cordis.patch.yml'), /my-personal:/, 'personal MCP added inside managed block survives enterprise sync')
+    assert.match(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'), /my-personal:/, 'personal MCP added inside managed block survives enterprise sync')
 
     // Removing all enterprise MCPs rescues the personal MCP outside the managed block and drops corp-docs.
     applyDesiredState({ ...base, revision: 3 }, { dshHome: dir, policyPluginPath: policy })
-    const afterRetract = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const afterRetract = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.doesNotMatch(afterRetract, /corp-docs/, 'retracted enterprise MCP is removed')
     assert.doesNotMatch(afterRetract, new RegExp(MANAGED_BLOCK_START), 'managed block is removed when no profile entries remain')
     assert.match(afterRetract, /my-personal:/, 'personal MCP is rescued outside the managed block')
@@ -825,8 +825,8 @@ try {
     // Re-adding enterprise MCP, then deleting the originally-outside personal MCP via official UI (inside managed block),
     // must NOT resurrect it on next sync or after enterprise MCP retraction.
     applyDesiredState({ ...withCorpMcp, revision: 4 }, { dshHome: dir, policyPluginPath: policy })
-    assert.match(read(dir, 'profiles', 'web', 'cordis.patch.yml'), /my-personal:/)
-    const rawWithBoth = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    assert.match(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'), /my-personal:/)
+    const rawWithBoth = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const splitAt = rawWithBoth.indexOf(MANAGED_BLOCK_START)
     assert.ok(splitAt > 0)
     const managedTail = rawWithBoth.slice(splitAt).replace(
@@ -836,26 +836,26 @@ try {
     assert.notEqual(managedTail, rawWithBoth.slice(splitAt))
     writeFileSync(patchPath, rawWithBoth.slice(0, splitAt) + managedTail)
     applyDesiredState({ ...withCorpMcp, revision: 5 }, { dshHome: dir, policyPluginPath: policy })
-    const afterDeleteBlock = read(dir, 'profiles', 'web', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
+    const afterDeleteBlock = read(dir, 'profiles', 'desktop', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
     assert.doesNotMatch(afterDeleteBlock, /my-personal:/, 'deleted personal MCP does not resurrect in managed block')
     applyDesiredState({ ...base, revision: 6 }, { dshHome: dir, policyPluginPath: policy })
-    const finalPatchRows = parseYaml(read(dir, 'profiles', 'web', 'cordis.patch.yml'))
+    const finalPatchRows = parseYaml(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'))
     const lastMcpRow = finalPatchRows.filter(row => row?.id === 'mcp-manager').at(-1)
     assert.deepEqual(lastMcpRow?.config?.servers, {}, 'deleted personal MCP stays deleted after enterprise MCP retraction')
 
     // Re-adding an enterprise MCP later must respect Cordis override semantics (latest outside row is `{}`),
     // so the earlier deleted `my-personal` never resurrects; managed row also sets `disabled: false`.
     applyDesiredState({ ...withCorpMcp, revision: 7 }, { dshHome: dir, policyPluginPath: policy })
-    const readdedBlock = read(dir, 'profiles', 'web', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
+    const readdedBlock = read(dir, 'profiles', 'desktop', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
     assert.doesNotMatch(readdedBlock, /my-personal:/, 'deleted personal MCP never resurrects when enterprise MCP is re-added')
     assert.match(readdedBlock, /disabled: false/, 'managed mcp-manager row explicitly sets disabled: false')
     // Even if `disabled: true` was somehow written onto the managed mcp-manager row, personal MCP inside survives.
-    const withPersonalAndDisabled = read(dir, 'profiles', 'web', 'cordis.patch.yml')
+    const withPersonalAndDisabled = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
       .replace('disabled: false\n', 'disabled: true\n')
       .replace('        enabled: true\n', '        enabled: true\n      surviving-personal:\n        transport: stdio\n        command: npx\n')
     writeFileSync(patchPath, withPersonalAndDisabled)
     applyDesiredState({ ...withCorpMcp, revision: 8 }, { dshHome: dir, policyPluginPath: policy })
-    const healedBlock = read(dir, 'profiles', 'web', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
+    const healedBlock = read(dir, 'profiles', 'desktop', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
     assert.match(healedBlock, /disabled: false/, 'disabled managed mcp-manager row is re-enabled on sync')
     assert.match(healedBlock, /surviving-personal:/, 'personal MCP inside disabled managed row is preserved')
 

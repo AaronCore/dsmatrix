@@ -1,5 +1,5 @@
 /**
- * Unit check for `src/main/mac-folder-access.ts`: the hint that points the
+ * Unit check for `src/pro/security/mac-folder-access.ts`: the hint that points the
  * user at System Settings after macOS refused a workspace folder.
  *
  * What must hold: only workspaces inside privacy-protected locations are
@@ -26,8 +26,9 @@ process.on('exit', () => { rmSync(outDir, { recursive: true, force: true }) })
 
 async function bundle(name) {
   const outfile = join(outDir, name + '.mjs')
+  const rel = name === 'mac-folder-access' ? ['src', 'pro', 'security', 'mac-folder-access.ts'] : ['src', 'pro', name + '.ts']
   await esbuild.build({
-    entryPoints: [join(APP_DIR, 'src', 'main', name + '.ts')],
+    entryPoints: [join(APP_DIR, ...rel)],
     bundle: true,
     platform: 'node',
     format: 'esm',

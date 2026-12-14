@@ -29,7 +29,7 @@ const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
  */
 const EXPECTED = {
   name: 'dsh-desktop-pro',
-  main: '.build/main.mjs',
+  main: '.build/pro-extension.mjs',
   appId: 'io.github.bruc3van.dsh-desktop',
   productName: 'DSH Desktop Pro',
 }

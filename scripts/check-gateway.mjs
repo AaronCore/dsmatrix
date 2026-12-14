@@ -20,7 +20,7 @@ import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { costOf, periodWindow, tokensFrom } from '../apps/server/src/metering.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
-import { PLAIN_CODEC, ServerSession } from '../src/main/enterprise/server-session.ts'
+import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 
 // Calendar windows follow the organisation's time zone: 2026-11-15 10:00 in Shanghai is a Sunday.
 {

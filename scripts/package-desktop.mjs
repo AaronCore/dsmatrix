@@ -22,6 +22,7 @@ function readProVersion() {
 export async function packageDesktop(argv = process.argv.slice(2)) {
   const dirOnly = argv.includes('--dir')
   const checkOnly = argv.includes('--check')
+  const releaseMode = argv.includes('--release') || process.env.DSH_PRO_RELEASE === '1'
   const target = argv.find((arg) => !arg.startsWith('-')) ?? resolveDefaultTarget()
 
   applyUpstreamPatches()
@@ -38,6 +39,7 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
     DSH_PRO_APP_VERSION: proVersion,
     DSH_PRO_PRODUCT_NAME: 'DSH Desktop Pro',
     DSH_PRO_LINUX_EXECUTABLE: 'dsh-desktop',
+    ...(releaseMode ? { DSH_PRO_RELEASE: '1' } : {}),
   }
   if (env.http_proxy || env.https_proxy || env.HTTP_PROXY || env.HTTPS_PROXY) {
     env.NODE_USE_ENV_PROXY = '1'

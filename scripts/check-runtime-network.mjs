@@ -12,14 +12,14 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const runtimeBoot = join(root, '.runtime', 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'lib', 'index.js')
 const appBootPath = existsSync(runtimeBoot)
   ? runtimeBoot
-  : createRequire(join(root, 'dsh-runtime', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')).resolve('@deepseek-ai/dsh-app-boot')
+  : createRequire(join(root, 'upstream', 'deepseek-harness', 'apps', 'desktop', 'package.json')).resolve('@deepseek-ai/dsh-app-boot')
 const { composeEntries, loadOverlayPatches } = await import(pathToFileURL(appBootPath).href)
 
 const temp = mkdtempSync(join(tmpdir(), 'dsh-runtime-network-'))
 try {
   const outfile = join(temp, 'runtime-network.mjs')
   await build({
-    entryPoints: ['src/main/runtime-network.ts'],
+    entryPoints: ['src/pro/network/index.ts'],
     bundle: true,
     platform: 'node',
     format: 'esm',

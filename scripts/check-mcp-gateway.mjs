@@ -12,8 +12,8 @@ import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { runRetention } from '../apps/server/src/retention.ts'
-import { applyDesiredState } from '../src/main/enterprise/reconcile.ts'
-import { PLAIN_CODEC, ServerSession } from '../src/main/enterprise/server-session.ts'
+import { applyDesiredState } from '../src/pro/enterprise/reconcile.ts'
+import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-mcp-gateway-check-'))
 const mcpSeen = []
@@ -215,11 +215,11 @@ try {
 
   // Reconcile into a real DSH home and verify cordis.patch.yml & .credentials.yaml contain zero upstream secrets.
   const dshHome = join(work, 'alice-dsh')
-  mkdirSync(join(dshHome, 'profiles', 'web'), { recursive: true })
-  writeFileSync(join(dshHome, 'profiles', 'web', 'cordis.patch.yml'), '[]\n')
+  mkdirSync(join(dshHome, 'profiles', 'desktop'), { recursive: true })
+  writeFileSync(join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), '[]\n')
   const reconciled = applyDesiredState(state, { dshHome, policyPluginPath: '/opt/dsh-desktop/policy-plugin.mjs' })
   assert.deepEqual(reconciled.problems, [])
-  const patchText = readFileSync(join(dshHome, 'profiles', 'web', 'cordis.patch.yml'), 'utf8')
+  const patchText = readFileSync(join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8')
   const credText = readFileSync(join(dshHome, '.credentials.yaml'), 'utf8')
   assert.match(patchText, new RegExp(base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/mcp/web-search'))
   assert.match(patchText, /\$\{credential:DSH_ORG_GATEWAY_KEY\}/)

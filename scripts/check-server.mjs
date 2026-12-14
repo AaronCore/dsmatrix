@@ -19,8 +19,8 @@ import { API, keyFingerprint, normalizeKeyFingerprint, validateEnrollment, verif
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { describePostgresTarget, isRetryable, openDb } from '../apps/server/src/db.ts'
-import { discoverServer, PLAIN_CODEC, ServerSession, SessionError } from '../src/main/enterprise/server-session.ts'
-import { createEnterpriseController, parseJoinAddress } from '../src/main/enterprise/controller.ts'
+import { discoverServer, PLAIN_CODEC, ServerSession, SessionError } from '../src/pro/enterprise/server-session.ts'
+import { createEnterpriseController, parseJoinAddress } from '../src/pro/enterprise/controller.ts'
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-server-check-'))
 const litellm = { issued: [], deleted: [], deleteFailuresLeft: 0 }
@@ -790,7 +790,7 @@ try {
   const mcpUpdate = await member.setCompanyMcp('weather', true)
   assert.equal(mcpUpdate.mcps[0].installed, true)
   assert.equal(mcpUpdate.synced, true, 'the subscription is applied immediately')
-  const managedPatch = readFileSync(join(joinHome, 'enterprise', 'dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8')
+  const managedPatch = readFileSync(join(joinHome, 'enterprise', 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8')
   assert.match(managedPatch, /weather:/, 'optional MCP subscription reaches the managed patch')
   assert.match(managedPatch, /\$\{credential:MCP_WEATHER_API_KEY_/, 'the patch carries a credential template')
   assert.doesNotMatch(managedPatch, /weather-secret/, 'the patch does not carry the plaintext secret')
@@ -821,7 +821,7 @@ try {
   await admin('PATCH', '/admin/api/organization', { branding: { appName: null, workbenchTitle: null, logoSvg: null } }, adaCookie)
   const offMcp = await member.setCompanyMcp('weather', false)
   assert.equal(offMcp.synced, true, 'unsubscribing is applied immediately too')
-  assert.doesNotMatch(readFileSync(join(joinHome, 'enterprise', 'dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8'), /weather:/)
+  assert.doesNotMatch(readFileSync(join(joinHome, 'enterprise', 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'), /weather:/)
 
   const profileMcp = await admin('POST', '/admin/api/profiles', {
     name: 'Weather team', spec: { mcpLibrary: ['weather'] },

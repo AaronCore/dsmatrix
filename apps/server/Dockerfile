@@ -9,8 +9,6 @@ WORKDIR /repo
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY LICENSE NOTICE ./
-COPY patches patches
-COPY dsh-runtime/package.json dsh-runtime/package.json
 COPY packages/protocol packages/protocol
 COPY apps/server apps/server
 COPY apps/console apps/console

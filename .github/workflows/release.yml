@@ -22,7 +22,7 @@ jobs:
   validate:
     name: 校验版本与源码 / Validate version and source
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
@@ -36,6 +36,7 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
+          submodules: true
 
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
@@ -61,8 +62,6 @@ jobs:
             exit 1
           fi
 
-          # 版本号以 tag 为准，构建时写入 package.json，不再要求源码提前同步。
-          # The tag is the source of truth; builds write it into package.json.
           VERSION="${RELEASE_TAG#v}"
           PRERELEASE=false
           [[ "$VERSION" == *-* ]] && PRERELEASE=true
@@ -70,39 +69,20 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
-      - name: 安装依赖 / Install dependencies
+      - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
 
-      # Two file reads, before anything is built: a manifest overwritten by a
-      # stray tool run still typechecks, lints and packages — it just ships the
-      # Electron default app instead of this client.
+      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
+        run: CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
+
+      - name: 应用并校验上游补丁 / Apply and verify upstream patches
+        run: pnpm run upstream:apply && pnpm run upstream:check
+
       - name: 校验客户端身份指纹 / Verify client identity fingerprint
         run: pnpm run check:identity
 
-      - name: 校验 Web UI 权限策略 / Verify Web UI permission policy
-        run: pnpm run check:permissions
-
-      - name: 校验窗口状态恢复 / Verify window state
-        run: pnpm run check:window-state
-
-      - name: 验证安全故障恢复 / Verify safety regressions
-        run: pnpm run check:safety
-
-      - name: 验证生命周期竞态与更新接管 / Verify lifecycle races and update ownership
-        run: node scripts/check-lifecycle-races.cjs && node scripts/check-update-survivor.cjs
-
-      - name: 验证浏览器认证格式 / Verify browser-session format
-        run: pnpm run check:dsh-browser-session
-
-      # The download table, latest.json and electron-builder all encode the same
-      # filename convention. A partial drift between them still builds, still
-      # uploads, and still publishes — it just names files nobody built and
-      # drops a platform from the feed, which the updater reads as "up to date".
-      - name: 校验发布产物命名约定 / Verify release artifact naming
-        run: pnpm run check:release-artifacts
-
-      - name: 校验 NSIS 目录替换安装器接线 / Verify NSIS directory-installer wiring
-        run: pnpm run check:nsis-installer
+      - name: 构建 Pro 扩展产物 / Build Pro extension artifacts
+        run: pnpm run build
 
       - name: 类型检查 / Typecheck
         run: pnpm run typecheck
@@ -110,62 +90,27 @@ jobs:
       - name: 代码检查 / Lint
         run: pnpm run lint
 
-      - name: 构建主进程 / Build shell
-        run: pnpm run build
-
-      - name: 验证运行时环境隔离 / Verify runtime environment isolation
-        run: pnpm run check:runtime-env
-
-      - name: 验证 pnpm spawn 改写 / Verify pnpm spawn rewrite
-        run: pnpm run check:runtime-spawn
-
-      - name: 验证 dsh 网关分类 / Verify dsh CLI gateway policy
-        run: pnpm run check:dsh-cli
-
-      - name: 验证智能连接来源契约 / Verify Smart-mode source preference
-        run: pnpm run check:smart-runtimes
-
-      - name: 验证本地服务端口契约 / Verify local-bind port preference
-        run: pnpm run check:local-web-port
-
-      - name: 验证数据环境与迁移契约 / Verify data-home and migration contract
-        run: pnpm run check:data-home
-
-      - name: 验证预置插件订阅 / Verify preset plugin subscription
-        run: pnpm run check:preset-subscription
-      - name: 验证内置市场接入 / Verify bundled market seat
-        run: pnpm run check:bundled-plugin
-
-      - name: 验证企业协议、对账与服务端 / Verify enterprise protocol, reconciler and server
+      - name: 验证 Pro 扩展、企业控制与服务端 / Verify Pro extensions, enterprise controls and server
         run: |
+          pnpm run check:pro
+          pnpm run check:web-to-desktop-migration
+          pnpm run check:workbench-plugin
+          pnpm run check:runtime-network
+          pnpm run check:mac-folder-access
           pnpm run check:protocol
           pnpm run check:enterprise
           pnpm run check:server
           pnpm run check:gateway
           pnpm run check:mcp-gateway
           pnpm run check:market
+          pnpm run check:office-catalog
+          pnpm run check:preset-catalog
           pnpm run check:oidc
           pnpm run check:directory
-
-      # The pure-Node contract checks are offline, fast, and assert exactly the
-      # invariants a release must not break (single-writer lock, platform
-      # resolution). They used to run nowhere. The updater contract check also
-      # drives a real Electron window, so it lives in the build matrix below
-      # where a desktop session exists.
-      - name: 验证运行时锁契约 / Verify runtime lock contract
-        run: pnpm run check:runtime-lock
-
-      - name: 验证托盘重启杀进程表 / Verify tray-restart stop table
-        run: pnpm run check:restart
-
-      - name: 验证运行时解析契约 / Verify runtime resolution contract
-        run: pnpm run check:runtime-resolution
-
-      - name: 验证 macOS 文件夹授权提示 / Verify macOS folder-access hint
-        run: pnpm run check:mac-folder-access
-
-      - name: 验证 Agent 离线运行时契约 / Verify Agent runtime contract
-        run: pnpm run check:agent-runtime
+          pnpm run check:role-workflows
+          pnpm run check:security
+          pnpm run check:console-tokens
+          pnpm run check:console
 
   prepare-release:
     name: 创建草稿 Release / Create draft release
@@ -187,6 +132,7 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
           sparse-checkout: |
             CHANGELOG.md
+            scripts/release-artifacts.mjs
             scripts/write-release-notes.mjs
 
       - name: 按需创建草稿 Release / Create draft release if needed
@@ -230,30 +176,27 @@ jobs:
         include:
           - name: macOS Apple Silicon
             id: macos-arm64
+            target: mac-arm64
             os: macos-26
-            command: node scripts/package-mac-dmg.mjs --arm64
-            runtime_target: darwin-arm64
           - name: macOS Intel
             id: macos-x64
+            target: mac-x64
             os: macos-26-intel
-            command: node scripts/package-mac-dmg.mjs --x64
-            runtime_target: darwin-x64
           - name: Windows x64
             id: windows-x64
+            target: win-x64
             os: windows-latest
-            command: pnpm exec electron-builder --win nsis --x64 --publish never
-            runtime_target: win32-x64
           - name: Linux x64
             id: linux-x64
+            target: linux-x64
             os: ubuntu-24.04
-            command: pnpm exec electron-builder --linux AppImage deb --x64 --publish never
-            runtime_target: linux-x64
 
     steps:
       - name: 检出 tag / Checkout tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.validate.outputs.tag }}
+          submodules: true
 
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
@@ -270,10 +213,6 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: npm pkg set "version=$RELEASE_VERSION"
 
-      # The bundled runtime is tens of thousands of small files, written once by
-      # the packager and again by the installer smoke. Real-time scanning of
-      # every one of them dominates this job; excluding the two directories the
-      # build owns is a runner-local change that never reaches an artifact.
       - name: 排除 Defender 实时扫描 / Exclude build paths from Defender
         if: runner.os == 'Windows'
         shell: pwsh
@@ -283,8 +222,6 @@ jobs:
               Add-MpPreference -ExclusionPath $path -ErrorAction Stop
               Write-Host "excluded $path"
             } catch {
-              # An unavailable Defender API is a lost optimisation, not a
-              # release blocker: the build is correct either way.
               Write-Host "could not exclude ${path}: $($_.Exception.Message)"
             }
           }
@@ -294,194 +231,50 @@ jobs:
         shell: bash
         run: sudo mdutil -a -i off || true
 
-      - name: 安装依赖 / Install dependencies
+      - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: 构建应用 / Build application
-        run: pnpm run build
+      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
+        run: CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
 
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         if: runner.os == 'Linux'
         shell: bash
         run: bash scripts/setup-linux-ci.sh
 
-      - name: 验证真实 Electron 取消退出 / Verify Electron quit cancellation
-        run: node scripts/check-quit-cancellation.cjs
+      - name: 应用并构建上游底座 / Apply patches and build upstream
+        run: pnpm run upstream:apply && pnpm run upstream:check && CI=true corepack pnpm --dir upstream/deepseek-harness run build
 
-      - name: 验证原生窗口尺寸恢复 / Verify native window state
-        if: runner.os == 'macOS'
-        run: pnpm run check:window-state-native
-
-      - name: 准备内置 dsh 运行时 / Prepare bundled dsh runtime
-        run: pnpm run prepare:runtime && pnpm run check:preset-runtime && pnpm run check:market-boot
-        env:
-          # node-pty ships every platform's prebuilds in one tarball; keep only
-          # the matrix entry's own target (see scripts/prepare-runtime.mjs).
-          DSH_RUNTIME_TARGET: ${{ matrix.runtime_target }}
-
-      - name: 准备 Agent 离线运行时包 / Prepare offline Agent runtime pack
-        if: matrix.id == 'windows-x64' || matrix.id == 'macos-arm64'
-        run: node scripts/prepare-agent-runtime.mjs --platform "${{ matrix.id == 'windows-x64' && 'win-x64' || 'mac-arm64' }}"
-        env:
-          GH_REPO: ${{ github.repository }}
-
-      - name: 验证 Windows 命令控制台补丁 / Verify Windows command console patch
-        run: pnpm run check:win32-console
-
-      - name: 验证企业插件策略与无模型界面 / Verify enterprise plugin policy and no-model UI
-        if: matrix.id == 'macos-arm64'
-        run: pnpm run check:enterprise-file --no-models
-
-      - name: 验证 Windows 目录选择器兼容补丁 / Verify Win32 picker compatibility patch
-        run: pnpm run check:picker
-
-      - name: 验证运行时环境隔离 / Verify runtime environment isolation
-        run: pnpm run check:runtime-env
-        env:
-          # 这一步在 prepare:runtime 之后，闭包一定在场；缺席即是环境出了问题，
-          # 而不是「这条腿没有闭包可扫」——静默跳过正是它要防的那种绿。
-          # validate 作业里的同名步骤没有闭包，那里的跳过是有意的。
-          DSH_DESKTOP_REQUIRE_RUNTIME_CLOSURE: "1"
-
-      - name: 验证 pnpm spawn 改写 / Verify pnpm spawn rewrite
-        run: pnpm run check:runtime-spawn
-
-      - name: 验证 dsh 网关分类 / Verify dsh CLI gateway policy
-        run: pnpm run check:dsh-cli
-
-      - name: 验证智能连接来源契约 / Verify Smart-mode source preference
-        run: pnpm run check:smart-runtimes
-
-      - name: 验证运行时来源批量选择 / Verify runtime source batch selection
-        run: pnpm run check:runtime-selection
-
-      - name: 验证本地服务端口契约 / Verify local-bind port preference
-        run: pnpm run check:local-web-port
-
-      - name: 验证 pnpm 与 Electron Node 耦合 / Verify pnpm engine against Electron Node
-        run: pnpm run check:pnpm-engine
-
-      # macOS 用项目固定的自签证书签名（scripts/sign-mac.mjs），使每个版本的代码
-      # 身份一致，系统才会在更新后保留「文稿」等文件夹授权。缺少证书时直接失败，
-      # 不回退到 ad-hoc：一个 ad-hoc 版本会让所有用户的授权失效两次。
       - name: 生成安装包 / Package application
-        run: ${{ matrix.command }}
+        run: node scripts/package-desktop.mjs ${{ matrix.target }} --release
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          DSH_PRO_RELEASE: "1"
+          DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
           DSH_MAC_SIGN_REQUIRED: ${{ runner.os == 'macOS' && '1' || '' }}
           DSH_MAC_SIGN_P12_BASE64: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_BASE64 || '' }}
           DSH_MAC_SIGN_P12_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_PASSWORD || '' }}
 
-      - name: 验证 macOS 签名身份 / Verify macOS signing identity
+      - name: 验证 macOS 签名身份与启动冒烟 / Verify macOS signing identity and smoke
         if: runner.os == 'macOS'
-        run: pnpm run check:mac-signature
-
-      - name: 验证打包产物中的 pnpm / Verify packaged pnpm
-        run: pnpm run check:pnpm-runtime
-
-      # Electron-driven integration checks, run where a real desktop session
-      # exists (the same reason smoke runs here rather than in validate).
-      - name: 验证更新器契约 / Verify updater contract
-        run: pnpm run check:updater
-
-      - name: 验证认证占用保护 / Verify authenticated occupancy
-        if: ${{ !cancelled() }}
-        run: pnpm run check:auth-occupancy
-
-      - name: 验证浏览器认证隔离 / Verify browser admission isolation
-        if: ${{ !cancelled() }}
-        run: pnpm run check:browser-admission
-
-      - name: 验证智能模式回落恢复 / Verify smart-mode fallback recovery
-        run: pnpm run check:auto-fallback
-
-      - name: 验证连接失败界面 / Verify connection failure surface
-        run: pnpm run check:error-surface
-
-      - name: 验证插件故障隔离恢复 / Verify plugin-failure isolation recovery
-        run: pnpm run check:plugin-isolation
-
-      - name: 验证插件恢复对话框 / Verify plugin recovery dialog
-        run: pnpm run check:plugin-recovery
-
-      - name: 验证安装包内置运行时 / Smoke packaged runtime
-        run: pnpm run smoke:package
-
-      - name: 验证 Linux 原生模块与窗口常驻 / Verify Linux native modules and window lifecycle
-        if: runner.os == 'Linux'
-        run: pnpm run check:linux
-
-      - name: 验证 AppImage 内的应用 / Smoke application extracted from AppImage
-        if: runner.os == 'Linux'
-        run: pnpm run smoke:appimage
-      - name: 验证 DEB 安装升级与卸载 / Smoke DEB install, upgrade and removal
-        if: runner.os == 'Linux'
-        run: pnpm run smoke:deb
-
-      # 安装器把新版本解压到目标旁边的 <目标>.new-<GUID>，再改名换入（见
-      # scripts/installer-directories.nsh）。退出码 0 证明不了什么，脚本因此断言：
-      # 安装过程中出现过 .new-* 暂存目录、从未出现 electron-builder 的
-      # %TEMP%\ns*.tmp\7z-out；装完不留 .new-*/.old-*；装出来的树恰好是
-      # win-unpacked 加卸载程序和两个 7-Zip 许可证文件，不缺也不多。
-      - name: 验证 NSIS 安装（空目录）/ Smoke install, empty folder
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/check-nsis-install.ps1 -Scenario fast -Smoke
-
-      # 目标目录非空且不是本产品的安装时必须拒绝（退出码 2）且原样不动：改名替换
-      # 会把整个目录挪走删除。
-      - name: 验证 NSIS 安装（非本产品的非空目录，拒绝）/ Smoke install, foreign folder refused
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/check-nsis-install.ps1 -Scenario dirty -Smoke
-
-      # 最长打包路径越过 300 字符（暂存路径更深）时也不能丢文件。
-      - name: 验证 NSIS 安装（超长路径）/ Smoke install, deep path
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/check-nsis-install.ps1 -Scenario deep
-
-      # 同目录再装一次：旧安装里新版不带的文件必须消失。
-      - name: 验证 NSIS 同目录覆盖安装 / Smoke reinstall into the same folder
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/check-nsis-install.ps1 -Scenario replace
-
-      # Run last on Windows: this deliberately mutates the product's HKCU
-      # installer state and desktop shortcuts; cleanup failures fail the step.
-      - name: 缓存 v0.6.1 NSIS 升级夹具 / Cache v0.6.1 NSIS upgrade fixture
-        if: runner.os == 'Windows'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}\dsh-desktop-upgrade-fixtures
-          key: dsh-desktop-nsis-upgrade-v0.6.1-win-x64
-
-      - name: 验证 v0.6.1 升级 / Smoke upgrade from v0.6.1
-        if: runner.os == 'Windows'
-        shell: pwsh
+        run: pnpm run check:mac-signature && pnpm run smoke:upstream-desktop
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/check-nsis-upgrade.ps1
+          DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
 
-      # macOS 侧的等价门禁：挂载刚生成的 DMG，把 .app 拷出来再跑一遍冒烟。
-      # 此前 smoke:package 跑的是未打包的 .app 目录，DMG 本身从没被挂载过。
-      #
-      # CI 已为 arm64 和 Intel 配置相同的 DMG 安装检查。
-      - name: 验证 macOS DMG 实际安装结果 / Smoke installed macOS runtime
-        if: runner.os == 'macOS'
-        run: pnpm run smoke:dmg
-
-      # 只有本平台全部冒烟测试通过后，安装包才会进入草稿 Release。
-      # Packages reach the draft release only after every smoke check passed.
-      - name: 上传安装包到草稿 Release / Upload packages to draft release
+      - name: 收集并上传安装包到草稿 Release / Collect and upload packages to draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+
+          out_dir="upstream/deepseek-harness/apps/desktop/.desktop-build/targets/$TARGET/unsigned-artifacts"
+          mkdir -p release
+          cp -f "$out_dir"/*.dmg "$out_dir"/*.exe "$out_dir"/*.AppImage "$out_dir"/*.deb release/ 2>/dev/null || true
 
           files=(release/*.dmg release/*.exe release/*.AppImage release/*.deb)
           if (( ${#files[@]} == 0 )); then
@@ -491,9 +284,6 @@ jobs:
 
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
-      # Keep packages for diagnosis when any step above failed, including the
-      # Release upload itself. Successful runs already have their only copy on
-      # the draft Release and do not need a duplicate Actions artifact.
       - name: 上传失败构建产物 / Upload failed build artifacts
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -529,6 +319,7 @@ jobs:
           ref: ${{ needs.validate.outputs.tag }}
           sparse-checkout: |
             CHANGELOG.md
+            scripts/release-artifacts.mjs
             scripts/write-release-notes.mjs
             scripts/write-update-feed.mjs
 

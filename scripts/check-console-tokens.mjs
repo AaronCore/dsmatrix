@@ -1,11 +1,11 @@
 /**
  * The console's tokens.css is a formatted transcription of hostTokensCss() in
- * src/main/pages/tokens.ts. They must carry the same declarations; this check
+ * src/pro/shell-pages/tokens.ts. They must carry the same declarations; this check
  * compares both after normalising the formatting, so a tokens.ts edit that
  * never reaches the console fails here instead of drifting silently.
  */
 import { readFileSync } from 'node:fs'
-import { hostTokensCss } from '../src/main/pages/tokens.ts'
+import { hostTokensCss } from '../src/pro/shell-pages/tokens.ts'
 
 /**
  * Formatting is not meaningful in CSS: whitespace around punctuation, and a

@@ -16,8 +16,8 @@ import vm from 'node:vm'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
-import { PLAIN_CODEC, ServerSession } from '../src/main/enterprise/server-session.ts'
-import { extractJoinAddressInput, parseJoinAddress } from '../src/main/enterprise/controller.ts'
+import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
+import { extractJoinAddressInput, parseJoinAddress } from '../src/pro/enterprise/controller.ts'
 
 const APP_DIR = join(import.meta.dirname, '..')
 const work = mkdtempSync(join(tmpdir(), 'dsh-role-workflows-'))

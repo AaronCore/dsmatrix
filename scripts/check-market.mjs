@@ -24,7 +24,7 @@ import { loadConfig } from '../apps/server/src/config.ts'
 import { createSealer } from '../apps/server/src/crypto.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { compareSemver, createMarket, readSourceDocument } from '../apps/server/src/market.ts'
-import { PLAIN_CODEC, ServerSession } from '../src/main/enterprise/server-session.ts'
+import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 
 // The official validator, from the bundled DSH runtime's dependencies. pnpm
 // shortens long store directory names to a hash on Windows, so find the package
