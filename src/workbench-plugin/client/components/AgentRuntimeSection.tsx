@@ -4,12 +4,14 @@ import {
   formatAgentRuntimeError,
   type AgentRuntimeDiagnosticsView,
   type AgentRuntimeTone,
-} from '../../../main/agent-runtime-copy.ts'
+} from '../shared/agent-runtime-copy.ts'
 import type { DesktopBridge, TranslateFn } from '../types.ts'
 
 export interface AgentRuntimeSectionProps {
   agentRuntime: AgentRuntimeDiagnosticsView | undefined
-  connectionMode?: 'local' | 'probe' | 'connect'
+  connectionMode?: 'local' | 'enterprise'
+  legacyRuntimePresent?: boolean
+  legacyRuntimeDir?: string
   chinese: boolean
   t: TranslateFn
   bridge: DesktopBridge
@@ -26,6 +28,8 @@ function toneClass(tone: AgentRuntimeTone): string {
 export function AgentRuntimeSection({
   agentRuntime,
   connectionMode,
+  legacyRuntimePresent,
+  legacyRuntimeDir,
   chinese,
   t,
   bridge,
@@ -217,6 +221,22 @@ export function AgentRuntimeSection({
     }
   }
 
+  const handleCleanupLegacy = async (): Promise<void> => {
+    if (runtimeBridge?.cleanupLegacy === undefined) return
+    setBusy(true)
+    setActionStatus({ text: t('set.runtime.legacyCleanupBusy'), isError: false })
+    try {
+      const res = await runtimeBridge.cleanupLegacy()
+      if (!res.ok) throw new Error(res.error ?? 'Failed')
+      setActionStatus({ text: t('set.runtime.legacyCleanupDone'), isError: false, clearMode: 'auto-dismiss' })
+    } catch (err) {
+      fail(err)
+    } finally {
+      setBusy(false)
+      await onRefreshStatus()
+    }
+  }
+
   const handleCopy = async (): Promise<void> => {
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
@@ -249,7 +269,7 @@ export function AgentRuntimeSection({
 
   return (
     <>
-      {connectionMode !== undefined && connectionMode !== 'local' && (
+      {connectionMode === 'enterprise' && (
         <div className="dsh_wb_notice is-warn" role="status">
           {t('set.runtime.externalNotice')}
         </div>
@@ -465,6 +485,27 @@ export function AgentRuntimeSection({
               </button>
             </div>
           </div>
+
+          {legacyRuntimePresent === true && typeof runtimeBridge?.cleanupLegacy === 'function' && (
+            <div className="dsh_wb_groupRow">
+              <div className="dsh_wb_groupMain">
+                <div className="dsh_wb_groupLabel">{t('set.runtime.legacyCleanupTitle')}</div>
+                <div className="dsh_wb_groupHint">
+                  {legacyRuntimeDir ? `${t('set.runtime.legacyCleanupHint')} (${legacyRuntimeDir})` : t('set.runtime.legacyCleanupHint')}
+                </div>
+              </div>
+              <div className="dsh_wb_groupControl">
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={busyActions}
+                  onClick={() => { void handleCleanupLegacy() }}
+                >
+                  {t('set.runtime.legacyCleanupBtn')}
+                </button>
+              </div>
+            </div>
+          )}
 
           {model.showRemove && (
             <>

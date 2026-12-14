@@ -33,12 +33,17 @@ if (process.platform !== 'darwin') {
 function findApp() {
   const requested = process.argv.slice(2).find(arg => arg !== '--')
   if (requested !== undefined) return resolve(requested)
-  const release = join(APP_DIR, 'release')
-  const candidates = existsSync(release)
-    ? readdirSync(release).filter(name => /^mac(-|$)/.test(name)).map(name => join(release, name, BUNDLE)).filter(existsSync)
-    : []
+  const searchRoots = [
+    join(APP_DIR, 'release'),
+    join(APP_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop', '.desktop-build', 'targets', `mac-${process.arch}`, 'artifacts'),
+  ]
+  const candidates = searchRoots.flatMap((root) => (
+    existsSync(root)
+      ? readdirSync(root).filter(name => /^mac(-|$)/.test(name)).map(name => join(root, name, BUNDLE)).filter(existsSync)
+      : []
+  ))
   if (candidates.length !== 1) {
-    throw new Error('expected one packaged app under release/mac*/, found ' + candidates.length + '; pass its path explicitly')
+    throw new Error('expected one packaged app under release/mac* or upstream artifacts, found ' + candidates.length + '; pass its path explicitly')
   }
   return candidates[0]
 }

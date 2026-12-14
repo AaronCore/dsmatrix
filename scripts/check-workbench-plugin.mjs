@@ -128,9 +128,9 @@ try {
     targetUrl: 'http://127.0.0.1:3080',
     desktopVersion: '0.8.2',
     dshVersion: '0.2.2-rc.5',
-    savedServerUrl: '',
-    selectedMode: 'smart',
     canSwitch: true,
+    trayIconEnabled: true,
+    legacyAgentRuntimePresent: true,
     bundledMarketEnabled: true,
     agentRuntime: {
       platform: 'win-x64',
@@ -169,10 +169,12 @@ try {
         enterpriseMcps: async () => ({ ok: true, mcps: [] }),
         enterpriseQuotas: async () => ({ ok: true, timeZone: 'UTC', quotas: [] }),
         subscribe: (listener) => { statusListener = listener; return () => {} },
+        setTrayIconEnabled: async (enabled) => ({ saved: true, trayIconEnabled: enabled }),
       },
       agentRuntime: {
         setSource: async () => ({ saved: true }),
         importZip: async () => ({ ok: true, version: '3.12.16-r1' }),
+        cleanupLegacy: async () => ({ ok: true, removed: true }),
         installBuiltin: async () => ({ ok: true, version: '3.12.16-r1' }),
         recheck: async () => ({ ok: true }),
         repair: async () => ({ ok: true }),
@@ -322,11 +324,18 @@ try {
   assert.ok(personalRuntimeJson.includes('Word') && personalRuntimeJson.includes('Excel'), 'personal runtime tab must render capability pills')
   assert.ok(personalRuntimeJson.includes('set.runtime.importBtn'), 'personal runtime tab must render import runtime pack button')
   assert.ok(personalRuntimeJson.includes('set.runtime.removeBtn'), 'personal runtime tab must render remove button when installed')
+  assert.ok(personalRuntimeJson.includes('set.runtime.legacyCleanupBtn'), 'personal runtime tab must render legacy cleanup button when legacy runtime exists')
 
-  // Verify local Python lacking office libraries surfaces one-click guided CTA, and footer bar reports background installing progress in personal mode.
+  personalProps.hooks.workbench.patch({ activeTab: 'connection' })
+  const personalConnJson = JSON.stringify(renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k })))
+  assert.ok(personalConnJson.includes('set.tray.label'), 'personal Desktop Settings must render tray icon toggle')
+  assert.ok(!personalConnJson.includes('set.conn.probe'), 'personal Desktop Settings must not render legacy probe option')
+  personalProps.hooks.workbench.patch({ activeTab: 'runtime' })
+
+  // Verify enterprise/external notice renders alongside guided CTA when connectionMode is enterprise.
   statusListener({
     ...enterpriseStatus,
-    mode: 'probe',
+    mode: 'enterprise',
     agentRuntime: {
       ...enterpriseStatus.agentRuntime,
       hasBuiltinPack: true,
@@ -340,7 +349,7 @@ try {
     enterprise: { mode: 'personal', joinable: true, problems: [] },
   })
   const guidedJson = JSON.stringify(renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k })))
-  assert.ok(guidedJson.includes('set.runtime.externalNotice'), 'non-local connection mode must warn that built-in Python applies to client-started services only')
+  assert.ok(guidedJson.includes('set.runtime.externalNotice'), 'enterprise connection mode must warn about managed runtime notice')
   assert.ok(guidedJson.includes('Enable Built-in Runtime'), 'local Python missing office libs must offer one-click Enable Built-in Runtime CTA')
   assert.ok(guidedJson.includes('set.runtime.installBtn'), 'missing built-in runtime must expose one-click Install Built-in Runtime action')
 

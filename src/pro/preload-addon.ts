@@ -1,8 +1,71 @@
-import { contextBridge } from 'electron'
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { PRO_IPC } from './ipc-channels.ts'
+
+function subscribeChannel<T>(channel: string, listener: (payload: T) => void): () => void {
+  const handle = (_event: IpcRendererEvent, payload: T): void => {
+    listener(payload)
+  }
+  ipcRenderer.on(channel, handle)
+  return () => {
+    ipcRenderer.off(channel, handle)
+  }
+}
 
 export function installProPreload(): void {
   contextBridge.exposeInMainWorld('desktop', {
     platform: process.platform,
-    bridgeReady: true,
+    versions: {
+      electron: process.versions.electron ?? '',
+      chrome: process.versions.chrome ?? '',
+      node: process.versions.node ?? '',
+    },
+    connection: {
+      restart: () => ipcRenderer.invoke(PRO_IPC.connectionRestart),
+      getStatus: () => ipcRenderer.invoke(PRO_IPC.connectionStatusGet),
+      enterpriseAction: (action: string) => ipcRenderer.invoke(PRO_IPC.enterpriseAction, action),
+      joinOrganisation: (server: string) => ipcRenderer.invoke(PRO_IPC.enterpriseJoin, server),
+      enterpriseSkills: () => ipcRenderer.invoke(PRO_IPC.enterpriseSkills),
+      setEnterpriseSkill: (skill: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSetSkill, skill),
+      enterpriseMcps: () => ipcRenderer.invoke(PRO_IPC.enterpriseMcps),
+      setEnterpriseMcp: (mcp: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSetMcp, mcp),
+      enterpriseQuotas: () => ipcRenderer.invoke(PRO_IPC.enterpriseQuotas),
+      enterpriseAccount: () => ipcRenderer.invoke(PRO_IPC.enterpriseAccount),
+      revokeEnterpriseDevice: (id: string) => ipcRenderer.invoke(PRO_IPC.enterpriseRevokeDevice, id),
+      changeEnterprisePassword: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseChangePassword, payload),
+      enterpriseSkillSubmissions: () => ipcRenderer.invoke(PRO_IPC.enterpriseSkillSubmissions),
+      submitEnterpriseSkill: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSubmitSkill, payload),
+      setNetworkProxy: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.connectionSetNetworkProxy, payload),
+      setPluginRegistry: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.connectionSetPluginRegistry, payload),
+      setBundledMarketEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetBundledMarket, enabled),
+      setTrayIconEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetTrayIcon, enabled),
+      setDshDataMode: (mode: 'shared' | 'isolated') => ipcRenderer.invoke(PRO_IPC.connectionSetDataMode, mode),
+      subscribe: (listener: (status: unknown) => void) => subscribeChannel(PRO_IPC.connectionStatusChanged, listener),
+    },
+    agentRuntime: {
+      setSource: (source: 'auto' | 'bundled') => ipcRenderer.invoke(PRO_IPC.agentRuntimeSetSource, source),
+      importZip: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeImportZip),
+      installBuiltin: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeInstallBuiltin),
+      recheck: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeRecheck),
+      repair: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeRepair),
+      remove: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeRemove),
+      cleanupLegacy: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeCleanupLegacy),
+      copyInfo: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeCopyInfo),
+    },
+    update: {
+      getStatus: () => ipcRenderer.invoke(PRO_IPC.updateGetStatus),
+      check: () => ipcRenderer.invoke(PRO_IPC.updateCheck),
+      install: () => ipcRenderer.invoke(PRO_IPC.updateInstall),
+      dismiss: () => ipcRenderer.invoke(PRO_IPC.updateDismiss),
+      subscribe: (listener: (state: unknown) => void) => subscribeChannel(PRO_IPC.updateStatusChanged, listener),
+    },
+    workbench: {
+      notifyMounted: (info: { mounted: boolean; hasSidebar?: boolean }) => {
+        ipcRenderer.send(PRO_IPC.workbenchMounted, info)
+      },
+      onNavigate: (listener: (payload: unknown) => void) => subscribeChannel(PRO_IPC.workbenchNavigate, listener),
+    },
+    openConnectionSettings: () => {
+      ipcRenderer.send(PRO_IPC.workbenchOpenSettings)
+    },
   })
 }

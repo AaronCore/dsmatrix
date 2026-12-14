@@ -1,4 +1,4 @@
-import { formatQuotaRuleLine } from '../../../main/quota-format.ts'
+import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import type { CompanyQuotaItem, TranslateFn } from '../types.ts'
 
 export interface QuotasTabProps {

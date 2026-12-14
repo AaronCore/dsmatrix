@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { describeAgentRuntime } from '../../../main/agent-runtime-copy.ts'
+import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import { EnterpriseBrandMark, PinIcon, WorkbenchNavIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { CompanyMcpItem, CompanySkillItem, DesktopBridge, TranslateFn } from '../types.ts'

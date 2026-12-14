@@ -1,4 +1,4 @@
-import { releaseNotesCss } from '../../main/release-notes.ts'
+import { releaseNotesCss } from './shared/release-notes.ts'
 
 const STYLE_ID = 'dsh-desktop-workbench-style'
 

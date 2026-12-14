@@ -21,6 +21,7 @@
     "upstream:apply": "node scripts/upstream-apply.mjs",
     "upstream:check": "node scripts/upstream-check.mjs",
     "build:pro": "node scripts/build-pro.mjs",
+    "check:pro": "node scripts/check-pro-extensions.mjs",
     "package:desktop": "node scripts/package-desktop.mjs",
     "package:desktop:dir": "node scripts/package-desktop.mjs --dir",
     "smoke:upstream-desktop": "node scripts/smoke-upstream-desktop.mjs",

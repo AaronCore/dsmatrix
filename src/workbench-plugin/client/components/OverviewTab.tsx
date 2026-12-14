@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { formatDeniedTools } from '../../../main/enterprise/tool-labels.ts'
-import { formatQuotaRuleLine } from '../../../main/quota-format.ts'
+import { formatDeniedTools } from '../shared/tool-labels.ts'
+import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import type { CompanyMcpItem, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn } from '../types.ts'
 

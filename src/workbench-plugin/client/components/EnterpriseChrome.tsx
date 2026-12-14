@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { describeAgentRuntime } from '../../../main/agent-runtime-copy.ts'
+import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import type { UseWorkbenchHook } from '../icons.tsx'
 import type { TranslateFn } from '../types.ts'

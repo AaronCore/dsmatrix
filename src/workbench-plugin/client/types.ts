@@ -1,7 +1,6 @@
-import type { AgentRuntimeDiagnosticsView } from '../../main/agent-runtime-copy.ts'
+import type { AgentRuntimeDiagnosticsView } from './shared/agent-runtime-copy.ts'
 
 export type { AgentRuntimeDiagnosticsView }
-export type SmartRuntimeId = 'probe' | 'installed' | 'npx' | 'bundled'
 
 export interface EnterpriseBranding {
   appName?: string
@@ -90,23 +89,19 @@ export interface MarketInstallation {
 }
 
 export interface ConnectionStatus {
-  mode: 'local' | 'probe' | 'connect'
+  mode: 'local' | 'enterprise'
   targetUrl: string
   desktopVersion: string
   dshVersion: string | null
-  savedServerUrl: string
-  selectedMode: 'smart' | 'connect'
   canSwitch: boolean
   childPid?: number
   lastError?: string
-  runtimeSource?: 'override' | 'installed' | 'npx' | 'bundled' | 'checkout' | 'path'
+  runtimeSource?: 'bundled'
   installedDshVersion?: string
-  npxCacheOutdated?: boolean
-  smartRuntimes?: SmartRuntimeId[]
-  localWebPort?: number
   dshDataMode?: 'shared' | 'isolated'
   dshDataHome?: string
   dshDataModeSelectable?: boolean
+  trayIconEnabled?: boolean
   networkProxyMode?: 'system' | 'direct' | 'custom'
   networkProxyUrl?: string
   resolvedSystemProxy?: string
@@ -118,6 +113,8 @@ export interface ConnectionStatus {
   bundledMarketEnabled?: boolean
   marketRestartAvailable?: boolean
   bundledMarketInstallation?: MarketInstallation
+  legacyAgentRuntimePresent?: boolean
+  legacyAgentRuntimeDir?: string
   agentRuntime?: AgentRuntimeDiagnosticsView
   enterprise?: {
     mode: 'personal' | 'file' | 'server' | 'invalid'
@@ -169,8 +166,6 @@ export interface DesktopBridge {
   connection: {
     restart(): Promise<{ started: boolean; error?: string }>
     getStatus(): Promise<ConnectionStatus>
-    saveServerUrl(serverUrl: string): Promise<{ saved: boolean; mode?: 'smart' | 'connect'; error?: string }>
-    switchMode(): Promise<{ switched: boolean; mode?: 'smart' | 'connect'; error?: string }>
     enterpriseAction(action: 'sync' | 'diagnostics' | 'sign-out' | 'use-personal' | 'use-organisation'): Promise<{ ok: boolean; error?: string }>
     joinOrganisation(server: string): Promise<{ saved: boolean; error?: string }>
     enterpriseSkills(): Promise<{ ok: boolean; skills?: CompanySkillItem[]; error?: string }>
@@ -186,9 +181,7 @@ export interface DesktopBridge {
     setNetworkProxy?(payload: { mode: 'system' | 'direct' | 'custom'; url?: string }): Promise<{ saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; error?: string }>
     setPluginRegistry?(payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; error?: string }>
     setBundledMarketEnabled(enabled: boolean): Promise<{ enabled: boolean }>
-    probeLocal(): Promise<{ url: string | null }>
-    setSmartRuntimes(runtimes: SmartRuntimeId[]): Promise<{ saved: boolean; smartRuntimes: SmartRuntimeId[]; error?: string }>
-    setLocalWebPort(port: number | string): Promise<{ saved: boolean; localWebPort: number; applied?: boolean; error?: string }>
+    setTrayIconEnabled?(enabled: boolean): Promise<{ saved: boolean; trayIconEnabled: boolean; error?: string }>
     setDshDataMode(mode: 'shared' | 'isolated'): Promise<{ saved: boolean; dshDataMode: 'shared' | 'isolated'; applied?: boolean; error?: string }>
     subscribe?(listener: (status: ConnectionStatus) => void): () => void
   }
@@ -199,6 +192,7 @@ export interface DesktopBridge {
     recheck?(): Promise<{ ok: boolean; error?: string }>
     repair(): Promise<{ ok: boolean; error?: string }>
     remove(): Promise<{ ok: boolean; error?: string }>
+    cleanupLegacy?(): Promise<{ ok: boolean; removed?: boolean; error?: string }>
     copyInfo(): Promise<{ ok: boolean; text?: string; error?: string }>
   }
   update: {
