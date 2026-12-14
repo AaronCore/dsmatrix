@@ -61,11 +61,27 @@ export function readPinnedFingerprint() {
  * dependency, and pnpm only exposes it from app-builder-lib's own directory.
  */
 async function loadOsxSign() {
-  const requireFromHere = createRequire(import.meta.url)
-  const electronBuilder = requireFromHere.resolve('electron-builder/package.json')
-  const appBuilderLib = createRequire(electronBuilder).resolve('app-builder-lib/package.json')
-  const entry = createRequire(join(dirname(appBuilderLib), 'package.json')).resolve('@electron/osx-sign')
-  return import(entry)
+  const candidates = [
+    join(process.cwd(), 'package.json'),
+    import.meta.url,
+  ]
+  for (const anchor of candidates) {
+    try {
+      const requireFromAnchor = createRequire(anchor)
+      let appBuilderLib
+      try {
+        appBuilderLib = requireFromAnchor.resolve('app-builder-lib/package.json')
+      } catch {
+        const electronBuilder = requireFromAnchor.resolve('electron-builder/package.json')
+        appBuilderLib = createRequire(electronBuilder).resolve('app-builder-lib/package.json')
+      }
+      const entry = createRequire(join(dirname(appBuilderLib), 'package.json')).resolve('@electron/osx-sign')
+      return import(entry)
+    } catch {
+      // Try next anchor when invoked from upstream/deepseek-harness/apps/desktop.
+    }
+  }
+  throw new Error('unable to resolve @electron/osx-sign from cwd or scripts/sign-mac.mjs')
 }
 
 /** `security`, with its own output in the error rather than a bare exit code. */
