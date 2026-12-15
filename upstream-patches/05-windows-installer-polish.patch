@@ -1,0 +1,45 @@
+diff --git a/apps/desktop/installer/pages.nsh b/apps/desktop/installer/pages.nsh
+index 20c1cafbdd..da3ff1f473 100644
+--- a/apps/desktop/installer/pages.nsh
++++ b/apps/desktop/installer/pages.nsh
+@@ -150,6 +150,7 @@ Function InstallerCreate
+         System::Call '$PLUGINSDIR\window-frame.dll::InstallerPresentWelcome(p $HWNDPARENT) i.r0 ?c'
+     ${EndIf}
+     nsDialogs::Show
++    ShowWindow $InstallerDialog 0
+     ${NSD_KillTimer} InstallerValidateEditedPath
+     ${NSD_FreeImage} $InstallerImage
+     ${NSD_FreeImage} $InstallerEditFrameBitmap
+@@ -197,6 +198,8 @@ Function InstallerFinishLeave
+             StrCpy $0 "--updated"
+         ${EndIf}
+         ClearErrors
++        ; Strip ELECTRON_RUN_AS_NODE inherited from Electron-based terminals/IDEs before launching the app.
++        System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", p 0)'
+         ${If} ${UAC_IsAdmin}
+             ; An explicitly elevated installer must still launch through the user's shell.
+             ${StdUtils.ExecShellAsUser} $1 "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "open" "$0"
+@@ -332,8 +335,8 @@ Function InstallerPaintButton
+     ${EndIf}
+     ${NSD_GetText} $R0 $R3
+     System::Call 'user32::DrawTextW(p R4, w R3, i -1, p R2, i 0x25)'
+-    IntOp $R9 $R9 & 16
+-    ${If} $R9 != 0
++    IntOp $R1 $R9 & 528
++    ${If} $R1 == 528
+         System::Call 'user32::InflateRect(p R2, i -4, i -4)'
+         System::Call 'user32::DrawFocusRect(p R4, p R2)'
+     ${EndIf}
+diff --git a/apps/desktop/installer/window-frame.cpp b/apps/desktop/installer/window-frame.cpp
+index 210f11b2f9..2b08826e54 100644
+--- a/apps/desktop/installer/window-frame.cpp
++++ b/apps/desktop/installer/window-frame.cpp
+@@ -294,7 +294,7 @@ static LRESULT DrawFinishControl(const ProgressPage& page, NMCUSTOMDRAW& draw) {
+     SelectObject(dc,checkbox ? page.launchFont : page.finishFont);
+     if (checkbox) rect.left += MulDiv(34,page.dpi,96);
+     DrawTextW(dc,caption,-1,&rect,DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | (checkbox ? DT_LEFT : DT_CENTER));
+-    if (draw.uItemState & CDIS_FOCUS) { InflateRect(&rect,-3,-3); DrawFocusRect(dc,&rect); }
++    if ((draw.uItemState & (CDIS_FOCUS | CDIS_SHOWKEYBOARDCUES)) == (CDIS_FOCUS | CDIS_SHOWKEYBOARDCUES)) { InflateRect(&rect,-3,-3); DrawFocusRect(dc,&rect); }
+     RestoreDC(dc,saved);
+     return CDRF_SKIPDEFAULT;
+ }

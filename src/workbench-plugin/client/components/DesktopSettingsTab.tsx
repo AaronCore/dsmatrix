@@ -351,6 +351,45 @@ function PluginRegistrySection({
   )
 }
 
+const PRO_REPOSITORY_URL = 'https://github.com/bruc3van/dsh-desktop-pro'
+
+function AboutProSection({ t }: { t: TranslateFn }) {
+  return (
+    <div className="dsh_wb_group">
+      <h2 className="dsh_wb_groupTitle">{t('set.about.title')}</h2>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_groupRow is-col">
+          <div className="dsh_wb_groupMain">
+            <div className="dsh_wb_groupLabel">DSH Desktop Pro</div>
+            <div className="dsh_wb_groupHint">{t('set.about.summary')}</div>
+          </div>
+        </div>
+        <div className="dsh_wb_groupRow is-col">
+          <div className="dsh_wb_groupMain">
+            <div className="dsh_wb_groupLabel">{t('set.about.licenseTitle')}</div>
+            <div className="dsh_wb_groupHint">{t('set.about.licenseHint')}</div>
+          </div>
+        </div>
+        <div className="dsh_wb_groupRow">
+          <div className="dsh_wb_groupMain">
+            <div className="dsh_wb_groupLabel">{t('set.about.repoTitle')}</div>
+            <div className="dsh_wb_groupHint">{PRO_REPOSITORY_URL}</div>
+          </div>
+          <div className="dsh_wb_groupControl">
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              onClick={() => { window.open(PRO_REPOSITORY_URL, '_blank', 'noopener,noreferrer') }}
+            >
+              {t('set.about.repoLink')}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function EnterpriseClientSettingsTab({
   useWorkbench,
   t,
@@ -473,6 +512,8 @@ export function EnterpriseClientSettingsTab({
           </div>
         </div>
       </div>
+
+      <AboutProSection t={t} />
 
       {ent?.mode === 'server' && (
         <div className="dsh_wb_group">
@@ -853,70 +894,74 @@ export function PersonalDesktopPage({
           )}
 
           {currentTab === 'updates' && (
-            <div className="dsh_wb_group">
-              <h2 className="dsh_wb_groupTitle">{t('set.update.title')}</h2>
-              <div className="dsh_wb_groupCard">
-                <div className="dsh_wb_groupRow is-col">
-                  <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
-                    <div className="dsh_wb_groupMain">
-                      <div className="dsh_wb_groupLabel">DSH Desktop Pro</div>
-                      <div className="dsh_wb_groupHint">{versionLine}</div>
-                    </div>
-                    <div className="dsh_wb_groupControl">
-                      <button
-                        type="button"
-                        className="dsh_wb_btn"
-                        disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading'}
-                        onClick={() => {
-                          setUpdateBusy(true)
-                          void bridge.update.check().finally(() => { setUpdateBusy(false) })
-                        }}
-                      >
-                        {t('set.update.check')}
-                      </button>
-                      {canInstallUpdate && (
+            <>
+              <div className="dsh_wb_group">
+                <h2 className="dsh_wb_groupTitle">{t('set.update.title')}</h2>
+                <div className="dsh_wb_groupCard">
+                  <div className="dsh_wb_groupRow is-col">
+                    <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
+                      <div className="dsh_wb_groupMain">
+                        <div className="dsh_wb_groupLabel">DSH Desktop Pro</div>
+                        <div className="dsh_wb_groupHint">{versionLine}</div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
                         <button
                           type="button"
-                          className="dsh_wb_btn is-primary"
-                          disabled={updateBusy}
+                          className="dsh_wb_btn"
+                          disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading'}
                           onClick={() => {
                             setUpdateBusy(true)
-                            void bridge.update.install().finally(() => { setUpdateBusy(false) })
+                            void bridge.update.check().finally(() => { setUpdateBusy(false) })
                           }}
                         >
-                          {update?.phase === 'downloaded' ? t('set.update.restartInstall') : t('set.update.install')}
+                          {t('set.update.check')}
                         </button>
-                      )}
+                        {canInstallUpdate && (
+                          <button
+                            type="button"
+                            className="dsh_wb_btn is-primary"
+                            disabled={updateBusy}
+                            onClick={() => {
+                              setUpdateBusy(true)
+                              void bridge.update.install().finally(() => { setUpdateBusy(false) })
+                            }}
+                          >
+                            {update?.phase === 'downloaded' ? t('set.update.restartInstall') : t('set.update.install')}
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {update?.phase === 'downloading' && (
+                      <div className="dsh_wb_progressTrack">
+                        <div
+                          className="dsh_wb_progressFill"
+                          style={{ width: `${Math.max(4, Math.min(100, Math.round(update.progress?.percent ?? 0)))}%` }}
+                        />
+                      </div>
+                    )}
+                    {updateText !== '' && (
+                      <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
+                    )}
+                    {releaseNotesMarkup.__html !== '' && (
+                      <section>
+                        <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
+                          {t('set.update.notes')}
+                        </h3>
+                        <div
+                          className="dsh_wb_updateNotes"
+                          role="region"
+                          aria-labelledby="dsh-wb-update-notes-title"
+                          tabIndex={0}
+                          dangerouslySetInnerHTML={releaseNotesMarkup}
+                        />
+                      </section>
+                    )}
                   </div>
-                  {update?.phase === 'downloading' && (
-                    <div className="dsh_wb_progressTrack">
-                      <div
-                        className="dsh_wb_progressFill"
-                        style={{ width: `${Math.max(4, Math.min(100, Math.round(update.progress?.percent ?? 0)))}%` }}
-                      />
-                    </div>
-                  )}
-                  {updateText !== '' && (
-                    <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
-                  )}
-                  {releaseNotesMarkup.__html !== '' && (
-                    <section>
-                      <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
-                        {t('set.update.notes')}
-                      </h3>
-                      <div
-                        className="dsh_wb_updateNotes"
-                        role="region"
-                        aria-labelledby="dsh-wb-update-notes-title"
-                        tabIndex={0}
-                        dangerouslySetInnerHTML={releaseNotesMarkup}
-                      />
-                    </section>
-                  )}
                 </div>
               </div>
-            </div>
+
+              <AboutProSection t={t} />
+            </>
           )}
         </div>
       </div>

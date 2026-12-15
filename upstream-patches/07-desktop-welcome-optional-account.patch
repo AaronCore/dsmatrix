@@ -1,0 +1,137 @@
+diff --git a/apps/desktop/src/account-backend.ts b/apps/desktop/src/account-backend.ts
+index 7150655c48..b30446676e 100644
+--- a/apps/desktop/src/account-backend.ts
++++ b/apps/desktop/src/account-backend.ts
+@@ -76,6 +76,12 @@ export interface DesktopAccountBackend {
+   ): () => void
+ }
+ 
++const ACCOUNT_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
++  'gateway/invocation-unavailable',
++  'gateway/method-unavailable',
++  'gateway/service-unavailable',
++])
++
+ /**
+  * Connect native account operations to the standard authenticated Web backend.
+  * @param origin - Host Web origin.
+@@ -115,7 +121,11 @@ export function desktopAccountBackend(origin: string, invoke: AccountInvoke, coo
+               else onAnalyticsEnabledChanged?.(false)
+               return
+             }
+-            if (frame.streamId === expiryStreamId && frame.type === 'item' && frame.value === 'session-expired') { expired(); return }
++            if (frame.streamId === expiryStreamId) {
++              if (frame.type === 'item' && frame.value === 'session-expired') { expired(); return }
++              if (frame.type === 'error' && ACCOUNT_UNAVAILABLE_CODES.has(frame.error.code)) return
++              throw new Error('desktop account: unexpected stream')
++            }
+             if (frame.streamId !== streamId) throw new Error('desktop account: unexpected stream')
+             if (frame.type === 'item') {
+               const update = frame.value
+@@ -125,6 +135,7 @@ export function desktopAccountBackend(origin: string, invoke: AccountInvoke, coo
+               }
+               listener(accountView(update.state))
+             }
++            else if (frame.type === 'error' && ACCOUNT_UNAVAILABLE_CODES.has(frame.error.code)) return
+             else socket?.close()
+           } catch { socket?.close() }
+         })
+diff --git a/apps/desktop/src/welcome-backend.ts b/apps/desktop/src/welcome-backend.ts
+index 1c8fd919d0..dcc7edf492 100644
+--- a/apps/desktop/src/welcome-backend.ts
++++ b/apps/desktop/src/welcome-backend.ts
+@@ -32,6 +32,19 @@ export interface DesktopWelcomeBackend {
+   save(apiKey: string): Promise<{ ok: boolean }>
+ }
+ 
++const ACCOUNT_UNAVAILABLE_CODES = new Set([
++  'gateway/invocation-unavailable',
++  'gateway/method-unavailable',
++  'gateway/service-unavailable',
++])
++
++function isAccountUnavailable(error: unknown): boolean {
++  if (!(error instanceof Error)) return false
++  if ('status' in error && error.status === 404) return true
++  if ('code' in error && typeof error.code === 'string' && ACCOUNT_UNAVAILABLE_CODES.has(error.code)) return true
++  return false
++}
++
+ function record(value: unknown): value is Record<string, unknown> {
+   return typeof value === 'object' && value !== null && !Array.isArray(value)
+ }
+@@ -60,11 +73,15 @@ export function connectDesktopWelcome(
+       headers: { 'content-type': 'application/json', cookie },
+       body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args: request.args } }),
+     })
+-    if (!response.ok) throw new Error('desktop welcome: Web request failed')
++    if (!response.ok) throw Object.assign(new Error('desktop welcome: Web request failed'), { status: response.status })
+     const envelope: unknown = await response.json()
+     if (!record(envelope) || envelope.type !== 'server-response' || envelope.rpcId !== rpcId
+       || !record(envelope.result) || envelope.result.ok !== true) {
+-      throw new Error('desktop welcome: Web RPC failed')
++      const rpcError = record(envelope) && record(envelope.result) && record(envelope.result.error)
++        ? envelope.result.error
++        : undefined
++      const code = rpcError !== undefined && typeof rpcError.code === 'string' ? rpcError.code : undefined
++      throw Object.assign(new Error('desktop welcome: Web RPC failed'), code === undefined ? {} : { code })
+     }
+     return envelope.result.value
+   }
+@@ -121,8 +138,15 @@ export function connectDesktopWelcome(
+       Object.assign(states, batch)
+     }
+     if (ref !== undefined && !record(states[ref])) throw new Error('desktop welcome: missing credential metadata')
++    let loggedIn = false
++    try {
++      loggedIn = (await account.state()).status === 'credential-stored'
++    } catch (error) {
++      // Managed profiles may disable `deepseek-account`, leaving `/api/account/getState` unmounted (HTTP 404 or gateway/*-unavailable).
++      if (!isAccountUnavailable(error)) throw error
++    }
+     return {
+-      loggedIn: (await account.state()).status === 'credential-stored',
++      loggedIn,
+       hasApiKey: Object.values(states).some(value => record(value) && value.configured === true),
+       writable: ref !== undefined && record(states[ref]) && states[ref].writable === true,
+       localePreference: localePreference(namespaces),
+diff --git a/apps/desktop/tests/welcome-host.spec.ts b/apps/desktop/tests/welcome-host.spec.ts
+index 5f96a75bd8..d4fa2a9d91 100644
+--- a/apps/desktop/tests/welcome-host.spec.ts
++++ b/apps/desktop/tests/welcome-host.spec.ts
+@@ -96,6 +96,35 @@ describe('desktop welcome Web operations', () => {
+     expect(host.keys.has('undefined')).toBe(false)
+   })
+ 
++  it('treats missing account RPC (HTTP 404 or gateway unavailable) as signed-out while still failing on other errors', async () => {
++    const host = transport()
++    host.namespaces.splice(0, 1)
++    host.keys.set('EXAMPLE_API_KEY', 'org-key')
++    let mode: '404' | 'rpc-unavailable' | 'rpc-error' | '500' = '404'
++    const send: NonNullable<Parameters<typeof connectDesktopWelcome>[2]> = async (input, init) => {
++      if (input.endsWith('/api/account/getState')) {
++        if (mode === '404') return new Response('not found', { status: 404 })
++        if (mode === '500') return new Response('boom', { status: 500 })
++        const body = JSON.parse(String(init?.body ?? '{}')) as { rpcId?: string }
++        const code = mode === 'rpc-unavailable' ? 'gateway/invocation-unavailable' : 'account/internal'
++        return new Response(JSON.stringify({
++          type: 'server-response',
++          rpcId: body.rpcId,
++          result: { ok: false, error: { code, message: 'unavailable' } },
++        }), { status: 200, headers: { 'content-type': 'application/json' } })
++      }
++      return host.send(input, init)
++    }
++    const backend = connectDesktopWelcome(url, cookie, send)
++    expect(await backend.read()).toMatchObject({ loggedIn: false, hasApiKey: true, writable: false })
++    mode = 'rpc-unavailable'
++    expect(await backend.read()).toMatchObject({ loggedIn: false, hasApiKey: true, writable: false })
++    mode = 'rpc-error'
++    await expect(backend.read()).rejects.toThrow('desktop welcome: Web RPC failed')
++    mode = '500'
++    await expect(backend.read()).rejects.toThrow('desktop welcome: Web request failed')
++  })
++
+   it.each(['', 'bad key', 'key\n'])('rejects malformed keys without contacting a provider: %s', async (value) => {
+     const host = transport()
+     const backend = connectDesktopWelcome(url, cookie, host.send)

@@ -567,6 +567,127 @@ try {
   assert.equal(fullExport.status, 200)
   assert.equal((await fullExport.text()).trimEnd().split('\r\n').length - 1, 100001, 'every matching record is exported')
   console.log('✓ CSV export streams past 100,000 matching requests without truncation')
+
+  // Gateway stream idle timeout: config validation, header timeout, mid-stream idle timeout, and per-chunk reset.
+  {
+    assert.equal(config.gateway.streamIdleTimeoutMs, 300_000, 'default DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS aligns with llm-pi-ai (300000ms)')
+    for (const invalidTimeout of ['0', '-1', 'abc', '2147483648']) {
+      assert.throws(() => loadConfig({
+        DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40),
+        DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS: invalidTimeout,
+      }), /DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS/)
+    }
+
+    const idleUpstream = createServer((req, res) => {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const json = JSON.parse(body || '{}')
+        const mode = json.messages?.[0]?.content
+        if (mode === 'hang-headers') {
+          const timer = setTimeout(() => { if (!res.writableEnded) { res.writeHead(200); res.end('{}') } }, 5000)
+          timer.unref()
+          req.on('close', () => clearTimeout(timer))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (mode === 'hang-mid-stream') {
+          res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'partial' } }] }) + '\n\n')
+          const timer = setTimeout(() => { if (!res.writableEnded) res.end() }, 5000)
+          timer.unref()
+          res.on('close', () => { clearTimeout(timer); if (!res.writableEnded) res.end() })
+          return
+        }
+        if (mode === 'slow-trickle') {
+          const chunks = ['a', 'b', 'c', 'd']
+          let idx = 0
+          const iv = setInterval(() => {
+            if (res.writableEnded) { clearInterval(iv); return }
+            if (idx < chunks.length) {
+              res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: chunks[idx] } }] }) + '\n\n')
+              idx += 1
+              return
+            }
+            clearInterval(iv)
+            res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n')
+            res.end('data: [DONE]\n\n')
+          }, 70)
+          iv.unref()
+          res.on('close', () => clearInterval(iv))
+          return
+        }
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => idleUpstream.listen(0, '127.0.0.1', resolve))
+    const idleConfig = loadConfig({
+      DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+      DSH_TENANT_ID: 'idle-acme', DSH_TENANT_NAME: 'Idle Acme', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'idle-bootstrap',
+      DSH_GATEWAY: 'direct', DSH_GATEWAY_MAX_CONCURRENT: '1', DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS: '180',
+      DSH_UPSTREAM_URL: 'http://127.0.0.1:' + String(idleUpstream.address().port) + '/v1', DSH_UPSTREAM_KEY: 'sk-idle-upstream',
+    })
+    const idleApp = await createApp({ config: idleConfig, db: await openDb('sqlite:' + join(work, 'idle-server.sqlite')) })
+    try {
+      assert.equal(idleApp.server.requestTimeout, 300_000, 'HTTP server requestTimeout stays explicit and >= headersTimeout')
+      const idleBase = await idleApp.listen()
+      idleConfig.publicUrl = idleBase
+      const idleLogin = await fetch(idleBase + '/admin/api/session', { method: 'POST', body: JSON.stringify({ token: 'idle-bootstrap' }) })
+      const idleCookie = idleLogin.headers.get('set-cookie').split(';')[0]
+      const idleAdmin = async (method, path, body) => {
+        const res = await fetch(idleBase + path, { method, headers: { cookie: idleCookie, ...body !== undefined && { 'content-type': 'application/json' } }, ...body !== undefined && { body: JSON.stringify(body) } })
+        return { status: res.status, body: await res.json() }
+      }
+      await idleAdmin('POST', '/admin/api/users', { name: 'Bob', email: 'bob@acme.example' })
+      await idleAdmin('PUT', '/admin/api/catalog/models/deepseek-chat', { name: 'DeepSeek Chat', upstreamId: 'default', upstreamModel: 'deepseek-chat', prices: { input: null, output: null } })
+      const idleProfile = (await idleAdmin('POST', '/admin/api/profiles', { name: 'Idle Profile', spec: {
+        models: { providers: { company: { api: 'openai-completions', baseURL: idleBase + '/llm/v1', credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } } },
+      } })).body
+      await idleAdmin('POST', '/admin/api/bindings', { profileId: idleProfile.id, targetType: 'tenant' })
+      const idleEnrollment = validateEnrollment((await idleAdmin('GET', '/admin/api/enrollment')).body).value
+      const idleSession = new ServerSession({
+        enrollment: idleEnrollment, home: join(work, 'bob'), secrets: PLAIN_CODEC, clientVersion: '1.0.0', signInTimeoutMs: 3000,
+        openBrowser: async (url) => {
+          const page = await fetch(url, { redirect: 'manual' })
+          const flow = /name="flow" value="([^"]+)"/.exec(await page.text())?.[1]
+          const submitted = await fetch(idleBase + '/v1/auth/dev', { method: 'POST', redirect: 'manual', body: new URLSearchParams({ flow, email: 'bob@acme.example' }) })
+          await fetch(submitted.headers.get('location'))
+        },
+      })
+      await idleSession.signIn()
+      const bobKey = (await idleSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+      const bobLlm = (content) => fetch(idleBase + '/llm/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + bobKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'deepseek-chat', stream: true, messages: [{ role: 'user', content }] }),
+      })
+
+      const headerTimedOut = await bobLlm('hang-headers')
+      assert.equal(headerTimedOut.status, 504)
+      assert.equal((await headerTimedOut.json()).error.type, 'upstream_timeout')
+      const headerRow = (await idleAdmin('GET', '/admin/api/usage/requests?limit=1')).body[0]
+      assert.deepEqual([headerRow.status, headerRow.http_status, headerRow.error], ['error', 504, 'upstream_timeout'])
+
+      const midStreamRes = await bobLlm('hang-mid-stream')
+      assert.equal(midStreamRes.status, 200)
+      const partialText = await midStreamRes.text()
+      assert.match(partialText, /"partial"/)
+      const midStreamRow = (await idleAdmin('GET', '/admin/api/usage/requests?limit=1')).body[0]
+      assert.deepEqual([midStreamRow.status, midStreamRow.error], ['error', 'upstream_timeout'])
+
+      // Concurrency slot (maxConcurrent=1) was released after timeouts; trickle stream total > idleTimeout succeeds because each chunk rearms the timer.
+      const trickleRes = await bobLlm('slow-trickle')
+      assert.equal(trickleRes.status, 200)
+      const trickleText = await trickleRes.text()
+      assert.match(trickleText, /"a"[\s\S]*"b"[\s\S]*"c"[\s\S]*"d"[\s\S]*\[DONE\]/)
+      const trickleRow = (await idleAdmin('GET', '/admin/api/usage/requests?limit=1')).body[0]
+      assert.deepEqual([trickleRow.status, trickleRow.error], ['ok', null])
+      console.log('✓ gateway stream idle timeout enforces header and chunk stalls, releases concurrency slots, and resets on activity')
+    } finally {
+      await idleApp.close()
+      idleUpstream.closeAllConnections()
+      idleUpstream.close()
+    }
+  }
 } finally {
   await app.close()
   upstream.close()

@@ -3679,6 +3679,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   // (e.g. Docker Desktop port forwarding), avoiding 5s FIN races.
   server.keepAliveTimeout = 65_000
   server.headersTimeout = 70_000
+  server.requestTimeout = 300_000
 
   return {
     server, store, metering, market, runtimePacks, clientReleases, auth, composer,

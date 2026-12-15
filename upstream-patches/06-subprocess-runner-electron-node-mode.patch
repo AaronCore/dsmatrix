@@ -1,0 +1,103 @@
+diff --git a/packages/ptc-runtime/ptc-runtime-node/src/worker.ts b/packages/ptc-runtime/ptc-runtime-node/src/worker.ts
+index 91cc8a1aea..1323c6881e 100644
+--- a/packages/ptc-runtime/ptc-runtime-node/src/worker.ts
++++ b/packages/ptc-runtime/ptc-runtime-node/src/worker.ts
+@@ -317,6 +317,9 @@ export class ProgramWorker {
+     const env: NodeJS.ProcessEnv = Object.fromEntries(Object.keys(process.env)
+       .filter(key => !STARTUP_ENVIRONMENT_NAMES.has(key.toUpperCase()) && key.toUpperCase() !== 'ELECTRON_RUN_AS_NODE')
+       .map(key => [key, undefined]))
++    if (process.env.ELECTRON_RUN_AS_NODE !== undefined) {
++      env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE
++    }
+     if (packaged) {
+       env.DSH_PTC_RUNTIME_NODE = '1'
+       env.NODE_OPTIONS = `${heapFlag} --experimental-vm-modules`
+diff --git a/packages/subprocess/subprocess-local/src/runner-launch.ts b/packages/subprocess/subprocess-local/src/runner-launch.ts
+index 1a052ded7c..f21df8d029 100644
+--- a/packages/subprocess/subprocess-local/src/runner-launch.ts
++++ b/packages/subprocess/subprocess-local/src/runner-launch.ts
+@@ -6,7 +6,7 @@ import { extname, isAbsolute } from 'node:path'
+ import { inspect } from 'node:util'
+ import { fileURLToPath } from 'node:url'
+ import type { SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
+-import { childEnv } from './spawn.ts'
++import { childEnv, childEnvForProgram } from './spawn.ts'
+ import { controlEnvironment } from './control-spawn.ts'
+ import { SUBPROCESS_CONTROL_FD } from '@deepseek-ai/dsh-subprocess/control'
+ 
+@@ -77,8 +77,10 @@ export function runnerEnvironment(
+       Reflect.deleteProperty(env, name)
+     }
+   }
++  const electronRunAsNode = process.env.ELECTRON_RUN_AS_NODE
+   return {
+     ...env,
++    ...electronRunAsNode !== undefined ? { ELECTRON_RUN_AS_NODE: electronRunAsNode } : {},
+     [SUBPROCESS_RUNNER_ENV]: selection,
+     SYSTEMD_LOG_TARGET: 'null',
+     ...entry?.endsWith('.ts') === true ? { TSX_TSCONFIG_PATH: SOURCE_TSCONFIG_PATH } : {},
+@@ -305,7 +307,7 @@ export function targetEnvironment(
+   })
+   validateNoNullByte('options.cwd', spec.cwd)
+   const env = Object.fromEntries(
+-    Object.entries(childEnv(spec.env)).filter((entry): entry is [string, string] => entry[1] !== undefined),
++    Object.entries(childEnvForProgram(spec.argv[0], spec.env)).filter((entry): entry is [string, string] => entry[1] !== undefined),
+   )
+   for (const [key, value] of Object.entries(env)) {
+     validateNoNullByte(`options.env['${key}']`, key)
+diff --git a/packages/subprocess/subprocess-local/src/spawn.ts b/packages/subprocess/subprocess-local/src/spawn.ts
+index 1b5c078ac6..f6fa5db892 100644
+--- a/packages/subprocess/subprocess-local/src/spawn.ts
++++ b/packages/subprocess/subprocess-local/src/spawn.ts
+@@ -9,6 +9,7 @@
+  */
+ 
+ import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from 'node:child_process'
++import { resolve } from 'node:path'
+ import type { Readable } from 'node:stream'
+ import { setTimeout as sleepMs } from 'node:timers/promises'
+ import { scrubbedParentEnv, SubprocessError } from '@deepseek-ai/dsh-subprocess'
+@@ -53,6 +54,34 @@ export function childEnv(extra?: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv
+   return Object.fromEntries(entries)
+ }
+ 
++function isSameExecutablePath(left: string, right: string): boolean {
++  const resolvedLeft = resolve(left)
++  const resolvedRight = resolve(right)
++  return process.platform === 'win32'
++    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
++    : resolvedLeft === resolvedRight
++}
++
++/**
++ * Build a child environment and restore ELECTRON_RUN_AS_NODE when spawning the
++ * current Electron executable in Node mode unless the caller explicitly set it.
++ * @param program - executable path from argv[0].
++ * @param extra - explicit caller entries and tombstones.
++ * @returns the environment to hand to spawn for the child process.
++ */
++export function childEnvForProgram(
++  program: string | undefined,
++  extra?: Readonly<NodeJS.ProcessEnv>,
++): NodeJS.ProcessEnv {
++  const electronRunAsNode = process.env.ELECTRON_RUN_AS_NODE
++  if (electronRunAsNode === undefined || program === undefined || !isSameExecutablePath(program, process.execPath)) {
++    return childEnv(extra)
++  }
++  const hasExplicit = extra !== undefined
++    && Object.keys(extra).some(key => key.toUpperCase() === 'ELECTRON_RUN_AS_NODE')
++  return childEnv(hasExplicit ? extra : { ...extra, ELECTRON_RUN_AS_NODE: electronRunAsNode })
++}
++
+ /** Injectable process, spill, and platform operations. */
+ export interface SpawnInternals {
+   /** Process spawner (defaults to `node:child_process` `spawn`). */
+@@ -474,7 +503,7 @@ export function spawnSubprocess(spec: SubprocessSpawnSpec, internals: SpawnInter
+   }
+   const child = (internals.spawn ?? spawn)(program as string, args, {
+     cwd: spec.cwd,
+-    env: controlEnvironment(childEnv(spec.env), spec.stdio.control),
++    env: controlEnvironment(childEnvForProgram(program, spec.env), spec.stdio.control),
+     stdio,
+     detached: platform !== 'win32',
+     windowsHide: platform === 'win32',

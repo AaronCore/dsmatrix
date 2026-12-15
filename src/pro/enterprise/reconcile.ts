@@ -47,6 +47,8 @@ const MANAGED_PATCH_IDS: ReadonlySet<string> = new Set([
 ])
 /** Where the policy plugin records refused calls until the client uploads them. */
 export const DENIAL_LOG_FILE = '.dsh-desktop-pro-denials.jsonl'
+export const MANAGED_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const MANAGED_RETRY_MAX_RETRIES = 5
 
 export interface ReconcileOptions {
   dshHome: string
@@ -183,9 +185,8 @@ export function managedPatchEntries(state: DesiredState, policyPluginPath?: stri
         api: route.api,
         baseURL: route.baseURL,
         ...route.credential !== undefined && { apiKeyEnv: route.credential },
-        timeoutMs: 25_000,
-        streamIdleTimeoutMs: 30_000,
-        retryPolicy: { mode: 'normal', maxRetries: 1 },
+        streamIdleTimeoutMs: MANAGED_STREAM_IDLE_TIMEOUT_MS,
+        retryPolicy: { mode: 'normal', maxRetries: MANAGED_RETRY_MAX_RETRIES },
         models: route.models.map(model => ({
           id: model.id,
           ...model.name !== undefined && { name: model.name },

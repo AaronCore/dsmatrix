@@ -301,16 +301,15 @@ try {
     console.log('✓ managed sources: personal, file, signed file, server, and fail-closed invalid files')
   }
   {
-    // FIX-018: managed gateway providers carry explicit timeouts so a paused server errors promptly instead of hanging.
     const entries = managedPatchEntries(state, policy, '/tmp/dsh-home')
     const piAi = entries.find(entry => entry && typeof entry === 'object' && entry.id === 'llm-pi-ai')
     const gw = piAi?.config?.providers?.gw
     assert.ok(gw, 'managedPatchEntries includes llm-pi-ai gateway provider')
-    assert.ok(typeof gw.timeoutMs === 'number' && gw.timeoutMs > 0 && gw.timeoutMs <= 30_000, 'provider sets bounded timeoutMs: ' + String(gw.timeoutMs))
-    assert.ok(typeof gw.streamIdleTimeoutMs === 'number' && gw.streamIdleTimeoutMs > 0 && gw.streamIdleTimeoutMs <= 30_000, 'provider sets bounded streamIdleTimeoutMs: ' + String(gw.streamIdleTimeoutMs))
+    assert.equal('timeoutMs' in gw, false, 'provider omits timeoutMs so streamIdleTimeoutMs guards header and chunk waits')
+    assert.equal(gw.streamIdleTimeoutMs, 300_000, 'provider aligns streamIdleTimeoutMs with llm-pi-ai default (300000ms)')
     assert.equal(gw.retryPolicy?.mode, 'normal')
-    assert.ok(typeof gw.retryPolicy?.maxRetries === 'number' && gw.retryPolicy.maxRetries <= 1, 'provider bounds retries so worst-case failure stays under 60s')
-    console.log('✓ managed llm-pi-ai provider carries bounded timeoutMs, streamIdleTimeoutMs, and retryPolicy (FIX-018)')
+    assert.equal(gw.retryPolicy?.maxRetries, 5, 'provider aligns retryPolicy.maxRetries with llm-pi-ai default (5)')
+    console.log('✓ managed llm-pi-ai provider aligns streamIdleTimeoutMs and retryPolicy with llm-pi-ai defaults')
   }
   {
     // FIX-019: after going offline, the client retries quickly with short backoff and clears offline state automatically on recovery.

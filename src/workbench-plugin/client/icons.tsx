@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { logoToSafeImageUrl } from '../../../packages/protocol/src/svg-sanitize.ts'
+import { PRO_BRAND_MARK_PATH } from '../../pro/brand-mark.ts'
 import type { WorkbenchStoreState } from './bridge.ts'
 
 export function PinIcon({ size = 14 }: { size?: number }) {
@@ -140,6 +141,21 @@ function monogramText(name: string): string {
 
 export type UseWorkbenchHook = <R>(selector: (state: WorkbenchStoreState) => R) => R
 
+export function ProBrandMarkIcon({ size = 24 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 50 50"
+      fill="none"
+      className="dsh_wb_brandMark"
+      aria-hidden="true"
+    >
+      <path d={PRO_BRAND_MARK_PATH} fill="currentColor" />
+    </svg>
+  )
+}
+
 export function EnterpriseBrandMark({
   size = 24,
   useWorkbench,
@@ -148,7 +164,9 @@ export function EnterpriseBrandMark({
   useWorkbench: UseWorkbenchHook
 }) {
   const status = useWorkbench(s => s.status)
-  const branding = status?.enterprise?.branding
+  const enterprise = status?.enterprise
+  const isEnterprise = enterprise !== undefined && enterprise.mode !== 'personal'
+  const branding = isEnterprise ? enterprise.branding : undefined
   const rawLogo = typeof branding?.logoSvg === 'string' ? branding.logoSvg.trim() : ''
   const safeSrc = rawLogo !== '' ? logoToSafeImageUrl(rawLogo) : null
   if (safeSrc !== null) {
@@ -163,16 +181,19 @@ export function EnterpriseBrandMark({
       />
     )
   }
-  const label = branding?.appName ?? status?.enterprise?.organization ?? 'E'
-  return (
-    <span
-      className="dsh_wb_brandMarkBadge"
-      style={{ width: size, height: size, fontSize: Math.max(11, Math.round(size * 0.52)) }}
-      aria-hidden="true"
-    >
-      {monogramText(label)}
-    </span>
-  )
+  const customAppName = typeof branding?.appName === 'string' ? branding.appName.trim() : ''
+  if (isEnterprise && customAppName !== '') {
+    return (
+      <span
+        className="dsh_wb_brandMarkBadge"
+        style={{ width: size, height: size, fontSize: Math.max(11, Math.round(size * 0.52)) }}
+        aria-hidden="true"
+      >
+        {monogramText(customAppName)}
+      </span>
+    )
+  }
+  return <ProBrandMarkIcon size={size} />
 }
 
 export function EnterpriseBrandName({
@@ -181,7 +202,16 @@ export function EnterpriseBrandName({
   useWorkbench: UseWorkbenchHook
 }) {
   const status = useWorkbench(s => s.status)
-  const branding = status?.enterprise?.branding
-  const name = branding?.appName ?? status?.enterprise?.organization ?? 'DeepSeek Harness'
+  const enterprise = status?.enterprise
+  const isEnterprise = enterprise !== undefined && enterprise.mode !== 'personal'
+  const customAppName = isEnterprise && typeof enterprise.branding?.appName === 'string'
+    ? enterprise.branding.appName.trim()
+    : ''
+  const orgName = isEnterprise && typeof enterprise.organization === 'string'
+    ? enterprise.organization.trim()
+    : ''
+  const name = customAppName !== ''
+    ? customAppName
+    : (orgName !== '' ? orgName : 'DSH Desktop Pro')
   return <span className="dsh_wb_brandName">{name}</span>
 }

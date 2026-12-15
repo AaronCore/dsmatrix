@@ -12,7 +12,7 @@ index d763e90fb3..c03997733f 100644
      open(): Promise<void>
      subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index ede9ee2cb1..c9d352acd1 100644
+index ede9ee2cb1..fe963326de 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -27,7 +27,7 @@ import {
@@ -65,6 +65,17 @@ index ede9ee2cb1..c9d352acd1 100644
    // Dock and Finder launches inherit only launchd's environment; every Host shares one login-shell read.
    const loginShellRead = new AbortController()
    // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
+@@ -479,8 +480,8 @@ async function main(): Promise<void> {
+   // Copy comes from the same locale as the update prompts so the dialog
+   // chrome and its content never mix languages.
+   const showAbout = async (): Promise<void> => {
+-    await ordinaryMessageBox({ type: 'info', title: locale.messages.aboutMenu, message: locale.messages.aboutProduct,
+-      detail: formatDesktopMessage(locale.messages.aboutVersion, { version: app.getVersion() }),
++    const about = proHooks?.aboutInfo?.()
++    await ordinaryMessageBox({ type: 'info', title: locale.messages.aboutMenu, message: about?.productName ?? locale.messages.aboutProduct, detail: about?.detail ?? formatDesktopMessage(locale.messages.aboutVersion, { version: app.getVersion() }),
+       buttons: [locale.messages.updateAcknowledge], cancelId: 0 })
+   }
+   const commandManager = new DesktopCommandManager({
 @@ -546,10 +547,9 @@ async function main(): Promise<void> {
      () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin',
      owner => isMandatory() || updateOverlays.input(owner).blocked)
@@ -91,7 +102,7 @@ index ede9ee2cb1..c9d352acd1 100644
      window.once('closed', () => { resolve() })
    })
  
-+  const proBridge = proHooks?.brandingAndBridge({ getMainWindow: () => mainWindow, focusPrimaryWindow, stopHost: () => backend.close(), restartHost: async () => { await backend.close(); await reconcileBackend() }, getHostState: () => ({ url: hostUrl }), setHostUpdateControl: { updateTasks: a => backend.host?.updateTasks(a) ?? Promise.resolve(false), inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }) }, onUpdatePresentation: (p) => { for (const w of BrowserWindow.getAllWindows()) w.webContents.send(DESKTOP_IPC.updatesPresentation, p) }, appIconPath: development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png') })
++  const proBridge = proHooks?.brandingAndBridge({ getMainWindow: () => mainWindow, focusPrimaryWindow: () => { focusPrimaryWindow() }, stopHost: () => backend.stop(), restartHost: async () => { if (!quitting) { app.relaunch(); quitWithoutConfirmation() } }, getHostState: () => ({ url: hostUrl }), setHostUpdateControl: { updateTasks: a => backend.host?.updateTasks(a) ?? Promise.resolve(false), inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }) }, onUpdatePresentation: (p) => { for (const w of BrowserWindow.getAllWindows()) w.webContents.send(DESKTOP_IPC.updatesPresentation, p) }, appIconPath: development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png') })
    protocol.handle(SCHEME, (request) => {
 +    const proShell = proBridge?.handleShellRequest(request); if (proShell !== undefined) return proShell
      const url = new URL(request.url)
@@ -231,7 +242,7 @@ index ede9ee2cb1..c9d352acd1 100644
  if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
    const message = error instanceof Error ? error.message : String(error)
 diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
-index cf03e38c36..4dfe30a615 100644
+index cf03e38c36..9853cbaa1c 100644
 --- a/apps/desktop/src/paths.ts
 +++ b/apps/desktop/src/paths.ts
 @@ -1,7 +1,12 @@
@@ -247,7 +258,7 @@ index cf03e38c36..4dfe30a615 100644
  
  /** Stable desktop installation paths under the shared Harness home. */
  export interface DesktopPaths {
-@@ -20,3 +25,80 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
+@@ -20,3 +25,81 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
      lock: join(dshHome, 'profiles', 'desktop', 'lock'),
    }
  }
@@ -299,6 +310,7 @@ index cf03e38c36..4dfe30a615 100644
 +    handleShellRequest(request: Request): Response | undefined
 +    syncWindowBranding?(): void
 +  }
++  aboutInfo?(): { readonly productName: string; readonly detail: string }
 +  recoveryArgs?(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
 +  onFatalError?(error: unknown, source: string): boolean
 +  dispose(): void

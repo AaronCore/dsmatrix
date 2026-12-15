@@ -212,6 +212,38 @@ try {
   const inspected = marketMod.inspectBundledMarketInstallation({ dshHome, profileName: 'desktop' })
   assert.equal(inspected.state, 'registered')
   assert.equal(inspected.owned, true)
+  assert.equal(inspected.disabledInProfile, false)
+
+  // Simulate user disabling an installed market plugin in Plugins (removed from bundles, kept in dependencies).
+  writeFileSync(
+    join(desktopProfile, 'package.json'),
+    JSON.stringify({
+      name: '@deepseek-ai/dsh-desktop-runtime',
+      version: '0.0.0',
+      dependencies: { 'dsh-market-pro': '1.28.2' },
+      dsh: { profile: { bundles: [] } },
+    }),
+    'utf8',
+  )
+  const disabledInspected = marketMod.inspectBundledMarketInstallation({ dshHome, profileName: 'desktop' })
+  assert.equal(disabledInspected.state, 'unregistered')
+  assert.equal(disabledInspected.disabledInProfile, true)
+  assert.equal(disabledInspected.uninstalled, false)
+
+  // User-installed market enabled in bundles must NOT be stripped when bundled market is withdrawn/disabled.
+  writeFileSync(
+    join(desktopProfile, 'package.json'),
+    JSON.stringify({
+      name: '@deepseek-ai/dsh-desktop-runtime',
+      version: '0.0.0',
+      dependencies: { 'dsh-market-pro': '1.28.2' },
+      dsh: { profile: { bundles: ['dsh-market-pro'] } },
+    }),
+    'utf8',
+  )
+  assert.equal(marketMod.withdrawBundledPlugin(dshHome, 'desktop'), false)
+  const afterWithdraw = JSON.parse(readFileSync(join(desktopProfile, 'package.json'), 'utf8'))
+  assert.ok(afterWithdraw.dsh.profile.bundles.includes('dsh-market-pro'), 'withdrawBundledPlugin must not disable user-installed market')
 
   const onboardingHtml = shellMod.renderOnboardingHtml({ chinese: true, dark: false })
   const errorHtml = shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' })

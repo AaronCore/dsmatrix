@@ -186,7 +186,10 @@ try {
 
   const mainReg = registrations.find(r => r.options.name === 'main')
   const sidebarReg = registrations.find(r => r.options.name === 'sidebar.panellist')
+  const brandMarkReg = registrations.find(r => r.options.name === 'sidebar.brand.mark')
+  const brandNameReg = registrations.find(r => r.options.name === 'sidebar.brand.name')
   assert.ok(mainReg !== undefined && sidebarReg !== undefined, 'expected enterprise workbench slots registered')
+  assert.ok(brandMarkReg !== undefined && brandNameReg !== undefined, 'expected sidebar brand slots registered')
   assert.equal(registrations.find(r => r.options.name === 'settings.section'), undefined, 'settings.section must never register in enterprise mode')
   assert.equal(sidebarReg.options.label(), 'Acme Space')
 
@@ -229,6 +232,25 @@ try {
   assert.ok(enterpriseClientJson.includes('Managed'), 'enterprise client tab must show Managed badge')
   assert.ok(!enterpriseClientJson.includes('set.runtime.removeBtn'), 'enterprise mode must hide personal remove button')
 
+  const enterpriseBrandMarkJson = JSON.stringify(renderDeep(brandMarkReg.component({ ...brandMarkReg.options.inject(), useWorkbench: useEnterpriseWorkbench })))
+  const enterpriseBrandNameJson = JSON.stringify(renderDeep(brandNameReg.component({ ...brandNameReg.options.inject(), useWorkbench: useEnterpriseWorkbench })))
+  assert.ok(enterpriseBrandMarkJson.includes('dsh_wb_brandMarkBadge') && enterpriseBrandMarkJson.includes('"children":"A"'), 'enterprise custom appName without logoSvg should render monogram badge')
+  assert.ok(enterpriseBrandNameJson.includes('Acme AI'), 'enterprise custom appName should render in sidebar brand name')
+
+  // Verify enterprise custom logoSvg renders as sanitized <img>.
+  statusListener({
+    ...enterpriseStatus,
+    enterprise: {
+      ...enterpriseStatus.enterprise,
+      branding: {
+        ...enterpriseStatus.enterprise.branding,
+        logoSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>',
+      },
+    },
+  })
+  const enterpriseLogoJson = JSON.stringify(renderDeep(brandMarkReg.component({ ...brandMarkReg.options.inject(), useWorkbench: useEnterpriseWorkbench })))
+  assert.ok(enterpriseLogoJson.includes('dsh_wb_brandMarkImg') && enterpriseLogoJson.includes('data:image/svg+xml;charset=utf-8,'), 'enterprise custom logoSvg should render sanitized img')
+
   assert.equal(typeof statusListener, 'function', 'expected controller to subscribe to connection status')
   statusListener({
     ...enterpriseStatus,
@@ -242,6 +264,7 @@ try {
     enterprise: { mode: 'personal', joinable: true, problems: [] },
   })
   assert.equal(registrations.find(r => r.options.name === 'settings.section'), undefined, 'settings.section must remain unmounted in unified personal mode')
+  assert.ok(registrations.some(r => r.options.name === 'sidebar.brand.mark') && registrations.some(r => r.options.name === 'sidebar.brand.name'), 'sidebar brand slots must remain registered in personal mode')
   const personalMainReg = registrations.find(r => r.options.name === 'main')
   const personalSidebarReg = registrations.find(r => r.options.name === 'sidebar.panellist')
   assert.ok(personalMainReg !== undefined && personalSidebarReg !== undefined, 'personal mode must mount unified Desktop Settings sidebar & main panel')
@@ -250,6 +273,10 @@ try {
   assert.equal(typeof personalProps.onRepinToSidebar, 'function')
   assert.equal(personalProps.isChinese(), false)
   const usePersonalWorkbench = (selector) => selector(personalProps.hooks.workbench.getSnapshot())
+  const personalBrandMarkJson = JSON.stringify(renderDeep(brandMarkReg.component({ ...brandMarkReg.options.inject(), useWorkbench: usePersonalWorkbench })))
+  const personalBrandNameJson = JSON.stringify(renderDeep(brandNameReg.component({ ...brandNameReg.options.inject(), useWorkbench: usePersonalWorkbench })))
+  assert.ok(personalBrandMarkJson.includes('dsh_wb_brandMark') && personalBrandMarkJson.includes('<svg') === false && personalBrandMarkJson.includes('"type":"svg"'), 'personal mode should render Pro SVG brand mark')
+  assert.ok(personalBrandNameJson.includes('DSH Desktop Pro'), 'personal mode should render DSH Desktop Pro brand name')
   assert.ok(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k }) !== null)
   personalProps.hooks.workbench.patch({ sidebarPinned: false })
   const unpinnedPersonalTree = renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k }))
@@ -421,7 +448,39 @@ try {
   })
   const shellPages = await import(pathToFileURL(shellPagesOut).href)
   assert.ok(shellPages.renderOnboardingHtml({ chinese: true, dark: false }).includes('DSH Desktop Pro'))
+  const splashHtml = shellPages.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSH Desktop Pro', version: '0.13.1' })
+  assert.ok(splashHtml.includes('正在启动，请稍候…'))
+  assert.ok(splashHtml.includes('viewBox="0 0 50 50"'), 'boot splash SVG must use 50x50 viewBox')
+  assert.ok(splashHtml.includes('48.367 10.785 47.829 11.423 47.210 11.954Z'), 'boot splash SVG must use the complete Pro brand path')
   assert.ok(shellPages.renderErrorHtml({ chinese: false, dark: true, message: 'boom' }).includes('boom'))
+
+  const marketCopyOut = join(tempDir, 'market-status-copy.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'market-status-copy.ts')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: marketCopyOut,
+    logLevel: 'silent',
+  })
+  const marketCopy = await import(pathToFileURL(marketCopyOut).href)
+  const disabledCopy = marketCopy.formatMarketInstallationStatus(
+    {
+      mode: 'local',
+      bundledMarketEnabled: true,
+      bundledMarketInstallation: {
+        state: 'unregistered',
+        version: '1.28.2',
+        owned: false,
+        uninstalled: false,
+        disabledInProfile: true,
+      },
+    },
+    true,
+  )
+  assert.ok(disabledCopy.includes('未登记加载'), 'disabled user-installed market must report unregistered')
+  assert.ok(disabledCopy.includes('当前已在插件管理中停用'), 'disabled market must display the disabledInProfile hint')
+  assert.ok(!disabledCopy.includes('用户安装或残留阻止自动接入'), 'disabled market must not misreport leftover blocking copy')
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })

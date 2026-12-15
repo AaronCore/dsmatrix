@@ -44,6 +44,30 @@ function openAiError(res: ServerResponse, status: number, type: string, message:
   res.end(JSON.stringify({ error: { message, type, code: type, ...extra } }))
 }
 
+function createIdleTimer(abort: AbortController, idleTimeoutMs: number): {
+  arm(): void
+  disarm(): void
+  hasTimedOut(): boolean
+} {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  const disarm = (): void => {
+    if (timer === undefined) return
+    clearTimeout(timer)
+    timer = undefined
+  }
+  const arm = (): void => {
+    disarm()
+    timer = setTimeout(() => {
+      timer = undefined
+      timedOut = true
+      abort.abort(new Error('upstream_stream_idle_timeout'))
+    }, idleTimeoutMs)
+    timer.unref()
+  }
+  return { arm, disarm, hasTimedOut: () => timedOut }
+}
+
 /** A short name for what sent the request: the first product in its User-Agent. */
 export function clientName(userAgent: string | undefined): string | null {
   const first = (userAgent ?? '').trim().split(/\s+/)[0] ?? ''
@@ -233,8 +257,10 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
 
       const abort = new AbortController()
       ctx.res.on('close', () => { if (!ctx.res.writableFinished) abort.abort() })
+      const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
       let upstream: Response
       try {
+        idle.arm()
         upstream = await fetchImpl(target.url + '/' + path, {
           method: 'POST',
           headers: { ...target.key !== undefined && { authorization: 'Bearer ' + target.key }, 'content-type': 'application/json', accept: String(ctx.req.headers.accept ?? '*/*') },
@@ -242,10 +268,17 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           signal: abort.signal,
         })
       } catch (error) {
+        if (idle.hasTimedOut()) {
+          await recorded({ ...record, status: 'error', httpStatus: 504, error: 'upstream_timeout', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
+          openAiError(ctx.res, 504, 'upstream_timeout', 'The organisation model service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
+          return
+        }
         const message = error instanceof Error ? error.message : String(error)
         await recorded({ ...record, status: 'error', httpStatus: 502, error: 'upstream_unreachable', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
         openAiError(ctx.res, 502, 'upstream_unreachable', 'The organisation model service is unreachable: ' + message)
         return
+      } finally {
+        idle.disarm()
       }
       const type = upstream.headers.get('content-type') ?? 'application/json'
       ctx.res.writeHead(upstream.status, { 'content-type': type, 'cache-control': 'no-store', ...fallbackFrom !== null && { 'x-dsh-fallback-model': model } })
@@ -254,24 +287,51 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let ttftMs: number | null = null
       let cut = false
       if (upstream.body !== null) {
+        const iterator = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream<Uint8Array>)[Symbol.asyncIterator]()
+        const waitForDrain = (): Promise<void> => new Promise<void>((resolve, reject) => {
+          const cleanup = (): void => {
+            ctx.res.off('drain', onReady)
+            ctx.res.off('close', onReady)
+            abort.signal.removeEventListener('abort', onAbort)
+          }
+          const onReady = (): void => { cleanup(); resolve() }
+          const onAbort = (): void => { cleanup(); reject(new Error('stream_aborted')) }
+          if (abort.signal.aborted) { onAbort(); return }
+          ctx.res.once('drain', onReady)
+          ctx.res.once('close', onReady)
+          abort.signal.addEventListener('abort', onAbort, { once: true })
+        })
         try {
-          for await (const chunk of Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream<Uint8Array>)) {
+          while (true) {
+            idle.arm()
+            const next = await iterator.next()
+            idle.disarm()
+            if (next.done) break
+            const chunk = next.value as Uint8Array
             ttftMs ??= Date.now() - startedAt
-            tail = (tail + Buffer.from(chunk as Uint8Array).toString('utf8')).slice(-24_000)
-            // A reader slower than the upstream holds the upstream back instead of growing our buffer.
-            if (!ctx.res.write(chunk)) await new Promise<void>((resolve) => { ctx.res.once('drain', resolve); ctx.res.once('close', resolve) })
+            tail = (tail + Buffer.from(chunk).toString('utf8')).slice(-24_000)
+            // A reader slower than the upstream holds the upstream back instead of growing our buffer,
+            // while keeping the idle timer armed so a stalled half-open client cannot pin concurrency slots.
+            if (!ctx.res.write(chunk)) {
+              idle.arm()
+              try { await waitForDrain() } finally { idle.disarm() }
+            }
           }
         } catch {
-          // The person cancelled or the upstream dropped; nothing more to send.
+          // The person cancelled, timed out, or the upstream dropped; nothing more to send.
           cut = true
+        } finally {
+          idle.disarm()
+          await iterator.return?.().catch(() => undefined)
         }
       }
       const reply = readReply(tail, type)
       const tokens = tokensFrom(reply.usage)
       const interrupted = cut && !reply.done
       const ok = upstream.ok && !interrupted
+      const failureReason = idle.hasTimedOut() ? 'upstream_timeout' : interrupted ? 'stream_interrupted' : reply.error ?? 'upstream_' + String(upstream.status)
       await recorded({
-        ...record, status: ok ? 'ok' : 'error', httpStatus: upstream.status, error: ok ? null : interrupted ? 'stream_interrupted' : reply.error ?? 'upstream_' + String(upstream.status),
+        ...record, status: ok ? 'ok' : 'error', httpStatus: upstream.status, error: ok ? null : failureReason,
         servedModel: reply.model ?? null, stopReason: reply.stop ?? null, tokens, costMicros: entry === undefined ? null : costOf(tokens, {
           input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
           output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),

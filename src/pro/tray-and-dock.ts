@@ -1,6 +1,11 @@
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, Menu, nativeImage, Tray, type MenuItemConstructorOptions } from 'electron'
+import { app, type BrowserWindow, Menu, nativeImage, nativeTheme, screen, Tray, type MenuItemConstructorOptions } from 'electron'
+
+const WM_SETTINGCHANGE = 0x001A
+const WINDOWS_PERSONALIZE_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
+const TRAY_ICON_SIZES = [16, 20, 24, 32, 40, 48] as const
 
 export interface TrayAndDockActions {
   openSettings: () => void
@@ -78,20 +83,126 @@ function buildDockTemplate(state: TrayAndDockState): MenuItemConstructorOptions[
   ]
 }
 
-function loadTrayIcon(iconsDir: string): Electron.NativeImage {
-  const templatePath = join(iconsDir, 'iconMenuTemplate.png')
-  if (process.platform === 'darwin' && existsSync(templatePath)) {
-    const img = nativeImage.createFromPath(templatePath)
-    img.setTemplateImage(true)
-    return img
+// Windows separates "Windows mode" (taskbar: SystemUsesLightTheme) from "app mode" (nativeTheme.shouldUseDarkColors).
+function queryWindowsTaskbarPrefersDarkAsync(): Promise<boolean | undefined> {
+  if (process.platform !== 'win32') return Promise.resolve(undefined)
+  return new Promise((resolve) => {
+    execFile(
+      'reg',
+      ['query', WINDOWS_PERSONALIZE_KEY, '/v', 'SystemUsesLightTheme'],
+      { encoding: 'utf8', timeout: 4_000, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          resolve(undefined)
+          return
+        }
+        const value = /SystemUsesLightTheme\s+REG_DWORD\s+0x([0-9a-f]+)/i.exec(stdout)?.[1]
+        resolve(value !== undefined ? Number.parseInt(value, 16) === 0 : undefined)
+      },
+    )
+  })
+}
+
+function trayIconSize(): number {
+  let scale = 1
+  try {
+    scale = screen.getPrimaryDisplay().scaleFactor
+  } catch {
+    // Fallback to 100% slot before screen metrics are ready.
   }
-  const fallback = join(iconsDir, 'iconTray-24.png')
+  const wanted = Math.round(16 * (Number.isFinite(scale) && scale > 0 ? scale : 1))
+  return TRAY_ICON_SIZES.find((size) => size >= wanted) ?? 48
+}
+
+function loadTrayIcon(iconsDir: string, taskbarDark: boolean): Electron.NativeImage {
+  if (process.platform !== 'win32') {
+    const templatePath = join(iconsDir, 'iconMenuTemplate.png')
+    if (existsSync(templatePath)) {
+      const img = nativeImage.createFromPath(templatePath)
+      if (process.platform === 'darwin') img.setTemplateImage(true)
+      if (!img.isEmpty()) return img
+    }
+    const fallbackWhite = join(iconsDir, 'iconTrayWhite.png')
+    return existsSync(fallbackWhite) ? nativeImage.createFromPath(fallbackWhite) : nativeImage.createEmpty()
+  }
+  const size = trayIconSize()
+  const prefix = taskbarDark ? 'iconTray-' : 'iconTrayDark-'
+  const exactPath = join(iconsDir, `${prefix}${String(size)}.png`)
+  if (existsSync(exactPath)) {
+    const exact = nativeImage.createFromPath(exactPath)
+    if (!exact.isEmpty()) return exact
+  }
+  const fallback = join(iconsDir, 'iconTrayWhite.png')
   return existsSync(fallback) ? nativeImage.createFromPath(fallback) : nativeImage.createEmpty()
 }
 
 export class ProTrayAndDockController {
   private tray: Tray | undefined
   private lastSignature = ''
+  private lastIconsDir = ''
+  private currentActions: TrayAndDockActions | undefined
+  private listenersBound = false
+  private watchedWindow: BrowserWindow | undefined
+  private taskbarProbeTimer: NodeJS.Timeout | undefined
+  private taskbarPrefersDarkCache: boolean | undefined
+  private themeQueryInFlight = false
+  private disposed = false
+
+  private applyIcon(): void {
+    if (!this.tray || !this.lastIconsDir) return
+    const next = loadTrayIcon(this.lastIconsDir, this.taskbarPrefersDarkCache ?? true)
+    if (!next.isEmpty()) this.tray.setImage(next)
+  }
+
+  private refreshTaskbarThemeAsync(): void {
+    if (process.platform !== 'win32' || this.themeQueryInFlight || this.disposed) return
+    this.themeQueryInFlight = true
+    void queryWindowsTaskbarPrefersDarkAsync().then((prefersDark) => {
+      this.themeQueryInFlight = false
+      if (this.disposed || !this.tray) return
+      const next = prefersDark ?? true
+      if (this.taskbarPrefersDarkCache !== next) {
+        this.taskbarPrefersDarkCache = next
+        this.applyIcon()
+      }
+    })
+  }
+
+  private readonly refreshIcon = (): void => {
+    if (!this.tray || !this.lastIconsDir) return
+    this.applyIcon()
+    this.refreshTaskbarThemeAsync()
+  }
+
+  private readonly scheduleTaskbarRefresh = (): void => {
+    if (this.taskbarProbeTimer !== undefined) return
+    this.taskbarProbeTimer = setTimeout(() => {
+      this.taskbarProbeTimer = undefined
+      this.refreshTaskbarThemeAsync()
+    }, 150)
+    this.taskbarProbeTimer.unref()
+  }
+
+  private unwatchTaskbarTheme(): void {
+    if (this.watchedWindow && !this.watchedWindow.isDestroyed()) {
+      this.watchedWindow.unhookWindowMessage(WM_SETTINGCHANGE)
+    }
+    this.watchedWindow = undefined
+  }
+
+  watchTaskbarTheme(window: BrowserWindow): void {
+    if (process.platform !== 'win32' || window.isDestroyed() || this.watchedWindow === window) return
+    this.unwatchTaskbarTheme()
+    this.watchedWindow = window
+    window.hookWindowMessage(WM_SETTINGCHANGE, () => {
+      this.scheduleTaskbarRefresh()
+    })
+    window.once('closed', () => {
+      if (this.watchedWindow === window) {
+        this.watchedWindow = undefined
+      }
+    })
+  }
 
   sync(state: TrayAndDockState): void {
     if (process.platform === 'darwin') {
@@ -101,13 +212,24 @@ export class ProTrayAndDockController {
       this.disposeTray()
       return
     }
+    const prevIconsDir = this.lastIconsDir
+    this.lastIconsDir = state.iconsDir
+    this.currentActions = state.actions
     if (!this.tray) {
-      const icon = loadTrayIcon(state.iconsDir)
+      const icon = loadTrayIcon(state.iconsDir, this.taskbarPrefersDarkCache ?? true)
       this.tray = new Tray(icon)
       this.tray.setToolTip('DSH Desktop Pro')
       this.tray.on('click', () => {
-        if (process.platform !== 'darwin') state.actions.showWindow()
+        if (process.platform !== 'darwin') this.currentActions?.showWindow()
       })
+      if (process.platform === 'win32' && !this.listenersBound) {
+        nativeTheme.on('updated', this.refreshIcon)
+        screen.on('display-metrics-changed', this.refreshIcon)
+        this.listenersBound = true
+      }
+      this.refreshTaskbarThemeAsync()
+    } else if (state.iconsDir !== prevIconsDir) {
+      this.applyIcon()
     }
     const template = buildTrayTemplate(state)
     const signature = JSON.stringify(template.map((item) => [item.type, item.label]))
@@ -118,13 +240,25 @@ export class ProTrayAndDockController {
   }
 
   disposeTray(): void {
+    if (this.taskbarProbeTimer !== undefined) {
+      clearTimeout(this.taskbarProbeTimer)
+      this.taskbarProbeTimer = undefined
+    }
+    if (this.listenersBound) {
+      nativeTheme.off('updated', this.refreshIcon)
+      screen.off('display-metrics-changed', this.refreshIcon)
+      this.listenersBound = false
+    }
     if (!this.tray) return
     this.tray.destroy()
     this.tray = undefined
     this.lastSignature = ''
+    this.lastIconsDir = ''
   }
 
   dispose(): void {
+    this.disposed = true
+    this.unwatchTaskbarTheme()
     this.disposeTray()
   }
 }

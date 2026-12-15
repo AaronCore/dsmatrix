@@ -24,7 +24,7 @@ const CSS = `
   overflow: hidden;
   background: var(--dsw-alias-bg-layer-1, #fff);
   color: var(--dsw-alias-label-primary, #0f1115);
-  padding-top: var(--dsw-frame-top-clearance, 0px);
+  padding-top: var(--dsh-frame-top-clearance, 0px);
 }
 .dsh_wb_navIconWrap {
   display: inline-flex;
@@ -41,7 +41,7 @@ const CSS = `
   width: 100%;
   max-width: 100%;
   min-width: 0;
-  padding: 20px 28px 14px calc(28px + var(--dsw-frame-leading-clearance, 0px));
+  padding: 20px 28px 14px calc(28px + var(--dsh-frame-leading-clearance, 0px));
   border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
 }
 .dsh_wb_titleWrap {
@@ -933,7 +933,7 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
 }
 .dsh_wb_toastStack {
   position: fixed;
-  top: calc(16px + var(--dsw-frame-top-clearance, 0px));
+  top: var(--dsh-frame-overlay-top, calc(16px + var(--dsh-frame-top-clearance, 0px)));
   right: 16px;
   z-index: 1200;
   display: flex;

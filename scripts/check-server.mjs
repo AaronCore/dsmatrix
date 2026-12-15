@@ -885,6 +885,37 @@ try {
   assert.ok((await admin('GET', '/admin/api/audit?action=device.left', undefined, adaCookie)).body.some(e => e.target === joDevicesAfterLeave[0].id), 'FIX-010: leaving records a device.left audit event')
   console.log('✓ joining from settings: the server is named first, keys arrive only after sign-in, IT wins, and leaving is clean')
 
+  const recoveryHome = join(work, 'recovery-client')
+  const recoveryManaged = join(work, 'recovery-it')
+  mkdirSync(recoveryManaged, { recursive: true })
+  writeFileSync(join(recoveryManaged, 'enrollment.json'), JSON.stringify({ ...enrollment.value }))
+  let recoveryBrowsers = 0
+  const makeRecoveryController = () => createEnterpriseController({
+    clientHome: recoveryHome, managedDir: recoveryManaged, clientVersion: '1.0.0', chinese: () => true,
+    policyPluginPath: () => policyPlugin, secrets: () => PLAIN_CODEC,
+    openBrowser: async (url) => { recoveryBrowsers += 1; await browserFor('jo@acme.example')(url) },
+    runPluginCommand: async () => ({ ok: true }), dshVersion: () => undefined, log: () => {},
+  })
+  assert.deepEqual(await makeRecoveryController().prepare(true), { kind: 'ready' })
+  const recoveryDeviceFile = join(recoveryHome, 'enterprise', 'device.json')
+  const originalDevice = JSON.parse(readFileSync(recoveryDeviceFile, 'utf8'))
+  writeFileSync(recoveryDeviceFile, JSON.stringify({
+    server: originalDevice.server,
+    publicKey: originalDevice.publicKey,
+    privateKey: originalDevice.privateKey,
+  }, undefined, 2) + '\n')
+  assert.deepEqual(await makeRecoveryController().prepare(false), { kind: 'ready' }, 'a device record missing deviceId re-enrolls automatically with the same key')
+  assert.equal(recoveryBrowsers, 1, 'same-key recovery reuses the existing session without browser sign-in')
+  assert.equal(JSON.parse(readFileSync(recoveryDeviceFile, 'utf8')).deviceId, originalDevice.deviceId, 're-enrollment restores the server deviceId')
+  rmSync(recoveryDeviceFile, { force: true })
+  const reboundSignIn = await makeRecoveryController().prepare(false)
+  assert.equal(reboundSignIn.kind, 'sign-in', 'a regenerated key on a bound session clears the stale session instead of deadlocking')
+  assert.equal(existsSync(join(recoveryHome, 'enterprise', 'session.json')), false, '409 session_already_bound removes the bound session')
+  assert.deepEqual(await makeRecoveryController().prepare(true), { kind: 'ready' }, 'interactive prepare signs in again and enrolls the new device key')
+  assert.equal(recoveryBrowsers, 2)
+  assert.ok(JSON.parse(readFileSync(recoveryDeviceFile, 'utf8')).deviceId)
+  console.log('✓ missing deviceId re-enrolls automatically and 409 session_already_bound clears the stale session')
+
   // FIX-016: an employee whose account was disabled/revoked while signed in keeps seeing the reason after restart, until re-sign-in succeeds.
   const retiredHome = join(work, 'retired-client')
   const retiredManaged = join(work, 'retired-it')

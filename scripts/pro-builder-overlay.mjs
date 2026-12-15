@@ -1,10 +1,15 @@
+import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 
+const execFileAsync = promisify(execFile)
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const PRO_PACKAGE_JSON = join(ROOT_DIR, 'package.json')
 const BUILD_DIR = join(ROOT_DIR, '.build')
 const RESOURCES_DIR = join(ROOT_DIR, 'resources')
+const PRO_WIN_INSTALLER_SCRIPT = join(ROOT_DIR, 'scripts', 'prepare-pro-windows-installer.ps1')
+const PRO_TRAY_ICO = join(BUILD_DIR, 'tray-pro.ico')
 
 export function resolveProAppVersion(env = process.env) {
   const fromEnv = env.DSH_PRO_APP_VERSION?.trim()
@@ -48,7 +53,16 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
     ? [{ from: BUILD_DIR, to: 'lib', filter: proFileNames }]
     : []
 
+  const baseExtraResources = normalizeExtraEntries(baseConfig.extraResources)
+  const hasTrayIco = baseExtraResources.some((entry) => entry && typeof entry === 'object' && entry.to === 'tray.ico')
+  const useProTrayIco = hasTrayIco && (process.platform === 'win32' || existsSync(PRO_TRAY_ICO))
+  const filteredBaseExtraResources = baseExtraResources.filter(
+    (entry) => !(entry && typeof entry === 'object' && (entry.to === 'icon.png' || (useProTrayIco && entry.to === 'tray.ico'))),
+  )
+
   const proExtraResources = [
+    { from: join(RESOURCES_DIR, 'icon-win.png'), to: 'icon.png' },
+    ...(useProTrayIco ? [{ from: PRO_TRAY_ICO, to: 'tray.ico' }] : []),
     ...(existsSync(join(BUILD_DIR, 'policy-plugin.mjs'))
       ? [{ from: join(BUILD_DIR, 'policy-plugin.mjs'), to: 'policy-plugin.mjs' }]
       : []),
@@ -71,6 +85,41 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
     },
   ]
 
+  const baseBeforeBuild = typeof baseConfig.beforeBuild === 'function' ? baseConfig.beforeBuild : undefined
+  const installerUiDir = typeof baseConfig.nsis?.installerSidebar === 'string'
+    ? dirname(baseConfig.nsis.installerSidebar)
+    : undefined
+  const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM ?? process.platform
+
+  const beforeBuild = async (...args) => {
+    const result = baseBeforeBuild ? await baseBeforeBuild(...args) : true
+    if (targetPlatform === 'win32' && installerUiDir !== undefined) {
+      if (process.platform !== 'win32') {
+        throw new Error(
+          `[pro-builder-overlay] Windows installer branding requires a win32 host (current host: ${process.platform}).`,
+        )
+      }
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          PRO_WIN_INSTALLER_SCRIPT,
+          '-OutputDirectory',
+          installerUiDir,
+          '-IconPath',
+          join(RESOURCES_DIR, 'icon-win.png'),
+          '-TrayIcoPath',
+          PRO_TRAY_ICO,
+        ],
+        { windowsHide: true },
+      )
+    }
+    return result
+  }
+
   const proExtendInfo = {
     NSDesktopFolderUsageDescription:
       'Harness Agent 需要访问桌面上的文件来完成你交给它的任务。/ The Harness Agent needs Desktop files to carry out the tasks you give it.',
@@ -92,14 +141,18 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
     protocols: [{ name: 'DSH Desktop Pro Join Link', schemes: ['dsh-pro'] }],
     electronLanguages: ['zh-CN', 'zh_CN', 'en-US', 'en'],
     artifactName: `dsh-desktop-pro-\${version}-\${os}-\${arch}${artifactSuffix}.\${ext}`,
+    // Distinct package name isolates userData and Electron single-instance lock from official DeepSeek Harness.
     extraMetadata: {
       ...(baseConfig.extraMetadata ?? {}),
+      name: 'dsh-desktop-pro',
+      productName: 'DSH Desktop Pro',
       version: proVersion,
       dshDesktopAppId: 'io.github.bruc3van.dsh-desktop',
       dshProAppVersion: proVersion,
     },
+    beforeBuild,
     files: [...normalizeExtraEntries(baseConfig.files), ...proFiles],
-    extraResources: [...normalizeExtraEntries(baseConfig.extraResources), ...proExtraResources],
+    extraResources: [...filteredBaseExtraResources, ...proExtraResources],
     mac: {
       ...(baseConfig.mac ?? {}),
       icon: join(RESOURCES_DIR, 'icon-mac.png'),

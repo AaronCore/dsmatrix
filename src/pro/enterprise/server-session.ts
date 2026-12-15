@@ -149,11 +149,32 @@ export interface ServerSessionOptions {
   callbackPage?: { done: string; failed: string; doneDetail?: string; failedDetail?: string; working?: string; workingDetail?: string; lang?: string }
 }
 
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const SYNC_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4))
+
 function writePrivate(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-  const temporary = file + '.' + String(process.pid) + '.tmp'
+  const temporary = `${file}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
   writeFileSync(temporary, content, { mode: 0o600 })
-  renameSync(temporary, file)
+  const maxAttempts = process.platform === 'win32' ? 5 : 1
+  try {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        renameSync(temporary, file)
+        return
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (attempt + 1 < maxAttempts && code !== undefined && TRANSIENT_RENAME_CODES.has(code)) {
+          Atomics.wait(SYNC_SLEEP_ARRAY, 0, 0, 25 * (attempt + 1))
+          continue
+        }
+        throw error
+      }
+    }
+  } catch (error) {
+    rmSync(temporary, { force: true })
+    throw error
+  }
 }
 
 function readJson<T>(file: string): T | undefined {
@@ -541,7 +562,14 @@ export class ServerSession {
     rmSync(this.sessionFile, { force: true })
   }
 
+  private enrolling: Promise<void> | undefined
+
   private async ensureEnrolled(): Promise<void> {
+    this.enrolling ??= this.runEnsureEnrolled().finally(() => { this.enrolling = undefined })
+    await this.enrolling
+  }
+
+  private async runEnsureEnrolled(): Promise<void> {
     const { record } = this.device()
     const body = {
       publicKey: record.publicKey,
@@ -551,7 +579,16 @@ export class ServerSession {
       clientVersion: this.options.clientVersion,
       hostname: osHostname().slice(0, 200),
     }
-    const response = await this.call('POST', API.devices, body, { proof: false })
+    const response = await this.call('POST', API.devices, body, { proof: false, returnClientError: true })
+    if (response.status === 409) {
+      await drainResponse(response)
+      this.forgetSession()
+      throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'session bound to another device'))
+    }
+    if (!response.ok) {
+      await drainResponse(response)
+      throw new SessionError('network', serverUnavailableMessage(this.options.chinese, 'POST ' + API.devices + ' answered HTTP ' + String(response.status)))
+    }
     const enrolled = await response.json().catch(() => undefined) as Partial<EnrollResponse> | undefined
     if (enrolled === undefined || typeof enrolled.deviceId !== 'string') throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'enrollment returned no device id'))
     if (enrolled.deviceId !== record.deviceId) {
@@ -570,10 +607,17 @@ export class ServerSession {
       // The proof signs these exact bytes, so they are serialised once.
       const text = body === undefined ? undefined : JSON.stringify(body)
       if (options.proof !== false) {
-        const { record, privateKey } = this.device()
-        if (record.deviceId === undefined) throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'this device is not enrolled'))
-        headers[DEVICE_ID_HEADER] = record.deviceId
-        headers[DEVICE_PROOF_HEADER] = createDeviceProof(privateKey, method, path, Date.now(), text ?? '')
+        let device = this.device()
+        if (device.record.deviceId === undefined) {
+          await this.ensureEnrolled()
+          device = this.device()
+        }
+        if (device.record.deviceId === undefined) {
+          this.forgetSession()
+          throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'this device is not enrolled'))
+        }
+        headers[DEVICE_ID_HEADER] = device.record.deviceId
+        headers[DEVICE_PROOF_HEADER] = createDeviceProof(device.privateKey, method, path, Date.now(), text ?? '')
       }
       let response: Response
       try {

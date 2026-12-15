@@ -309,6 +309,12 @@ export const zh: Record<string, string> = {
   'set.data.modeHint': '切换与命令行共用 ~/.dsh 目录，或使用桌面端独立目录',
   'set.org.joinBtnFull': '登录并加入',
   'set.client.subtitle': '管理账号模式、Agent 运行环境与桌面客户端版本更新',
+  'set.about.title': '关于 DSH Desktop Pro',
+  'set.about.summary': '面向 DeepSeek Harness 的独立开源社区桌面客户端，保留官方完整 Web UI 与运行时，提供系统托盘常驻、精选插件市场、离线办公运行时与企业管控能力。',
+  'set.about.licenseTitle': '开源协议与独立声明',
+  'set.about.licenseHint': '基于 Apache-2.0 协议发布；本项目为独立开源社区发行版，非 DeepSeek 官方产品。内置官方 @deepseek-ai/dsh 运行时及第三方组件遵循各自开源协议（详见安装包内 NOTICE 文件）。',
+  'set.about.repoTitle': '项目主页',
+  'set.about.repoLink': '查看 GitHub 仓库',
 }
 
 export const en: Record<string, string> = {
@@ -622,4 +628,10 @@ export const en: Record<string, string> = {
   'set.data.modeHint': 'Switch between CLI shared ~/.dsh and isolated desktop home.',
   'set.org.joinBtnFull': 'Sign in and join',
   'set.client.subtitle': 'Manage account mode, Agent runtime, and desktop client updates.',
+  'set.about.title': 'About DSH Desktop Pro',
+  'set.about.summary': 'An independent open-source community desktop client for DeepSeek Harness that preserves the official Web UI and runtime while adding tray residency, curated plugins, offline office runtime, and enterprise management.',
+  'set.about.licenseTitle': 'License & Attribution',
+  'set.about.licenseHint': 'Licensed under Apache-2.0. This is an independent community release and is not affiliated with DeepSeek. The bundled official @deepseek-ai/dsh runtime and third-party components remain subject to their respective licenses (see NOTICE).',
+  'set.about.repoTitle': 'Project Repository',
+  'set.about.repoLink': 'Open on GitHub',
 }

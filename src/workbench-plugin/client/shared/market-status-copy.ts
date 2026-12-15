@@ -38,6 +38,10 @@ export function formatMarketInstallationStatus(status: MarketInstallationStatusI
       : (chinese
         ? ' 自动接入已关闭，下次由客户端启动本地服务时会移除客户端管理的市场副本；开启后再重启可尝试恢复。'
         : ' Automatic loading is off; the next client-managed local launch will remove the client-owned market copy. Enable it, then restart to attempt restoration.')
+  } else if (m?.disabledInProfile === true) {
+    line += chinese
+      ? ' 当前已在插件管理中停用，重启不会自动重新启用；如需使用，请在插件页重新打开开关。'
+      : ' Disabled in plugin management and will not be re-enabled automatically on restart; enable it again in Plugins when needed.'
   } else if (m !== undefined && ((m.state === 'incomplete' && !m.owned) || (m.state === 'unregistered' && !m.owned))) {
     line += chinese
       ? ' 用户安装或残留阻止自动接入；请先通过插件管理完成卸载，再重启客户端。'
@@ -46,10 +50,6 @@ export function formatMarketInstallationStatus(status: MarketInstallationStatusI
     line += chinese
       ? ' 已从插件管理卸载，重启不会自动重装；如需恢复，可在插件页重新安装，或关闭再开启此开关。'
       : ' Uninstalled from plugin management and will not be reinstalled automatically on restart; reinstall it in Plugins, or toggle this switch off and on to restore.'
-  } else if (m?.disabledInProfile === true) {
-    line += chinese
-      ? ' 当前已在插件管理中停用，重启不会自动重新启用；如需使用，请在插件页重新打开开关。'
-      : ' Disabled in plugin management and will not be re-enabled automatically on restart; enable it again in Plugins when needed.'
   } else if (m !== undefined && m.state !== 'registered' && m.state !== 'unknown') {
     line += chinese
       ? ' 下次由客户端启动本地服务时尝试恢复内置副本；当前会话可能仍保留旧界面。'

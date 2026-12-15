@@ -82,23 +82,27 @@ export function inspectBundledMarketInstallation(options: {
   const dir = profileDir(options.dshHome, profileName)
   const manifest = readManifest(join(dir, 'package.json'))
   const bundles = manifest?.dsh?.profile?.bundles ?? []
-  const registered = bundles.includes(BUNDLED_PLUGIN_NAME) || (manifest !== undefined && declaresMarketDependency(manifest))
+  const inBundles = bundles.includes(BUNDLED_PLUGIN_NAME)
+  const hasDependency = manifest !== undefined && declaresMarketDependency(manifest)
+  const registered = inBundles
+  const disabledInProfile = !inBundles && hasDependency
   const seatDir = join(dir, 'node_modules', BUNDLED_PLUGIN_NAME)
   const seatExists = existsSync(seatDir)
   const owned = seatExists && readSeatMarker(seatDir) !== undefined
-  const uninstalled = hasSeededRecord(dir) && !registered
+  const uninstalled = hasSeededRecord(dir) && !inBundles && !hasDependency
   if (!seatExists) {
-    return { state: 'missing', owned: false, uninstalled }
+    return { state: 'missing', owned: false, uninstalled, disabledInProfile }
   }
   const pkg = readManifest(join(realpathSync(seatDir), 'package.json')) as PackageManifest | undefined
   if (!pkg || typeof pkg.version !== 'string') {
-    return { state: 'incomplete', owned, uninstalled }
+    return { state: 'incomplete', owned, uninstalled, disabledInProfile }
   }
   return {
     state: registered ? 'registered' : 'unregistered',
     version: pkg.version,
     owned,
     uninstalled,
+    disabledInProfile,
   }
 }
 
@@ -205,6 +209,10 @@ export function withdrawBundledPlugin(dshHome: string, profileName = 'desktop'):
   const manifestPath = join(dir, 'package.json')
   const manifest = readManifest(manifestPath)
   const seatDir = join(dir, 'node_modules', BUNDLED_PLUGIN_NAME)
+  const seatExists = existsSync(seatDir)
+  const ownedSeat = seatExists && readSeatMarker(seatDir) !== undefined
+  const userManaged = (manifest !== undefined && declaresMarketDependency(manifest)) || (seatExists && !ownedSeat)
+  if (userManaged) return false
 
   let changed = false
   if (manifest?.dsh?.profile?.bundles?.includes(BUNDLED_PLUGIN_NAME)) {
@@ -212,7 +220,7 @@ export function withdrawBundledPlugin(dshHome: string, profileName = 'desktop'):
     writeAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
     changed = true
   }
-  if (existsSync(seatDir) && readSeatMarker(seatDir) !== undefined) {
+  if (ownedSeat) {
     rmSync(seatDir, { recursive: true, force: true })
     changed = true
   }
@@ -386,12 +394,17 @@ export function seatBundledMarketForDesktop(options: {
   }
 
   if (declaresMarketDependency(manifest) || (seatExists && !ownedSeat)) {
-    const installedVersion = readManifest(join(realpathSync(seatDir), 'package.json'))?.version
+    const installedVersion = seatExists
+      ? readManifest(join(realpathSync(seatDir), 'package.json'))?.version
+      : undefined
     if (installedVersion && valid(installedVersion) && gt(installedVersion, market.version)) {
       return { seated: true, added: false, owned: false }
     }
     if (!ownedSeat && seatExists) {
       return { seated: true, added: false, owned: false }
+    }
+    if (declaresMarketDependency(manifest)) {
+      return { seated: false, added: false, owned: false }
     }
   }
 

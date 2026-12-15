@@ -11,6 +11,9 @@ import type { FeishuConfig } from './identity/feishu.ts'
 import type { DirectorySyncConfig } from './identity/sync.ts'
 import type { WeComConfig } from './identity/wecom.ts'
 
+export const DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS = 300_000
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
 export interface GatewayConfig {
   /**
    * `litellm`: an external LiteLLM issues and revokes personal keys.
@@ -32,6 +35,8 @@ export interface GatewayConfig {
   maxBudget?: number
   /** `direct`: requests one person may have running at once. */
   maxConcurrent: number
+  /** `direct`: maximum idle time (ms) waiting for upstream headers or the next stream chunk. */
+  streamIdleTimeoutMs: number
 }
 
 export interface OidcConfig {
@@ -140,6 +145,15 @@ function days(value: string | undefined, fallback: number): number {
   return Math.floor(parsed)
 }
 
+function positiveMs(value: string | undefined, fallback: number, name: string): number {
+  if (value === undefined || value.trim() === '') return fallback
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(name + ' must be a positive integer no greater than ' + String(MAX_TIMER_DELAY_MS) + ': ' + value)
+  }
+  return parsed
+}
+
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name]?.trim()
   if (value === undefined || value === '') throw new Error(name + ' is required')
@@ -163,6 +177,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     credential: env['DSH_GATEWAY_CREDENTIAL'] ?? 'DSH_ORG_GATEWAY_KEY',
     duration: env['DSH_GATEWAY_KEY_DURATION'] ?? '30d',
     maxConcurrent: Math.max(1, Math.floor(Number(env['DSH_GATEWAY_MAX_CONCURRENT'] ?? 8)) || 8),
+    streamIdleTimeoutMs: positiveMs(env['DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS'], DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS, 'DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS'),
   }
   if (gatewayKind === 'litellm') {
     gateway.url = new URL(required(env, 'LITELLM_URL')).href.replace(/\/$/, '')

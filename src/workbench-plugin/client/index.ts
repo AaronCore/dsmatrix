@@ -214,10 +214,6 @@ export function apply(ctx: CordisClientContext): void {
     const isEnterprise = ent !== undefined && ent.mode !== 'personal'
     const navTitle = ent?.branding?.workbenchTitle ?? ''
     const sidebarKey = status === null ? 'loading' : isEnterprise ? `ent:${navTitle}` : 'personal'
-    const wantsBranding = isEnterprise && (
-      (ent.branding?.appName !== undefined && ent.branding.appName !== '')
-      || (ent.branding?.logoSvg !== undefined && ent.branding.logoSvg !== '')
-    )
 
     if (status !== null && currentSidebarKey !== sidebarKey) {
       mountSidebarPanel(status)
@@ -239,9 +235,7 @@ export function apply(ctx: CordisClientContext): void {
       }, EnterpriseStatusFooter))
     }
 
-    if (!wantsBranding && currentHasBranding) {
-      clearBranding()
-    } else if (wantsBranding && !currentHasBranding) {
+    if (!currentHasBranding) {
       currentHasBranding = true
       const brandInject = () => ({ hooks: { workbench: controller.store } })
       const disposeMark = ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({
@@ -279,7 +273,7 @@ export function apply(ctx: CordisClientContext): void {
 
   if (bridge.workbench?.onNavigate !== undefined) {
     ctx.effect(() => bridge.workbench?.onNavigate((payload) => {
-      if (payload.target === 'workbench' && currentSidebarKey !== '' && currentSidebarKey !== 'loading') {
+      if ((payload.target === 'workbench' || payload.target === 'settings') && currentSidebarKey !== '' && currentSidebarKey !== 'loading') {
         openWorkbench(payload.tab)
       }
     }), 'dsh-desktop-workbench: main navigation listener')
