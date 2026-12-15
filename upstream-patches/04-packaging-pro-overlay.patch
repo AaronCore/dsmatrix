@@ -74,15 +74,14 @@ index 8061e5493e..bd20da1705 100644
    const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
    if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 0142f9d745..978325d412 100644
+index 0142f9d745..961cf8700d 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -1,7 +1,7 @@
  /** Build one release target with matching Electron and dsh architecture. */
  
--import { spawn } from 'node:child_process'
+ import { spawn } from 'node:child_process'
 -import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-+import { spawn, execFileSync } from 'node:child_process'
 +import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
  import { parseArgs } from 'node:util'
  import { join, resolve } from 'node:path'
@@ -96,7 +95,24 @@ index 0142f9d745..978325d412 100644
      ? localUnsignedPackageEnvironment()
      : loadDesktopPackageEnvironment(target.platform, process.env, APP_ROOT, {
        unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
-@@ -441,11 +441,19 @@ export async function packageTarget(
+@@ -408,7 +408,15 @@ async function main(): Promise<void> {
+   if (success && target.platform === 'darwin' && !invocation.directory && !invocation.prepareOnly) {
+     const paths = desktopTargetBuildPaths(target.name, environment)
+     const output = desktopArtifactOutput(paths, invocation)
+-    const filename = `deepseek-harness-${buildVersion}-mac-${target.arch}${output.suffix}.dmg`
++    const proRoot = process.env.DSH_PRO_ROOT ? resolve(process.env.DSH_PRO_ROOT) : resolve(REPOSITORY_ROOT, '..', '..')
++    const proBuilderOverlay = join(proRoot, 'scripts', 'pro-builder-overlay.mjs')
++    let filename = `deepseek-harness-${buildVersion}-mac-${target.arch}${output.suffix}.dmg`
++    if (existsSync(proBuilderOverlay)) {
++      const proManifest = JSON.parse(readFileSync(join(proRoot, 'package.json'), 'utf8')) as { version?: unknown }
++      const proVersion = process.env.DSH_PRO_APP_VERSION?.trim() || (typeof proManifest.version === 'string' ? proManifest.version : buildVersion)
++      const proSuffix = (process.env.DSH_PRO_RELEASE === '1' || !invocation.unsigned) ? '' : '-unsigned'
++      filename = `dsh-desktop-pro-${proVersion}-mac-${target.arch}${proSuffix}.dmg`
++    }
+     console.log(`DMG: ${join(output.directory, filename)}`)
+   }
+ }
+@@ -441,11 +449,19 @@ export async function packageTarget(
    const artifactsRoot = desktopArtifactOutput(buildPaths, invocation).directory
    const buildEnv = withoutWindowsSigningEnvironment(withoutDesktopUploadCredentials(
      desktopElectronBuilderEnvironment(environment, invocation.unsigned)))
@@ -116,16 +132,49 @@ index 0142f9d745..978325d412 100644
    }
    const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
    const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, invocation.unsigned)
-@@ -549,6 +557,12 @@ export async function packageTarget(
+@@ -549,6 +565,29 @@ export async function packageTarget(
      await pack()
      await prepareRuntime()
    }
-+  if (existsSync(proExtendScript) && target.platform === process.platform && target.arch === process.arch) {
-+    execFileSync(process.execPath, [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')], {
-+      stdio: 'inherit',
-+      env: downloadEnv,
-+    })
++  if (existsSync(proExtendScript)) {
++    if (target.platform === process.platform && target.arch === process.arch) {
++      const extendArgs = [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')]
++      await packagingStep(run?.directory, 'pro:extend-primary-runtime', async () => {
++        if (run !== undefined) {
++          await run.run('pro:extend-primary-runtime', process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv })
++          return
++        }
++        await new Promise<void>((resolveStep, rejectStep) => {
++          const child = spawn(process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv, stdio: 'inherit' })
++          child.once('error', rejectStep)
++          child.once('close', (code) => {
++            if (code === 0) resolveStep()
++            else rejectStep(new Error(`pro:extend-primary-runtime exited with status ${String(code)}`))
++          })
++        })
++      })
++    } else {
++      process.stdout.write(
++        `desktop package: skipping pro primary-runtime extension for ${target.platform}-${target.arch} on host ${process.platform}-${process.arch}\n`,
++      )
++    }
 +  }
    if (signPrimaryRuntime) await execute(['run', 'sign:primary-runtime'], electronBuilderEnv)
    await execute(['run', 'prepare:packages'], targetEnv)
    await execute(['run', 'prepare:dsh', ...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])], downloadEnv)
+diff --git a/apps/desktop/tests/desktop-policy-environment.spec.ts b/apps/desktop/tests/desktop-policy-environment.spec.ts
+index be5b4ede25..96f1dac577 100644
+--- a/apps/desktop/tests/desktop-policy-environment.spec.ts
++++ b/apps/desktop/tests/desktop-policy-environment.spec.ts
+@@ -47,9 +47,9 @@ it('rejects login origins in production', () => {
+     .toThrow('must not configure allowedAuthOrigins')
+ })
+ 
+-it.each([{ unsigned: true }, { prepareOnly: true }, {}])('requires policy outside local macOS builds in %j', (options) => {
++it.each([{ unsigned: true }, { prepareOnly: true }, {}])('requires policy outside local unsigned builds in %j', (options) => {
+   for (const platform of ['win32', 'darwin'] as const) {
+-    if (platform === 'darwin' && options.unsigned) {
++    if (options.unsigned) {
+       expect(() => { validateDesktopPackageEnvironment({ DSH_DESKTOP_APP_ID: 'com.example.test' }, { platform, arch: 'x64' }, options) })
+         .not.toThrow()
+       continue

@@ -12,7 +12,7 @@ index d763e90fb3..c03997733f 100644
      open(): Promise<void>
      subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index ede9ee2cb1..e601a53fae 100644
+index ede9ee2cb1..c9d352acd1 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -27,7 +27,7 @@ import {
@@ -20,11 +20,11 @@ index ede9ee2cb1..e601a53fae 100644
    type MenuItemConstructorOptions,
  } from 'electron'
 -import { resolveDesktopPaths } from './paths.ts'
-+import { loadProExtension, resolveDesktopPaths, resolveDshHome, type ProExtensionHooks } from './paths.ts'
++import { createEarlyOpenUrlBuffer, loadProExtension, resolveDesktopPaths, resolveDshHome, type ProExtensionHooks } from './paths.ts'
  import { DesktopProjectManager } from './project-manager.ts'
  import { createDesktopSharedTextures } from './shared-texture/main.ts'
  import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
-@@ -103,12 +103,13 @@ function quitWithoutConfirmation(): void {
+@@ -103,13 +103,14 @@ function quitWithoutConfirmation(): void {
    skipQuitConfirmation = true
    app.quit()
  }
@@ -35,10 +35,12 @@ index ede9ee2cb1..e601a53fae 100644
    stop: () => { shuttingDown = true; return stopForRecovery() },
    disablePlugins: async () => {
 -    const manager = new DesktopProjectManager(resolveDesktopPaths(), runtimeResources())
+-    const backupPath = await manager.disableAllPlugins()
 +    const manager = new DesktopProjectManager(resolveDesktopPaths(proHooks?.currentDshHome()), runtimeResources())
-     const backupPath = await manager.disableAllPlugins()
++    const backupPath = await manager.disableAllPlugins(...(proHooks?.recoveryArgs?.() ?? []))
      console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
    },
+   exit: () => { quitWithoutConfirmation() },
 @@ -173,6 +174,7 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
  }
  
@@ -47,73 +49,101 @@ index ede9ee2cb1..e601a53fae 100644
    console.error(error)
    if (shuttingDown) {
      // No dialog during shutdown, but the report still records what failed on the way out.
-@@ -391,11 +393,13 @@ async function main(): Promise<void> {
+@@ -391,13 +393,12 @@ async function main(): Promise<void> {
    const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
    const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
    const resources = runtimeResources()
 -  const paths = resolveDesktopPaths()
    const development = !app.isPackaged
--  const primaryRuntime = development
--    ? developmentPrimaryRuntime()
--    : join(process.resourcesPath, 'runtime', 'primary-runtime')
+   const primaryRuntime = development
+     ? developmentPrimaryRuntime()
+     : join(process.resourcesPath, 'runtime', 'primary-runtime')
+-  const activeProject = paths.profile
+-  const manager = new DesktopProjectManager(paths, resources)
 +  proHooks = await loadProExtension()
-+  const defaultPrimary = development ? developmentPrimaryRuntime() : join(process.resourcesPath, 'runtime', 'primary-runtime')
-+  const bundledVer = app.isPackaged ? readDesktopRuntime(resources.dsh).release.version : app.getVersion()
-+  const bootPro = await proHooks?.beforeBoot({ defaultPrimaryRuntime: defaultPrimary, bundledDshVersion: bundledVer, defaultDshHome: resolveDshHome() })
-+  const paths = resolveDesktopPaths(bootPro?.dshHome)
-+  const primaryRuntime = bootPro?.primaryRuntime ?? defaultPrimary
-   const activeProject = paths.profile
-   const manager = new DesktopProjectManager(paths, resources)
++  const bootPro = await proHooks?.beforeBoot({ defaultPrimaryRuntime: primaryRuntime, bundledDshVersion: app.isPackaged ? readDesktopRuntime(resources.dsh).release.version : app.getVersion(), defaultDshHome: resolveDshHome() })
    // Dock and Finder launches inherit only launchd's environment; every Host shares one login-shell read.
-@@ -548,8 +552,7 @@ async function main(): Promise<void> {
+   const loginShellRead = new AbortController()
+   // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
+@@ -546,10 +547,9 @@ async function main(): Promise<void> {
+     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin',
+     owner => isMandatory() || updateOverlays.input(owner).blocked)
    const backend = new DesktopBackendController((onFailure) => {
-     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
+-    const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
++    const host = new DesktopHostProcess(resources.node, resources.dsh, resolveDesktopPaths(proHooks?.currentDshHome() ?? bootPro?.dshHome).profile, {
        inspectPort: developmentHostInspectPort(development),
 -      environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
 -      primaryRuntime,
-+      ...(proHooks ? proHooks.hostLaunchOptions({ environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, primaryRuntime }) : { environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, primaryRuntime }),
++      ...(proHooks ? proHooks.hostLaunchOptions({ environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, primaryRuntime: bootPro?.primaryRuntime ?? primaryRuntime }) : { environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, primaryRuntime }),
        packageManager: resources,
        frameReceiverPath: resources.frameReceiverPath,
        channels: [textures.channel],
-@@ -713,7 +716,7 @@ async function main(): Promise<void> {
+@@ -713,7 +713,7 @@ async function main(): Promise<void> {
      startup ??= (async () => {
        await navigateMain(applicationUrl)
        await backend.start(async () => {
 -        await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
-+        await Promise.all([manager.applyRelease().then(() => proHooks?.afterApplyRelease({ dshHome: bootPro?.dshHome ?? resolveDshHome(), bundledDshVersion: bundledVer, runtimeAnchor: join(resources.dsh, 'node_modules', '@deepseek-ai', 'dsh', 'package.json') })), prepareHostEnvironment()])
++        await Promise.all([new DesktopProjectManager(resolveDesktopPaths(proHooks?.currentDshHome() ?? bootPro?.dshHome), resources).applyRelease(() => proHooks?.afterApplyRelease({ dshHome: proHooks?.currentDshHome() ?? bootPro?.dshHome ?? resolveDshHome(), bundledDshVersion: app.isPackaged ? readDesktopRuntime(resources.dsh).release.version : app.getVersion(), runtimeAnchor: join(resources.dsh, 'node_modules', '@deepseek-ai', 'dsh', 'package.json') })), prepareHostEnvironment()])
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -836,7 +839,10 @@ async function main(): Promise<void> {
+@@ -836,7 +836,9 @@ async function main(): Promise<void> {
      window.once('closed', () => { resolve() })
    })
  
 +  const proBridge = proHooks?.brandingAndBridge({ getMainWindow: () => mainWindow, focusPrimaryWindow, stopHost: () => backend.close(), restartHost: async () => { await backend.close(); await reconcileBackend() }, getHostState: () => ({ url: hostUrl }), setHostUpdateControl: { updateTasks: a => backend.host?.updateTasks(a) ?? Promise.resolve(false), inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }) }, onUpdatePresentation: (p) => { for (const w of BrowserWindow.getAllWindows()) w.webContents.send(DESKTOP_IPC.updatesPresentation, p) }, appIconPath: development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png') })
    protocol.handle(SCHEME, (request) => {
-+    const proShell = proBridge?.handleShellRequest(request)
-+    if (proShell !== undefined) return proShell
++    const proShell = proBridge?.handleShellRequest(request); if (proShell !== undefined) return proShell
      const url = new URL(request.url)
      // Shell-owned documents live in the application bundle and never pass through the Host.
      if (url.hostname === 'shell') return serveWebDocument(request, join(app.getAppPath(),
+@@ -905,6 +907,7 @@ async function main(): Promise<void> {
+     return owner
+   }
+   installFileActions(assertMainApplication, () => hostUrl)
++  if (!proHooks) {
+   ipcMain.on(PLATFORM_IPC.bootstrap, (event) => {
+     try { event.returnValue = platformView.bootstrap(event) }
+     catch { event.returnValue = null }
+@@ -919,6 +922,7 @@ async function main(): Promise<void> {
+     platformView.setBounds(platformBounds(bounds))
+   })
+   ipcMain.handle(PLATFORM_IPC.close, (event) => { assertMainApplication(event); platformView.close() })
++  }
+   // Only the main window may synchronize its palette with the native material.
+   ipcMain.on(DESKTOP_IPC.nativeThemeSet, (event, source: unknown) => {
+     if (mainWindow === undefined || event.sender !== mainWindow.webContents
+@@ -949,10 +953,12 @@ async function main(): Promise<void> {
+   })
+   ipcMain.handle(DESKTOP_IPC.updatesChannelGet, (event) => {
+     assertProductSender(event)
++    if (proHooks) throw new Error('dsh desktop: update channel switching is disabled')
+     return channelState
+   })
+   let channelRequests = 0
+   const changeChannel = async (channel: unknown, unlock: boolean): Promise<DesktopChannelChangeResult> => {
++    if (proHooks) throw new Error('dsh desktop: update channel switching is disabled')
+     if (!isDesktopUpdateChannel(channel)) throw new Error('desktop update: unsupported channel')
+     if (channelState === undefined) throw new Error('desktop update: settings are not initialized')
+     if (channel === 'nightly' && !channelState.unlocked && !unlock) {
 @@ -1007,7 +1013,7 @@ async function main(): Promise<void> {
    })
    ipcMain.handle(DESKTOP_IPC.updatesStatus, (event) => {
      assertProductSender(event)
 -    return updatePresentation(updates.state)
-+    return proHooks ? proHooks.updater.status() as never : updatePresentation(updates.state)
++    return proHooks ? proHooks.updater.status() : updatePresentation(updates.state)
    })
    ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
      assertProductSender(event)
-@@ -1039,7 +1045,7 @@ async function main(): Promise<void> {
-   })
-   ipcMain.handle(DESKTOP_IPC.updatesOpen, async (event) => {
-     assertProductSender(event)
--    await openUpdatePrompt()
-+    await (proHooks ? proHooks.updater.openPrompt(true) : openUpdatePrompt())
-   })
- 
-   let configurationPrompt: Promise<void> | undefined
-@@ -1231,6 +1237,7 @@ async function main(): Promise<void> {
+@@ -1092,6 +1098,7 @@ async function main(): Promise<void> {
+   let policyAuthenticationQueued = false
+   /** Present check results only while their captured channel revision remains current. */
+   const openUpdatePrompt = (manual = false): Promise<void> => {
++    if (proHooks) return proHooks.updater.openPrompt(true)
+     if (channelState?.error !== undefined) {
+       return showConfigurationError()
+     }
+@@ -1231,6 +1238,7 @@ async function main(): Promise<void> {
    }
  
    const automaticCheck = (): void => {
@@ -121,20 +151,37 @@ index ede9ee2cb1..e601a53fae 100644
      if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
      if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
    }
-@@ -1297,7 +1304,7 @@ async function main(): Promise<void> {
-     shortcuts.settingsMenuItem(currentDesktopLocale().messages.settingsMenu,
-       enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
-     { type: 'separator' },
--    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
-+    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void (proHooks ? proHooks.updater.openPrompt(true) : openUpdatePrompt(true)) } },
-     ...process.platform === 'darwin' || process.platform === 'win32'
-       ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
-     { type: 'separator' },
-@@ -1586,11 +1593,13 @@ async function main(): Promise<void> {
+@@ -1243,7 +1251,7 @@ async function main(): Promise<void> {
+ 
+   const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
+     : join(process.resourcesPath, 'icon.png')
+-  app.setAboutPanelOptions({
++  if (!proHooks) app.setAboutPanelOptions({
+     applicationName: 'DeepSeek Harness',
+     applicationVersion: app.getVersion(),
+     // The release has no separate build number; omit Electron's bundle version.
+@@ -1330,7 +1338,7 @@ async function main(): Promise<void> {
+   }
+   refreshApplicationMenu()
+   const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
+-  if (process.platform === 'win32') {
++  if (process.platform === 'win32' && !proHooks) {
+     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
+     try {
+       tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
+@@ -1411,6 +1419,7 @@ async function main(): Promise<void> {
+   const createMainWindow = (): BrowserWindow => {
+     const window = createWindow(appPreload, false, true)
+     mainWindow = window
++    proBridge?.syncWindowBranding?.()
+     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
+     shortcuts.attach(window)
+     window.on('focus', automaticCheck)
+@@ -1586,11 +1595,13 @@ async function main(): Promise<void> {
      window.focus()
    }
  
-+  if (proHooks) proHooks.singleInstance.registerProtocol(focusPrimaryWindow); else {
++  if (proHooks) proHooks.singleInstance.registerProtocol(focusPrimaryWindow, earlyOpenUrls()); else { earlyOpenUrls()
    if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
    app.on('open-url', (event, url) => {
      event.preventDefault()
@@ -144,7 +191,7 @@ index ede9ee2cb1..e601a53fae 100644
  
    app.on('activate', (_event, hasVisibleWindows) => {
      if (!hasVisibleWindows) focusPrimaryWindow()
-@@ -1606,6 +1615,7 @@ async function main(): Promise<void> {
+@@ -1606,6 +1617,7 @@ async function main(): Promise<void> {
      quitConfirmation.dispose()
      backgroundNotice?.dispose()
      tray?.dispose()
@@ -152,15 +199,15 @@ index ede9ee2cb1..e601a53fae 100644
      stopAccount?.()
      if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.hide()
      if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
-@@ -1629,6 +1639,7 @@ async function main(): Promise<void> {
+@@ -1629,6 +1641,7 @@ async function main(): Promise<void> {
        backgroundNotice?.dispose()
        updateJournal?.action('quit-requested')
        tray?.dispose()
-+    proHooks?.dispose()
++      proHooks?.dispose()
        updateDialog.dispose()
        mandatoryUI?.dispose()
        // Installation preparation already awaited Platform storage cleanup.
-@@ -1652,7 +1663,7 @@ async function main(): Promise<void> {
+@@ -1652,7 +1665,7 @@ async function main(): Promise<void> {
    const policyInput: unknown = app.isPackaged
      ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
      : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
@@ -169,33 +216,38 @@ index ede9ee2cb1..e601a53fae 100644
    if (policyConfig !== undefined) {
      if (policyConfig.authentication === 'feishu-test') {
        policyAuth = new DesktopPolicyTestAuth(policyConfig.origin, policyConfig.allowedAuthOrigins, locale,
-@@ -1705,7 +1716,7 @@ async function main(): Promise<void> {
-   publishUpdate(updateState)
+@@ -1702,10 +1715,11 @@ async function main(): Promise<void> {
+   if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
+     window.webContents.openDevTools({ mode: 'detach' })
+   }
+-  publishUpdate(updateState)
++  if (!proHooks) publishUpdate(updateState)
  }
  
 -const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
++const earlyOpenUrls = createEarlyOpenUrlBuffer(app)
 +const ownsDesktopInstance = claimDesktopSingleInstance(app, (argv, cwd) => { if (proHooks) proHooks.singleInstance.onSecondInstance(argv, cwd, focusPrimaryWindow); else focusPrimaryWindow() })
  
  if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
    const message = error instanceof Error ? error.message : String(error)
 diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
-index cf03e38c36..1a8b2791b7 100644
+index cf03e38c36..4dfe30a615 100644
 --- a/apps/desktop/src/paths.ts
 +++ b/apps/desktop/src/paths.ts
-@@ -1,8 +1,12 @@
+@@ -1,7 +1,12 @@
  /** Filesystem ownership for the Electron-managed desktop installation. */
  
 +import { existsSync } from 'node:fs'
  import { join } from 'node:path'
 +import { fileURLToPath } from 'node:url'
  import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
- 
-+export { resolveDshHome }
++import type { DesktopUpdatePresentation } from './ipc.ts'
 +
++export { resolveDshHome }
+ 
  /** Stable desktop installation paths under the shared Harness home. */
  export interface DesktopPaths {
-   readonly profile: string
-@@ -20,3 +24,60 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
+@@ -20,3 +25,80 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
      lock: join(dshHome, 'profiles', 'desktop', 'lock'),
    }
  }
@@ -204,7 +256,7 @@ index cf03e38c36..1a8b2791b7 100644
 +  readonly version: string
 +  currentDshHome(): string | undefined
 +  readonly singleInstance: {
-+    registerProtocol(focusPrimaryWindow: () => void): void
++    registerProtocol(focusPrimaryWindow: () => void, initialUrls?: readonly string[]): void
 +    onSecondInstance(argv: readonly string[] | undefined, workingDirectory: string | undefined, focusPrimaryWindow: () => void): void
 +  }
 +  beforeBoot(options: {
@@ -227,7 +279,7 @@ index cf03e38c36..1a8b2791b7 100644
 +    readonly patchFiles: readonly string[]
 +  }
 +  readonly updater: {
-+    status(): unknown
++    status(): DesktopUpdatePresentation
 +    openPrompt(manual?: boolean): Promise<void>
 +    automaticCheck(): void
 +  }
@@ -241,13 +293,33 @@ index cf03e38c36..1a8b2791b7 100644
 +      readonly updateTasks?: (action: 'inspect' | 'lock' | 'unlock') => Promise<boolean>
 +      readonly inspectQuit?: () => Promise<{ readonly activeTasks: boolean; readonly scheduledTasks: boolean }>
 +    }
-+    readonly onUpdatePresentation: (presentation: unknown) => void
++    readonly onUpdatePresentation: (presentation: DesktopUpdatePresentation) => void
 +    readonly appIconPath: string
 +  }): {
 +    handleShellRequest(request: Request): Response | undefined
++    syncWindowBranding?(): void
 +  }
++  recoveryArgs?(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
 +  onFatalError?(error: unknown, source: string): boolean
 +  dispose(): void
++}
++
++export function createEarlyOpenUrlBuffer(application: {
++  on(event: 'open-url', listener: (event: { preventDefault(): void }, url: string) => void): unknown
++  off(event: 'open-url', listener: (event: { preventDefault(): void }, url: string) => void): unknown
++}): () => readonly string[] {
++  const urls: string[] = []
++  const listener = (event: { preventDefault(): void }, url: string): void => {
++    if (url.startsWith('dsh-pro://')) {
++      event.preventDefault()
++      urls.push(url)
++    }
++  }
++  application.on('open-url', listener)
++  return () => {
++    application.off('open-url', listener)
++    return urls.splice(0, urls.length)
++  }
 +}
 +
 +export async function loadProExtension(): Promise<ProExtensionHooks | undefined> {
@@ -257,7 +329,7 @@ index cf03e38c36..1a8b2791b7 100644
 +  return mod.createProExtension?.()
 +}
 diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
-index 89f2b18c16..7725927a36 100644
+index 89f2b18c16..7ed9bf5dd8 100644
 --- a/apps/desktop/src/preload-app.ts
 +++ b/apps/desktop/src/preload-app.ts
 @@ -1,11 +1,9 @@
@@ -301,12 +373,16 @@ index 89f2b18c16..7725927a36 100644
  }
  
  markDocumentPlatform()
-@@ -133,6 +116,9 @@ syncWindowFullscreen()
+@@ -133,6 +116,13 @@ syncWindowFullscreen()
  syncNativeTheme()
  // Main-process IPC also verifies the owning window and top frame.
  contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
 +if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
-+  (require('./pro-preload.cjs') as { installProPreload?: () => void }).installProPreload?.()
++  try {
++    (require('./pro-preload.cjs') as { installProPreload?: () => void }).installProPreload?.()
++  } catch (error) {
++    if ((error as { code?: unknown }).code !== 'MODULE_NOT_FOUND') throw error
++  }
 +}
  
  if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {

@@ -36,7 +36,7 @@ index e8e7d5affe..690f1968d6 100644
    }
  
 diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-manager/src/index.ts
-index 331ccb0ea1..500e8610d3 100644
+index 331ccb0ea1..4543e2c5f4 100644
 --- a/packages/boot/plugin-manager/src/index.ts
 +++ b/packages/boot/plugin-manager/src/index.ts
 @@ -1,6 +1,6 @@
@@ -100,11 +100,12 @@ index 331ccb0ea1..500e8610d3 100644
  /** The pnpm executable, registries, and limits for diagnostics, lookups and connection checks. */
  export interface Config {
    /** The pnpm executable name or path; resolved through `PATH` like the `dsh plugin` command. */
-@@ -497,13 +543,15 @@ export class PluginManager extends TypertRemoteService {
+@@ -497,13 +543,17 @@ export class PluginManager extends TypertRemoteService {
     */
    @Remote
    async listPlugins(): Promise<PluginInfo[]> {
 +    const policy = readDesktopPluginPolicy()
++    const lockedIds = this.policyProtectedPluginIds(policy)
      const rows = readProfileState(() => flatten(composeEntries([readProfilePatches('dsh', this.profile)])))
      const snapshot = await readPluginInventory(this.ctx, (specifier, parentURL) => this.metaOf(specifier, parentURL))
      return snapshot.entries.map((entry) => {
@@ -113,35 +114,61 @@ index 331ccb0ea1..500e8610d3 100644
        const candidate = candidates[0]
 -      if (PROTECTED_PLUGINS.has(entry.moduleName) || entry.entryId === this.ownerEntryId) {
 +      if (PROTECTED_PLUGINS.has(entry.moduleName) || entry.entryId === this.ownerEntryId
-+        || (typeof actual?.options.id === 'string' && policy?.lockedIds.has(actual.options.id) === true)) {
++        || (policy !== undefined && !policy.available)
++        || (typeof actual?.options.id === 'string' && lockedIds.has(actual.options.id))) {
          return { ...entry, readOnlyReason: 'management-required' as const }
        }
        if (candidate === undefined || candidates.length > 1 || candidate.name !== entry.moduleName
-@@ -530,9 +578,11 @@ export class PluginManager extends TypertRemoteService {
+@@ -530,7 +580,12 @@ export class PluginManager extends TypertRemoteService {
  
    /** The `listBundles()` records, limited to `only` when given; each named record equals its full-listing record. */
    private listing(only?: ReadonlySet<string>): BundleInfo[] {
 +    const policy = readDesktopPluginPolicy()
      return this.readBundles(only).map((bundle) => {
++      if (policy !== undefined && (!policy.available || policy.required.has(bundle.name))) {
++        return { ...bundle, readOnlyReason: bundle.readOnlyReason ?? 'management-required', removable: false }
++      }
++      if (policy?.blocked.has(bundle.name) === true) return bundle
        const target = updateRefusal(bundle, bundle.name)
--      return typeof target === 'string' ? bundle : { ...bundle, update: target.kind }
-+      const next = typeof target === 'string' ? bundle : { ...bundle, update: target.kind }
-+      return policy?.required.has(bundle.name) === true ? { ...next, removable: false } : next
+       return typeof target === 'string' ? bundle : { ...bundle, update: target.kind }
      })
-   }
- 
-@@ -805,6 +855,10 @@ export class PluginManager extends TypertRemoteService {
+@@ -684,6 +739,10 @@ export class PluginManager extends TypertRemoteService {
+       if (!(error instanceof InvalidInstallSpecError)) throw error
+       return refused('invalid-spec', error.reason)
+     }
++    const policy = readDesktopPluginPolicy()
++    if (policy !== undefined && !policy.available) {
++      return refused('invalid-spec', 'Blocked by organisation policy')
++    }
+     const manifest = readProfileManifest('dsh', this.profile.dir)
+     const installation = JSON.parse(readFileSync(this.profile.installAnchor, 'utf8')) as InstallationManifest
+     const known = new Set([
+@@ -706,11 +765,13 @@ export class PluginManager extends TypertRemoteService {
+         }
+         const inspection = inspectionOf('path', read, registry)
+         if (inspection.name === undefined) return refused('not-a-package', 'the package.json names no package')
++        if (policy?.blocked.has(inspection.name) === true) return refused('invalid-spec', `${inspection.name} is blocked by organisation policy`)
+         if (known.has(inspection.name)) return refused('already-installed', `${inspection.name} is already installed`)
+         if (!inspection.bundle) return refused('not-a-bundle', `${inspection.name} declares no dsh.bundle`)
+         return inspection
+       }
+       case 'registry': {
++        if (policy?.blocked.has(parsed.name) === true) return refused('invalid-spec', `${parsed.name} is blocked by organisation policy`)
+         if (known.has(parsed.name)) return refused('already-installed', `${parsed.name} is already installed`)
+         const asked = await this.askRegistries(spec.trim(), INSPECT_FIELDS, plan, parsed, signal)
+         const registries = asked.attempts.map(attempt => attempt.registry)
+@@ -805,6 +866,10 @@ export class PluginManager extends TypertRemoteService {
        from, to: version, step: 'check',
        result: { changed: false, application: 'failed', stage: 'install', target: name, error },
      })
 +    const policy = readDesktopPluginPolicy()
-+    if (policy !== undefined && (!policy.available || policy.blocked.has(name))) {
++    if (policy !== undefined && (!policy.available || policy.blocked.has(name) || policy.required.has(name))) {
 +      return refusedBefore({ code: 'invalid-spec', diagnostic: 'Blocked by organisation policy' })
 +    }
      if (typeof target === 'string') return refusedBefore({ code: 'invalid-spec', diagnostic: target })
      const { bundle } = target
      if (semver.valid(version) === null || !semver.gt(version, from)) {
-@@ -1007,6 +1061,8 @@ export class PluginManager extends TypertRemoteService {
+@@ -1007,6 +1072,8 @@ export class PluginManager extends TypertRemoteService {
    @Remote
    setPluginEnabled(id: PluginEntryId, enabled: boolean): Promise<ChangeResult> {
      return this.change(result => this.configure(async () => {
@@ -150,7 +177,7 @@ index 331ccb0ea1..500e8610d3 100644
        const row = (await this.listPlugins()).find(item => item.entryId === id)
        if (row === undefined) throw new ManagementFailure('unknown-plugin')
        if (row.readOnlyReason !== undefined) throw new ManagementFailure(row.readOnlyReason)
-@@ -1025,6 +1081,10 @@ export class PluginManager extends TypertRemoteService {
+@@ -1025,6 +1092,10 @@ export class PluginManager extends TypertRemoteService {
    @Remote
    setBundleEnabled(name: string, enabled: boolean): Promise<ChangeResult> {
      return this.change(result => this.configure(async () => {
@@ -161,28 +188,33 @@ index 331ccb0ea1..500e8610d3 100644
        await this.selectBundle(name, enabled)
        Object.assign(result, enabled ? await this.publishAndReload(this.bundleRows(name).map(row => row.id)) : await this.reload())
      }), { stage: 'enable', target: name, enabled }, 'bundle')
-@@ -1059,6 +1119,10 @@ export class PluginManager extends TypertRemoteService {
+@@ -1059,6 +1130,12 @@ export class PluginManager extends TypertRemoteService {
        const before = readProfileManifest('dsh', this.profile.dir).dependencies ?? {}
        // With HMR, an installed package is removed before another version is installed, so its plugins stop first.
        const known = specPackageName(spec, before, this.profile.dir)
 +      const policy = readDesktopPluginPolicy()
-+      if (policy !== undefined && (!policy.available || (known !== undefined && policy.blocked.has(known)))) {
++      if (policy !== undefined && (!policy.available
++        || (known !== undefined && policy.blocked.has(known))
++        || (options?.approvedBuilds?.some(pkg => policy.blocked.has(pkg)) === true))) {
 +        throw new ManagementFailure('invalid-spec')
 +      }
        if (this.ownerContext.get('hmr') !== undefined && known !== undefined && Object.hasOwn(before, known)) {
          throw new ManagementFailure('already-installed')
        }
-@@ -1161,6 +1225,9 @@ export class PluginManager extends TypertRemoteService {
+@@ -1161,6 +1238,12 @@ export class PluginManager extends TypertRemoteService {
          name = target
          const dir = resolveBundleDir('dsh', name, this.profile.installAnchor, this.profile.dir)
          const manifest = bundleManifest(name, this.profile.dir, this.profile.installAnchor)
-+        if (policy !== undefined && (policy.blocked.has(name) || (typeof manifest?.name === 'string' && policy.blocked.has(manifest.name)))) {
++        const latestPolicy = readDesktopPluginPolicy()
++        if (latestPolicy !== undefined && (!latestPolicy.available
++          || latestPolicy.blocked.has(name)
++          || (typeof manifest?.name === 'string' && latestPolicy.blocked.has(manifest.name)))) {
 +          throw new ManagementFailure('invalid-spec')
 +        }
          if (manifest?.dsh?.bundle === undefined) throw new ManagementFailure('not-bundle')
          const compatibility = evaluatePluginCompatibility(manifest, readProfileVersionExemptions(this.profile.dir))
          if (compatibility !== undefined && !compatibility.exempted) throw new ManagementFailure('incompatible-version', [incompatiblePlugin(compatibility)])
-@@ -1226,6 +1293,10 @@ export class PluginManager extends TypertRemoteService {
+@@ -1226,6 +1309,10 @@ export class PluginManager extends TypertRemoteService {
    @Remote
    removeBundle(name: string): Promise<ChangeResult> {
      return this.change(async (result) => {
@@ -193,3 +225,23 @@ index 331ccb0ea1..500e8610d3 100644
        const installed = await this.configure(async () => {
          const bundle = this.listing(new Set([name])).find(item => item.name === name)
          if (bundle === undefined || !bundle.removable) throw new ManagementFailure('not-removable')
+@@ -1368,6 +1455,19 @@ export class PluginManager extends TypertRemoteService {
+     if (enabled) this.protectsManager(name)
+   }
+ 
++  private policyProtectedPluginIds(policy: DesktopPluginPolicy | undefined): Set<string> {
++    const locked = new Set<string>(policy?.lockedIds)
++    if (policy === undefined) return locked
++    for (const bundleName of [...policy.required, ...policy.blocked]) {
++      let rows: EntryOptions[]
++      try { rows = this.bundleRows(bundleName) } catch (_error) { continue }
++      for (const row of rows) {
++        if (typeof row.id === 'string') locked.add(row.id)
++      }
++    }
++    return locked
++  }
++
+   private bundleRows(name: string): EntryOptions[] {
+     const info = bundleManifest(name, this.profile.dir, this.profile.installAnchor)
+     if (info?.dsh?.bundle === undefined) return []

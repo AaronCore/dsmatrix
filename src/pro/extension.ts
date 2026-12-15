@@ -44,7 +44,7 @@ import {
   serializeDesktopPluginPolicy,
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
-import { applyDesiredState } from './enterprise/reconcile.ts'
+import { applyDesiredState, readManagedRequiredPlugins } from './enterprise/reconcile.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
@@ -127,7 +127,7 @@ export interface ProExtensionHooks {
   readonly version: string
   currentDshHome(): string | undefined
   readonly singleInstance: {
-    registerProtocol(focusPrimaryWindow: () => void): void
+    registerProtocol(focusPrimaryWindow: () => void, initialUrls?: readonly string[]): void
     onSecondInstance(argv: readonly string[] | undefined, workingDirectory: string | undefined, focusPrimaryWindow: () => void): void
   }
   beforeBoot(options: ProBeforeBootOptions): Promise<ProBeforeBootResult>
@@ -140,7 +140,9 @@ export interface ProExtensionHooks {
   }
   brandingAndBridge(context: ProBrandingBridgeContext): {
     handleShellRequest(request: Request): Response | undefined
+    syncWindowBranding(): void
   }
+  recoveryArgs(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
   onFatalError?(error: unknown, source: string): boolean
   dispose(): void
 }
@@ -1081,6 +1083,10 @@ export function createProExtension(): ProExtensionHooks {
       settingsStore.patchSettings({ dshDataMode: nextMode })
       activeDshHome = dshHomeForMode(nextMode, userHome, clientHome)
       broadcastStatus()
+      setImmediate(() => {
+        app.relaunch()
+        app.quit()
+      })
       return { saved: true, dshDataMode: nextMode, applied: true }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeSetSource, (event, source: unknown) => {
@@ -1346,7 +1352,12 @@ export function createProExtension(): ProExtensionHooks {
     version: desktopVersion,
     currentDshHome: () => activeDshHome,
     singleInstance: {
-      registerProtocol(focusPrimaryWindow) {
+      registerProtocol(focusPrimaryWindow, initialUrls) {
+        if (initialUrls) {
+          for (const url of initialUrls) {
+            if (url.startsWith('dsh-pro://')) pendingDeepLinks.push(url)
+          }
+        }
         if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') {
           app.setAsDefaultProtocolClient('dsh-pro')
         }
@@ -1358,6 +1369,10 @@ export function createProExtension(): ProExtensionHooks {
             void drainPendingDeepLinks()
           }
         })
+        if (pendingDeepLinks.length > 0 && bridgeContext) {
+          focusPrimaryWindow()
+          void drainPendingDeepLinks()
+        }
       },
       onSecondInstance(argv, _workingDirectory, focusPrimaryWindow) {
         const deepLink = argv?.find((arg) => arg.startsWith('dsh-pro://'))
@@ -1597,7 +1612,33 @@ export function createProExtension(): ProExtensionHooks {
           if (html === undefined) return undefined
           return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
         },
+        syncWindowBranding,
       }
+    },
+    recoveryArgs() {
+      if (!enterprise.active()) return []
+      const dshHome = activeDshHome ?? enterprise.dshHome()
+      const cached = enterprise.currentDesiredState()
+      const managedBundles = [
+        ...new Set([
+          ...readManagedRequiredPlugins(dshHome),
+          ...(cached?.plugins?.required?.map((plugin) => plugin.name) ?? []),
+        ]),
+      ]
+      const { policyPluginFile } = resolveResourceDirs()
+      return [
+        managedBundles,
+        async () => {
+          if (cached !== undefined) {
+            applyDesiredState(cached, {
+              dshHome,
+              ...(policyPluginFile !== undefined ? { policyPluginPath: policyPluginFile } : {}),
+              chinese: isChineseLocale,
+            })
+          }
+          syncPolicySnapshot()
+        },
+      ]
     },
     onFatalError(error, source) {
       if (source !== 'host' && source !== 'web-boot' && source !== 'backend') return false
