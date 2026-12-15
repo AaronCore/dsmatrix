@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.14.0-rc.1] - 2026-12-15
+
+- **官方桌面底座架构迁移**：基于上游 `deepseek-harness` 官方桌面客户端底座重构外壳，以扩展钩子与补丁层叠加 Pro 能力，保留本地工作区、会话记录与凭据，并自动将旧版 `profiles/web` 迁移至 `profiles/desktop`。
+- **Agent 运行时环境模式生效与跨平台探测加固**：支持个人模式「自动（本机优先）」与「内置优先」真实切换并同步控制 `PATH`、Python 隔离变量与 Cordis overlay patch（`workspace-dependencies` / `skill-office`）；加固 Windows 符号链接与带引号 `PATH` 探测、macOS GUI 环境透传、企业模式策略隔离与活跃任务重启确认。
+- **macOS 文件夹权限按需提示与安全加固**：启动阶段仅记录既有工作区快照、仅探测后续新增工作区，消除启动时多余的受保护文件夹 TCC 权限弹窗，并在 `workspace.json` 瞬态读取失败或切换数据目录时保持状态稳定；保留 macOS 钥匙串静默探测与企业模式策略/CUA 防护。
+- **跨平台打包、插件市场与流式网关优化**：同步内置 `dsh-market-pro` 托管状态识别与用户插件保护、Windows 托盘/安装器体验打磨、网关流式空闲超时与反压处理，以及 GitHub Actions 全平台构建缓存与签名校验。
+
 ## [0.13.1] - 2026-12-14
 
 - **Windows 静默无缝更新与原生重启状态窗**：经 SHA-256 校验通过的 Windows NSIS 更新改为静默安装并在完成后自动重启客户端；引入原生 `installer-helper.dll` 与 `restart-status.exe` 在更新阶段展示清晰的重启进度反馈，采用目录暂存后的就绪标记交接并加固 UAC / 管理员提权取消恢复及扩展 / UNC 路径处理。
