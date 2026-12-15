@@ -15,7 +15,7 @@ cd dsh-desktop-pro
 git submodule update --init --recursive
 
 pnpm install --frozen-lockfile
-CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
+(cd upstream/deepseek-harness && CI=true corepack pnpm install --frozen-lockfile)
 
 pnpm run upstream:apply
 pnpm run upstream:check
@@ -25,7 +25,7 @@ pnpm run build
 If upstream source packages (`packages/boot/plugin-manager`, `apps/desktop`, etc.) need rebuilding after applying `upstream-patches/`:
 
 ```sh
-CI=true corepack pnpm --dir upstream/deepseek-harness run build
+(cd upstream/deepseek-harness && CI=true corepack pnpm run build)
 ```
 
 ## Repository structure
@@ -85,12 +85,7 @@ node scripts/smoke-upstream-desktop.mjs
 
 ### Linux x64
 
-Linux builds target x64 AppImage and DEB on Ubuntu 24.04. Ubuntu 24.04 restricts unprivileged user namespaces by default; DEB installs `/etc/apparmor.d/dsh-desktop` for `/opt/DSH Desktop Pro/`, while AppImage users placing binaries in `~/Applications/` can install [resources/dsh-desktop.apparmor](../resources/dsh-desktop.apparmor).
-
-```sh
-sudo install -m 0644 resources/dsh-desktop.apparmor /etc/apparmor.d/dsh-desktop
-sudo apparmor_parser -r /etc/apparmor.d/dsh-desktop
-```
+Linux builds target x64 AppImage and DEB on Ubuntu 24.04. Ubuntu 24.04 restricts unprivileged user namespaces by default; the DEB package stages [resources/dsh-desktop-deb.apparmor](../resources/dsh-desktop-deb.apparmor) to `/opt/DSH Desktop Pro/resources/apparmor-profile` and installs `/etc/apparmor.d/dsh-desktop-deb` via `resources/deb-after-install.sh` when the host AppArmor ABI supports it.
 
 ### macOS signing certificate
 

@@ -1,4 +1,5 @@
 import { PRO_BRAND_MARK_PATH } from '../brand-mark.ts'
+import { renderReleaseNotes } from '../../workbench-plugin/client/shared/release-notes.ts'
 import { hostTokensCss } from './tokens.ts'
 
 export interface ShellPageOptions {
@@ -81,6 +82,16 @@ function baseStyle(dark: boolean): string {
     input { width: 100%; padding: 10px 12px; border-radius: var(--dsw-radius-sm); border: 1px solid ${border}; background: ${inputBg}; color: ${fg}; font-size: 14px; outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     input:focus { border-color: ${primaryBg}; }
     pre { background: ${inputBg}; border: 1px solid ${border}; border-radius: var(--dsw-radius-sm); padding: 12px; font-size: 12px; color: ${muted}; white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 0 0 16px; font-family: var(--ds-font-family-code); }
+    .notes { background: ${inputBg}; border: 1px solid ${border}; border-radius: var(--dsw-radius-sm); padding: 12px 14px; font-size: 13px; line-height: 1.55; color: ${fg}; max-height: 200px; overflow: auto; margin: 0 0 16px; }
+    .notes h3 { margin: 8px 0 4px; font-size: 13px; font-weight: 600; }
+    .notes h3:first-child { margin-top: 0; }
+    .notes p { margin: 4px 0 8px; font-size: 13px; color: ${fg}; }
+    .notes ul { margin: 4px 0 8px; padding-left: 18px; }
+    .notes li { margin: 3px 0; }
+    .notes code { font-family: var(--ds-font-family-code); font-size: 12px; }
+    .progress { width: 100%; height: 6px; border-radius: 999px; background: ${border}; overflow: hidden; margin: 0 0 14px; }
+    .progress > div { height: 100%; background: ${primaryBg}; transition: width 0.2s ease; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
     .sub { display: block; font-size: 12px; color: ${muted}; margin-top: 3px; font-weight: 400; }
     button.primary .sub { color: inherit; opacity: 0.78; }
     .err { color: ${danger}; font-size: 13px; margin-bottom: 12px; }
@@ -160,22 +171,47 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
 
 export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   const zh = opts.chinese
+  const notesHtml = opts.notes ? renderReleaseNotes(opts.notes) : ''
+  const busy = opts.phase === 'downloading' || opts.phase === 'installing'
+  const percent = Math.max(0, Math.min(100, Math.round(opts.percent ?? 0)))
+  const manualInstall = opts.phase === 'restartRequired'
+  const installLabel = opts.phase === 'downloading'
+    ? (zh ? `正在下载 ${String(percent)}%…` : `Downloading ${String(percent)}%…`)
+    : opts.phase === 'installing'
+      ? (zh ? '正在安装更新…' : 'Installing update…')
+      : manualInstall
+        ? (zh ? '在文件夹中查看安装包' : 'Show Installer in Folder')
+        : opts.phase === 'downloaded'
+          ? (zh ? '重启并安装' : 'Restart & Install')
+          : (zh ? '立即下载并安装' : 'Download & Install')
+  const manualHint = manualInstall
+    ? `<p>${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端。' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
+    : ''
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}"><head><meta charset="utf-8"><style>${baseStyle(opts.dark)}</style></head><body>
     <div class="card">
       <h1>${zh ? `发现新版本 v${escapeHtml(opts.availableVersion)}` : `Update Available: v${escapeHtml(opts.availableVersion)}`}</h1>
-      <p>${zh ? `当前版本 v${escapeHtml(opts.currentVersion)}。` : `Current version: v${escapeHtml(opts.currentVersion)}.`}${opts.mandatory ? (zh ? ' 该更新为强制更新。' : ' This update is mandatory.') : ''}</p>
-      ${opts.notes ? `<pre>${escapeHtml(opts.notes)}</pre>` : ''}
+      <p>${zh ? `当前版本 v${escapeHtml(opts.currentVersion)}。` : `Current version: v${escapeHtml(opts.currentVersion)}.`}${opts.mandatory ? (zh ? ' 组织策略要求升级到此版本后方可继续使用。' : ' Organisation policy requires this update before continuing.') : ''}</p>
+      ${manualHint}
+      ${notesHtml ? `<div class="notes">${notesHtml}</div>` : ''}
       ${opts.error ? `<div class="err">${escapeHtml(opts.error)}</div>` : ''}
-      ${opts.phase === 'downloading' ? `<p>${zh ? '下载进度：' : 'Downloading: '}${String(opts.percent ?? 0)}%</p>` : ''}
+      ${opts.phase === 'downloading' ? `<div class="progress"><div id="progress-fill" style="width:${String(Math.max(4, percent))}%"></div></div>` : ''}
       <div class="row">
-        <button class="primary" style="flex:1" id="install-btn">${zh ? '立即下载并安装' : 'Download & Install'}</button>
-        ${opts.mandatory ? '' : `<button id="later-btn">${zh ? '稍后提醒' : 'Later'}</button>`}
+        <button class="primary" style="flex:1" id="install-btn"${busy ? ' disabled' : ''}>${installLabel}</button>
+        ${opts.mandatory && !manualInstall ? '' : `<button id="later-btn"${busy ? ' disabled' : ''}>${manualInstall ? (zh ? '关闭' : 'Close') : (zh ? '稍后提醒' : 'Later')}</button>`}
       </div>
     </div>
     <script>
-      document.getElementById('install-btn').addEventListener('click', () => window.dshProShell.invoke('pro-shell:update-install'));
+      const installBtn = document.getElementById('install-btn');
+      if (installBtn && !installBtn.disabled) {
+        installBtn.addEventListener('click', () => {
+          installBtn.disabled = true;
+          window.dshProShell.invoke('pro-shell:update-install');
+        });
+      }
       const later = document.getElementById('later-btn');
-      if (later) later.addEventListener('click', () => window.dshProShell.invoke('pro-shell:update-later'));
+      if (later && !later.disabled) {
+        later.addEventListener('click', () => window.dshProShell.invoke('pro-shell:update-later'));
+      }
     </script>
   </body></html>`
 }

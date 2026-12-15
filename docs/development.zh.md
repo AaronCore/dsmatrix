@@ -15,7 +15,7 @@ cd dsh-desktop-pro
 git submodule update --init --recursive
 
 pnpm install --frozen-lockfile
-CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
+(cd upstream/deepseek-harness && CI=true corepack pnpm install --frozen-lockfile)
 
 pnpm run upstream:apply
 pnpm run upstream:check
@@ -25,7 +25,7 @@ pnpm run build
 当上游包（如 `packages/boot/plugin-manager` 或 `apps/desktop`）包含补丁改动或首次打包前需要编译产物时，执行：
 
 ```sh
-CI=true corepack pnpm --dir upstream/deepseek-harness run build
+(cd upstream/deepseek-harness && CI=true corepack pnpm run build)
 ```
 
 ## 目录与职责边界
@@ -85,12 +85,7 @@ node scripts/smoke-upstream-desktop.mjs
 
 ### Linux x64
 
-Linux 构建目标为 x64 AppImage 与 DEB（以 Ubuntu 24.04 为基准）。DEB 包自动安装 `/etc/apparmor.d/dsh-desktop`；若在启用了非特权用户命名空间限制的 Ubuntu 24.04 上直接运行位于 `~/Applications/` 的 AppImage，可手动安装 [resources/dsh-desktop.apparmor](../resources/dsh-desktop.apparmor)：
-
-```sh
-sudo install -m 0644 resources/dsh-desktop.apparmor /etc/apparmor.d/dsh-desktop
-sudo apparmor_parser -r /etc/apparmor.d/dsh-desktop
-```
+Linux 构建目标为 x64 AppImage 与 DEB（以 Ubuntu 24.04 为基准）。Ubuntu 24.04 默认限制非特权用户命名空间；DEB 包会将 [resources/dsh-desktop-deb.apparmor](../resources/dsh-desktop-deb.apparmor) 打包到 `/opt/DSH Desktop Pro/resources/apparmor-profile`，并在宿主 AppArmor ABI 支持时由 `resources/deb-after-install.sh` 自动安装 `/etc/apparmor.d/dsh-desktop-deb`。
 
 ### macOS 签名证书
 

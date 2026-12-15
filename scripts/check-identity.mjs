@@ -18,6 +18,8 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { applyProBuilderOverlay } from './pro-builder-overlay.mjs'
+import { ARTIFACT_NAME_TEMPLATE } from './release-artifacts.mjs'
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
 
@@ -51,25 +53,24 @@ export function checkClientIdentity() {
   } catch (error) {
     return { failures: ['package.json is unreadable: ' + describe(error)], version: undefined }
   }
-  let builderYml
-  try {
-    builderYml = readFileSync(join(APP_DIR, 'electron-builder.yml'), 'utf8')
-  } catch (error) {
-    return { failures: ['electron-builder.yml is unreadable: ' + describe(error)], version: manifest.version }
-  }
 
-  // Quoted and unquoted scalars both occur in hand-edited YAML; the value ends
-  // at a closing quote, a trailing comment, or the line.
-  const ymlField = key => builderYml
-    .match(new RegExp('^' + key + ":\\s*['\"]?([^'\"#\\n]+)", 'm'))?.[1]?.trim()
   const check = (name, actual, ok) => { if (!ok) failures.push(name + ': ' + String(actual)) }
 
   check('package.json name', manifest.name, manifest.name === EXPECTED.name)
   check('package.json main', manifest.main, manifest.main === EXPECTED.main)
   check('package.json version', manifest.version,
     typeof manifest.version === 'string' && /^\d+\.\d+\.\d+/.test(manifest.version))
-  check('electron-builder.yml appId', ymlField('appId'), ymlField('appId') === EXPECTED.appId)
-  check('electron-builder.yml productName', ymlField('productName'), ymlField('productName') === EXPECTED.productName)
+
+  try {
+    const overlay = applyProBuilderOverlay({ files: [], extraResources: [] }, { ...process.env, DSH_PRO_RELEASE: '1' })
+    check('pro-builder-overlay appId', overlay.appId, overlay.appId === EXPECTED.appId)
+    check('pro-builder-overlay productName', overlay.productName, overlay.productName === EXPECTED.productName)
+    check('pro-builder-overlay extraMetadata.name', overlay.extraMetadata?.name, overlay.extraMetadata?.name === EXPECTED.name)
+    check('pro-builder-overlay artifactName', overlay.artifactName, overlay.artifactName === ARTIFACT_NAME_TEMPLATE)
+    check('pro-builder-overlay deb.packageName', overlay.deb?.packageName, overlay.deb?.packageName === 'dsh-desktop')
+  } catch (error) {
+    failures.push('pro-builder-overlay failed to evaluate: ' + describe(error))
+  }
 
   return { failures, version: manifest.version }
 }

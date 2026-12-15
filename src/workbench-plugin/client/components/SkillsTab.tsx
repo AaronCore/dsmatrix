@@ -331,7 +331,7 @@ export function SkillsTab({
                     gap: 10,
                     padding: '8px 10px',
                     borderRadius: 8,
-                    border: '1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.16))',
+                    border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.16))',
                   }}
                 >
                   <div>

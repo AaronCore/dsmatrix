@@ -1,3 +1,16 @@
+diff --git a/apps/desktop/installer/extract-report.h b/apps/desktop/installer/extract-report.h
+index cdfbbad22b..ee0df0b50c 100644
+--- a/apps/desktop/installer/extract-report.h
++++ b/apps/desktop/installer/extract-report.h
+@@ -114,7 +114,7 @@ inline std::wstring Headline(int code, const std::wstring& output, const std::ws
+
+ inline std::wstring Compose(int code, const std::wstring& archive, const std::wstring& destination, const std::wstring& output,
+                             const std::wstring& timestamp, const std::wstring& windowsVersion) {
+-    std::wstring report = L"DeepSeek Harness installer: extraction failed\r\n";
++    std::wstring report = L"DSH Desktop Pro installer: extraction failed\r\n";
+     report += L"Time: " + timestamp + L"\r\n";
+     report += L"Result: " + DescribeResult(code) + L"\r\n";
+     report += L"Archive: " + archive + L"\r\n";
 diff --git a/apps/desktop/installer/pages.nsh b/apps/desktop/installer/pages.nsh
 index 20c1cafbdd..da3ff1f473 100644
 --- a/apps/desktop/installer/pages.nsh
@@ -30,6 +43,45 @@ index 20c1cafbdd..da3ff1f473 100644
          System::Call 'user32::InflateRect(p R2, i -4, i -4)'
          System::Call 'user32::DrawFocusRect(p R4, p R2)'
      ${EndIf}
+diff --git a/apps/desktop/installer/restart-banner.h b/apps/desktop/installer/restart-banner.h
+index e9d403b514..dfdba0a2e1 100644
+--- a/apps/desktop/installer/restart-banner.h
++++ b/apps/desktop/installer/restart-banner.h
+@@ -113,7 +113,7 @@ static void InstallerStyleRestartBanner(HWND window, LPCWSTR text,
+         (outer.top + outer.bottom - newHeight) / 2, newWidth, newHeight, SWP_NOACTIVATE | SWP_NOZORDER);
+     const HWND title = GetDlgItem(window, restart_banner::titleId);
+     SetWindowLongPtrW(title, GWL_STYLE, (GetWindowLongPtrW(title, GWL_STYLE) & ~SS_TYPEMASK) | SS_LEFT | SS_NOPREFIX);
+-    SetWindowTextW(title, L"DeepSeek Harness");
++    SetWindowTextW(title, L"DSH Desktop Pro");
+     SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(state->titleFont), FALSE);
+     SetWindowPos(title, nullptr, padding + iconSize + gap, (height - textHeight) / 2,
+         width - 2 * padding - gap - iconSize, titleHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
+diff --git a/apps/desktop/installer/restart-status.h b/apps/desktop/installer/restart-status.h
+index d19ea79921..f9c22fef96 100644
+--- a/apps/desktop/installer/restart-status.h
++++ b/apps/desktop/installer/restart-status.h
+@@ -122,7 +122,7 @@ extern "C" void CALLBACK ShowRestartStatusW(HWND, HINSTANCE instance, LPWSTR raw
+     layout.dialog.cy = 50;
+     HWND window = CreateDialogIndirectParamW(instance, &layout.dialog, nullptr, restart_status::Dialog, 0);
+     if (!window) return;
+-    SetWindowTextW(window, L"DeepSeek Harness");
++    SetWindowTextW(window, L"DSH Desktop Pro");
+     const DWORD style = WS_CHILD | WS_VISIBLE;
+     HWND image = CreateWindowW(L"STATIC", L"", style | SS_ICON, 0,0,0,0, window,
+         reinterpret_cast<HMENU>(restart_banner::iconId), instance, nullptr);
+diff --git a/apps/desktop/installer/uninstall-report.h b/apps/desktop/installer/uninstall-report.h
+index 32c685593d..7a2e1eb45c 100644
+--- a/apps/desktop/installer/uninstall-report.h
++++ b/apps/desktop/installer/uninstall-report.h
+@@ -6,7 +6,7 @@
+
+ namespace uninstall_report {
+ struct Session {
+-    std::wstring text = L"DeepSeek Harness uninstall report\r\n";
++    std::wstring text = L"DSH Desktop Pro uninstall report\r\n";
+     std::wstring path;
+     bool issues = false;
+     bool mainBlocked = false;
 diff --git a/apps/desktop/installer/window-frame.cpp b/apps/desktop/installer/window-frame.cpp
 index 210f11b2f9..2b08826e54 100644
 --- a/apps/desktop/installer/window-frame.cpp

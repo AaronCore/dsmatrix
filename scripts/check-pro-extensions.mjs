@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -24,7 +24,7 @@ async function bundleAndImport(relPath, outName) {
 }
 
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, secretCodecMod, ipcChannelsMod, updaterMod, runtimeCopyMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
@@ -35,6 +35,7 @@ try {
     bundleAndImport('src/pro/enterprise/plugin-policy-cache.ts', 'enterprise-policy-cache'),
     bundleAndImport('src/pro/security/secret-codec.ts', 'security-secret-codec'),
     bundleAndImport('src/pro/ipc-channels.ts', 'ipc-channels'),
+    bundleAndImport('src/pro/ipc-validation.ts', 'ipc-validation'),
     bundleAndImport('src/pro/updater/feed.ts', 'updater'),
     bundleAndImport('src/workbench-plugin/client/shared/agent-runtime-copy.ts', 'agent-runtime-copy'),
   ])
@@ -354,11 +355,211 @@ try {
   assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64'), 'dsh-desktop-pro-0.14.0-linux-x86_64.AppImage')
   assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64', debResDir), 'dsh-desktop-pro-0.14.0-linux-amd64.deb')
 
-  const overlayApplied = applyProBuilderOverlay({ files: ['lib/main.js'], extraResources: [] }, { ...process.env, DSH_DESKTOP_UNSIGNED: '1' })
+  const overlayApplied = applyProBuilderOverlay(
+    { files: ['lib/main.js'], extraResources: [{ from: 'upstream/tray.ico', to: 'tray.ico' }] },
+    { ...process.env, DSH_DESKTOP_UNSIGNED: '1', DSH_DESKTOP_TARGET_PLATFORM: 'win32' },
+  )
   const proLibEntry = overlayApplied.files.find((entry) => typeof entry === 'object' && entry.to === 'lib')
   assert.ok(proLibEntry && Array.isArray(proLibEntry.filter), 'pro-builder-overlay must package .build pro artifacts via directory + filter')
   assert.ok(proLibEntry.filter.includes('pro-extension.mjs') && proLibEntry.filter.includes('pro-shell-preload.cjs'))
   assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSH Desktop Pro/resources/package-type')))
+  assert.ok(
+    overlayApplied.deb.fpm.some((rule) => rule.includes('dsh-desktop-deb.apparmor=/opt/DSH Desktop Pro/resources/apparmor-profile')),
+    'deb.fpm must stage apparmor-profile in resources for deb-after-install.sh ABI check',
+  )
+  assert.equal(
+    overlayApplied.deb.fpm.some((rule) => rule.includes('/etc/apparmor.d/')),
+    false,
+    'deb.fpm must not write directly to /etc/apparmor.d/',
+  )
+  assert.ok(Array.isArray(overlayApplied.deb.depends) && overlayApplied.deb.depends.includes('libsecret-1-0') && overlayApplied.deb.depends.includes('apparmor'))
+  assert.deepEqual(overlayApplied.appImage.executableArgs, [])
+  assert.ok(overlayApplied.mac.extendInfo.NSMicrophoneUsageDescription.includes('DSH Desktop Pro'))
+  assert.ok(overlayApplied.extraResources.some((entry) => typeof entry === 'object' && entry.to === 'tray.ico' && entry.from.endsWith('tray-pro.ico')))
+
+  // P0 hardening regression checks: non-macOS secret codec fail-closed & opt-in plaintext
+  const linuxLockedCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'linux',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSH Desktop Pro',
+    chinese: () => false,
+    allowPlaintextFallback: false,
+  })
+  await assert.rejects(async () => await linuxLockedCodec(), secretCodecMod.CredentialEncryptionError)
+
+  const linuxOptInCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'linux',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSH Desktop Pro',
+    chinese: () => false,
+    allowPlaintextFallback: true,
+  })
+  const plainCodec = await linuxOptInCodec()
+  assert.equal(plainCodec.encrypted, false)
+  assert.equal(plainCodec.open(plainCodec.seal('tok-123')), 'tok-123')
+
+  // P0 hardening regression checks: updater URL allowlist, SHA-256, filename sanitization, macOS rollback script & mandatory update
+  const validSha = 'a'.repeat(64)
+  assert.equal(updaterMod.isValidSha256(validSha), true)
+  assert.equal(updaterMod.isValidSha256('not-a-sha256'), false)
+  assert.equal(
+    updaterMod.validateUpdateUrl('https://github.com/bruc3van/dsh-desktop-pro/releases/download/v0.15.0/app.dmg'),
+    'https://github.com/bruc3van/dsh-desktop-pro/releases/download/v0.15.0/app.dmg',
+  )
+  assert.throws(
+    () => updaterMod.validateUpdateUrl('http://github.com/bruc3van/dsh-desktop-pro/releases/download/v0.15.0/app.dmg'),
+    /HTTPS/i,
+  )
+  assert.throws(
+    () => updaterMod.validateUpdateUrl('https://evil.example/app.dmg', { allowedHosts: updaterMod.DEFAULT_ALLOWED_UPDATE_HOSTS }),
+    /allowed|host/i,
+  )
+  const safeName = updaterMod.safeDownloadFileName('../../evil/app.dmg')
+  assert.equal(safeName.includes('/') || safeName.includes('\\'), false)
+  const macScript = updaterMod.buildMacInstallScript()
+  assert.ok(macScript.includes('mv') && macScript.includes('previous.app'), 'macOS install script must support backup & rollback')
+  assert.equal(updaterMod.isMandatoryUpdate({ minVersion: '0.15.0', disabled: false }, '0.14.0', '0.15.0'), true)
+  assert.equal(updaterMod.isMandatoryUpdate({ minVersion: '0.14.0', disabled: false }, '0.14.0', '0.15.0'), false)
+
+  // P0 hardening regression checks: IPC skill payload & modal sender validation
+  const okSkill = ipcValidationMod.validateSkillSubmissionPayload({
+    skillId: 'corp-skill_1',
+    title: 'Corporate Skill',
+    files: { 'SKILL.md': '# Hello' },
+  })
+  assert.equal(okSkill.ok, true)
+  assert.equal(
+    ipcValidationMod.validateSkillSubmissionPayload({
+      skillId: '../bad',
+      title: 'Bad',
+      files: { 'SKILL.md': '# Bad' },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    ipcValidationMod.validateSkillSubmissionPayload({
+      skillId: 'ok-skill',
+      title: 'Traversal',
+      files: { '../escape.txt': 'boom' },
+    }).ok,
+    false,
+  )
+  const expectedWc = { id: 1 }
+  const expectedFrame = { url: 'file:///tmp/modal.html?x=1' }
+  assert.equal(
+    ipcValidationMod.isAllowedModalSender({
+      sender: expectedWc,
+      senderFrame: expectedFrame,
+      expectedWebContents: expectedWc,
+      expectedMainFrame: expectedFrame,
+      allowedUrlPrefix: 'file:///tmp/modal.html',
+    }),
+    true,
+  )
+  assert.equal(
+    ipcValidationMod.isAllowedModalSender({
+      sender: { id: 2 },
+      senderFrame: expectedFrame,
+      expectedWebContents: expectedWc,
+      expectedMainFrame: expectedFrame,
+      allowedUrlPrefix: 'file:///tmp/modal.html',
+    }),
+    false,
+  )
+  assert.equal(
+    ipcValidationMod.isAllowedModalSender({
+      sender: expectedWc,
+      senderFrame: { url: 'https://evil.example/modal.html' },
+      expectedWebContents: expectedWc,
+      expectedMainFrame: expectedFrame,
+      allowedUrlPrefix: 'file:///tmp/modal.html',
+    }),
+    false,
+  )
+
+  // P1 regression check: hasBuiltinPack reflects actual bundledReady
+  const missingRuntimeDiag = runtimeMod.buildAgentRuntimeDiagnosticsView({
+    state: missingBundledState,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'bundled',
+    autoImportDisabled: false,
+  })
+  assert.equal(missingRuntimeDiag.hasBuiltinPack, false)
+  assert.equal(diagnosticsView.hasBuiltinPack, true)
+
+  // Blind-review regression check: stale custom-agent/active.json is ignored without matching policy pin
+  const customRtDir = join(clientHome, 'runtimes', 'custom-agent', 'v1')
+  mkdirSync(join(customRtDir, 'dependencies', 'python', 'bin'), { recursive: true })
+  writeFileSync(join(customRtDir, 'dependencies', 'python', 'bin', 'python3'), '#!/bin/sh\n', 'utf8')
+  writeFileSync(join(customRtDir, 'runtime.json'), JSON.stringify({ desktopVersion: '0.14.0', platform: 'darwin', arch: 'arm64', python: '3.12.16', pythonPackages: {} }), 'utf8')
+  const pinSha = 'b'.repeat(64)
+  writeFileSync(join(clientHome, 'runtimes', 'custom-agent', 'active.json'), JSON.stringify({ dir: customRtDir, version: '3.12.16-org', sha256: pinSha }), 'utf8')
+  const unpinnedState = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: bundledRuntime,
+    platform: 'darwin',
+  })
+  assert.equal(unpinnedState.effectivePrimaryRuntime, bundledRuntime, 'unpinned/personal mode must ignore stale custom-agent runtime')
+  const pinnedKey = runtimeMod.currentRuntimePlatformKey('darwin', 'arm64')
+  assert.equal(pinnedKey, 'mac-arm64')
+  const pinnedState = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: bundledRuntime,
+    platform: 'darwin',
+    policy: { python: 'bundled', packages: { [pinnedKey]: { version: '3.12.16-org', url: 'https://example.com/rt.tgz', sha256: pinSha } } },
+  })
+  if (process.arch === 'arm64') {
+    assert.equal(pinnedState.effectivePrimaryRuntime, customRtDir, 'matching policy pin must activate custom-agent runtime')
+  }
+  runtimeMod.clearCustomAgentRuntime(clientHome)
+  assert.equal(existsSync(join(clientHome, 'runtimes', 'custom-agent')), false)
+
+  // Blind-review regression check: custom runtime archive entry, zip URL detection & extracted symlink sanitization
+  assert.equal(runtimeMod.isZipArchiveUrl('https://storage.corp.example/rt.zip?X-Amz-Signature=abc'), true)
+  assert.equal(runtimeMod.isZipArchiveUrl('https://storage.corp.example/rt.ZIP#frag'), true)
+  assert.equal(runtimeMod.isZipArchiveUrl('https://storage.corp.example/rt.tar.gz?token=1'), false)
+  assert.doesNotThrow(() => runtimeMod.assertSafeArchiveEntries(['primary-runtime/runtime.json', 'primary-runtime/dependencies/python/bin/python3']))
+  assert.throws(() => runtimeMod.assertSafeArchiveEntries(['../escape.txt']), /escapes/i)
+  assert.throws(() => runtimeMod.assertSafeArchiveEntries(['/etc/passwd']), /absolute/i)
+  assert.throws(() => runtimeMod.assertSafeArchiveEntries(['C:\\Windows\\evil.dll']), /absolute/i)
+  assert.throws(() => runtimeMod.assertSafeArchiveEntries(['good\0bad']), /NUL/i)
+  const safeTree = join(scratch, 'safe-tree')
+  mkdirSync(join(safeTree, 'sub'), { recursive: true })
+  writeFileSync(join(safeTree, 'sub', 'ok.txt'), 'ok', 'utf8')
+  writeFileSync(join(safeTree, '..meta'), 'ok', 'utf8')
+  if (process.platform !== 'win32') {
+    symlinkSync('./ok.txt', join(safeTree, 'sub', 'internal-link'))
+    symlinkSync('../..meta', join(safeTree, 'sub', 'dotdot-name-link'))
+    assert.doesNotThrow(() => runtimeMod.assertSafeExtractedTree(safeTree))
+    symlinkSync('/etc/hosts', join(safeTree, 'sub', 'escape-link'))
+    assert.throws(() => runtimeMod.assertSafeExtractedTree(safeTree), /escapes/i)
+  }
+
+  // Regression check: update modal renders in-place progress element and restartRequired Close button
+  const downloadingHtml = shellMod.renderUpdateDialogHtml({
+    chinese: false,
+    dark: true,
+    currentVersion: '0.14.0',
+    availableVersion: '0.15.0',
+    phase: 'downloading',
+    percent: 42,
+    mandatory: true,
+  })
+  assert.ok(downloadingHtml.includes('id="progress-fill"'), 'downloading update modal must expose #progress-fill for in-place progress updates')
+  const linuxManualHtml = shellMod.renderUpdateDialogHtml({
+    chinese: false,
+    dark: false,
+    currentVersion: '0.14.0',
+    availableVersion: '0.15.0',
+    phase: 'restartRequired',
+    mandatory: true,
+  })
+  assert.ok(linuxManualHtml.includes('id="later-btn"'), 'restartRequired update modal must keep Close button accessible even when mandatory')
 
   const runtimeDir = join(scratch, 'dsh-runtime')
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
@@ -467,6 +668,15 @@ try {
   assert.equal(parsedPolicy.available, true)
   assert.ok(parsedPolicy.lockedIds.includes('ui-cua'))
   assert.deepEqual(parsedPolicy.blocked, ['bad-plugin'])
+
+  const policyKey = policyCacheMod.createDesktopPluginPolicyKey()
+  const sig = policyCacheMod.computeDesktopPluginPolicyHmac(serializedPolicy, policyKey)
+  assert.equal(policyCacheMod.verifyDesktopPluginPolicyHmac({ ...serializedPolicy, hmac: sig }, policyKey), true)
+  assert.equal(
+    policyCacheMod.verifyDesktopPluginPolicyHmac({ ...serializedPolicy, blocked: [], hmac: sig }, policyKey),
+    false,
+    'tampered plugin policy payload must fail HMAC verification',
+  )
 
   console.log('✓ check-pro-extensions ok')
 } finally {

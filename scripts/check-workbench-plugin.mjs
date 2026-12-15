@@ -299,7 +299,7 @@ try {
   assert.ok(!personalConnJson.includes('set.conn.probe'), 'personal Desktop Settings must not render legacy probe option')
   personalProps.hooks.workbench.patch({ activeTab: 'runtime' })
 
-  // Verify enterprise/external notice renders alongside guided CTA when connectionMode is enterprise.
+  // Verify enterprise mode does NOT show stale external-service warning, and unified runtime hides legacy pack buttons.
   statusListener({
     ...enterpriseStatus,
     mode: 'enterprise',
@@ -316,12 +316,35 @@ try {
     enterprise: { mode: 'personal', joinable: true, problems: [] },
   })
   const guidedJson = JSON.stringify(renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k })))
-  assert.ok(guidedJson.includes('set.runtime.externalNotice'), 'enterprise connection mode must warn about managed runtime notice')
+  assert.ok(!guidedJson.includes('set.runtime.externalNotice'), 'enterprise mode must not display stale external-service warning')
   assert.ok(guidedJson.includes('Enable Built-in Runtime'), 'local Python missing office libs must offer one-click Enable Built-in Runtime CTA')
-  assert.ok(guidedJson.includes('set.runtime.installBtn'), 'missing built-in runtime must expose one-click Install Built-in Runtime action')
+  assert.ok(guidedJson.includes('set.runtime.installBtn'), 'legacy non-unified runtime without installedVersion exposes install button')
 
-  const footerReg = registrations.find(r => r.options.name === 'shell.bottom')
-  assert.ok(footerReg !== undefined, 'shell.bottom footer must stay registered in personal mode for runtime onboarding progress')
+  statusListener({
+    ...enterpriseStatus,
+    mode: 'local',
+    agentRuntime: {
+      ...enterpriseStatus.agentRuntime,
+      hasBuiltinPack: true,
+      managedByUnifiedRuntime: true,
+      mode: 'bundled',
+      enterpriseActive: false,
+      enterpriseEnforced: false,
+      python: { kind: 'bundled', version: '3.12.16', dir: '/opt/primary-runtime' },
+      officeLibraries: 'ready',
+      installedVersion: '3.12.16',
+    },
+    enterprise: { mode: 'personal', joinable: true, problems: [] },
+  })
+  const unifiedJson = JSON.stringify(renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k })))
+  assert.ok(!unifiedJson.includes('set.runtime.importBtn'), 'unified runtime must hide unsupported manual zip import button')
+  assert.ok(!unifiedJson.includes('set.runtime.repairBtn'), 'unified runtime must hide unsupported repair button')
+  assert.ok(!unifiedJson.includes('set.runtime.removeBtn'), 'unified runtime must hide unsupported remove button')
+  assert.ok(!unifiedJson.includes('set.runtime.installBtn'), 'unified runtime must hide unsupported install-builtin button')
+
+  assert.equal(registrations.find(r => r.options.name === 'shell.bottom'), undefined, 'status toast must not occupy single slot shell.bottom')
+  const footerReg = registrations.find(r => r.options.name === 'shell.overlay' && r.options.id === 'dsh-desktop-pro.status-toast')
+  assert.ok(footerReg !== undefined, 'shell.overlay status toast must stay registered in personal mode for runtime onboarding progress')
   const footerProps = footerReg.options.inject()
   const useFooterWorkbench = (selector) => selector(footerProps.hooks.workbench.getSnapshot())
   assert.equal(footerReg.component({ ...footerProps, useWorkbench: useFooterWorkbench, t: (k) => k }), null, 'footer must stay invisible when runtime is not installing or broken')

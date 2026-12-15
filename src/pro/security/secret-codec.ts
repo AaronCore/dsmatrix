@@ -1,7 +1,9 @@
 import type { SecretCodec } from '../enterprise/server-session.ts'
 import { openMacKeychain } from './mac-keychain.ts'
 
-export class MacKeychainAccessError extends Error {}
+export class CredentialEncryptionError extends Error {}
+
+export class MacKeychainAccessError extends CredentialEncryptionError {}
 
 export interface KeychainProbe {
   silently<T>(action: () => T): T
@@ -15,6 +17,7 @@ export interface SecretCodecDependencies {
   readonly decryptString: (cipher: Buffer) => string
   readonly applicationName: string
   readonly chinese: () => boolean
+  readonly allowPlaintextFallback?: boolean
   readonly openKeychain?: () => KeychainProbe
   readonly confirmAuthorization?: (options: {
     readonly title: string
@@ -95,7 +98,12 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
 
   return () => {
     if (deps.platform !== 'darwin') {
-      return deps.isEncryptionAvailable() ? encryptedCodec : plainCodec
+      if (deps.isEncryptionAvailable()) return encryptedCodec
+      if (deps.allowPlaintextFallback === true) return plainCodec
+      const zh = deps.chinese()
+      throw new CredentialEncryptionError(zh
+        ? '当前系统未启用安全凭据加密服务（如 Windows DPAPI、GNOME Keyring 或 KWallet），已拒绝明文保存企业凭据。请解锁或安装系统密钥环后重试。'
+        : 'System credential encryption (Windows DPAPI, GNOME Keyring, or KWallet) is unavailable; refusing to store enterprise credentials in plaintext. Unlock or install a system keyring and try again.')
     }
     inFlight ??= authorizeMacKeychain().catch((error: unknown) => {
       inFlight = undefined

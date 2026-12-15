@@ -4,11 +4,11 @@
 
 ## Overview
 
-`dsh-desktop-pro` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app GitHub updater, and tray/dock controls live in a decoupled extension layer (`src/pro/` + `src/workbench-plugin/`) connected through four minimal, audited upstream patches (`upstream-patches/`).
+`dsh-desktop-pro` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app GitHub updater, and tray/dock controls live in a decoupled extension layer (`src/pro/` + `src/workbench-plugin/`) connected through seven minimal, audited upstream patches (`upstream-patches/`).
 
 ```mermaid
 flowchart LR
-  U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"4 minimal upstream-patches/"| H["Runtime Pro Hooks (.build/pro-extension.mjs)"]
+  U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"7 minimal upstream-patches/"| H["Runtime Pro Hooks (.build/pro-extension.mjs)"]
   H --> P["src/pro/ (compiled with esbuild, zero @deepseek-ai/* imports)"]
   P --> E["Enterprise Reconciler & Managed Boot (profiles/desktop + CUA guard)"]
   P --> M["profiles/web -> profiles/desktop Idempotent Migration"]
@@ -23,19 +23,22 @@ flowchart LR
    - `apps/desktop-host`: owns the IPC/stdio host daemon and Cordis plugin container that boots the user profile and official Web UI.
 
 2. **Minimal Patch Layer (`upstream-patches/`)**
-   - `01-desktop-host-pro-hooks.patch`: adds `desktop-auth` extension handshake, bundled market / policy hooks inside `desktop-host`.
-   - `02-plugin-manager-and-recovery-enterprise-guard.patch`: guards plugin installation, removal, recovery, and CUA enablement against the active `DSH_DESKTOP_PLUGIN_POLICY` cache in enterprise mode.
-   - `03-main-and-preload-pro-hooks.patch`: exposes `ProExtensionHooks` via `apps/desktop/src/paths.ts`, single-instance/IPC/preload extension hooks, and keeps changes in `apps/desktop/src/main.ts` within 50 lines (verified automatically by `scripts/upstream-check.mjs`).
+   - `01-desktop-host-pro-hooks.patch`: adds absolute-path-validated `--patch-file` overlay support to `desktop-host` and scrubs `ELECTRON_RUN_AS_NODE` from inherited subprocess environments.
+   - `02-plugin-manager-and-recovery-enterprise-guard.patch`: guards plugin installation, removal, recovery, and CUA enablement against the HMAC-verified `DSH_DESKTOP_PLUGIN_POLICY` cache in enterprise mode (fail-closed on tamper/corruption).
+   - `03-main-and-preload-pro-hooks.patch`: exposes `ProExtensionHooks` via `apps/desktop/src/paths.ts`, single-instance/IPC/quit-without-confirmation/preload extension hooks, and keeps changes in `apps/desktop/src/main.ts` within budget (verified automatically by `scripts/upstream-check.mjs`).
    - `04-packaging-pro-overlay.patch`: invokes `scripts/pro-builder-overlay.mjs`, `scripts/extend-primary-runtime.mjs`, and `scripts/stage-macos-cua-helper.mjs` during `apps/desktop` packaging.
+   - `05-windows-installer-polish.patch`: polishes Windows installer layout and localization integration.
+   - `06-subprocess-runner-electron-node-mode.patch`: preserves `ELECTRON_RUN_AS_NODE` with canonicalized path matching when spawning the current Electron executable in Node mode.
+   - `07-desktop-welcome-optional-account.patch`: lets users bypass optional DeepSeek platform account sign-in during onboarding to enter local or enterprise workspaces directly.
 
 3. **Compiled Pro Extensions (`src/pro/`)**
    - Bundled separately with `esbuild` into `.build/pro-extension.mjs`, `.build/pro-preload.cjs`, `.build/pro-shell-preload.cjs`, and `.build/policy-plugin.mjs`.
-   - Must not statically import `upstream/deepseek-harness` or `@deepseek-ai/*` modules (`scripts/check-pro-extensions.mjs` enforces this boundary).
+   - Must not import `upstream/deepseek-harness` or `@deepseek-ai/*` modules (`scripts/upstream-check.mjs` enforces this boundary).
    - Owns:
-     - `data-home.ts`, `client-settings.ts`, `tray-and-dock.ts`: Pro data directory defaults (`~/.bruc3van-dsh-desktop` or `DSH_DESKTOP_HOME`), tray toggle, dock/menu customization, and legacy runtime cleanup.
+     - `data-home.ts`, `client-settings.ts`, `tray-and-dock.ts`, `resources.ts`, `ipc-validation.ts`: Pro data directory defaults (`~/.bruc3van-dsh-desktop` or `DSH_DESKTOP_HOME`), tray toggle, dock/menu customization, IPC sender/payload validation, and legacy runtime cleanup.
      - `migration/web-to-desktop.ts`: one-time idempotent migration from legacy `profiles/web` (preserving `.dsh-desktop-migrated-from-web` sentinel) to upstream's `profiles/desktop` layout, stripping stale pre-migration packages while preserving user workspace data and history.
-     - `enterprise/` + `security/`: file/server/SSO desired-state reconciliation targeting `profiles/desktop`, `LOCKED_PATCH_IDS` including optional `cua.disabled` policy (`ui-cua` / `cua-runtime`), signed `DSH_DESKTOP_PLUGIN_POLICY` cache, `mac-keychain.ts` (blocking insecure plaintext fallback in enterprise mode), and `mac-folder-access.ts`.
-     - `network/`, `agent-runtime/`, `bundled-market/`, `updater/`, `shell-pages/`: enterprise HTTP proxy/NO_PROXY injection, bundled Agent Python runtime setup, DSH Market Pro overlay, GitHub `latest.json` updater flow, and auxiliary shell pages.
+     - `enterprise/` + `security/`: file/server/SSO desired-state reconciliation targeting `profiles/desktop`, `LOCKED_PATCH_IDS` including optional `cua.disabled` policy (`ui-cua` / `cua-runtime`), HMAC-authenticated `DSH_DESKTOP_PLUGIN_POLICY` cache, fail-closed `secret-codec.ts` (`mac-keychain.ts` / `safeStorage`), and `mac-folder-access.ts`.
+     - `network/`, `agent-runtime/`, `bundled-market/`, `updater/`, `shell-pages/`: enterprise HTTP proxy/NO_PROXY injection, bundled Agent Python runtime setup, DSH Market Pro overlay, HTTPS + SHA-256 verified GitHub `latest.json` updater flow, and auxiliary shell pages.
 
 4. **Single Extended Runtime (`primary-runtime`)**
-   - Packaging uses one extended `primary-runtime` tree (populated with `policy-plugin.mjs`, `workbench-plugin`, and Pro overlay defaults via `scripts/extend-primary-runtime.mjs`) instead of duplicating runtime archives outside the Electron app bundle.
+   - Packaging extends one `primary-runtime` tree with locked Python and Node office dependencies from `runtime-packs/agent/requirements.lock` and `runtime-packs/agent/pnpm-lock.yaml` via `scripts/extend-primary-runtime.mjs`; Pro resources (`policy-plugin.mjs`, `workbench-plugin`, `pro-overlay.patch.yml`, `bundled-plugins`) are bundled into the app resources directory by `scripts/pro-builder-overlay.mjs`.

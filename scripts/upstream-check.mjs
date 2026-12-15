@@ -16,6 +16,11 @@ const REQUIRED_MAIN_HOOKS = [
   'hostLaunchOptions',
   'updater',
   'brandingAndBridge',
+  'aboutInfo',
+  'recoveryArgs',
+  'onFatalError',
+  'dispose',
+  'currentDshHome',
 ]
 
 function runGit(args, input) {
@@ -71,12 +76,23 @@ function checkIpcContract(contract) {
 
 function checkReversibilityAndCleanTree(patches) {
   const changedFiles = new Set()
-  for (const patchPath of patches) {
-    const text = readFileSync(patchPath, 'utf8').replace(/\r\n/g, '\n')
+  const patchTexts = patches.map((patchPath) => readFileSync(patchPath, 'utf8').replace(/\r\n/g, '\n'))
+  for (const text of patchTexts) {
     runGit(['apply', '--reverse', '--check', '-'], text)
     for (const match of text.matchAll(/^diff --git a\/(.+?) b\/(.+?)$/gm)) {
       changedFiles.add(match[2])
     }
+  }
+  if (patchTexts.length > 1) {
+    runGit(['apply', '--reverse', '--check', '-'], [...patchTexts].reverse().join('\n'))
+  }
+
+  const staged = runGit(['diff', '--cached', '--name-only'])
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (staged.length > 0) {
+    throw new Error(`upstream has unexpected staged modifications: ${staged.join(', ')}`)
   }
 
   const actualModified = runGit(['diff', '--name-only'])
@@ -131,7 +147,7 @@ function checkNoUpstreamImportsInPro() {
       }
       if (!/\.(ts|tsx|mts|cts|js|mjs|cjs)$/u.test(entry.name)) continue
       const content = readFileSync(fullPath, 'utf8')
-      const hasUpstreamImport = /(?:^|\n)\s*import\s+(?:type\s+)?(?:[^'"\n;]+\bfrom\s+)?['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)|(?:^|\n)\s*export\s+(?:type\s+)?(?:\*|\{[^}\n]+\})\s+from\s+['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)|\b(?:import|require)\s*\(\s*['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)/u.test(content)
+      const hasUpstreamImport = /(?:^|\n)\s*import\s+(?:type\s+)?(?:[\s\S]*?\bfrom\s+)?['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)|(?:^|\n)\s*export\s+(?:type\s+)?(?:\*|\{[\s\S]*?\})\s+from\s+['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)|\b(?:import|require)\s*\(\s*['"][^'"\n]*(?:upstream\/deepseek-harness|@deepseek-ai\/)/u.test(content)
       if (hasUpstreamImport) {
         throw new Error(`src/pro isolation violation in ${fullPath}: must not import upstream packages`)
       }

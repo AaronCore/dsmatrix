@@ -74,7 +74,7 @@ index 8061e5493e..bd20da1705 100644
    const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
    if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 0142f9d745..961cf8700d 100644
+index 0142f9d745..4bf2fb646f 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -1,7 +1,7 @@
@@ -132,36 +132,48 @@ index 0142f9d745..961cf8700d 100644
    }
    const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
    const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, invocation.unsigned)
-@@ -549,6 +565,29 @@ export async function packageTarget(
+@@ -549,6 +565,23 @@ export async function packageTarget(
      await pack()
      await prepareRuntime()
    }
 +  if (existsSync(proExtendScript)) {
-+    if (target.platform === process.platform && target.arch === process.arch) {
-+      const extendArgs = [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')]
-+      await packagingStep(run?.directory, 'pro:extend-primary-runtime', async () => {
-+        if (run !== undefined) {
-+          await run.run('pro:extend-primary-runtime', process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv })
-+          return
-+        }
-+        await new Promise<void>((resolveStep, rejectStep) => {
-+          const child = spawn(process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv, stdio: 'inherit' })
-+          child.once('error', rejectStep)
-+          child.once('close', (code) => {
-+            if (code === 0) resolveStep()
-+            else rejectStep(new Error(`pro:extend-primary-runtime exited with status ${String(code)}`))
-+          })
++    const extendArgs = [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')]
++    await packagingStep(run?.directory, 'pro:extend-primary-runtime', async () => {
++      if (run !== undefined) {
++        await run.run('pro:extend-primary-runtime', process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv })
++        return
++      }
++      await new Promise<void>((resolveStep, rejectStep) => {
++        const child = spawn(process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv, stdio: 'inherit' })
++        child.once('error', rejectStep)
++        child.once('close', (code) => {
++          if (code === 0) resolveStep()
++          else rejectStep(new Error(`pro:extend-primary-runtime exited with status ${String(code)}`))
 +        })
 +      })
-+    } else {
-+      process.stdout.write(
-+        `desktop package: skipping pro primary-runtime extension for ${target.platform}-${target.arch} on host ${process.platform}-${process.arch}\n`,
-+      )
-+    }
++    })
 +  }
    if (signPrimaryRuntime) await execute(['run', 'sign:primary-runtime'], electronBuilderEnv)
    await execute(['run', 'prepare:packages'], targetEnv)
    await execute(['run', 'prepare:dsh', ...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])], downloadEnv)
+@@ -574,13 +607,15 @@ export async function packageTarget(
+   } else if (target.platform === 'darwin' && !invocation.unsigned && !invocation.skipNotarization) {
+     await execute([...desktopElectronBuilderArguments(target, true), '--config.mac.notarize=false'], electronBuilderEnv)
+     await execute(['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts'], targetEnv)
+-    const appPath = join(buildPaths.artifacts, target.arch === 'arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app')
++    const macAppBundle = `${environment.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'}.app`
++    const appPath = join(buildPaths.artifacts, target.arch === 'arm64' ? 'mac-arm64' : 'mac', macAppBundle)
+     await withMacOSNotarizationProxy(mac?.notarizationProxy,
+       () => notarizeMacOS({ appPath, ...resolveMacOSNotarizationEnvironment(environment) }), undefined, undefined, proxyEvent)
+   } else {
+     if (target.platform === 'darwin' && invocation.skipNotarization && !invocation.directory) {
+       await execute(desktopElectronBuilderArguments(target, true), electronBuilderEnv)
+-      const appPath = join(artifactsRoot, target.arch === 'arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app')
++      const macAppBundle = `${environment.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'}.app`
++      const appPath = join(artifactsRoot, target.arch === 'arm64' ? 'mac-arm64' : 'mac', macAppBundle)
+       for (const format of ['dmg', 'zip'] as const) {
+         await buildMacArtifact({ format, appPath, output: artifactsRoot })
+       }
 diff --git a/apps/desktop/tests/desktop-policy-environment.spec.ts b/apps/desktop/tests/desktop-policy-environment.spec.ts
 index be5b4ede25..96f1dac577 100644
 --- a/apps/desktop/tests/desktop-policy-environment.spec.ts

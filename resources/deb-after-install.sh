@@ -10,10 +10,10 @@ profile_source='/opt/DSH Desktop Pro/resources/apparmor-profile'
 profile_target='/etc/apparmor.d/dsh-desktop-deb'
 # Keep the profile on disk even when installing into an offline image. On older
 # AppArmor versions, do not install a profile using an unsupported ABI.
-if command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug "$profile_source" >/dev/null 2>&1; then
+if [ -f "$profile_source" ] && command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug "$profile_source" >/dev/null 2>&1; then
     install -m 0644 "$profile_source" "$profile_target"
     if apparmor_status --enabled >/dev/null 2>&1 && ! ischroot; then
-        apparmor_parser --replace --write-cache --skip-read-cache "$profile_target"
+        apparmor_parser --replace --write-cache --skip-read-cache "$profile_target" || true
     fi
 fi
 

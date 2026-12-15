@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
   BrowserWindow,
@@ -11,6 +11,7 @@ import {
   dialog,
   ipcMain,
   nativeTheme,
+  powerMonitor,
   safeStorage,
   session,
   shell,
@@ -37,7 +38,6 @@ import {
   type LocalPythonProbe,
 } from './agent-runtime/index.ts'
 import {
-  BUNDLED_PLUGIN_NAME,
   clearBundledMarketUninstallRecord,
   inspectBundledMarketInstallation,
   seatBundledMarketForDesktop,
@@ -45,16 +45,18 @@ import {
 } from './bundled-market/index.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
 import { dshHomeForMode, normalizeDshDataMode, resolveClientHome, type DshDataMode } from './data-home.ts'
-import { createEnterpriseController } from './enterprise/controller.ts'
+import { createEnterpriseController, type Readiness } from './enterprise/controller.ts'
 import { systemManagedDir } from './enterprise/managed-source.ts'
 import {
   DESKTOP_PLUGIN_POLICY_ENV,
+  DESKTOP_PLUGIN_POLICY_KEY_ENV,
+  createDesktopPluginPolicyKey,
   serializeDesktopPluginPolicy,
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
 import { applyDesiredState, readManagedRequiredPlugins } from './enterprise/reconcile.ts'
-import { PRO_BRAND_MARK_PATH } from './brand-mark.ts'
 import { PRO_IPC } from './ipc-channels.ts'
+import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
   applySessionProxy,
@@ -72,6 +74,14 @@ import {
   writeRuntimeNetworkOverlayPatch,
 } from './network/index.ts'
 import {
+  PRO_WELCOME_BRAND_SVG,
+  readPackageVersion,
+  resolveKeychainRuntimeRoot,
+  resolveResourceDirs,
+  shellPreloadPath,
+  writeAtomicFile,
+} from './resources.ts'
+import {
   FILES_AND_FOLDERS_SETTINGS_URL,
   createMacFolderAccessController,
   type ProtectedFolder,
@@ -85,113 +95,28 @@ import {
   renderUpdateDialogHtml,
 } from './shell-pages/index.ts'
 import { ProTrayAndDockController } from './tray-and-dock.ts'
-import { ProUpdater, toDesktopUpdatePresentation, type HostUpdateControl } from './updater/index.ts'
+import type {
+  ProAfterApplyReleaseOptions,
+  ProBeforeBootOptions,
+  ProBeforeBootResult,
+  ProBrandingBridgeContext,
+  ProExtensionHooks,
+  ProHostLaunchBase,
+  ProHostLaunchResult,
+} from './types.ts'
+import { ProUpdater, toDesktopUpdatePresentation } from './updater/index.ts'
+
+export type {
+  ProAfterApplyReleaseOptions,
+  ProBeforeBootOptions,
+  ProBeforeBootResult,
+  ProBrandingBridgeContext,
+  ProExtensionHooks,
+  ProHostLaunchBase,
+  ProHostLaunchResult,
+}
 
 const runExecFile = promisify(execFile)
-
-const PRO_WELCOME_BRAND_SVG = `<svg width="472" height="40" viewBox="0 0 472 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-<style>
-  :root { --pro-fg: #0f1115; --pro-inv: #ffffff; }
-  @media (prefers-color-scheme: dark) {
-    :root { --pro-fg: #f9fafb; --pro-inv: #151517; }
-  }
-  .pro-title { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", sans-serif; font-size: 20px; font-weight: 700; fill: var(--pro-fg); }
-  .pro-badge-text { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; fill: var(--pro-inv); }
-</style>
-<g transform="translate(132, 4) scale(0.64)">
-  <path d="${PRO_BRAND_MARK_PATH}" fill="var(--pro-fg)"/>
-</g>
-<text x="172" y="27" class="pro-title">DSH Desktop</text>
-<rect x="302" y="11" width="38" height="19" rx="4" fill="var(--pro-fg)"/>
-<text x="321" y="24.5" text-anchor="middle" class="pro-badge-text">PRO</text>
-</svg>
-`
-
-export interface ProBeforeBootOptions {
-  readonly defaultPrimaryRuntime: string
-  readonly bundledDshVersion: string
-  readonly defaultDshHome: string
-}
-
-export interface ProBeforeBootResult {
-  readonly dshHome: string
-  readonly primaryRuntime: string
-}
-
-export interface ProAfterApplyReleaseOptions {
-  readonly dshHome: string
-  readonly bundledDshVersion: string
-  readonly runtimeAnchor: string
-}
-
-export interface ProHostLaunchBase {
-  readonly environment: NodeJS.ProcessEnv
-  readonly primaryRuntime: string
-  readonly patchFiles?: readonly string[]
-}
-
-export interface ProHostLaunchResult {
-  readonly environment: NodeJS.ProcessEnv
-  readonly primaryRuntime: string
-  readonly patchFiles: readonly string[]
-}
-
-export interface ProBrandingBridgeContext {
-  readonly getMainWindow: () => BrowserWindow | undefined
-  readonly focusPrimaryWindow: () => void
-  readonly stopHost: () => Promise<void>
-  readonly restartHost: () => Promise<void>
-  readonly getHostState: () => {
-    readonly url?: string | undefined
-    readonly pid?: number | undefined
-    readonly lastError?: string | undefined
-  }
-  readonly setHostUpdateControl: HostUpdateControl
-  readonly onUpdatePresentation: (presentation: ReturnType<typeof toDesktopUpdatePresentation>) => void
-  readonly appIconPath: string
-}
-
-export interface ProExtensionHooks {
-  readonly version: string
-  currentDshHome(): string | undefined
-  readonly singleInstance: {
-    registerProtocol(focusPrimaryWindow: () => void, initialUrls?: readonly string[]): void
-    onSecondInstance(argv: readonly string[] | undefined, workingDirectory: string | undefined, focusPrimaryWindow: () => void): void
-  }
-  beforeBoot(options: ProBeforeBootOptions): Promise<ProBeforeBootResult>
-  afterApplyRelease(options: ProAfterApplyReleaseOptions): Promise<void>
-  hostLaunchOptions(base: ProHostLaunchBase): ProHostLaunchResult
-  readonly updater: {
-    status(): ReturnType<typeof toDesktopUpdatePresentation>
-    openPrompt(manual?: boolean): Promise<void>
-    automaticCheck(): void
-  }
-  brandingAndBridge(context: ProBrandingBridgeContext): {
-    handleShellRequest(request: Request): Response | undefined
-    syncWindowBranding(): void
-  }
-  aboutInfo(): { readonly productName: string; readonly detail: string }
-  recoveryArgs(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
-  onFatalError?(error: unknown, source: string): boolean
-  dispose(): void
-}
-
-function writeAtomicFile(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const temporary = `${filePath}.${String(process.pid)}.tmp`
-  writeFileSync(temporary, content, { mode: 0o600 })
-  try {
-    renameSync(temporary, filePath)
-  } catch {
-    try {
-      rmSync(filePath, { force: true })
-      renameSync(temporary, filePath)
-    } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
-    }
-  }
-}
 
 function toPythonMode(source: 'auto' | 'bundled' | undefined): 'bundled' | 'local-first' {
   return source === 'bundled' ? 'bundled' : 'local-first'
@@ -200,98 +125,6 @@ function toPythonMode(source: 'auto' | 'bundled' | undefined): 'bundled' | 'loca
 function isChineseLocale(): boolean {
   const loc = (app.getLocale() || '').toLowerCase()
   return loc.startsWith('zh')
-}
-
-function shellPreloadPath(): string {
-  const adjacent = fileURLToPath(new URL('./pro-shell-preload.cjs', import.meta.url))
-  if (existsSync(adjacent)) return adjacent
-  return join(process.cwd(), '.build', 'pro-shell-preload.cjs')
-}
-
-function resolveResourceDirs(): {
-  readonly resourcesDir: string
-  readonly workbenchPluginDir: string
-  readonly policyPluginFile: string | undefined
-  readonly iconsDir: string
-  readonly bundledMarketDir: string | undefined
-  readonly bundledOverlayFile: string | undefined
-} {
-  const resourcesDir = app.isPackaged && typeof process.resourcesPath === 'string'
-    ? process.resourcesPath
-    : process.cwd()
-  const packagedWorkbench = join(resourcesDir, 'workbench-plugin')
-  const devWorkbench = join(process.cwd(), '.build', 'workbench-plugin')
-  const workbenchPluginDir = existsSync(join(packagedWorkbench, 'package.json'))
-    ? packagedWorkbench
-    : existsSync(join(devWorkbench, 'package.json'))
-      ? devWorkbench
-      : packagedWorkbench
-
-  const packagedPolicy = join(resourcesDir, 'policy-plugin.mjs')
-  const devPolicy = join(process.cwd(), '.build', 'policy-plugin.mjs')
-  const policyPluginFile = existsSync(packagedPolicy)
-    ? packagedPolicy
-    : existsSync(devPolicy)
-      ? devPolicy
-      : undefined
-
-  const packagedIcons = join(resourcesDir, 'pro-icons')
-  const devIcons = join(process.cwd(), 'resources')
-  const iconsDir = existsSync(packagedIcons) ? packagedIcons : devIcons
-
-  const packagedMarketNested = join(resourcesDir, 'bundled-plugins', BUNDLED_PLUGIN_NAME)
-  const packagedMarketFlat = join(resourcesDir, BUNDLED_PLUGIN_NAME)
-  const devBuiltMarket = join(process.cwd(), '.build', 'bundled-plugins', BUNDLED_PLUGIN_NAME)
-  const devMarket = join(process.cwd(), 'bundled-plugins', BUNDLED_PLUGIN_NAME)
-  const bundledMarketDir = existsSync(join(packagedMarketNested, 'package.json'))
-    ? packagedMarketNested
-    : existsSync(join(packagedMarketFlat, 'package.json'))
-      ? packagedMarketFlat
-      : existsSync(join(devBuiltMarket, 'package.json'))
-        ? devBuiltMarket
-        : existsSync(join(devMarket, 'package.json'))
-          ? devMarket
-          : undefined
-
-  const packagedOverlay = join(resourcesDir, 'pro-overlay.patch.yml')
-  const devOverlay = join(process.cwd(), 'src', 'pro', 'pro-overlay.patch.yml')
-  const bundledOverlayFile = existsSync(packagedOverlay)
-    ? packagedOverlay
-    : existsSync(devOverlay)
-      ? devOverlay
-      : undefined
-
-  return { resourcesDir, workbenchPluginDir, policyPluginFile, iconsDir, bundledMarketDir, bundledOverlayFile }
-}
-
-function readPackageVersion(): string {
-  try {
-    const manifestPath = join(app.getAppPath(), 'package.json')
-    if (existsSync(manifestPath)) {
-      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version?: unknown }
-      if (typeof parsed.version === 'string' && parsed.version.trim() !== '') {
-        return parsed.version.trim()
-      }
-    }
-  } catch {
-    // fallback to Electron app.getVersion()
-  }
-  return app.getVersion()
-}
-
-function resolveKeychainRuntimeRoot(runtimeAnchor: string): string {
-  const candidates = [
-    runtimeAnchor ? dirname(dirname(dirname(runtimeAnchor))) : '',
-    join(app.getAppPath(), 'dsh'),
-    app.getAppPath(),
-    process.cwd(),
-  ]
-  for (const candidate of candidates) {
-    if (candidate && existsSync(join(candidate, 'package.json'))) {
-      return candidate
-    }
-  }
-  return process.cwd()
 }
 
 export function createProExtension(): ProExtensionHooks {
@@ -317,10 +150,16 @@ export function createProExtension(): ProExtensionHooks {
   let drainingDeepLinks = false
   let pendingLegacyConnectNotice = false
   let fatalErrorShowing = false
+  let enterpriseRetiring = false
+  let mandatoryUpdateEnforcing = false
   let shellWindow: BrowserWindow | undefined
+  let shellWindowRoute: 'onboarding' | 'error' | 'enterprise' | 'update' | undefined
+  let shellWindowReload: (() => void) | undefined
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
   let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string } = {}
   const managedSessions = new Set<Electron.Session>()
+  const policyHmacKey = createDesktopPluginPolicyKey()
+  let lastActivityNotedAt = 0
 
   const effectiveRuntimePreferredMode = (settings: ClientSettings): 'bundled' | 'local-first' => (
     enterprise.active() ? enterprise.pythonMode() : toPythonMode(settings.agentPythonSource)
@@ -382,6 +221,7 @@ export function createProExtension(): ProExtensionHooks {
     decryptString: (cipher) => safeStorage.decryptString(cipher),
     applicationName: app.isPackaged ? app.getName() : 'Electron',
     chinese: isChineseLocale,
+    allowPlaintextFallback: process.env.DSH_DESKTOP_ALLOW_PLAINTEXT_SECRETS === '1',
     openKeychain: () => defaultOpenMacKeychain(resolveKeychainRuntimeRoot(activeRuntimeAnchor)),
     confirmAuthorization: async (opts) => {
       const parent = bridgeContext?.getMainWindow()
@@ -412,7 +252,17 @@ export function createProExtension(): ProExtensionHooks {
       await shell.openExternal(url)
     },
     focusApp: () => {
-      bridgeContext?.focusPrimaryWindow()
+      if (bridgeContext) {
+        bridgeContext.focusPrimaryWindow()
+        return
+      }
+      const target = (shellWindow && !shellWindow.isDestroyed())
+        ? shellWindow
+        : (splashWindow && !splashWindow.isDestroyed())
+          ? splashWindow
+          : undefined
+      if (target) bringWindowToFront(target)
+      else if (process.platform === 'darwin') app.focus({ steal: true })
     },
     runPluginCommand: async (args, cmdOptions) => {
       const desktopCliEntry = activeRuntimeAnchor
@@ -442,6 +292,12 @@ export function createProExtension(): ProExtensionHooks {
       }
     },
     dshVersion: () => activeBundledDshVersion,
+    systemIdleSeconds: () => {
+      try { return powerMonitor.getSystemIdleTime() } catch { return 0 }
+    },
+    isSystemLocked: () => {
+      try { return powerMonitor.getSystemIdleState(60) === 'locked' } catch { return false }
+    },
     agentRuntimeReport: () => {
       if (!activeAgentRuntime) return undefined
       const local = getLocalPythonObservation(activeAgentRuntime)
@@ -451,16 +307,32 @@ export function createProExtension(): ProExtensionHooks {
       refreshActiveAgentRuntime(settingsStore.loadSettings())
       syncPolicySnapshot()
       broadcastStatus()
+      const managedUpdate = enterprise.managedUpdates()
+      if (managedUpdate !== undefined && (managedUpdate.force === true || managedUpdate.minVersion !== undefined)) {
+        void checkAndEnforceMandatoryUpdate()
+      }
     },
     log: (line) => {
       console.info(line)
     },
   })
 
+  const onPowerLockScreen = (): void => { enterprise.setScreenLocked(true) }
+  const onPowerUnlockScreen = (): void => { enterprise.setScreenLocked(false) }
+  const onPowerSuspend = (): void => { enterprise.setSuspended(true) }
+  const onPowerResume = (): void => {
+    enterprise.setSuspended(false)
+    enterprise.noteUserActivity()
+  }
+  powerMonitor.on('lock-screen', onPowerLockScreen)
+  powerMonitor.on('unlock-screen', onPowerUnlockScreen)
+  powerMonitor.on('suspend', onPowerSuspend)
+  powerMonitor.on('resume', onPowerResume)
+
   const policyFilePath = join(clientHome, 'desktop-plugin-policy.json')
   const syncPolicySnapshot = (): string => {
     const policy = serializeDesktopPluginPolicy(enterprise.active() ? enterprise.currentDesiredState() : undefined)
-    return writeDesktopPluginPolicyFile(policyFilePath, policy)
+    return writeDesktopPluginPolicyFile(policyFilePath, policy, policyHmacKey)
   }
 
   const macFolderAccess = createMacFolderAccessController({
@@ -520,6 +392,17 @@ export function createProExtension(): ProExtensionHooks {
   }
   app.on('session-created', onSessionCreated)
 
+  const quitClient = (): void => {
+    if (bridgeContext?.quitWithoutConfirmation !== undefined) {
+      bridgeContext.quitWithoutConfirmation()
+      return
+    }
+    app.quit()
+  }
+
+  let lastUpdaterPhase: string | undefined
+  let lastUpdaterVersion: string | undefined
+
   const updater = new ProUpdater({
     currentVersion: desktopVersion,
     downloadDir: join(clientHome, 'updates'),
@@ -538,16 +421,34 @@ export function createProExtension(): ProExtensionHooks {
     stopRuntimeForUpdate: async () => {
       await bridgeContext?.stopHost()
     },
+    quitForUpdate: quitClient,
     chinese: isChineseLocale,
     resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
     onStateChange: (state, presentation) => {
+      const prevPhase = lastUpdaterPhase
+      const prevVersion = lastUpdaterVersion
+      lastUpdaterPhase = state.phase
+      lastUpdaterVersion = state.info?.availableVersion
       pendingUpdatePresentation?.(presentation)
-      for (const win of BrowserWindow.getAllWindows()) {
-        if (!win.isDestroyed()) {
-          win.webContents.send(PRO_IPC.updateStatusChanged, state)
+      const mainWin = bridgeContext?.getMainWindow()
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send(PRO_IPC.updateStatusChanged, state)
+      }
+      if (shellWindowRoute === 'update' && shellWindow && !shellWindow.isDestroyed()) {
+        if (state.phase === 'downloading' && prevPhase === 'downloading') {
+          const percent = Math.max(0, Math.min(100, Math.round(state.progress?.percent ?? 0)))
+          const label = isChineseLocale() ? `正在下载 ${String(percent)}%…` : `Downloading ${String(percent)}%…`
+          const width = `${String(Math.max(4, percent))}%`
+          void shellWindow.webContents.executeJavaScript(
+            `(() => { const fill = document.getElementById('progress-fill'); if (fill) fill.style.width = ${JSON.stringify(width)}; const btn = document.getElementById('install-btn'); if (btn) btn.textContent = ${JSON.stringify(label)}; })();`,
+          ).catch(() => undefined)
+        } else {
+          shellWindowReload?.()
         }
       }
-      syncTray()
+      if (state.phase !== prevPhase || state.info?.availableVersion !== prevVersion) {
+        syncTray()
+      }
     },
   })
 
@@ -578,6 +479,7 @@ export function createProExtension(): ProExtensionHooks {
       profileName: 'desktop',
     })
     const entStatus = enterprise.status()
+    const lastError = hostState.lastError || activeShellError.message || undefined
 
     return {
       mode: enterprise.active() ? 'enterprise' : 'local',
@@ -586,7 +488,7 @@ export function createProExtension(): ProExtensionHooks {
       dshVersion: activeBundledDshVersion,
       canSwitch: !enterprise.active(),
       ...(hostState.pid !== undefined ? { childPid: hostState.pid } : {}),
-      ...(hostState.lastError !== undefined ? { lastError: hostState.lastError } : {}),
+      ...(lastError !== undefined ? { lastError } : {}),
       runtimeSource: 'bundled',
       installedDshVersion: activeBundledDshVersion,
       dshDataMode,
@@ -712,6 +614,8 @@ export function createProExtension(): ProExtensionHooks {
       creatingInternalWindow = false
     }
     win.removeMenu()
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (event) => { event.preventDefault() })
     win.once('closed', () => {
       if (splashWindow === win) splashWindow = undefined
     })
@@ -781,6 +685,13 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
+  const onMainWindowUserActivity = (): void => {
+    const now = Date.now()
+    if (now - lastActivityNotedAt < 10_000) return
+    lastActivityNotedAt = now
+    enterprise.noteUserActivity()
+  }
+
   const syncWindowBranding = (): void => {
     const win = bridgeContext?.getMainWindow()
     if (!win || win.isDestroyed()) return
@@ -799,8 +710,14 @@ export function createProExtension(): ProExtensionHooks {
     trayController.watchTaskbarTheme(win)
     if (brandedWindow !== win) {
       brandedWindow?.off('page-title-updated', onTitleUpdated)
+      brandedWindow?.off('focus', onMainWindowUserActivity)
+      if (brandedWindow && !brandedWindow.isDestroyed()) {
+        brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)
+      }
       brandedWindow = win
       win.on('page-title-updated', onTitleUpdated)
+      win.on('focus', onMainWindowUserActivity)
+      win.webContents.on('before-input-event', onMainWindowUserActivity)
     }
     const nextTitle = applyBrandTitle(win.getTitle() || 'DeepSeek Harness')
     if (win.getTitle() !== nextTitle) win.setTitle(nextTitle)
@@ -808,10 +725,9 @@ export function createProExtension(): ProExtensionHooks {
 
   const broadcastStatus = (): void => {
     const status = buildStatusSnapshot()
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) {
-        win.webContents.send(PRO_IPC.connectionStatusChanged, status)
-      }
+    const mainWin = bridgeContext?.getMainWindow()
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send(PRO_IPC.connectionStatusChanged, status)
     }
     syncWindowBranding()
     syncTray()
@@ -864,12 +780,12 @@ export function createProExtension(): ProExtensionHooks {
       void bridgeContext.restartHost().catch((error: unknown) => {
         console.error('[pro] restartHost failed:', error)
         app.relaunch()
-        app.quit()
+        quitClient()
       })
       return
     }
     app.relaunch()
-    app.quit()
+    quitClient()
   }
 
   const syncTray = (): void => {
@@ -917,7 +833,7 @@ export function createProExtension(): ProExtensionHooks {
         ...(switchMode !== undefined ? { switchMode } : {}),
         ...(signOut !== undefined ? { signOut } : {}),
         restart: () => { relaunchClient() },
-        quit: () => { app.quit() },
+        quit: () => { quitClient() },
       },
     })
   }
@@ -994,25 +910,45 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const openShellModal = async (route: 'onboarding' | 'error' | 'enterprise' | 'update'): Promise<string | null> => {
+  const openShellModal = async (
+    route: 'onboarding' | 'error' | 'enterprise' | 'update',
+    options: { readonly replace?: boolean } = {},
+  ): Promise<string | null> => {
     const parent = bridgeContext?.getMainWindow()
     if (shellWindow && !shellWindow.isDestroyed()) {
-      shellWindow.focus()
-      return null
+      if (options.replace === true) {
+        const previous = shellWindow
+        await new Promise<void>((resolveClosed) => {
+          previous.once('closed', () => resolveClosed())
+          previous.close()
+        })
+      } else {
+        shellWindow.focus()
+        return 'busy'
+      }
     }
     if (parent === undefined || parent.isDestroyed()) {
       acquireBootKeepAlive()
     }
     const useCustomProtocol = bridgeContext !== undefined
     const tempHtmlPath = join(clientHome, '.shell-pages', `${route}.html`)
+    const allowedRouteUrl = useCustomProtocol
+      ? `dsh-app://shell/pro/${route}`
+      : pathToFileURL(tempHtmlPath).href
+    const ignoreAbortedNavigation = (error: unknown): void => {
+      const code = (error as { code?: unknown } | undefined)?.code
+      if (code === 'ERR_ABORTED') return
+      console.warn(`[pro] shell modal ${route} load failed:`, error)
+    }
     const loadCurrentRoute = (win: BrowserWindow): void => {
+      if (win.isDestroyed()) return
       if (useCustomProtocol) {
-        void win.loadURL(`dsh-app://shell/pro/${route}`)
+        void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
         return
       }
       const html = renderShellRouteHtml(route) ?? ''
       writeAtomicFile(tempHtmlPath, html)
-      void win.loadFile(tempHtmlPath)
+      void win.loadFile(tempHtmlPath).catch(ignoreAbortedNavigation)
     }
 
     return await new Promise((resolveChoice) => {
@@ -1021,7 +957,7 @@ export function createProExtension(): ProExtensionHooks {
       try {
         win = new BrowserWindow({
           width: 560,
-          height: 460,
+          height: route === 'update' ? 500 : 460,
           resizable: false,
           show: false,
           autoHideMenuBar: true,
@@ -1030,17 +966,35 @@ export function createProExtension(): ProExtensionHooks {
           modal: parent !== undefined && !parent.isDestroyed(),
           ...(parent !== undefined && !parent.isDestroyed() ? { parent } : {}),
           webPreferences: {
-            preload: shellPreloadPath(),
+            preload: shellPreloadPath(import.meta.url),
             sandbox: true,
             contextIsolation: true,
             nodeIntegration: false,
           },
         })
         shellWindow = win
+        shellWindowRoute = route
+        shellWindowReload = () => { loadCurrentRoute(win) }
       } finally {
         creatingInternalWindow = false
       }
       win.removeMenu()
+      win.webContents.setWindowOpenHandler(({ url }) => {
+        if (route === 'update') {
+          try {
+            const parsed = new URL(url)
+            if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+              void shell.openExternal(parsed.toString()).catch(() => undefined)
+            }
+          } catch {
+            // ignore malformed link
+          }
+        }
+        return { action: 'deny' }
+      })
+      win.webContents.on('will-navigate', (event, targetUrl) => {
+        if (targetUrl !== allowedRouteUrl) event.preventDefault()
+      })
       win.once('ready-to-show', () => {
         if (!win.isDestroyed()) bringWindowToFront(win)
       })
@@ -1051,7 +1005,13 @@ export function createProExtension(): ProExtensionHooks {
         resolveChoice(value)
       }
       const assertModalSender = (event: IpcMainInvokeEvent): void => {
-        if (event.sender !== win.webContents) {
+        if (!isAllowedModalSender({
+          sender: event.sender,
+          senderFrame: event.senderFrame,
+          expectedWebContents: win.webContents,
+          expectedMainFrame: win.webContents.mainFrame,
+          allowedUrlPrefix: allowedRouteUrl,
+        })) {
           throw new Error('pro-shell: rejected IPC from unknown modal sender')
         }
       }
@@ -1081,20 +1041,14 @@ export function createProExtension(): ProExtensionHooks {
           resolvedSystemProxy = await applyProxyToAllSessions(settingsStore.loadSettings())
           settle('reset-proxy')
           if (!win.isDestroyed()) win.close()
-          if (bridgeContext) {
-            await bridgeContext.restartHost()
-          } else {
-            app.relaunch()
-            app.quit()
-          }
+          relaunchClient()
           return true
         }
         if (action === 'disable-plugins') {
           disableThirdPartyPluginsSafely()
           settle('disable-plugins')
           if (!win.isDestroyed()) win.close()
-          app.relaunch()
-          app.quit()
+          relaunchClient()
           return true
         }
         if (action === 'diagnostics-or-switch') {
@@ -1116,8 +1070,7 @@ export function createProExtension(): ProExtensionHooks {
               await enterprise.choosePersonal(true)
               settle('personal')
               if (!win.isDestroyed()) win.close()
-              app.relaunch()
-              app.quit()
+              relaunchClient()
               return true
             }
             if (answer.response !== 0) return false
@@ -1136,8 +1089,7 @@ export function createProExtension(): ProExtensionHooks {
             settle('enterprise')
             if (!win.isDestroyed()) win.close()
             if (bridgeContext) {
-              app.relaunch()
-              app.quit()
+              relaunchClient()
             }
             return { ok: true }
           }
@@ -1158,8 +1110,7 @@ export function createProExtension(): ProExtensionHooks {
           settle('enterprise')
           if (!win.isDestroyed()) win.close()
           if (bridgeContext) {
-            app.relaunch()
-            app.quit()
+            relaunchClient()
           }
           return { ok: true }
         }
@@ -1187,7 +1138,16 @@ export function createProExtension(): ProExtensionHooks {
       ipcMain.handle(PRO_IPC.shellUpdateInstall, async (event: IpcMainInvokeEvent) => {
         assertModalSender(event)
         try {
+          if (updater.getState().phase === 'restartRequired') {
+            const downloaded = updater.getDownloadedFile()
+            if (downloaded) shell.showItemInFolder(downloaded)
+            return { ok: true }
+          }
           await updater.downloadAndInstall()
+          if (updater.getState().phase === 'restartRequired') {
+            loadCurrentRoute(win)
+            return { ok: true }
+          }
           settle('install')
           if (!win.isDestroyed()) win.close()
           return { ok: true }
@@ -1198,6 +1158,14 @@ export function createProExtension(): ProExtensionHooks {
       })
       ipcMain.handle(PRO_IPC.shellUpdateLater, (event: IpcMainInvokeEvent) => {
         assertModalSender(event)
+        const state = updater.getState()
+        if (state.phase === 'restartRequired') {
+          settle('restartRequired')
+          if (!win.isDestroyed()) win.close()
+          quitClient()
+          return true
+        }
+        if (state.mandatory === true) return false
         updater.dismiss()
         settle('later')
         if (!win.isDestroyed()) win.close()
@@ -1205,7 +1173,11 @@ export function createProExtension(): ProExtensionHooks {
       })
 
       win.once('closed', () => {
-        if (shellWindow === win) shellWindow = undefined
+        if (shellWindow === win) {
+          shellWindow = undefined
+          shellWindowRoute = undefined
+          shellWindowReload = undefined
+        }
         for (const ch of channels) ipcMain.removeHandler(ch)
         rmSync(tempHtmlPath, { force: true })
         settle(null)
@@ -1214,28 +1186,98 @@ export function createProExtension(): ProExtensionHooks {
     })
   }
 
+  const enforceMandatoryUpdateModal = async (): Promise<void> => {
+    if (mandatoryUpdateEnforcing) return
+    const state = updater.getState()
+    if (state.mandatory !== true) return
+    if (state.phase !== 'available' && state.phase !== 'downloaded') return
+    mandatoryUpdateEnforcing = true
+    try {
+      const choice = await openShellModal('update', { replace: true })
+      const after = updater.getState()
+      if (
+        after.phase === 'restartRequired'
+        || (
+          choice !== 'install'
+          && choice !== 'busy'
+          && after.mandatory === true
+          && after.phase !== 'installing'
+        )
+      ) {
+        await bridgeContext?.stopHost().catch(() => undefined)
+        quitClient()
+      }
+    } finally {
+      mandatoryUpdateEnforcing = false
+    }
+  }
+
+  const checkAndEnforceMandatoryUpdate = async (): Promise<void> => {
+    const state = await updater.checkForUpdates(false)
+    if (state.mandatory === true && (state.phase === 'available' || state.phase === 'downloaded')) {
+      await enforceMandatoryUpdateModal()
+    }
+  }
+
+  const handleEnterpriseRetired = async (readiness: Readiness): Promise<void> => {
+    syncPolicySnapshot()
+    syncTray()
+    broadcastStatus()
+    if (readiness.kind === 'ready' || enterpriseRetiring) return
+    enterpriseRetiring = true
+    try {
+      await bridgeContext?.stopHost().catch(() => undefined)
+      if (readiness.kind === 'sign-in') {
+        activeShellEnterprise = {
+          serverUrl: readiness.server,
+          orgName: readiness.organization,
+          error: readiness.reason,
+        }
+        const choice = await openShellModal('enterprise', { replace: true })
+        if (choice === 'personal') {
+          relaunchClient()
+          return
+        }
+        if (choice !== 'enterprise') {
+          quitClient()
+        }
+        return
+      }
+      if (readiness.kind === 'blocked') {
+        const zh = isChineseLocale()
+        const buttons = readiness.personalAllowed === true
+          ? [zh ? '切换到个人模式' : 'Switch to Personal Mode', zh ? '退出' : 'Quit']
+          : [zh ? '退出' : 'Quit']
+        const answer = await showFrontMessageBox({
+          type: 'error',
+          title: readiness.title,
+          message: readiness.reason,
+          buttons,
+          defaultId: 0,
+          cancelId: buttons.length - 1,
+        })
+        if (readiness.personalAllowed === true && answer.response === 0) {
+          await enterprise.choosePersonal(true)
+          relaunchClient()
+          return
+        }
+        quitClient()
+      }
+    } finally {
+      enterpriseRetiring = false
+    }
+  }
+
   const openUpdatePrompt = async (manual = false): Promise<void> => {
     const state = await updater.checkForUpdates(manual)
     if ((state.phase === 'available' || state.phase === 'downloaded') && state.info) {
-      const zh = isChineseLocale()
-      const box = {
-        type: 'info' as const,
-        title: zh ? '发现新版本' : 'Update Available',
-        message: zh
-          ? `DSH Desktop Pro v${state.info.availableVersion} 已发布`
-          : `DSH Desktop Pro v${state.info.availableVersion} is available`,
-        detail: zh
-          ? `当前版本 v${state.info.currentVersion}。\n\n${state.info.notes ?? ''}`
-          : `Current version v${state.info.currentVersion}.\n\n${state.info.notes ?? ''}`,
-        buttons: zh ? ['下载并安装', '稍后'] : ['Download & Install', 'Later'],
-        defaultId: 0,
-        cancelId: 1,
+      if (state.mandatory === true) {
+        await enforceMandatoryUpdateModal()
+        return
       }
-      const answer = await showFrontMessageBox(box)
-      if (answer.response === 0) {
-        await updater.downloadAndInstall()
-      } else {
-        updater.dismiss()
+      await openShellModal('update')
+      if (updater.getState().phase === 'restartRequired') {
+        quitClient()
       }
       return
     }
@@ -1380,10 +1422,7 @@ export function createProExtension(): ProExtensionHooks {
       settingsStore.patchSettings({ dshDataMode: nextMode })
       activeDshHome = dshHomeForMode(nextMode, userHome, clientHome)
       broadcastStatus()
-      setImmediate(() => {
-        app.relaunch()
-        app.quit()
-      })
+      setImmediate(() => { relaunchClient() })
       return { saved: true, dshDataMode: nextMode, applied: true }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown) => {
@@ -1402,6 +1441,7 @@ export function createProExtension(): ProExtensionHooks {
       refreshActiveAgentRuntime(settingsStore.loadSettings())
       cachedLocalPython = undefined
       broadcastStatus()
+      let restartRequired = false
       if (previous !== normalized) {
         const quitState = await bridgeContext?.setHostUpdateControl.inspectQuit?.().catch(() => undefined)
         let shouldRestart = true
@@ -1425,9 +1465,11 @@ export function createProExtension(): ProExtensionHooks {
         }
         if (shouldRestart) {
           setImmediate(() => { relaunchClient() })
+        } else {
+          restartRequired = true
         }
       }
-      return { saved: true, needsInstall: false }
+      return { saved: true, needsInstall: false, ...(restartRequired ? { restartRequired: true } : {}) }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeRecheck, (event) => {
       assertProductSender(event)
@@ -1442,6 +1484,7 @@ export function createProExtension(): ProExtensionHooks {
         restartRequired = nextEffective !== activeHostEffectivePython
       }
       broadcastStatus()
+      enterprise.reportAgentRuntimeChange()
       return { ok: true, restartRequired }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeCleanupLegacy, (event) => {
@@ -1503,15 +1546,13 @@ export function createProExtension(): ProExtensionHooks {
         }
         if (action === 'sign-out') {
           await enterprise.signOut()
-          app.relaunch()
-          app.quit()
+          relaunchClient()
           return { ok: true }
         }
         if (action === 'use-personal' || action === 'use-organisation') {
           const ok = await enterprise.choosePersonal(action === 'use-personal')
           if (ok) {
-            app.relaunch()
-            app.quit()
+            relaunchClient()
           }
           return { ok }
         }
@@ -1525,8 +1566,7 @@ export function createProExtension(): ProExtensionHooks {
       if (typeof server !== 'string') return { saved: false, error: 'Invalid server URL' }
       const result = await handleJoinOrganisation(server)
       if (result.saved) {
-        app.relaunch()
-        app.quit()
+        relaunchClient()
       }
       return result
     })
@@ -1617,20 +1657,10 @@ export function createProExtension(): ProExtensionHooks {
     })
     ipcMain.handle(PRO_IPC.enterpriseSubmitSkill, async (event, payload: unknown) => {
       assertProductSender(event)
-      const p = (payload && typeof payload === 'object' ? payload : {}) as {
-        skillId?: unknown; title?: unknown; description?: unknown; files?: unknown; note?: unknown
-      }
-      if (typeof p.skillId !== 'string' || typeof p.title !== 'string' || !p.files || typeof p.files !== 'object') {
-        return { ok: false, error: 'Invalid skill submission' }
-      }
+      const validated = validateSkillSubmissionPayload(payload)
+      if (!validated.ok) return { ok: false, error: validated.error }
       try {
-        const submissions = await enterprise.submitCompanySkill({
-          skillId: p.skillId,
-          title: p.title,
-          ...(typeof p.description === 'string' ? { description: p.description } : {}),
-          files: p.files as Record<string, string>,
-          ...(typeof p.note === 'string' ? { note: p.note } : {}),
-        })
+        const submissions = await enterprise.submitCompanySkill(validated.value)
         return { ok: true, submissions }
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -1669,8 +1699,7 @@ export function createProExtension(): ProExtensionHooks {
         if (nextUrl.startsWith('dsh-pro://')) {
           const result = await handleJoinOrganisation(nextUrl)
           if (result.saved) {
-            app.relaunch()
-            app.quit()
+            relaunchClient()
             return
           }
           if (result.error) {
@@ -1737,6 +1766,24 @@ export function createProExtension(): ProExtensionHooks {
       }
       resolvedSystemProxy = await applyProxyToAllSessions(loaded.settings)
 
+      if (shouldShowOnboarding({
+        hasSettingsFile,
+        onboardingCompleted: loaded.settings.onboardingCompleted,
+        enterpriseActive: enterprise.active(),
+        joinable: true,
+        skipOnboarding: process.env.DSH_PRO_SKIP_ONBOARDING === '1',
+      })) {
+        const choice = await openShellModal('onboarding')
+        if (choice !== null) {
+          settingsStore.patchSettings({ onboardingCompleted: true })
+        }
+        if (choice === 'enterprise') {
+          activeShellEnterprise = {}
+          await openShellModal('enterprise')
+          enterprise.reloadManagedSource()
+        }
+      }
+
       if (enterprise.active()) {
         let readiness = await enterprise.prepare(false)
         if (readiness.kind === 'sign-in') {
@@ -1745,12 +1792,15 @@ export function createProExtension(): ProExtensionHooks {
             orgName: readiness.organization,
             error: readiness.reason,
           }
-          await openShellModal('enterprise')
+          const choice = await openShellModal('enterprise')
+          enterprise.reloadManagedSource()
           if (enterprise.active()) {
-            readiness = await enterprise.prepare(false)
+            readiness = choice === 'enterprise' && enterprise.currentDesiredState() !== undefined
+              ? { kind: 'ready' }
+              : await enterprise.prepare(false)
           }
         }
-        if (readiness.kind === 'blocked') {
+        if (enterprise.active() && readiness.kind === 'blocked') {
           await dialog.showMessageBox({
             type: 'error',
             title: readiness.title,
@@ -1758,15 +1808,19 @@ export function createProExtension(): ProExtensionHooks {
           })
           if (readiness.personalAllowed === true) {
             await enterprise.choosePersonal(true)
+            enterprise.reloadManagedSource()
           } else {
             closeBootSplash()
             releaseBootKeepAlive()
-            app.quit()
-            return {
-              dshHome: options.defaultDshHome,
-              primaryRuntime: options.defaultPrimaryRuntime,
-            }
+            quitClient()
+            return await new Promise<never>(() => {})
           }
+        }
+        if (enterprise.active() && readiness.kind === 'sign-in') {
+          closeBootSplash()
+          releaseBootKeepAlive()
+          quitClient()
+          return await new Promise<never>(() => {})
         }
       }
 
@@ -1785,22 +1839,6 @@ export function createProExtension(): ProExtensionHooks {
       }
       const resolvedRuntime = refreshActiveAgentRuntime(loaded.settings, options.defaultPrimaryRuntime)
 
-      if (shouldShowOnboarding({
-        hasSettingsFile,
-        onboardingCompleted: loaded.settings.onboardingCompleted,
-        enterpriseActive: enterprise.active(),
-        joinable: true,
-        skipOnboarding: process.env.DSH_PRO_SKIP_ONBOARDING === '1',
-      })) {
-        const choice = await openShellModal('onboarding')
-        if (choice !== null) {
-          settingsStore.patchSettings({ onboardingCompleted: true })
-        }
-        if (choice === 'enterprise') {
-          activeShellEnterprise = {}
-          await openShellModal('enterprise')
-        }
-      }
       showBootSplash()
       return {
         dshHome,
@@ -1831,11 +1869,14 @@ export function createProExtension(): ProExtensionHooks {
           })
         }
         syncPolicySnapshot()
-        enterprise.startPolling(() => {
-          syncTray()
-          broadcastStatus()
+        enterprise.startPolling((readiness) => {
+          void handleEnterpriseRetired(readiness)
         })
         await enterprise.afterRuntimeReady().catch(() => undefined)
+        const managedUpdate = enterprise.managedUpdates()
+        if (managedUpdate !== undefined && (managedUpdate.force === true || managedUpdate.minVersion !== undefined)) {
+          void checkAndEnforceMandatoryUpdate()
+        }
         return
       }
 
@@ -1898,7 +1939,13 @@ export function createProExtension(): ProExtensionHooks {
         if (value === undefined) Reflect.deleteProperty(env, key)
         else env[key] = value
       }
-      if (policySnapshotPath !== undefined) env[DESKTOP_PLUGIN_POLICY_ENV] = policySnapshotPath
+      if (policySnapshotPath !== undefined) {
+        env[DESKTOP_PLUGIN_POLICY_ENV] = policySnapshotPath
+        env[DESKTOP_PLUGIN_POLICY_KEY_ENV] = policyHmacKey
+      } else {
+        Reflect.deleteProperty(env, DESKTOP_PLUGIN_POLICY_ENV)
+        Reflect.deleteProperty(env, DESKTOP_PLUGIN_POLICY_KEY_ENV)
+      }
       let launchEnv = env
       let runtimePatchFile: string | undefined
       if (activeAgentRuntime !== undefined) {
@@ -1947,9 +1994,11 @@ export function createProExtension(): ProExtensionHooks {
       status: () => toDesktopUpdatePresentation(updater.getState()),
       openPrompt: (manual = false) => openUpdatePrompt(manual),
       automaticCheck: () => {
+        const policy = enterprise.managedUpdates()
+        if (policy?.autoCheck === false && policy.force !== true && policy.minVersion === undefined) return
         const last = settingsStore.loadSettings().updateLastCheckedAt ?? 0
-        if (Date.now() - last >= 12 * 3600_000) {
-          void updater.checkForUpdates(false)
+        if (policy?.force === true || policy?.minVersion !== undefined || Date.now() - last >= 12 * 3600_000) {
+          void checkAndEnforceMandatoryUpdate()
         }
       },
     },
@@ -2000,12 +2049,6 @@ export function createProExtension(): ProExtensionHooks {
             return new Response(PRO_WELCOME_BRAND_SVG, { headers: { 'content-type': 'image/svg+xml; charset=utf-8' } })
           }
           const route = parsed.pathname.replace(/^\/pro\//, '/').slice(1)
-          if (route === 'error' && parsed.searchParams.has('message')) {
-            activeShellError = {
-              message: parsed.searchParams.get('message') ?? activeShellError.message,
-              ...(parsed.searchParams.get('detail') ? { detail: parsed.searchParams.get('detail') ?? undefined } : {}),
-            }
-          }
           const html = renderShellRouteHtml(route)
           if (html === undefined) return undefined
           return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
@@ -2062,8 +2105,16 @@ export function createProExtension(): ProExtensionHooks {
       app.off('window-all-closed', keepAliveDuringBoot)
       app.off('browser-window-created', onBrowserWindowCreated)
       app.off('session-created', onSessionCreated)
+      powerMonitor.off('lock-screen', onPowerLockScreen)
+      powerMonitor.off('unlock-screen', onPowerUnlockScreen)
+      powerMonitor.off('suspend', onPowerSuspend)
+      powerMonitor.off('resume', onPowerResume)
       managedSessions.clear()
       brandedWindow?.off('page-title-updated', onTitleUpdated)
+      brandedWindow?.off('focus', onMainWindowUserActivity)
+      if (brandedWindow && !brandedWindow.isDestroyed()) {
+        brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)
+      }
       brandedWindow = undefined
       enterprise.stop()
       macFolderAccess.dispose()

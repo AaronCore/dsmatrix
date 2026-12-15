@@ -37,6 +37,7 @@ export function AgentRuntimeSection({
 }: AgentRuntimeSectionProps) {
   const [busy, setBusy] = useState(false)
   const [confirmRemove, setConfirmRemove] = useState(false)
+  const [restartReason, setRestartReason] = useState<'saved' | 'rechecked' | null>(null)
   const [actionStatus, setActionStatus] = useState<{
     text: string
     isError: boolean
@@ -97,11 +98,16 @@ export function AgentRuntimeSection({
     try {
       const res = await runtimeBridge.setSource(source)
       if (!res.saved) throw new Error(res.error ?? 'Failed')
-      setActionStatus({
-        text: res.needsInstall === true ? t('set.runtime.savedInstalling') : t('set.runtime.saved'),
-        isError: false,
-        clearMode: res.needsInstall === true ? 'on-progress-done' : 'auto-dismiss',
-      })
+      if (res.restartRequired === true) {
+        setRestartReason('saved')
+        setActionStatus({ text: t('set.runtime.savedRestart'), isError: false })
+      } else {
+        setActionStatus({
+          text: res.needsInstall === true ? t('set.runtime.savedInstalling') : t('set.runtime.saved'),
+          isError: false,
+          clearMode: res.needsInstall === true ? 'on-progress-done' : 'auto-dismiss',
+        })
+      }
     } catch (err) {
       fail(err)
     } finally {
@@ -144,12 +150,19 @@ export function AgentRuntimeSection({
     setBusy(true)
     setActionStatus({ text: t('set.runtime.rechecking'), isError: false })
     try {
+      let needsRestart = false
       if (typeof runtimeBridge.recheck === 'function') {
         const res = await runtimeBridge.recheck()
         if (!res.ok) throw new Error(res.error ?? 'Failed')
+        needsRestart = res.restartRequired === true
       }
       await onRefreshStatus()
-      setActionStatus({ text: t('set.runtime.rechecked'), isError: false })
+      if (needsRestart) {
+        setRestartReason('rechecked')
+        setActionStatus({ text: t('set.runtime.recheckedRestart'), isError: false })
+      } else {
+        setActionStatus({ text: t('set.runtime.rechecked'), isError: false })
+      }
     } catch (err) {
       fail(err)
     } finally {
@@ -267,11 +280,19 @@ export function AgentRuntimeSection({
       : null
   )
 
+  void connectionMode
   return (
     <>
-      {connectionMode === 'enterprise' && (
-        <div className="dsh_wb_notice is-warn" role="status">
-          {t('set.runtime.externalNotice')}
+      {restartReason !== null && (
+        <div className="dsh_wb_notice is-warn" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span>{t(restartReason === 'rechecked' ? 'set.runtime.recheckedRestart' : 'set.runtime.savedRestart')}</span>
+          <button
+            type="button"
+            className="dsh_wb_btn is-primary"
+            onClick={() => { void bridge.connection.restart() }}
+          >
+            {t('set.market.restartShort')}
+          </button>
         </div>
       )}
 
@@ -452,22 +473,24 @@ export function AgentRuntimeSection({
             </div>
           )}
 
-          <div className="dsh_wb_groupRow">
-            <div className="dsh_wb_groupMain">
-              <div className="dsh_wb_groupLabel">{t('set.runtime.importTitle')}</div>
-              <div className="dsh_wb_groupHint">{t('set.runtime.importHint')}</div>
+          {model.canImport && (
+            <div className="dsh_wb_groupRow">
+              <div className="dsh_wb_groupMain">
+                <div className="dsh_wb_groupLabel">{t('set.runtime.importTitle')}</div>
+                <div className="dsh_wb_groupHint">{t('set.runtime.importHint')}</div>
+              </div>
+              <div className="dsh_wb_groupControl">
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={busyActions || runtimeBridge === undefined}
+                  onClick={() => { void handleImport() }}
+                >
+                  {t('set.runtime.importBtn')}
+                </button>
+              </div>
             </div>
-            <div className="dsh_wb_groupControl">
-              <button
-                type="button"
-                className="dsh_wb_btn"
-                disabled={!model.canImport || busyActions || runtimeBridge === undefined}
-                onClick={() => { void handleImport() }}
-              >
-                {t('set.runtime.importBtn')}
-              </button>
-            </div>
-          </div>
+          )}
 
           <div className="dsh_wb_groupRow">
             <div className="dsh_wb_groupMain">

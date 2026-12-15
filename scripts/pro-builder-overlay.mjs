@@ -53,9 +53,10 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
     ? [{ from: BUILD_DIR, to: 'lib', filter: proFileNames }]
     : []
 
+  const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM ?? process.platform
   const baseExtraResources = normalizeExtraEntries(baseConfig.extraResources)
   const hasTrayIco = baseExtraResources.some((entry) => entry && typeof entry === 'object' && entry.to === 'tray.ico')
-  const useProTrayIco = hasTrayIco && (process.platform === 'win32' || existsSync(PRO_TRAY_ICO))
+  const useProTrayIco = hasTrayIco && (targetPlatform === 'win32' || existsSync(PRO_TRAY_ICO))
   const filteredBaseExtraResources = baseExtraResources.filter(
     (entry) => !(entry && typeof entry === 'object' && (entry.to === 'icon.png' || (useProTrayIco && entry.to === 'tray.ico'))),
   )
@@ -89,7 +90,6 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
   const installerUiDir = typeof baseConfig.nsis?.installerSidebar === 'string'
     ? dirname(baseConfig.nsis.installerSidebar)
     : undefined
-  const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM ?? process.platform
 
   const beforeBuild = async (...args) => {
     const result = baseBeforeBuild ? await baseBeforeBuild(...args) : true
@@ -121,16 +121,19 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
   }
 
   const proExtendInfo = {
+    CFBundleLocalizations: ['en', 'zh_CN'],
+    NSMicrophoneUsageDescription:
+      'DSH Desktop Pro 需要访问麦克风以进行语音转文字输入。/ DSH Desktop Pro uses your microphone to transcribe speech into message drafts.',
     NSDesktopFolderUsageDescription:
-      'Harness Agent 需要访问桌面上的文件来完成你交给它的任务。/ The Harness Agent needs Desktop files to carry out the tasks you give it.',
+      'DSH Desktop Pro 需要访问桌面上的文件来完成你交给它的任务。/ DSH Desktop Pro needs Desktop files to carry out the tasks you give it.',
     NSDocumentsFolderUsageDescription:
-      'Harness Agent 需要访问「文稿」中的文件来完成你交给它的任务。/ The Harness Agent needs Documents files to carry out the tasks you give it.',
+      'DSH Desktop Pro 需要访问「文稿」中的文件来完成你交给它的任务。/ DSH Desktop Pro needs Documents files to carry out the tasks you give it.',
     NSDownloadsFolderUsageDescription:
-      'Harness Agent 需要访问「下载」中的文件来完成你交给它的任务。/ The Harness Agent needs Downloads files to carry out the tasks you give it.',
+      'DSH Desktop Pro 需要访问「下载」中的文件来完成你交给它的任务。/ DSH Desktop Pro needs Downloads files to carry out the tasks you give it.',
     NSRemovableVolumesUsageDescription:
-      'Harness Agent 需要访问可移动磁盘上的项目文件。/ The Harness Agent needs project files stored on removable volumes.',
+      'DSH Desktop Pro 需要访问可移动磁盘上的项目文件。/ DSH Desktop Pro needs project files stored on removable volumes.',
     NSNetworkVolumesUsageDescription:
-      'Harness Agent 需要访问网络位置上的项目文件。/ The Harness Agent needs project files stored on network volumes.',
+      'DSH Desktop Pro 需要访问网络位置上的项目文件。/ DSH Desktop Pro needs project files stored on network volumes.',
   }
 
   return {
@@ -160,6 +163,8 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       sign: join(ROOT_DIR, 'scripts', 'sign-mac.mjs'),
       timestamp: 'none',
       hardenedRuntime: false,
+      entitlements: undefined,
+      entitlementsInherit: undefined,
       signIgnore: mergeSignIgnore(baseConfig.mac?.signIgnore),
       extendInfo: {
         ...(baseConfig.mac?.extendInfo ?? {}),
@@ -189,12 +194,31 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       packageName: 'dsh-desktop',
       maintainer: 'bruc3van',
       synopsis: 'Independent DeepSeek Harness desktop client',
+      packageCategory: 'devel',
+      recommends: ['libayatana-appindicator3-1'],
+      depends: [
+        'libgtk-3-0',
+        'libnotify4',
+        'libnss3',
+        'libxss1',
+        'libxtst6',
+        'xdg-utils',
+        'libatspi2.0-0',
+        'libuuid1',
+        'libsecret-1-0',
+        'libasound2t64 | libasound2',
+        'apparmor',
+      ],
       afterInstall: join(RESOURCES_DIR, 'deb-after-install.sh'),
       afterRemove: join(RESOURCES_DIR, 'deb-after-remove.sh'),
       fpm: [
-        join(RESOURCES_DIR, 'dsh-desktop-deb.apparmor') + '=/etc/apparmor.d/dsh-desktop',
+        join(RESOURCES_DIR, 'dsh-desktop-deb.apparmor') + '=/opt/DSH Desktop Pro/resources/apparmor-profile',
         join(RESOURCES_DIR, 'linux-package-type') + '=/opt/DSH Desktop Pro/resources/package-type',
       ],
+    },
+    appImage: {
+      ...(baseConfig.appImage ?? {}),
+      executableArgs: [],
     },
     publish: null,
   }

@@ -20,24 +20,34 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
 import {
+  DEFAULT_ALLOWED_UPDATE_HOSTS,
+  buildMacInstallScript,
   compareVersions,
   fallbackReleaseAssetName,
   isMandatoryUpdate,
+  isValidSha256,
+  parseSha256Sums,
   platformFeedKey,
   safeDownloadFileName,
   toDesktopUpdatePresentation,
+  validateUpdateUrl,
   type DesktopUpdatePresentation,
   type ManagedUpdatePolicy,
   type UpdaterPhase,
 } from './feed.ts'
 
 export {
+  DEFAULT_ALLOWED_UPDATE_HOSTS,
+  buildMacInstallScript,
   compareVersions,
   fallbackReleaseAssetName,
   isMandatoryUpdate,
+  isValidSha256,
+  parseSha256Sums,
   platformFeedKey,
   safeDownloadFileName,
   toDesktopUpdatePresentation,
+  validateUpdateUrl,
   type DesktopUpdatePresentation,
   type ManagedUpdatePolicy,
   type UpdaterPhase,
@@ -88,12 +98,10 @@ async function sha256File(filePath: string): Promise<string> {
 }
 
 async function defaultFetch(input: string, init?: RequestInit): Promise<Response> {
-  try {
+  if (typeof net?.fetch === 'function') {
     return await net.fetch(input, { credentials: 'omit', ...init })
-  } catch (error) {
-    if (init?.signal?.aborted) throw error
-    return await fetch(input, init)
   }
+  return await fetch(input, { credentials: 'omit', ...init })
 }
 
 export interface ProUpdaterOptions {
@@ -104,6 +112,7 @@ export interface ProUpdaterOptions {
   managedPolicy?: () => ManagedUpdatePolicy | undefined
   hostControl?: () => HostUpdateControl | undefined
   stopRuntimeForUpdate: () => Promise<void>
+  quitForUpdate?: () => void
   chinese: () => boolean
   resourcesPath?: string
   onStateChange?: (state: UpdateState, presentation: DesktopUpdatePresentation) => void
@@ -146,6 +155,7 @@ export class ProUpdater {
   }
 
   dismiss(): void {
+    if (this.getState().mandatory === true) return
     if (this.info) {
       this.dismissed = true
       const current = this.options.loadPersistence()
@@ -159,9 +169,14 @@ export class ProUpdater {
     this.error = null
     this.setPhase('checking')
     const policy = this.options.managedPolicy?.()
+    const isManagedFeed = Boolean(policy?.feedUrl)
     const feedUrl = policy?.feedUrl || DEFAULT_FEED_URL
     try {
-      const parsed = await this.fetchFeed(feedUrl, !policy?.feedUrl)
+      const validatedFeedUrl = validateUpdateUrl(feedUrl, {
+        allowHttpLoopback: isManagedFeed,
+        ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+      })
+      const parsed = await this.fetchFeed(validatedFeedUrl, !isManagedFeed)
       const persisted = this.options.loadPersistence()
       this.options.savePersistence({ ...persisted, lastCheckedAt: Date.now() })
 
@@ -179,18 +194,23 @@ export class ProUpdater {
         return this.getState()
       }
 
-      const urlName = decodeURIComponent(new URL(platformEntry.url).pathname.split('/').pop() || '')
+      const validatedDownloadUrl = validateUpdateUrl(platformEntry.url, {
+        allowHttpLoopback: isManagedFeed,
+        ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+      })
+      const urlName = decodeURIComponent(new URL(validatedDownloadUrl).pathname.split('/').pop() || '')
       const fileName = safeDownloadFileName(urlName || `dsh-desktop-pro-${parsed.version}`)
       this.info = {
         currentVersion: this.options.currentVersion,
         availableVersion: parsed.version,
         notes: parsed.notes,
         pubDate: parsed.pubDate,
-        downloadUrl: platformEntry.url,
-        sha256: platformEntry.sha256,
+        downloadUrl: validatedDownloadUrl,
+        sha256: isValidSha256(platformEntry.sha256) ? platformEntry.sha256.trim().toLowerCase() : undefined,
         fileName,
       }
-      this.dismissed = !manual && persisted.dismissedVersion === parsed.version
+      const mandatory = isMandatoryUpdate(policy, this.options.currentVersion, parsed.version)
+      this.dismissed = !manual && !mandatory && persisted.dismissedVersion === parsed.version
       this.setPhase('available')
       return this.getState()
     } catch (err) {
@@ -240,17 +260,52 @@ export class ProUpdater {
     if (!asset?.browser_download_url) {
       return { version, notes: gh.body, pubDate: gh.published_at, platforms: {} }
     }
+    let sha256: string | undefined
+    const sumsAsset = (gh.assets ?? []).find((item) => item.name === 'SHA256SUMS.txt')
+    if (sumsAsset?.browser_download_url) {
+      try {
+        const sumsUrl = validateUpdateUrl(sumsAsset.browser_download_url, {
+          allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
+        })
+        const sumsRes = await this.fetchImpl(sumsUrl, {
+          headers: { 'user-agent': headers['user-agent'] },
+          signal: AbortSignal.timeout(20_000),
+        })
+        if (sumsRes.ok) {
+          sha256 = parseSha256Sums(await sumsRes.text(), assetName)
+        }
+      } catch {
+        // Leave sha256 undefined; downloadAndInstall will refuse unsigned/unverified execution.
+      }
+    }
     return {
       version,
       notes: gh.body,
       pubDate: gh.published_at,
-      platforms: { [key]: { url: asset.browser_download_url } },
+      platforms: { [key]: { url: asset.browser_download_url, ...(sha256 ? { sha256 } : {}) } },
     }
   }
 
   async downloadAndInstall(): Promise<void> {
     if (!this.info) throw new Error('no update available')
     if (this.phase === 'downloading' || this.phase === 'installing') return
+
+    const policy = this.options.managedPolicy?.()
+    const isManagedFeed = Boolean(policy?.feedUrl)
+    const chinese = this.options.chinese()
+    if (!isValidSha256(this.info.sha256)) {
+      const msg = chinese
+        ? '更新清单缺少有效的 SHA-256 校验值，已拒绝自动下载安装。请前往发布页手动核验后安装。'
+        : 'Update metadata is missing a valid SHA-256 checksum; refusing automatic installation. Verify and download manually from the Releases page.'
+      this.error = msg
+      this.setPhase('error')
+      throw new Error(msg)
+    }
+    const expectedSha = this.info.sha256.trim().toLowerCase()
+    const downloadUrl = validateUpdateUrl(this.info.downloadUrl, {
+      allowHttpLoopback: isManagedFeed,
+      ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+    })
 
     mkdirSync(this.options.downloadDir, { recursive: true })
     const destination = join(this.options.downloadDir, this.info.fileName)
@@ -259,9 +314,9 @@ export class ProUpdater {
     this.setPhase('downloading')
 
     try {
-      if (existsSync(destination) && this.info.sha256) {
+      if (existsSync(destination)) {
         const existingHash = await sha256File(destination)
-        if (existingHash === this.info.sha256.toLowerCase()) {
+        if (existingHash === expectedSha) {
           this.downloadedFile = destination
           this.setPhase('downloaded')
           await this.handoffInstall(destination, this.info.availableVersion)
@@ -269,11 +324,13 @@ export class ProUpdater {
         }
       }
 
-      const res = await this.fetchImpl(this.info.downloadUrl, { signal: AbortSignal.timeout(600_000) })
+      const res = await this.fetchImpl(downloadUrl, { signal: AbortSignal.timeout(600_000) })
       if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${String(res.status)}`)
       const total = Number(res.headers.get('content-length') ?? '0')
       const tempFile = `${destination}.${randomUUID().slice(0, 8)}.part`
       let downloaded = 0
+      let lastEmittedPercent = -1
+      let lastEmittedAt = 0
       const out = createWriteStream(tempFile)
       const reader = Readable.fromWeb(res.body as never)
       for await (const chunk of reader) {
@@ -289,19 +346,25 @@ export class ProUpdater {
         }
         const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0
         this.progress = { total, downloaded, percent }
-        this.emit()
+        const now = Date.now()
+        const shouldEmit = total > 0
+          ? (percent !== lastEmittedPercent && (percent === 100 || now - lastEmittedAt >= 150))
+          : (now - lastEmittedAt >= 250)
+        if (shouldEmit) {
+          lastEmittedPercent = percent
+          lastEmittedAt = now
+          this.emit()
+        }
       }
       await new Promise<void>((resolveEnd, rejectEnd) => {
         out.once('error', rejectEnd)
         out.end(resolveEnd)
       })
 
-      if (this.info.sha256) {
-        const actual = await sha256File(tempFile)
-        if (actual !== this.info.sha256.toLowerCase()) {
-          try { unlinkSync(tempFile) } catch { /* noop */ }
-          throw new Error('installer SHA-256 verification failed')
-        }
+      const actual = await sha256File(tempFile)
+      if (actual !== expectedSha) {
+        try { unlinkSync(tempFile) } catch { /* noop */ }
+        throw new Error('installer SHA-256 verification failed')
       }
       renameSync(tempFile, destination)
       this.downloadedFile = destination
@@ -348,12 +411,14 @@ export class ProUpdater {
       if (process.platform === 'win32') {
         const child = spawn(installerFile, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
         child.unref()
-        app.quit()
+        if (this.options.quitForUpdate) this.options.quitForUpdate()
+        else app.quit()
         return
       }
       if (process.platform === 'darwin') {
         await this.installMacDmg(installerFile, version, chinese)
-        app.quit()
+        if (this.options.quitForUpdate) this.options.quitForUpdate()
+        else app.quit()
       }
     } catch (err) {
       await host?.updateTasks?.('unlock').catch(() => false)
@@ -388,19 +453,23 @@ export class ProUpdater {
       }
       const nextApp = join(stageDir, 'next.app')
       await runExec('/usr/bin/ditto', [sourceApp, nextApp], { timeout: 180_000 })
+      await runExec('/usr/bin/codesign', ['--verify', '--strict', nextApp], { timeout: 60_000 })
+      const readCertLeaf = async (bundlePath: string): Promise<string | undefined> => {
+        const res = await runExec('/usr/bin/codesign', ['-d', '-r-', bundlePath], { timeout: 30_000 })
+        const match = /certificate leaf = H"([0-9a-f]{40})"/iu.exec(`${res.stdout}\n${res.stderr}`)
+        return match?.[1]?.toLowerCase()
+      }
+      const currentLeaf = await readCertLeaf(targetApp).catch(() => undefined)
+      if (currentLeaf !== undefined) {
+        const nextLeaf = await readCertLeaf(nextApp).catch(() => undefined)
+        if (nextLeaf !== currentLeaf) {
+          throw new Error('update app signing certificate does not match the running application')
+        }
+      }
       await runExec('/usr/bin/hdiutil', ['detach', mountDir], { timeout: 30_000 })
       mounted = false
       const scriptPath = join(stageDir, 'install.sh')
-      const script = [
-        '#!/bin/sh',
-        'set -eu',
-        'root=$1; target=$2; owner=$3',
-        'i=0; while kill -0 "$owner" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 120 ] || exit 1; sleep 1; done',
-        'mv "$target" "$root/previous.app"',
-        'mv "$root/next.app" "$target"',
-        'rm -rf "$root"',
-        '/usr/bin/open -n "$target"',
-      ].join('\n')
+      const script = buildMacInstallScript()
       writeFileSync(scriptPath, `${script}\n`, { mode: 0o700 })
       chmodSync(scriptPath, 0o700)
       const child = spawn('/bin/sh', [scriptPath, stageDir, targetApp, String(process.pid)], { detached: true, stdio: 'ignore' })

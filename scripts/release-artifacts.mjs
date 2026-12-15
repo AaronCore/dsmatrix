@@ -1,7 +1,7 @@
 /**
  * The one place that knows what a release ships and what each file is called.
  *
- * This convention used to be written four times — electron-builder.yml's
+ * This convention used to be written four times — pro-builder-overlay.mjs's
  * `artifactName`, the update feed's filename regex, the GitHub Release download
  * table, and check:updater's fixtures — with nothing tying them together. Only
  * a *total* rename was caught (the feed throws when it matches nothing); a
@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url'
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
 
-/** Mirrors electron-builder.yml `artifactName`; asserted equal by the check below. */
+/** Mirrors scripts/pro-builder-overlay.mjs `artifactName`; asserted equal by the check below. */
 export const ARTIFACT_NAME_TEMPLATE = 'dsh-desktop-pro-${version}-${os}-${arch}.${ext}'
 
 /**
@@ -76,23 +76,21 @@ export function requiredPlatformKeys() {
 }
 
 /**
- * Assert electron-builder.yml still names files the way this module assumes.
+ * Assert scripts/pro-builder-overlay.mjs still names files the way this module assumes.
  * @returns {string[]} failures, empty when the two agree
  */
 export function checkArtifactNameTemplate() {
   const failures = []
-  let builderYml
+  let overlaySrc
   try {
-    builderYml = readFileSync(join(APP_DIR, 'electron-builder.yml'), 'utf8')
+    overlaySrc = readFileSync(join(APP_DIR, 'scripts', 'pro-builder-overlay.mjs'), 'utf8')
   } catch (error) {
-    return ['electron-builder.yml is unreadable: ' + (error instanceof Error ? error.message : String(error))]
+    return ['scripts/pro-builder-overlay.mjs is unreadable: ' + (error instanceof Error ? error.message : String(error))]
   }
-  const declared = builderYml.match(/^artifactName:\s*['"]?([^'"#\n]+)/m)?.[1]?.trim()
-  if (declared === undefined) {
-    failures.push('electron-builder.yml declares no artifactName')
-  } else if (declared !== ARTIFACT_NAME_TEMPLATE) {
-    failures.push('electron-builder.yml artifactName is ' + JSON.stringify(declared)
-      + ', but scripts/release-artifacts.mjs assumes ' + JSON.stringify(ARTIFACT_NAME_TEMPLATE))
+  const expectedOverlayExpr = 'dsh-desktop-pro-\\${version}-\\${os}-\\${arch}${artifactSuffix}.\\${ext}'
+  if (!overlaySrc.includes(expectedOverlayExpr)) {
+    failures.push('scripts/pro-builder-overlay.mjs artifactName does not match scripts/release-artifacts.mjs template '
+      + JSON.stringify(ARTIFACT_NAME_TEMPLATE))
   }
   return failures
 }

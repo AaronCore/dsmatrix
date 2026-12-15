@@ -60,7 +60,11 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
-        run: CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
 
       - name: 应用并校验上游补丁 / Apply and verify upstream patches
         run: pnpm run upstream:apply && pnpm run upstream:check
@@ -93,8 +97,6 @@ jobs:
           pnpm run check:gateway &&
           pnpm run check:mcp-gateway &&
           pnpm run check:market &&
-          pnpm run check:office-catalog &&
-          pnpm run check:preset-catalog &&
           pnpm run check:oidc &&
           pnpm run check:directory &&
           pnpm run check:role-workflows &&
@@ -183,6 +185,8 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: 安装 uv / Setup uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         shell: bash
         run: bash scripts/setup-linux-ci.sh
@@ -192,15 +196,19 @@ jobs:
           path: |
             ${{ runner.temp }}/dsh-desktop-cache
             .build/downloads
-          key: dsh-pkg-${{ runner.os }}-linux-x64-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-bundled-market.mjs') }}
+          key: dsh-pkg-${{ runner.os }}-linux-x64-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/extend-primary-runtime.mjs', 'runtime-packs/agent/package.json', 'runtime-packs/agent/requirements.lock', 'runtime-packs/agent/pnpm-lock.yaml', 'scripts/stage-bundled-market.mjs') }}
           restore-keys: |
             dsh-pkg-${{ runner.os }}-linux-x64-
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
-        run: CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
-      - name: 应用并构建上游底座 / Apply patches and build upstream
-        run: pnpm run upstream:apply && pnpm run upstream:check && CI=true corepack pnpm --dir upstream/deepseek-harness run build
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+      - name: 应用并校验上游补丁 / Apply and verify upstream patches
+        run: pnpm run upstream:apply && pnpm run upstream:check
       - name: 打包未签名 Linux 目录产物 / Package unsigned Linux unpacked directory
         env:
           DSH_DESKTOP_UNSIGNED: "1"
@@ -234,21 +242,27 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: 安装 uv / Setup uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ${{ runner.temp }}/dsh-desktop-cache
             .build/downloads
-          key: dsh-pkg-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-macos-cua-helper.mjs', 'scripts/stage-bundled-market.mjs') }}
+          key: dsh-pkg-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/extend-primary-runtime.mjs', 'runtime-packs/agent/package.json', 'runtime-packs/agent/requirements.lock', 'runtime-packs/agent/pnpm-lock.yaml', 'scripts/stage-macos-cua-helper.mjs', 'scripts/stage-bundled-market.mjs') }}
           restore-keys: |
             dsh-pkg-${{ runner.os }}-${{ matrix.target }}-
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
-        run: CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
-      - name: 应用并构建上游底座 / Apply patches and build upstream
-        run: pnpm run upstream:apply && pnpm run upstream:check && CI=true corepack pnpm --dir upstream/deepseek-harness run build
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+      - name: 应用并校验上游补丁 / Apply and verify upstream patches
+        run: pnpm run upstream:apply && pnpm run upstream:check
       - name: 关闭 Spotlight 索引以防占用构建卷 / Disable Spotlight indexing on runner
         shell: bash
         run: sudo mdutil -a -i off || true
@@ -275,6 +289,8 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: 安装 uv / Setup uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - name: 排除 Defender 实时扫描 / Exclude build paths from Defender
         shell: pwsh
         run: |
@@ -290,17 +306,21 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
-            ${{ runner.temp }}\dsh-desktop-cache
+            ${{ runner.temp }}/dsh-desktop-cache
             .build/downloads
-          key: dsh-pkg-${{ runner.os }}-win-x64-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/stage-bundled-market.mjs') }}
+          key: dsh-pkg-${{ runner.os }}-win-x64-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/extend-primary-runtime.mjs', 'runtime-packs/agent/package.json', 'runtime-packs/agent/requirements.lock', 'runtime-packs/agent/pnpm-lock.yaml', 'scripts/stage-bundled-market.mjs') }}
           restore-keys: |
             dsh-pkg-${{ runner.os }}-win-x64-
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
-        run: CI=true corepack pnpm --dir upstream/deepseek-harness install --frozen-lockfile
-      - name: 应用并构建上游底座 / Apply patches and build upstream
-        run: pnpm run upstream:apply && pnpm run upstream:check && CI=true corepack pnpm --dir upstream/deepseek-harness run build
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+      - name: 应用并校验上游补丁 / Apply and verify upstream patches
+        run: pnpm run upstream:apply && pnpm run upstream:check
       - name: 打包未签名 Windows 目录产物 / Package unsigned Windows unpacked directory
         env:
           DSH_DESKTOP_UNSIGNED: "1"

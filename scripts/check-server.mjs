@@ -723,6 +723,11 @@ try {
   assert.equal(existsSync(join(joinHome, 'enterprise', 'session.json')), false, 'declining signs nobody in')
   assert.deepEqual(await personal.joinOrganisation(joining.address, async () => true), { ok: true, organization: 'Acme' })
   assert.deepEqual(JSON.parse(readFileSync(joinedFile, 'utf8')), { ...enrollment.value }, 'the keys written are the organisation\'s, received after sign-in')
+  // Pre-boot onboarding joins in the same process: reloading the managed source activates enterprise mode immediately without a second sign-in.
+  assert.equal(personal.active(), false)
+  personal.reloadManagedSource()
+  assert.equal(personal.active(), true)
+  assert.deepEqual(await personal.prepare(false), { kind: 'ready' }, 'reloading right after pre-boot onboarding join needs no second sign-in')
   const member = controllerFor()
   assert.equal(member.source.kind, 'server')
   assert.equal(member.status().joined, true)

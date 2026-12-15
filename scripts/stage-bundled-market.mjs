@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import semver from 'semver'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const CACHE_DIR = join(ROOT_DIR, '.build', 'downloads')
@@ -51,46 +52,61 @@ async function ensureTarball() {
   return tarballPath
 }
 
-function findPnpmPackageDir(pkgName) {
+function findPnpmPackageDir(pkgName, range) {
   const roots = [
     join(ROOT_DIR, 'node_modules', '.pnpm'),
     join(ROOT_DIR, 'upstream', 'deepseek-harness', 'node_modules', '.pnpm'),
   ]
   const safePrefix = `${pkgName.replaceAll('/', '+')}@`
+  const matches = []
   for (const pnpmRoot of roots) {
     if (!existsSync(pnpmRoot)) continue
     for (const entry of readdirSync(pnpmRoot)) {
       if (!entry.startsWith(safePrefix)) continue
       const candidate = join(pnpmRoot, entry, 'node_modules', pkgName)
-      if (existsSync(join(candidate, 'package.json'))) return candidate
+      const pkgPath = join(candidate, 'package.json')
+      if (!existsSync(pkgPath)) continue
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+        if (pkg.name !== pkgName || typeof pkg.version !== 'string') continue
+        if (typeof range === 'string' && range.trim() !== '' && semver.validRange(range) !== null) {
+          if (!semver.satisfies(pkg.version, range, { includePrerelease: true })) continue
+        }
+        matches.push({ candidate, version: pkg.version })
+      } catch {
+        // skip unreadable candidate
+      }
     }
   }
-  return undefined
+  matches.sort((a, b) => semver.rcompare(a.version, b.version))
+  return matches[0]?.candidate
 }
 
 function copyRuntimeDependencies(rootManifest, targetNodeModules) {
   const visited = new Set()
-  const queue = Object.keys(rootManifest.dependencies ?? {})
+  const queue = Object.entries(rootManifest.dependencies ?? {})
   while (queue.length > 0) {
-    const depName = queue.shift()
+    const entry = queue.shift()
+    if (!entry) continue
+    const [depName, depRange] = entry
     if (!depName || visited.has(depName)) continue
     visited.add(depName)
     const dst = join(targetNodeModules, depName)
     if (existsSync(join(dst, 'package.json'))) {
       const existingManifest = JSON.parse(readFileSync(join(dst, 'package.json'), 'utf8'))
-      for (const nested of Object.keys(existingManifest.dependencies ?? {})) {
+      for (const nested of Object.entries(existingManifest.dependencies ?? {})) {
         queue.push(nested)
       }
       continue
     }
-    const src = findPnpmPackageDir(depName)
+    const src = findPnpmPackageDir(depName, typeof depRange === 'string' ? depRange : undefined)
     if (!src) {
-      throw new Error(`stage-bundled-market: missing dependency "${depName}" in workspace pnpm store`)
+      throw new Error(`stage-bundled-market: missing dependency "${depName}@${String(depRange)}" in workspace pnpm store`)
     }
     mkdirSync(join(dst, '..'), { recursive: true })
     cpSync(src, dst, { recursive: true, dereference: true })
     const depManifest = JSON.parse(readFileSync(join(dst, 'package.json'), 'utf8'))
-    for (const nested of Object.keys(depManifest.dependencies ?? {})) {
+    for (const nested of Object.entries(depManifest.dependencies ?? {})) {
       queue.push(nested)
     }
   }

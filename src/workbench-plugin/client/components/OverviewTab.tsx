@@ -84,19 +84,23 @@ export function OverviewTab({
   if (ent === undefined || ent.mode === 'personal') return null
   const problems = ent.problems ?? []
   const policy = ent.policy
-  const models = policy?.models ?? []
-  const deniedLabel = policy !== undefined && policy.deniedTools.length > 0
-    ? formatDeniedTools(policy.deniedTools, chinese)
+  const models = Array.isArray(policy?.models) ? policy.models : []
+  const deniedTools = Array.isArray(policy?.deniedTools) ? policy.deniedTools : []
+  const deniedLabel = deniedTools.length > 0
+    ? formatDeniedTools(deniedTools, chinese)
     : ''
-  const topQuotas = quotas.slice(0, 3)
+  const safeQuotas = Array.isArray(quotas) ? quotas : []
+  const safeSkills = Array.isArray(skills) ? skills : []
+  const safeMcps = Array.isArray(mcps) ? mcps : []
+  const topQuotas = safeQuotas.slice(0, 3)
 
-  const skillsInstalled = skills.filter(s => s.installed).length
-  const skillsRequired = skills.filter(s => s.distribution === 'everyone' || s.distribution === 'profile').length
-  const mcpsEnabled = mcps.filter(m => m.installed).length
-  const mcpsEveryone = mcps.filter(m => m.distribution === 'everyone').length
-  const exhaustedCount = quotas.filter(q => q.spent).length
+  const skillsInstalled = safeSkills.filter(s => s.installed).length
+  const skillsRequired = safeSkills.filter(s => s.distribution === 'everyone' || s.distribution === 'profile').length
+  const mcpsEnabled = safeMcps.filter(m => m.installed).length
+  const mcpsEveryone = safeMcps.filter(m => m.distribution === 'everyone').length
+  const exhaustedCount = safeQuotas.filter(q => q.spent).length
 
-  const canChangePassword = ent.mode === 'server' && account !== null && account.user.hasPassword && onChangePassword !== undefined
+  const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
 
   const handleRevoke = async (id: string): Promise<void> => {
     if (onRevokeDevice === undefined || revokingId !== null) return
@@ -252,7 +256,7 @@ export function OverviewTab({
             </dd>
           </dl>
 
-          <details style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.16))' }}>
+          <details style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.16))' }}>
             <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
               {t('wb.overview.techDetails')}
             </summary>

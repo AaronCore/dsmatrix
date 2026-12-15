@@ -247,11 +247,21 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   }
   // Switching either way restarts the client; refresh only before freeze / prepare.
   let personalChosen = isPersonalAllowed() && existsSync(personalChoicePath)
-  /** Re-read enrollment after client-home migration. Call only before freeze / prepare. */
+  /** Re-read enrollment after client-home migration or pre-boot onboarding join. Call only before freeze / prepare. */
   function reloadManagedSource(): void {
+    const previous = source
     source = loadManagedSource(options.managedDir, root)
     joined = source.kind === 'server' && source.joined === true
     personalChosen = isPersonalAllowed() && existsSync(personalChoicePath)
+    if (
+      source.kind !== 'server'
+      || personalChosen
+      || previous.kind !== 'server'
+      || previous.enrollment.server !== source.enrollment.server
+      || previous.enrollment.organization.id !== source.enrollment.organization.id
+    ) {
+      session = undefined
+    }
   }
   let session: ServerSession | undefined
   let problems: string[] = []
@@ -476,6 +486,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
     removeManagedConfiguration({ dshHome: dshHome() })
     rmSync(statePath, { force: true })
+    rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
     if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
     else clearRetiredNotice()
     const current = serverSession()

@@ -46,24 +46,33 @@ index 1a052ded7c..f21df8d029 100644
    for (const [key, value] of Object.entries(env)) {
      validateNoNullByte(`options.env['${key}']`, key)
 diff --git a/packages/subprocess/subprocess-local/src/spawn.ts b/packages/subprocess/subprocess-local/src/spawn.ts
-index 1b5c078ac6..f6fa5db892 100644
+index 1b5c078ac6..e560e1f762 100644
 --- a/packages/subprocess/subprocess-local/src/spawn.ts
 +++ b/packages/subprocess/subprocess-local/src/spawn.ts
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
   */
  
  import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from 'node:child_process'
++import { realpathSync } from 'node:fs'
 +import { resolve } from 'node:path'
  import type { Readable } from 'node:stream'
  import { setTimeout as sleepMs } from 'node:timers/promises'
  import { scrubbedParentEnv, SubprocessError } from '@deepseek-ai/dsh-subprocess'
-@@ -53,6 +54,34 @@ export function childEnv(extra?: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv
+@@ -53,6 +55,42 @@ export function childEnv(extra?: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv
    return Object.fromEntries(entries)
  }
  
++function canonicalizeExecutablePath(target: string): string {
++  try {
++    return realpathSync.native(target)
++  } catch {
++    return resolve(target)
++  }
++}
++
 +function isSameExecutablePath(left: string, right: string): boolean {
-+  const resolvedLeft = resolve(left)
-+  const resolvedRight = resolve(right)
++  const resolvedLeft = canonicalizeExecutablePath(left)
++  const resolvedRight = canonicalizeExecutablePath(right)
 +  return process.platform === 'win32'
 +    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
 +    : resolvedLeft === resolvedRight
@@ -92,7 +101,7 @@ index 1b5c078ac6..f6fa5db892 100644
  /** Injectable process, spill, and platform operations. */
  export interface SpawnInternals {
    /** Process spawner (defaults to `node:child_process` `spawn`). */
-@@ -474,7 +503,7 @@ export function spawnSubprocess(spec: SubprocessSpawnSpec, internals: SpawnInter
+@@ -474,7 +512,7 @@ export function spawnSubprocess(spec: SubprocessSpawnSpec, internals: SpawnInter
    }
    const child = (internals.spawn ?? spawn)(program as string, args, {
      cwd: spec.cwd,

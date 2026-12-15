@@ -10,13 +10,14 @@ esac
 if update-alternatives --query dsh-desktop >/dev/null 2>&1; then
     update-alternatives --remove dsh-desktop '/opt/DSH Desktop Pro/dsh-desktop'
 fi
-profile_target='/etc/apparmor.d/dsh-desktop-deb'
-if [ -f "$profile_target" ]; then
-    if apparmor_status --enabled >/dev/null 2>&1 && ! ischroot; then
-        apparmor_parser --remove "$profile_target"
+for profile_target in '/etc/apparmor.d/dsh-desktop-deb' '/etc/apparmor.d/dsh-desktop'; do
+    if [ -f "$profile_target" ]; then
+        if command -v apparmor_parser >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1 && ! ischroot; then
+            apparmor_parser --remove "$profile_target" || true
+        fi
+        rm -f "$profile_target"
     fi
-    rm -f "$profile_target"
-fi
+done
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database /usr/share/applications || true
 fi

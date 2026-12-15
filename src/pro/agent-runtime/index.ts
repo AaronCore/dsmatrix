@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, posix } from 'node:path'
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { dump } from 'js-yaml'
 import type { AgentRuntimePolicy, AgentRuntimePythonMode, DeviceAgentRuntimeReport } from '@dsh-desktop-pro/protocol'
 
@@ -429,10 +429,17 @@ export function cleanupLegacyAgentRuntime(clientHome: string): boolean {
   return true
 }
 
-export function currentRuntimePlatformKey(): 'win-x64' | 'mac-arm64' | undefined {
-  if (process.platform === 'win32' && process.arch === 'x64') return 'win-x64'
-  if (process.platform === 'darwin' && process.arch === 'arm64') return 'mac-arm64'
+export function currentRuntimePlatformKey(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): 'win-x64' | 'mac-arm64' | undefined {
+  if (platform === 'win32' && arch === 'x64') return 'win-x64'
+  if (platform === 'darwin' && arch === 'arm64') return 'mac-arm64'
   return undefined
+}
+
+export function clearCustomAgentRuntime(clientHome: string): void {
+  rmSync(join(clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
 }
 
 export function resolveEffectiveAgentRuntime(options: {
@@ -443,12 +450,20 @@ export function resolveEffectiveAgentRuntime(options: {
   platform?: NodeJS.Platform
 }): AgentRuntimeState {
   const customStateFile = join(options.clientHome, 'runtimes', 'custom-agent', 'active.json')
+  const platformKey = currentRuntimePlatformKey(options.platform)
+  const expectedPin = platformKey !== undefined ? options.policy?.packages?.[platformKey] : undefined
   let customDir: string | undefined
   let customVersion: string | undefined
-  if (existsSync(customStateFile)) {
+  if (expectedPin !== undefined && existsSync(customStateFile)) {
     try {
-      const record = JSON.parse(readFileSync(customStateFile, 'utf8')) as { dir?: string; version?: string }
-      if (typeof record.dir === 'string' && existsSync(join(record.dir, 'runtime.json'))) {
+      const record = JSON.parse(readFileSync(customStateFile, 'utf8')) as {
+        dir?: string
+        version?: string
+        sha256?: string
+      }
+      const matchesSha = typeof record.sha256 === 'string'
+        && record.sha256.toLowerCase() === expectedPin.sha256.toLowerCase()
+      if (matchesSha && typeof record.dir === 'string' && existsSync(join(record.dir, 'runtime.json'))) {
         customDir = record.dir
         customVersion = typeof record.version === 'string' ? record.version : undefined
       }
@@ -557,7 +572,8 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   return {
     ...(platform !== undefined ? { platform } : {}),
     supportedPlatform: platform !== undefined,
-    hasBuiltinPack: true,
+    hasBuiltinPack: state.bundledReady,
+    managedByUnifiedRuntime: true,
     mode: state.mode,
     enterpriseActive: options.enterpriseActive,
     enterpriseEnforced: options.enterpriseEnforced,
@@ -577,6 +593,64 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   }
 }
 
+export function assertSafeArchiveEntries(entries: readonly string[]): void {
+  for (const rawEntry of entries) {
+    const entry = rawEntry.replace(/\r$/u, '')
+    if (entry === '') continue
+    if (entry.includes('\0')) {
+      throw new Error(`unsafe archive entry contains NUL byte: ${JSON.stringify(entry)}`)
+    }
+    if (entry.startsWith('/') || entry.startsWith('\\') || /^[a-zA-Z]:/u.test(entry)) {
+      throw new Error(`unsafe archive entry uses absolute path: ${entry}`)
+    }
+    const segments = entry.split(/[/\\]/u)
+    if (segments.some((segment) => segment === '..')) {
+      throw new Error(`unsafe archive entry escapes target directory: ${entry}`)
+    }
+  }
+}
+
+export function assertSafeExtractedTree(rootDir: string): void {
+  const canonicalRoot = realpathSync(rootDir)
+  const stack: string[] = [canonicalRoot]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current) continue
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const fullPath = join(current, entry.name)
+      const st = lstatSync(fullPath)
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(fullPath)
+        const resolvedTarget = isAbsolute(linkTarget)
+          ? resolve(linkTarget)
+          : resolve(dirname(fullPath), linkTarget)
+        let canonicalTarget = resolvedTarget
+        try {
+          canonicalTarget = realpathSync(fullPath)
+        } catch {
+          // broken symlink: still validate lexical resolved target
+        }
+        const rel = relative(canonicalRoot, canonicalTarget)
+        if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+          throw new Error(`unsafe symlink in extracted runtime escapes staging directory: ${entry.name} -> ${linkTarget}`)
+        }
+        continue
+      }
+      if (st.isDirectory()) {
+        stack.push(fullPath)
+      }
+    }
+  }
+}
+
+export function isZipArchiveUrl(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).pathname.toLowerCase().endsWith('.zip')
+  } catch {
+    return (rawUrl.split(/[?#]/u, 1)[0] ?? '').toLowerCase().endsWith('.zip')
+  }
+}
+
 export async function installEnterpriseCustomRuntime(options: {
   clientHome: string
   version: string
@@ -584,9 +658,11 @@ export async function installEnterpriseCustomRuntime(options: {
   sha256: string
   fetchFn?: typeof fetch
 }): Promise<{ dir: string; version: string }> {
-  const targetDir = join(options.clientHome, 'runtimes', 'custom-agent', options.version)
+  const shortSha = options.sha256.slice(0, 12).toLowerCase()
+  const dirName = options.version.toLowerCase() === shortSha ? shortSha : `${options.version}-${shortSha}`
+  const targetDir = join(options.clientHome, 'runtimes', 'custom-agent', dirName)
   if (existsSync(join(targetDir, 'runtime.json'))) {
-    writeActiveCustomRuntime(options.clientHome, targetDir, options.version)
+    writeActiveCustomRuntime(options.clientHome, targetDir, options.version, options.sha256)
     return { dir: targetDir, version: options.version }
   }
 
@@ -609,13 +685,22 @@ export async function installEnterpriseCustomRuntime(options: {
   writeFileSync(archiveFile, archiveBytes)
 
   try {
-    if (options.url.endsWith('.zip')) {
+    if (isZipArchiveUrl(options.url)) {
+      const listOut = execFileSync(
+        process.platform === 'win32' ? 'tar.exe' : 'unzip',
+        process.platform === 'win32' ? ['-tf', archiveFile] : ['-Z1', archiveFile],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      assertSafeArchiveEntries(listOut.split('\n'))
       execFileSync(process.platform === 'win32' ? 'tar.exe' : 'unzip',
         process.platform === 'win32' ? ['-xf', archiveFile, '-C', stagingDir] : ['-q', archiveFile, '-d', stagingDir],
         { stdio: 'pipe' })
     } else {
-      execFileSync('tar', ['-xzf', archiveFile, '-C', stagingDir], { stdio: 'pipe' })
+      const listOut = execFileSync('tar', ['-tzf', archiveFile], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      assertSafeArchiveEntries(listOut.split('\n'))
+      execFileSync('tar', process.platform === 'win32' ? ['-xzf', archiveFile, '-C', stagingDir] : ['--no-same-owner', '-xzf', archiveFile, '-C', stagingDir], { stdio: 'pipe' })
     }
+    assertSafeExtractedTree(stagingDir)
     const nested = join(stagingDir, 'primary-runtime')
     const resolvedRoot = existsSync(join(nested, 'runtime.json')) ? nested : stagingDir
     if (!existsSync(join(resolvedRoot, 'runtime.json'))) {
@@ -629,7 +714,7 @@ export async function installEnterpriseCustomRuntime(options: {
       cpSync(resolvedRoot, targetDir, { recursive: true, force: true })
       rmSync(resolvedRoot, { recursive: true, force: true })
     }
-    writeActiveCustomRuntime(options.clientHome, targetDir, options.version)
+    writeActiveCustomRuntime(options.clientHome, targetDir, options.version, options.sha256)
     return { dir: targetDir, version: options.version }
   } finally {
     rmSync(archiveFile, { force: true })
@@ -637,8 +722,12 @@ export async function installEnterpriseCustomRuntime(options: {
   }
 }
 
-function writeActiveCustomRuntime(clientHome: string, dir: string, version: string): void {
+function writeActiveCustomRuntime(clientHome: string, dir: string, version: string, sha256: string): void {
   const customRoot = join(clientHome, 'runtimes', 'custom-agent')
   mkdirSync(customRoot, { recursive: true })
-  writeFileSync(join(customRoot, 'active.json'), `${JSON.stringify({ dir, version }, null, 2)}\n`, 'utf8')
+  writeFileSync(
+    join(customRoot, 'active.json'),
+    `${JSON.stringify({ dir, version, sha256: sha256.toLowerCase() }, null, 2)}\n`,
+    'utf8',
+  )
 }

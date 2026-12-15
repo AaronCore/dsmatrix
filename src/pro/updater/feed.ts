@@ -36,6 +36,66 @@ export interface DesktopUpdatePresentation {
   readonly failure?: 'check' | 'download' | 'install'
 }
 
+export const DEFAULT_ALLOWED_UPDATE_HOSTS: ReadonlySet<string> = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+])
+
+export function isValidSha256(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/iu.test(value.trim())
+}
+
+export function parseSha256Sums(content: string, assetName: string): string | undefined {
+  for (const line of content.split(/\r?\n/u)) {
+    const match = /^\s*([0-9a-f]{64})\s+\*?(.+?)\s*$/iu.exec(line)
+    if (!match) continue
+    const file = (match[2] ?? '').replace(/^\.\//u, '')
+    if (file === assetName) return match[1]?.toLowerCase()
+  }
+  return undefined
+}
+
+export function validateUpdateUrl(
+  rawUrl: string,
+  options: { allowHttpLoopback?: boolean; allowedHosts?: ReadonlySet<string> } = {},
+): string {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error(`invalid update URL: ${rawUrl}`)
+  }
+  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+  if (parsed.protocol !== 'https:') {
+    if (!(options.allowHttpLoopback === true && parsed.protocol === 'http:' && isLoopback)) {
+      throw new Error(`update URL must use HTTPS: ${parsed.origin}`)
+    }
+  }
+  if (options.allowedHosts !== undefined && !options.allowedHosts.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`update download host is not allowed: ${parsed.hostname}`)
+  }
+  return parsed.toString()
+}
+
+export function buildMacInstallScript(): string {
+  return [
+    '#!/bin/sh',
+    'set -eu',
+    'root=$1; target=$2; owner=$3',
+    'i=0; while kill -0 "$owner" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 120 ] || exit 1; sleep 1; done',
+    'mv "$target" "$root/previous.app"',
+    'if ! mv "$root/next.app" "$target"; then',
+    '  mv "$root/previous.app" "$target" || true',
+    '  exit 1',
+    'fi',
+    'rm -rf "$root"',
+    '/usr/bin/open -n "$target"',
+  ].join('\n')
+}
+
 export function safeDownloadFileName(fileName: string): string {
   const trimmed = fileName.replace(/[\\/:]/gu, '_').replace(/[. ]+$/u, '')
   if (trimmed === '' || trimmed === '.' || trimmed === '..') {

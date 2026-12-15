@@ -1,8 +1,8 @@
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
-index 5e6fea219f..20c4609e70 100644
+index 5e6fea219f..308f4b3538 100644
 --- a/apps/desktop-host/src/index.ts
 +++ b/apps/desktop-host/src/index.ts
-@@ -45,7 +45,10 @@ async function main(): Promise<void> {
+@@ -45,10 +45,17 @@ async function main(): Promise<void> {
    const { values, positionals: [pnpm, nodeBin] } = parseArgs({
      args: process.argv.slice(5),
      allowPositionals: true,
@@ -14,22 +14,29 @@ index 5e6fea219f..20c4609e70 100644
    })
    const receiverPath = values['frame-receiver-path']
    if (receiverPath !== undefined && !isAbsolute(receiverPath)) throw new Error('--frame-receiver-path must be absolute')
-@@ -58,7 +61,7 @@ async function main(): Promise<void> {
++  const patchFiles = values['patch-file'] ?? []
++  for (const patchFile of patchFiles) {
++    if (!isAbsolute(patchFile)) throw new Error('--patch-file must be absolute')
++  }
+   // Set before the launch-environment snapshot and profile evaluation; empty means the payload sits beside the runtime directory.
+   process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
+   const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+@@ -58,7 +65,7 @@ async function main(): Promise<void> {
      environment: loadLayeredEnv('dsh'),
      profile: 'desktop',
      resolvedProfile: { profile, installAnchor },
 -    patchFiles: [],
-+    patchFiles: values['patch-file'] ?? [],
++    patchFiles,
      args: ['--no-open', '--host', '127.0.0.1', '--port', '0'],
      ...(pnpm === undefined ? {} : {
        packageManager: {
 diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
-index 3eac24036c..f00d30ef8c 100644
+index 3eac24036c..c3cec0926a 100644
 --- a/apps/desktop/src/host-process.ts
 +++ b/apps/desktop/src/host-process.ts
 @@ -1,6 +1,7 @@
  /** Electron Node-mode child lifecycle for the shared Web application. */
- 
+
  import { spawn, type ChildProcess, type Serializable } from 'node:child_process'
 +import { existsSync } from 'node:fs'
  import { DesktopParentAuthentication } from './parent-authentication.ts'
@@ -42,9 +49,18 @@ index 3eac24036c..f00d30ef8c 100644
 +  /** Additional Cordis overlay patch files applied above profile and home patches. */
 +  readonly patchFiles?: readonly string[]
  }
- 
+
  /** One Web backend running under the Electron executable in Node mode. */
-@@ -255,6 +258,12 @@ export class DesktopHostProcess {
+@@ -217,6 +220,8 @@ export class DesktopHostProcess {
+   readonly #authentication = new DesktopParentAuthentication()
+   private runId: PluginOperationRunId | undefined
+   private child: ChildProcess | undefined
++  /** Current Host child process PID while spawned. */
++  get pid(): number | undefined { return this.child?.pid }
+   private readyResolve!: (ready: DesktopHostReady) => void
+   private readyReject!: (error: Error) => void
+   private readonly readyPromise = new Promise<DesktopHostReady>((resolve, reject) => {
+@@ -255,6 +260,12 @@ export class DesktopHostProcess {
      if (this.child !== undefined) return this.readyPromise
      const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
      const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
@@ -57,7 +73,7 @@ index 3eac24036c..f00d30ef8c 100644
      const child = spawn(this.node, [
        '--expose-internals',
        ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
-@@ -265,6 +274,7 @@ export class DesktopHostProcess {
+@@ -265,6 +276,7 @@ export class DesktopHostProcess {
        primaryRuntime ?? '',
        ...packageManager === undefined ? [] : [packageManager.pnpm, packageManager.nodeBin],
        ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),

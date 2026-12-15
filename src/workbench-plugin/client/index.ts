@@ -51,6 +51,7 @@ export function apply(ctx: CordisClientContext): void {
   let currentSidebarKey = ''
   let currentHasFooter = false
   let currentHasBranding = false
+  let lastNotifiedHasSidebar: boolean | undefined
   let pinEpoch = 0
   let currentPanelId = WORKBENCH_PANEL_ID
   let navMountCount = 0
@@ -224,8 +225,9 @@ export function apply(ctx: CordisClientContext): void {
       clearEnterpriseFooter()
     } else if (wantsFooter && !currentHasFooter) {
       currentHasFooter = true
-      disposeEnterpriseFooter = ctx.slots.inject('shell.bottom', () => ctx.slots.register({
-        name: 'shell.bottom',
+      disposeEnterpriseFooter = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+        name: 'shell.overlay',
+        id: 'dsh-desktop-pro.status-toast',
         locale: NS,
         inject: () => ({
           hooks: { workbench: controller.store },
@@ -254,7 +256,11 @@ export function apply(ctx: CordisClientContext): void {
       }
     }
 
-    bridge.workbench?.notifyMounted({ mounted: true, hasSidebar: status !== null })
+    const hasSidebar = status !== null
+    if (lastNotifiedHasSidebar !== hasSidebar) {
+      lastNotifiedHasSidebar = hasSidebar
+      bridge.workbench?.notifyMounted({ mounted: true, hasSidebar })
+    }
   }
 
   ctx.effect(() => {
@@ -267,6 +273,7 @@ export function apply(ctx: CordisClientContext): void {
       clearBranding()
       clearEnterpriseFooter()
       clearSidebarPanel()
+      lastNotifiedHasSidebar = undefined
       bridge.workbench?.notifyMounted({ mounted: false, hasSidebar: false })
     }
   }, 'dsh-desktop-workbench: dynamic slots')

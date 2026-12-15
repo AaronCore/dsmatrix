@@ -1,9 +1,11 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { validateDesiredState, type DesiredState } from '@dsh-desktop-pro/protocol'
 import { LOCKED_PATCH_IDS } from './reconcile.ts'
 
 export const DESKTOP_PLUGIN_POLICY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY'
+export const DESKTOP_PLUGIN_POLICY_KEY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY_KEY'
 
 export interface PluginPolicySnapshot {
   available: boolean
@@ -17,6 +19,35 @@ export interface SerializedDesktopPluginPolicy {
   readonly blocked: readonly string[]
   readonly required: readonly string[]
   readonly lockedIds: readonly string[]
+  readonly hmac?: string
+}
+
+export function createDesktopPluginPolicyKey(): string {
+  return randomBytes(32).toString('hex')
+}
+
+export function computeDesktopPluginPolicyHmac(
+  policy: Omit<SerializedDesktopPluginPolicy, 'hmac'>,
+  keyHex: string,
+): string {
+  const canonical = JSON.stringify({
+    available: policy.available === true,
+    blocked: [...policy.blocked],
+    required: [...policy.required],
+    lockedIds: [...policy.lockedIds],
+  })
+  return createHmac('sha256', Buffer.from(keyHex, 'hex')).update(canonical).digest('hex')
+}
+
+export function verifyDesktopPluginPolicyHmac(
+  policy: SerializedDesktopPluginPolicy,
+  keyHex: string,
+): boolean {
+  if (typeof policy.hmac !== 'string' || !/^[0-9a-f]{64}$/iu.test(policy.hmac)) return false
+  const expected = computeDesktopPluginPolicyHmac(policy, keyHex)
+  const actualBuf = Buffer.from(policy.hmac.toLowerCase(), 'hex')
+  const expectedBuf = Buffer.from(expected, 'hex')
+  return actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf)
 }
 
 export function serializeDesktopPluginPolicy(state: DesiredState | undefined): SerializedDesktopPluginPolicy {
@@ -40,10 +71,17 @@ export function serializeDesktopPluginPolicy(state: DesiredState | undefined): S
   }
 }
 
-export function writeDesktopPluginPolicyFile(policyFilePath: string, policy: SerializedDesktopPluginPolicy): string {
+export function writeDesktopPluginPolicyFile(
+  policyFilePath: string,
+  policy: SerializedDesktopPluginPolicy,
+  hmacKeyHex?: string,
+): string {
   mkdirSync(dirname(policyFilePath), { recursive: true })
+  const payload: SerializedDesktopPluginPolicy = hmacKeyHex
+    ? { ...policy, hmac: computeDesktopPluginPolicyHmac(policy, hmacKeyHex) }
+    : policy
   const temporary = `${policyFilePath}.${String(process.pid)}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 })
+  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
   try {
     renameSync(temporary, policyFilePath)
   } catch {

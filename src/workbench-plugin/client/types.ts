@@ -186,10 +186,10 @@ export interface DesktopBridge {
     subscribe?(listener: (status: ConnectionStatus) => void): () => void
   }
   agentRuntime?: {
-    setSource(source: 'auto' | 'bundled'): Promise<{ saved: boolean; needsInstall?: boolean; error?: string }>
+    setSource(source: 'auto' | 'bundled'): Promise<{ saved: boolean; needsInstall?: boolean; restartRequired?: boolean; error?: string }>
     importZip(): Promise<{ ok: boolean; version?: string; activated?: boolean; error?: string; cancelled?: boolean }>
     installBuiltin?(): Promise<{ ok: boolean; version?: string; error?: string }>
-    recheck?(): Promise<{ ok: boolean; error?: string }>
+    recheck?(): Promise<{ ok: boolean; restartRequired?: boolean; error?: string }>
     repair(): Promise<{ ok: boolean; error?: string }>
     remove(): Promise<{ ok: boolean; error?: string }>
     cleanupLegacy?(): Promise<{ ok: boolean; removed?: boolean; error?: string }>

@@ -35,6 +35,7 @@ export interface AgentRuntimeDiagnosticsView {
   platform?: 'win-x64' | 'mac-arm64'
   supportedPlatform: boolean
   hasBuiltinPack?: boolean
+  managedByUnifiedRuntime?: boolean
   mode: 'bundled' | 'local-first'
   enterpriseActive: boolean
   enterpriseEnforced: boolean
@@ -416,6 +417,11 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
     }
   }
 
+  const unified = a.managedByUnifiedRuntime === true
+  const resolvedPrimaryCta: AgentRuntimeUiModel['primaryCta'] = unified && (primaryCta === 'install-builtin' || primaryCta === 'repair')
+    ? 'none'
+    : primaryCta
+
   return {
     pythonLabel,
     pythonTone,
@@ -432,18 +438,18 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
     effectiveSource,
     sourceLocked,
     sourceNote,
-    canImport: a.supportedPlatform && a.hardened !== true,
-    showInstallBuiltin: canUseBuiltinSource && !a.enterpriseActive && !a.installedVersion,
+    canImport: !unified && a.supportedPlatform && a.hardened !== true,
+    showInstallBuiltin: !unified && canUseBuiltinSource && !a.enterpriseActive && !a.installedVersion,
     installBuiltinLabel: a.installedVersion
       ? (chinese ? '重新安装内置运行时' : 'Reinstall built-in runtime')
       : (chinese ? '一键安装内置运行时' : 'Install built-in runtime'),
-    showRepair: a.hardened !== true && (Boolean(a.installedVersion) || a.integrity === 'corrupted'),
-    showRemove: !a.enterpriseActive && Boolean(a.installedVersion) && a.hardened !== true,
+    showRepair: !unified && a.hardened !== true && (Boolean(a.installedVersion) || a.integrity === 'corrupted'),
+    showRemove: !unified && !a.enterpriseActive && Boolean(a.installedVersion) && a.hardened !== true,
     heroTone,
     heroTitle,
     heroSummary,
-    primaryCta,
-    primaryCtaLabel,
+    primaryCta: resolvedPrimaryCta,
+    primaryCtaLabel: resolvedPrimaryCta === 'none' ? '' : primaryCtaLabel,
     friendlyLastError: formatAgentRuntimeError(a.lastError, chinese),
     capabilityItems,
   }

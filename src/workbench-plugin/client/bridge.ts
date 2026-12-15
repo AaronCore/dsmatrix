@@ -99,6 +99,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
 
   let disposed = false
   let statusGeneration = 0
+  let updateGeneration = 0
   let skillsGeneration = 0
   let submissionsGeneration = 0
   let mcpsGeneration = 0
@@ -120,9 +121,10 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const refreshUpdate = async (): Promise<void> => {
+    const gen = ++updateGeneration
     try {
       const next = await bridge.update.getStatus()
-      if (!disposed) store.patch({ update: next })
+      if (!disposed && gen === updateGeneration) store.patch({ update: next })
     } catch {
       /* Update status stays optional; button remains clickable for manual check. */
     }
@@ -230,18 +232,24 @@ export function createWorkbenchController(bridge: DesktopBridge) {
 
   const unsubStatus = bridge.connection.subscribe?.((next) => {
     if (disposed) return
+    ++statusGeneration
     const prevEnt = store.getSnapshot().status?.enterprise
     const prevRevision = prevEnt?.revision
     const nextEnt = next.enterprise
     store.patch({ status: next, statusError: null })
     if (nextEnt === undefined || nextEnt.mode === 'personal') {
       if (prevEnt !== undefined && prevEnt.mode !== 'personal') {
+        ++skillsGeneration
+        ++submissionsGeneration
+        ++mcpsGeneration
+        ++quotasGeneration
+        ++accountGeneration
         store.patch({
-          skills: [], skillsLoaded: false, skillsError: null,
-          mcps: [], mcpsLoaded: false, mcpsError: null,
-          quotas: [], quotasLoaded: false, quotasError: null,
-          account: null, accountError: null,
-          skillSubmissions: [],
+          skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
+          mcps: [], mcpsLoading: false, mcpsLoaded: false, mcpsError: null,
+          quotas: [], quotasLoading: false, quotasLoaded: false, quotasError: null,
+          account: null, accountLoading: false, accountError: null,
+          skillSubmissions: [], skillSubmissionsLoaded: false,
         })
       }
       return
@@ -255,7 +263,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   })
 
   const unsubUpdate = bridge.update.subscribe?.((next) => {
-    if (!disposed) store.patch({ update: next })
+    if (disposed) return
+    ++updateGeneration
+    store.patch({ update: next })
   })
 
   const init = async (): Promise<void> => {

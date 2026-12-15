@@ -20,11 +20,27 @@ function readProVersion() {
   return process.env.DSH_PRO_APP_VERSION?.trim() || pkg.version
 }
 
+const ALLOWED_TARGETS = new Set(['mac-arm64', 'mac-x64', 'win-x64', 'linux-x64'])
+const ALLOWED_FLAGS = new Set(['--dir', '--check', '--release'])
+
 export async function packageDesktop(argv = process.argv.slice(2)) {
+  for (const arg of argv) {
+    if (arg.startsWith('-')) {
+      if (!ALLOWED_FLAGS.has(arg)) {
+        throw new Error(`package-desktop: unsupported flag ${JSON.stringify(arg)}`)
+      }
+    } else if (!ALLOWED_TARGETS.has(arg)) {
+      throw new Error(`package-desktop: unsupported target ${JSON.stringify(arg)} (expected one of: ${[...ALLOWED_TARGETS].join(', ')})`)
+    }
+  }
   const dirOnly = argv.includes('--dir')
   const checkOnly = argv.includes('--check')
   const releaseMode = argv.includes('--release') || process.env.DSH_PRO_RELEASE === '1'
-  const target = argv.find((arg) => !arg.startsWith('-')) ?? resolveDefaultTarget()
+  const positionalTargets = argv.filter((arg) => !arg.startsWith('-'))
+  if (positionalTargets.length > 1) {
+    throw new Error(`package-desktop: expected at most one target, got ${positionalTargets.join(', ')}`)
+  }
+  const target = positionalTargets[0] ?? resolveDefaultTarget()
 
   applyUpstreamPatches()
   await buildProArtifacts()

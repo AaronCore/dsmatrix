@@ -7,8 +7,6 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
 const UPSTREAM_DESKTOP_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop')
 const AGENT_PACK_DIR = join(ROOT_DIR, 'runtime-packs', 'agent')
 
-const EXTRA_PYTHON_PACKAGES = ['defusedxml', 'pdfplumber', 'reportlab', 'matplotlib']
-
 function resolveTargetName(env = process.env) {
   const platform = env.DSH_DESKTOP_TARGET_PLATFORM ?? process.platform
   const arch = env.DSH_DESKTOP_TARGET_ARCH ?? (platform === 'win32' ? 'x64' : process.arch)
@@ -75,37 +73,30 @@ function installExtraPythonPackages(runtimeRoot, manifest) {
   if (!existsSync(pythonBin)) {
     throw new Error(`extend-primary-runtime: missing Python executable at ${pythonBin}`)
   }
-  const stageDir = mkdtempSync(join(tmpdir(), 'dsh-py-extend-'))
-  try {
-    const constraintsPath = join(stageDir, 'constraints.txt')
-    const constraints = Object.entries(manifest.pythonPackages ?? {})
-      .map(([name, version]) => `${name}==${version}`)
-      .join('\n')
-    writeFileSync(constraintsPath, `${constraints}\n`, 'utf8')
-
-    const uvBin = process.env.UV_BIN || 'uv'
-    const env = { ...process.env }
-    if (env.http_proxy || env.https_proxy) env.NODE_USE_ENV_PROXY = '1'
-    execFileSync(
-      uvBin,
-      ['pip', 'install', '--python', pythonBin, '--constraint', constraintsPath, ...EXTRA_PYTHON_PACKAGES],
-      { stdio: 'inherit', env },
-    )
-    execFileSync(pythonBin, ['-I', '-B', '-m', 'pip', 'check'], { stdio: 'inherit' })
-    execFileSync(
-      pythonBin,
-      [
-        '-I',
-        '-B',
-        '-c',
-        'import defusedxml, pdfplumber, reportlab, matplotlib, numpy, pandas, docx, pptx, openpyxl, PIL, lxml, xlsxwriter, pypdf',
-      ],
-      { stdio: 'inherit' },
-    )
-    return readInstalledPythonDistributions(pythonBin)
-  } finally {
-    rmSync(stageDir, { recursive: true, force: true })
+  const requirementsLock = join(AGENT_PACK_DIR, 'requirements.lock')
+  if (!existsSync(requirementsLock)) {
+    throw new Error(`extend-primary-runtime: missing pinned Python lockfile at ${requirementsLock}`)
   }
+  const uvBin = process.env.UV_BIN || 'uv'
+  const env = { ...process.env }
+  if (env.http_proxy || env.https_proxy) env.NODE_USE_ENV_PROXY = '1'
+  execFileSync(
+    uvBin,
+    ['pip', 'install', '--python', pythonBin, '--require-hashes', '--requirement', requirementsLock],
+    { stdio: 'inherit', env },
+  )
+  execFileSync(pythonBin, ['-I', '-B', '-m', 'pip', 'check'], { stdio: 'inherit' })
+  execFileSync(
+    pythonBin,
+    [
+      '-I',
+      '-B',
+      '-c',
+      'import defusedxml, pdfplumber, reportlab, matplotlib, numpy, pandas, docx, pptx, openpyxl, PIL, lxml, xlsxwriter, pypdf',
+    ],
+    { stdio: 'inherit' },
+  )
+  return readInstalledPythonDistributions(pythonBin)
 }
 
 function installOfficeNodePackages(runtimeRoot, manifest) {
@@ -113,20 +104,24 @@ function installOfficeNodePackages(runtimeRoot, manifest) {
   if (!existsSync(node) || !existsSync(pnpm)) {
     throw new Error(`extend-primary-runtime: missing Node/pnpm in ${runtimeRoot}`)
   }
-  const packManifest = JSON.parse(readFileSync(join(AGENT_PACK_DIR, 'package.json'), 'utf8'))
+  const packManifestPath = join(AGENT_PACK_DIR, 'package.json')
+  const packLockPath = join(AGENT_PACK_DIR, 'pnpm-lock.yaml')
+  const packWorkspacePath = join(AGENT_PACK_DIR, 'pnpm-workspace.yaml')
+  if (!existsSync(packManifestPath) || !existsSync(packLockPath) || !existsSync(packWorkspacePath)) {
+    throw new Error(`extend-primary-runtime: missing Node lockfile/workspace files in ${AGENT_PACK_DIR}`)
+  }
+  const packManifest = JSON.parse(readFileSync(packManifestPath, 'utf8'))
   const stageDir = mkdtempSync(join(tmpdir(), 'dsh-node-extend-'))
   try {
-    writeFileSync(
-      join(stageDir, 'package.json'),
-      JSON.stringify({ name: packManifest.name, version: packManifest.version, private: true, dependencies: packManifest.dependencies }, null, 2),
-      'utf8',
-    )
+    cpSync(packManifestPath, join(stageDir, 'package.json'))
+    cpSync(packLockPath, join(stageDir, 'pnpm-lock.yaml'))
+    cpSync(packWorkspacePath, join(stageDir, 'pnpm-workspace.yaml'))
     const userConfig = join(stageDir, 'npmrc')
-    writeFileSync(userConfig, 'node-linker=hoisted\nshamefully-hoist=true\n', 'utf8')
+    writeFileSync(userConfig, 'node-linker=hoisted\nshamefully-hoist=true\nignore-scripts=true\n', 'utf8')
     const env = {
       ...process.env,
       npm_config_userconfig: userConfig,
-      npm_config_ignore_scripts: 'false',
+      npm_config_ignore_scripts: 'true',
     }
     execFileSync(
       node,
@@ -135,8 +130,10 @@ function installOfficeNodePackages(runtimeRoot, manifest) {
         pnpm,
         'install',
         '--prod',
-        '--no-lockfile',
+        '--frozen-lockfile',
+        '--ignore-scripts',
         '--config.node-linker=hoisted',
+        '--config.ignore-scripts=true',
         `--config.userconfig=${userConfig}`,
       ],
       { cwd: stageDir, stdio: 'inherit', env },
@@ -164,7 +161,12 @@ export function extendPrimaryRuntime(runtimeRoot) {
   }
   const manifest = JSON.parse(readFileSync(runtimeJsonPath, 'utf8'))
   if (manifest.platform !== process.platform || manifest.arch !== process.arch) {
-    return { skipped: true, reason: `cross-target ${manifest.platform}/${manifest.arch}` }
+    if (process.env.DSH_ALLOW_SKIP_CROSS_RUNTIME_EXTEND === '1') {
+      return { skipped: true, reason: `cross-target ${manifest.platform}/${manifest.arch}` }
+    }
+    throw new Error(
+      `extend-primary-runtime: cannot extend ${manifest.platform}/${manifest.arch} runtime on ${process.platform}/${process.arch} host without native runner (set DSH_ALLOW_SKIP_CROSS_RUNTIME_EXTEND=1 only for local non-release debugging)`,
+    )
   }
 
   const installedPython = installExtraPythonPackages(runtimeRoot, manifest)

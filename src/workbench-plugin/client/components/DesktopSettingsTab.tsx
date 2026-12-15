@@ -166,8 +166,8 @@ function NetworkProxySection({
       setNote({ text: t('set.proxy.saved'), isError: false })
       await onRefreshStatus()
     } catch (error) {
-      setMode(baselineMode)
-      setUrl(baselineUrl)
+      setMode(prevModeRef.current ?? baselineMode)
+      setUrl(prevUrlRef.current ?? baselineUrl)
       setNote({ text: error instanceof Error ? error.message : String(error), isError: true })
     } finally {
       setBusy(false)
@@ -286,8 +286,8 @@ function PluginRegistrySection({
       setNote({ text: t('set.registry.saved'), isError: false })
       await onRefreshStatus()
     } catch (error) {
-      setMode(baselineMode)
-      setUrl(baselineUrl)
+      setMode(prevModeRef.current ?? baselineMode)
+      setUrl(prevUrlRef.current ?? baselineUrl)
       setNote({ text: error instanceof Error ? error.message : String(error), isError: true })
     } finally {
       setBusy(false)
@@ -598,7 +598,9 @@ export function PersonalDesktopPage({
   const versionLine = t('set.update.versions', {
     desktop: status.desktopVersion,
     bundled: status.dshVersion ?? t('set.update.unavailable'),
-  }) + (status.installedDshVersion ? t('set.update.installedDsh', { ver: status.installedDshVersion }) : '')
+  }) + (status.installedDshVersion && status.installedDshVersion !== status.dshVersion
+    ? t('set.update.installedDsh', { ver: status.installedDshVersion })
+    : '')
 
   const handleSelectDataMode = async (mode: 'shared' | 'isolated'): Promise<void> => {
     if (status.dshDataModeSelectable === false || dataModeBusy || mode === status.dshDataMode) return

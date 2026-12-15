@@ -12,19 +12,19 @@ compatibility.
 The bundled official @deepseek-ai/dsh runtime and other third-party
 dependencies are distributed under their own licenses.
 
-Offline Agent runtime packs (Windows x64 and macOS arm64, built from
-`runtime-packs/agent/`):
+Bundled Agent runtime extensions (injected into the desktop `primary-runtime`
+from locked manifests under `runtime-packs/agent/`):
 - CPython 3.12 (PSF License), including OpenSSL (Apache-2.0) and bundled
   standard libraries.
-- Preinstalled Python office and scientific packages (`requirements.lock`),
+- Preinstalled Python office and scientific packages (`runtime-packs/agent/requirements.lock`),
   including NumPy / Pandas / Matplotlib / Pillow / lxml / ReportLab /
   pdfplumber / pypdfium2 / cryptography (carrying OpenBLAS, OpenSSL, etc.).
-- Preinstalled Node.js office packages (`runtime-packs/agent/package.json`),
-  including `sharp` with prebuilt `libvips` (LGPL-3.0-or-later) and its
-  bundled dependencies.
-- Full verbatim third-party license texts for every component are included in
-  each runtime pack under `LICENSES/` and documented in the pack's CycloneDX
-  SBOM (`*.sbom.cdx.json`).
+- Preinstalled Node.js office packages (`runtime-packs/agent/package.json` and
+  `runtime-packs/agent/pnpm-lock.yaml`), including `sharp` with prebuilt
+  `libvips` (LGPL-3.0-or-later) and its bundled dependencies.
+- Each third-party Python wheel and npm package retains its upstream license
+  metadata (`*.dist-info/` and `node_modules/*/LICENSE*`) inside the packaged
+  `primary-runtime` tree.
 
 Vendored skills shipped with the management server:
 - Office document skills (`apps/server/office-skills/`): adapted from
