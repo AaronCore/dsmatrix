@@ -19,23 +19,31 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
-import gt from 'semver/functions/gt.js'
-import gte from 'semver/functions/gte.js'
-import parseSemver from 'semver/functions/parse.js'
+import {
+  compareVersions,
+  fallbackReleaseAssetName,
+  isMandatoryUpdate,
+  platformFeedKey,
+  safeDownloadFileName,
+  toDesktopUpdatePresentation,
+  type DesktopUpdatePresentation,
+  type ManagedUpdatePolicy,
+  type UpdaterPhase,
+} from './feed.ts'
+
+export {
+  compareVersions,
+  fallbackReleaseAssetName,
+  isMandatoryUpdate,
+  platformFeedKey,
+  safeDownloadFileName,
+  toDesktopUpdatePresentation,
+  type DesktopUpdatePresentation,
+  type ManagedUpdatePolicy,
+  type UpdaterPhase,
+}
 
 const runExec = promisify(execFile)
-
-export type UpdaterPhase =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'downloaded'
-  | 'installing'
-  | 'restartRequired'
-  | 'upToDate'
-  | 'unsupportedPlatform'
-  | 'error'
 
 export interface UpdateInfo {
   currentVersion: string
@@ -53,13 +61,6 @@ export interface UpdateProgress {
   percent: number
 }
 
-export interface ManagedUpdatePolicy {
-  feedUrl?: string
-  autoCheck?: boolean
-  force?: boolean
-  minVersion?: string
-}
-
 export interface UpdateState {
   phase: UpdaterPhase
   currentVersion: string
@@ -68,13 +69,6 @@ export interface UpdateState {
   error: string | null
   dismissed: boolean
   mandatory?: boolean
-}
-
-export interface DesktopUpdatePresentation {
-  readonly phase: 'idle' | 'checking' | 'available' | 'downloading' | 'verifying' | 'installing' | 'ready' | 'error'
-  readonly version?: string
-  readonly percent?: number
-  readonly failure?: 'check' | 'download' | 'install'
 }
 
 export interface HostUpdateControl {
@@ -86,58 +80,6 @@ const DEFAULT_FEED_URL = 'https://github.com/bruc3van/dsh-desktop-pro/releases/l
 const DEFAULT_GITHUB_API_URL = 'https://api.github.com/repos/bruc3van/dsh-desktop-pro/releases/latest'
 const RELEASES_PAGE_URL = 'https://github.com/bruc3van/dsh-desktop-pro/releases/latest'
 const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
-
-const WINDOWS_DEVICE_NAMES = new Set([
-  'CON', 'PRN', 'AUX', 'NUL',
-  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
-  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
-])
-
-export function safeDownloadFileName(fileName: string): string {
-  const trimmed = fileName.replace(/[\\/:]/gu, '_').replace(/[. ]+$/u, '')
-  if (trimmed === '' || trimmed === '.' || trimmed === '..') {
-    throw new Error('invalid installer file name in update feed')
-  }
-  const stem = (trimmed.split('.')[0] ?? '').toUpperCase().replace(/[. ]+$/u, '')
-  return WINDOWS_DEVICE_NAMES.has(stem) ? `_${trimmed}` : trimmed
-}
-
-export function compareVersions(a: string, b: string): number {
-  const pa = parseSemver(a.replace(/^v/iu, ''))
-  const pb = parseSemver(b.replace(/^v/iu, ''))
-  if (!pa || !pb) return a.localeCompare(b)
-  if (gt(pa, pb)) return 1
-  if (gte(pa, pb)) return 0
-  return -1
-}
-
-export function platformFeedKey(platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
-  if (platform === 'win32') return `win-${arch}`
-  if (platform === 'darwin') return `darwin-${arch}`
-  return `linux-${arch}`
-}
-
-export function toDesktopUpdatePresentation(state: UpdateState): DesktopUpdatePresentation {
-  switch (state.phase) {
-    case 'checking':
-      return { phase: 'checking' }
-    case 'available':
-      return { phase: 'available', version: state.info?.availableVersion }
-    case 'downloading':
-      return { phase: 'downloading', version: state.info?.availableVersion, percent: state.progress?.percent }
-    case 'downloaded':
-      return { phase: 'ready', version: state.info?.availableVersion }
-    case 'installing':
-    case 'restartRequired':
-      return { phase: 'installing', version: state.info?.availableVersion }
-    case 'error':
-      return { phase: 'error', version: state.info?.availableVersion, failure: 'check' }
-    case 'idle':
-    case 'upToDate':
-    case 'unsupportedPlatform':
-      return { phase: 'idle' }
-  }
-}
 
 async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256')
@@ -154,16 +96,6 @@ async function defaultFetch(input: string, init?: RequestInit): Promise<Response
   }
 }
 
-export function isMandatoryUpdate(policy: ManagedUpdatePolicy | undefined, currentVersion: string, availableVersion?: string): boolean {
-  if (!policy) return false
-  if (policy.minVersion) {
-    const c = parseSemver(currentVersion.replace(/^v/iu, ''))
-    const m = parseSemver(policy.minVersion.replace(/^v/iu, ''))
-    if (c && m && gt(m, c)) return true
-  }
-  return policy.force === true && availableVersion !== undefined && compareVersions(availableVersion, currentVersion) > 0
-}
-
 export interface ProUpdaterOptions {
   currentVersion: string
   downloadDir: string
@@ -173,6 +105,7 @@ export interface ProUpdaterOptions {
   hostControl?: () => HostUpdateControl | undefined
   stopRuntimeForUpdate: () => Promise<void>
   chinese: () => boolean
+  resourcesPath?: string
   onStateChange?: (state: UpdateState, presentation: DesktopUpdatePresentation) => void
   fetchImpl?: typeof fetch
 }
@@ -238,7 +171,7 @@ export class ProUpdater {
         return this.getState()
       }
 
-      const key = platformFeedKey()
+      const key = platformFeedKey(process.platform, process.arch, this.options.resourcesPath)
       const platformEntry = parsed.platforms[key]
       if (!platformEntry) {
         this.info = null
@@ -301,9 +234,8 @@ export class ProUpdater {
     }
     const version = (gh.tag_name ?? '').replace(/^v/iu, '')
     if (!version) throw new Error('missing tag_name in GitHub release')
-    const key = platformFeedKey()
-    const ext = process.platform === 'win32' ? 'exe' : process.platform === 'darwin' ? 'dmg' : 'AppImage'
-    const assetName = `dsh-desktop-pro-${version}-${process.platform === 'darwin' ? 'mac' : process.platform}-${process.arch}.${ext}`
+    const key = platformFeedKey(process.platform, process.arch, this.options.resourcesPath)
+    const assetName = fallbackReleaseAssetName(version, process.platform, process.arch, this.options.resourcesPath)
     const asset = (gh.assets ?? []).find((item) => item.name === assetName)
     if (!asset?.browser_download_url) {
       return { version, notes: gh.body, pubDate: gh.published_at, platforms: {} }
@@ -466,6 +398,7 @@ export class ProUpdater {
         'i=0; while kill -0 "$owner" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 120 ] || exit 1; sleep 1; done',
         'mv "$target" "$root/previous.app"',
         'mv "$root/next.app" "$target"',
+        'rm -rf "$root"',
         '/usr/bin/open -n "$target"',
       ].join('\n')
       writeFileSync(scriptPath, `${script}\n`, { mode: 0o700 })

@@ -40,7 +40,24 @@ function findCuaHelperBundles(dshUnpackedRoot) {
   return bundles
 }
 
-async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay }) {
+function readAsarHeader(asarPath) {
+  const buf = readFileSync(asarPath)
+  const headerSize = buf.readUInt32LE(12)
+  const header = JSON.parse(buf.subarray(16, 16 + headerSize).toString('utf8'))
+  return { buf, dataOffset: 16 + headerSize, header }
+}
+
+function readAsarText(asar, fileParts) {
+  let node = asar.header
+  for (const part of fileParts) {
+    node = node?.files?.[part]
+    if (!node) return undefined
+  }
+  const offset = Number(node.offset)
+  return asar.buf.subarray(asar.dataOffset + offset, asar.dataOffset + offset + node.size).toString('utf8')
+}
+
+async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay, workbenchEntryPath }) {
   const subprocessEntry = pathToFileURL(join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh-subprocess', 'lib', 'index.js')).href
   const probeScript = [
     `const { scrubbedParentEnv } = await import(${JSON.stringify(subprocessEntry)});`,
@@ -81,11 +98,17 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
       JSON.stringify({ name: '@deepseek-ai/dsh-desktop-runtime', private: true, version: '0.0.0', dsh: { profile: { bundles: JSON.parse(bundlesJson) } } }),
       'utf8',
     )
+    const workbenchOverlay = join(scratch, 'workbench-overlay.patch.yml')
+    writeFileSync(
+      workbenchOverlay,
+      `- insert:\n    - id: dsh-desktop-workbench\n      name: ${JSON.stringify(workbenchEntryPath.replaceAll('\\', '/'))}\n`,
+      'utf8',
+    )
     const secret = randomBytes(32).toString('base64url')
     const ready = await new Promise((resolveReady, rejectReady) => {
       const child = spawn(
         electronBin,
-        ['--expose-internals', hostEntry, dshRoot, profileDir, primaryRuntime, '--patch-file', proOverlay],
+        ['--expose-internals', hostEntry, dshRoot, profileDir, primaryRuntime, '--patch-file', proOverlay, '--patch-file', workbenchOverlay],
         {
           cwd: profileDir,
           env: {
@@ -198,7 +221,15 @@ export async function runSmoke() {
     execFileSync('/usr/bin/xcrun', ['stapler', 'validate', helper], { stdio: 'pipe' })
   }
 
-  await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay })
+  const workbenchEntryPath = join(resources, 'workbench-plugin', 'lib', 'index.js')
+  const appAsarPath = join(resources, 'app.asar')
+  const asar = readAsarHeader(appAsarPath)
+  assert(Boolean(asar.header.files?.lib?.files?.['pro-extension.mjs']), 'app.asar missing lib/pro-extension.mjs')
+  assert(Boolean(asar.header.files?.lib?.files?.['pro-shell-preload.cjs']), 'app.asar missing lib/pro-shell-preload.cjs')
+  const preloadAppText = readAsarText(asar, ['lib', 'preload-app.cjs']) ?? ''
+  assert(preloadAppText.includes('pro:connection:get-status'), 'app.asar lib/preload-app.cjs missing pro preload bridge')
+
+  await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay, workbenchEntryPath })
   console.log(`smoke-upstream-desktop ok (app=${appPath}, version=${expectedVersion}, helpers=${helperBundles.length})`)
 }
 

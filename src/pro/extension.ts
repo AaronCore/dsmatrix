@@ -19,6 +19,7 @@ import {
 } from 'electron'
 import { dump } from 'js-yaml'
 import {
+  buildAgentRuntimeDiagnosticsView,
   buildDeviceAgentRuntimeReport,
   cleanupLegacyAgentRuntime,
   currentRuntimePlatformKey,
@@ -37,6 +38,7 @@ import {
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
 import { dshHomeForMode, normalizeDshDataMode, resolveClientHome, type DshDataMode } from './data-home.ts'
 import { createEnterpriseController } from './enterprise/controller.ts'
+import { systemManagedDir } from './enterprise/managed-source.ts'
 import {
   DESKTOP_PLUGIN_POLICY_ENV,
   serializeDesktopPluginPolicy,
@@ -109,6 +111,7 @@ export interface ProHostLaunchResult {
 export interface ProBrandingBridgeContext {
   readonly getMainWindow: () => BrowserWindow | undefined
   readonly focusPrimaryWindow: () => void
+  readonly stopHost: () => Promise<void>
   readonly restartHost: () => Promise<void>
   readonly getHostState: () => {
     readonly url?: string | undefined
@@ -315,12 +318,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const enterprise = createEnterpriseController({
     clientHome,
-    managedDir: process.env.DSH_DESKTOP_MANAGED_DIR?.trim()
-      || (process.platform === 'darwin'
-        ? '/Library/Application Support/DSH Desktop Pro'
-        : process.platform === 'win32'
-          ? join(process.env.ProgramData || 'C:\\ProgramData', 'DSH Desktop Pro')
-          : '/etc/dsh-desktop-pro'),
+    managedDir: (!app.isPackaged ? process.env.DSH_DESKTOP_MANAGED_DIR?.trim() : undefined) || systemManagedDir(),
     clientVersion: desktopVersion,
     chinese: isChineseLocale,
     policyPluginPath: () => resolveResourceDirs().policyPluginFile,
@@ -443,9 +441,10 @@ export function createProExtension(): ProExtensionHooks {
     managedPolicy: () => enterprise.managedUpdates(),
     hostControl: () => bridgeContext?.setHostUpdateControl,
     stopRuntimeForUpdate: async () => {
-      await bridgeContext?.restartHost()
+      await bridgeContext?.stopHost()
     },
     chinese: isChineseLocale,
+    resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
     onStateChange: (state, presentation) => {
       pendingUpdatePresentation?.(presentation)
       for (const win of BrowserWindow.getAllWindows()) {
@@ -472,7 +471,16 @@ export function createProExtension(): ProExtensionHooks {
       })
       : activeAgentRuntime
     const legacyCleanup = inspectLegacyAgentRuntime(clientHome)
-    const report = runtimeState ? buildDeviceAgentRuntimeReport(runtimeState) : undefined
+    const diagnosticsView = runtimeState
+      ? buildAgentRuntimeDiagnosticsView({
+        state: runtimeState,
+        enterpriseActive: enterprise.active(),
+        enterpriseEnforced: runtimePolicy?.python === 'bundled',
+        personalPythonSource: settings.agentPythonSource ?? 'auto',
+        autoImportDisabled: settings.agentRuntimeAutoImportDisabled === true,
+        policy: runtimePolicy,
+      })
+      : undefined
     const hostState = bridgeContext?.getHostState() ?? {}
     const marketInstall = inspectBundledMarketInstallation({
       dshHome,
@@ -510,22 +518,39 @@ export function createProExtension(): ProExtensionHooks {
       bundledMarketInstallation: marketInstall,
       legacyAgentRuntimePresent: legacyCleanup.present,
       legacyAgentRuntimeDir: legacyCleanup.legacyDir,
-      ...(report !== undefined ? {
-        agentRuntime: {
-          mode: report.mode,
-          integrity: report.integrity,
-          pythonKind: report.pythonKind,
-          pythonVersion: report.pythonVersion,
-          installedVersion: report.installedVersion,
-          bundledVersion: report.bundledVersion,
-          trust: report.trust,
-          officeLibraries: report.officeLibraries,
-          sourceLocked: enterprise.active(),
-          canImport: false,
-        },
-      } : {}),
+      ...(diagnosticsView !== undefined ? { agentRuntime: diagnosticsView } : {}),
       enterprise: entStatus,
     }
+  }
+
+  const applyBrandTitle = (title: string): string => {
+    const appName = enterprise.active() ? enterprise.status().branding?.appName : undefined
+    const targetName = appName?.trim() || 'DSH Desktop Pro'
+    if (title.startsWith('DeepSeek Harness')) {
+      return `${targetName}${title.slice('DeepSeek Harness'.length)}`
+    }
+    return title
+  }
+
+  let brandedWindow: BrowserWindow | undefined
+  const onTitleUpdated = (event: Electron.Event, title: string): void => {
+    const next = applyBrandTitle(title)
+    if (next !== title && brandedWindow && !brandedWindow.isDestroyed()) {
+      event.preventDefault()
+      brandedWindow.setTitle(next)
+    }
+  }
+
+  const syncWindowBranding = (): void => {
+    const win = bridgeContext?.getMainWindow()
+    if (!win || win.isDestroyed()) return
+    if (brandedWindow !== win) {
+      brandedWindow?.off('page-title-updated', onTitleUpdated)
+      brandedWindow = win
+      win.on('page-title-updated', onTitleUpdated)
+    }
+    const nextTitle = applyBrandTitle(win.getTitle() || 'DeepSeek Harness')
+    if (win.getTitle() !== nextTitle) win.setTitle(nextTitle)
   }
 
   const broadcastStatus = (): void => {
@@ -535,6 +560,7 @@ export function createProExtension(): ProExtensionHooks {
         win.webContents.send(PRO_IPC.connectionStatusChanged, status)
       }
     }
+    syncWindowBranding()
     syncTray()
   }
 
@@ -1473,9 +1499,10 @@ export function createProExtension(): ProExtensionHooks {
       })
 
       const { workbenchPluginDir, bundledOverlayFile } = resolveResourceDirs()
+      const workbenchEntryPath = join(workbenchPluginDir, 'lib', 'index.js')
       const pluginsOverlayPath = join(clientHome, 'desktop-plugins-overlay.patch.yml')
-      const pluginOverlayRows: unknown[] = existsSync(join(workbenchPluginDir, 'package.json'))
-        ? [{ insert: [{ id: 'dsh-desktop-workbench', name: workbenchPluginDir }] }]
+      const pluginOverlayRows: unknown[] = existsSync(workbenchEntryPath)
+        ? [{ insert: [{ id: 'dsh-desktop-workbench', name: workbenchEntryPath.replaceAll('\\', '/') }] }]
         : []
       const patchFiles: string[] = []
       if (bundledOverlayFile) patchFiles.push(bundledOverlayFile)
@@ -1528,6 +1555,7 @@ export function createProExtension(): ProExtensionHooks {
         iconPath: context.appIconPath,
       })
       registerIpcHandlers()
+      syncWindowBranding()
       syncTray()
 
       if (pendingLegacyConnectNotice) {
@@ -1584,6 +1612,8 @@ export function createProExtension(): ProExtensionHooks {
     dispose() {
       app.off('session-created', onSessionCreated)
       managedSessions.clear()
+      brandedWindow?.off('page-title-updated', onTitleUpdated)
+      brandedWindow = undefined
       enterprise.stop()
       macFolderAccess.dispose()
       trayController.dispose()

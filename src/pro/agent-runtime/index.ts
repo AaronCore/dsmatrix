@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AgentRuntimePolicy, AgentRuntimePythonMode, DeviceAgentRuntimeReport } from '@dsh-desktop-pro/protocol'
 
@@ -128,6 +128,51 @@ export function buildDeviceAgentRuntimeReport(state: AgentRuntimeState): DeviceA
   }
 }
 
+export function buildAgentRuntimeDiagnosticsView(options: {
+  state: AgentRuntimeState
+  enterpriseActive: boolean
+  enterpriseEnforced: boolean
+  personalPythonSource: 'auto' | 'bundled'
+  autoImportDisabled: boolean
+  policy?: AgentRuntimePolicy
+}) {
+  const { state } = options
+  const platform = currentRuntimePlatformKey()
+  const ready = state.bundledReady
+  const hasOfficeLibs = ready && Object.hasOwn(state.packages, 'pdfplumber')
+  const pinnedCustom = platform ? options.policy?.packages?.[platform] : undefined
+  const version = state.customVersion ?? state.pythonVersion ?? '3.12'
+  return {
+    ...(platform !== undefined ? { platform } : {}),
+    supportedPlatform: platform !== undefined,
+    hasBuiltinPack: true,
+    mode: state.mode,
+    enterpriseActive: options.enterpriseActive,
+    enterpriseEnforced: options.enterpriseEnforced,
+    personalPythonSource: options.personalPythonSource,
+    autoImportDisabled: options.autoImportDisabled,
+    python: ready
+      ? { kind: 'bundled' as const, version, dir: state.effectivePrimaryRuntime }
+      : { kind: 'missing' as const, enforced: options.enterpriseEnforced },
+    officeLibraries: ready ? (hasOfficeLibs ? 'ready' as const : 'unavailable' as const) : 'unknown' as const,
+    capabilities: {
+      word: ready && Object.hasOwn(state.packages, 'python-docx'),
+      excel: ready && Object.hasOwn(state.packages, 'openpyxl'),
+      ppt: ready && Object.hasOwn(state.packages, 'python-pptx'),
+      pdf: ready && Object.hasOwn(state.packages, 'pdfplumber'),
+      data: ready && Object.hasOwn(state.packages, 'pandas'),
+    },
+    ...(state.pythonVersion !== undefined ? { bundledVersion: state.pythonVersion } : {}),
+    ...(ready ? { installedVersion: state.customVersion ?? state.pythonVersion } : {}),
+    ...(state.pythonVersion !== undefined ? { installedPythonVersion: state.pythonVersion } : {}),
+    ...(pinnedCustom?.sha256 ? { pinnedSha256: pinnedCustom.sha256 } : {}),
+    trust: state.customVersion ? 'org-pinned' as const : 'official-signed' as const,
+    integrity: ready ? 'ok' as const : 'none' as const,
+    repairing: false,
+    currentDir: state.effectivePrimaryRuntime,
+  }
+}
+
 export async function installEnterpriseCustomRuntime(options: {
   clientHome: string
   version: string
@@ -161,7 +206,9 @@ export async function installEnterpriseCustomRuntime(options: {
 
   try {
     if (options.url.endsWith('.zip')) {
-      execFileSync(process.platform === 'win32' ? 'tar.exe' : 'unzip', ['-q', archiveFile, '-d', stagingDir], { stdio: 'pipe' })
+      execFileSync(process.platform === 'win32' ? 'tar.exe' : 'unzip',
+        process.platform === 'win32' ? ['-xf', archiveFile, '-C', stagingDir] : ['-q', archiveFile, '-d', stagingDir],
+        { stdio: 'pipe' })
     } else {
       execFileSync('tar', ['-xzf', archiveFile, '-C', stagingDir], { stdio: 'pipe' })
     }
@@ -172,10 +219,11 @@ export async function installEnterpriseCustomRuntime(options: {
     }
     rmSync(targetDir, { recursive: true, force: true })
     mkdirSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true })
-    if (resolvedRoot === nested) {
-      execFileSync(process.platform === 'win32' ? 'cmd' : 'mv', process.platform === 'win32' ? ['/c', 'move', nested, targetDir] : [nested, targetDir])
-    } else {
-      execFileSync(process.platform === 'win32' ? 'cmd' : 'mv', process.platform === 'win32' ? ['/c', 'move', stagingDir, targetDir] : [stagingDir, targetDir])
+    try {
+      renameSync(resolvedRoot, targetDir)
+    } catch {
+      cpSync(resolvedRoot, targetDir, { recursive: true, force: true })
+      rmSync(resolvedRoot, { recursive: true, force: true })
     }
     writeActiveCustomRuntime(options.clientHome, targetDir, options.version)
     return { dir: targetDir, version: options.version }

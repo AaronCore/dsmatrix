@@ -42,17 +42,11 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
   const releaseMode = env.DSH_PRO_RELEASE === '1'
   const artifactSuffix = releaseMode || !unsigned ? '' : '-unsigned'
 
-  const proFiles = [
-    ...(existsSync(join(BUILD_DIR, 'pro-extension.mjs'))
-      ? [{ from: join(BUILD_DIR, 'pro-extension.mjs'), to: 'lib/pro-extension.mjs' }]
-      : []),
-    ...(existsSync(join(BUILD_DIR, 'pro-preload.cjs'))
-      ? [{ from: join(BUILD_DIR, 'pro-preload.cjs'), to: 'lib/pro-preload.cjs' }]
-      : []),
-    ...(existsSync(join(BUILD_DIR, 'pro-shell-preload.cjs'))
-      ? [{ from: join(BUILD_DIR, 'pro-shell-preload.cjs'), to: 'lib/pro-shell-preload.cjs' }]
-      : []),
-  ]
+  const proFileNames = ['pro-extension.mjs', 'pro-preload.cjs', 'pro-shell-preload.cjs']
+    .filter((name) => existsSync(join(BUILD_DIR, name)))
+  const proFiles = proFileNames.length > 0
+    ? [{ from: BUILD_DIR, to: 'lib', filter: proFileNames }]
+    : []
 
   const proExtraResources = [
     ...(existsSync(join(BUILD_DIR, 'policy-plugin.mjs'))
@@ -144,7 +138,10 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       synopsis: 'Independent DeepSeek Harness desktop client',
       afterInstall: join(RESOURCES_DIR, 'deb-after-install.sh'),
       afterRemove: join(RESOURCES_DIR, 'deb-after-remove.sh'),
-      fpm: [join(RESOURCES_DIR, 'dsh-desktop-deb.apparmor') + '=/etc/apparmor.d/dsh-desktop'],
+      fpm: [
+        join(RESOURCES_DIR, 'dsh-desktop-deb.apparmor') + '=/etc/apparmor.d/dsh-desktop',
+        join(RESOURCES_DIR, 'linux-package-type') + '=/opt/DSH Desktop Pro/resources/package-type',
+      ],
     },
     publish: null,
   }

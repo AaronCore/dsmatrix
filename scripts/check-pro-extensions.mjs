@@ -23,7 +23,7 @@ async function bundleAndImport(relPath, outName) {
 }
 
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, secretCodecMod, ipcChannelsMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, secretCodecMod, ipcChannelsMod, updaterMod, runtimeCopyMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
@@ -34,7 +34,10 @@ try {
     bundleAndImport('src/pro/enterprise/plugin-policy-cache.ts', 'enterprise-policy-cache'),
     bundleAndImport('src/pro/security/secret-codec.ts', 'security-secret-codec'),
     bundleAndImport('src/pro/ipc-channels.ts', 'ipc-channels'),
+    bundleAndImport('src/pro/updater/feed.ts', 'updater'),
+    bundleAndImport('src/workbench-plugin/client/shared/agent-runtime-copy.ts', 'agent-runtime-copy'),
   ])
+  const { applyProBuilderOverlay } = await import('./pro-builder-overlay.mjs')
 
   assert.equal(dataHomeMod.dshHomeForMode('shared', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh')
   assert.equal(dataHomeMod.dshHomeForMode('isolated', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh-desktop/dsh')
@@ -142,6 +145,39 @@ try {
   assert.equal(rtState.legacyCleanup.present, true)
   assert.equal(runtimeMod.cleanupLegacyAgentRuntime(clientHome), true)
   assert.equal(existsSync(legacyDir), false)
+
+  const diagnosticsView = runtimeMod.buildAgentRuntimeDiagnosticsView({
+    state: rtState,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'bundled',
+    autoImportDisabled: false,
+  })
+  assert.equal(diagnosticsView.python.kind, 'bundled')
+  assert.equal(diagnosticsView.python.version, '3.12.16')
+  assert.equal(diagnosticsView.officeLibraries, 'ready')
+  const runtimeUi = runtimeCopyMod.describeAgentRuntime(diagnosticsView, true)
+  assert.ok(runtimeUi.pythonLabel.includes('3.12.16'))
+  assert.equal(runtimeUi.officeTone, 'ok')
+
+  const debResDir = join(scratch, 'deb-res')
+  mkdirSync(debResDir, { recursive: true })
+  writeFileSync(join(debResDir, 'package-type'), 'deb\n', 'utf8')
+  assert.equal(updaterMod.platformFeedKey('darwin', 'arm64'), 'mac-arm64')
+  assert.equal(updaterMod.platformFeedKey('darwin', 'x64'), 'mac-x64')
+  assert.equal(updaterMod.platformFeedKey('win32', 'x64'), 'win-x64')
+  assert.equal(updaterMod.platformFeedKey('linux', 'x64'), 'linux-x64')
+  assert.equal(updaterMod.platformFeedKey('linux', 'x64', debResDir), 'linux-deb-x64')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'darwin', 'arm64'), 'dsh-desktop-pro-0.14.0-mac-arm64.dmg')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'win32', 'x64'), 'dsh-desktop-pro-0.14.0-win-x64.exe')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64'), 'dsh-desktop-pro-0.14.0-linux-x86_64.AppImage')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64', debResDir), 'dsh-desktop-pro-0.14.0-linux-amd64.deb')
+
+  const overlayApplied = applyProBuilderOverlay({ files: ['lib/main.js'], extraResources: [] }, { ...process.env, DSH_DESKTOP_UNSIGNED: '1' })
+  const proLibEntry = overlayApplied.files.find((entry) => typeof entry === 'object' && entry.to === 'lib')
+  assert.ok(proLibEntry && Array.isArray(proLibEntry.filter), 'pro-builder-overlay must package .build pro artifacts via directory + filter')
+  assert.ok(proLibEntry.filter.includes('pro-extension.mjs') && proLibEntry.filter.includes('pro-shell-preload.cjs'))
+  assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSH Desktop Pro/resources/package-type')))
 
   const runtimeDir = join(scratch, 'dsh-runtime')
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
