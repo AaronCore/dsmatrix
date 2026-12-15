@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
+import { build as esbuild } from 'esbuild'
 import { validateEnrollment } from '@dsh-desktop-pro/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
@@ -26,15 +27,38 @@ import { openDb } from '../apps/server/src/db.ts'
 import { compareSemver, createMarket, readSourceDocument } from '../apps/server/src/market.ts'
 import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 
-// The official validator, from the bundled DSH runtime's dependencies. pnpm
-// shortens long store directory names to a hash on Windows, so find the package
-// by what the directory holds, not by how the directory is spelled.
-const store = join(import.meta.dirname, '..', 'node_modules', '.pnpm')
-const validatorEntry = readdirSync(store)
-  .map(name => join(store, name, 'node_modules', '@deepseek-ai', 'dsh-plugin-market-index', 'lib', 'index.js'))
-  .find(entry => existsSync(entry))
+// The official validator, from the upstream DSH workspace (preferring the built
+// lib/ entry and falling back to bundling its TypeScript source or a root pnpm
+// store copy when lib/ has not been compiled yet).
+const repoRoot = join(import.meta.dirname, '..')
+const upstreamRoot = join(repoRoot, 'upstream', 'deepseek-harness')
+const upstreamBuilt = join(upstreamRoot, 'packages', 'util', 'plugin-market-index', 'lib', 'index.js')
+const upstreamSrc = join(upstreamRoot, 'packages', 'util', 'plugin-market-index', 'src', 'index.ts')
+let validatorEntry = existsSync(upstreamBuilt) ? upstreamBuilt : undefined
+let validatorTempDir
+if (validatorEntry === undefined && existsSync(upstreamSrc)) {
+  validatorTempDir = mkdtempSync(join(tmpdir(), 'dsh-market-validator-'))
+  validatorEntry = join(validatorTempDir, 'plugin-market-index.mjs')
+  await esbuild({
+    entryPoints: [upstreamSrc],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    tsconfig: join(upstreamRoot, 'tsconfig.base.json'),
+    outfile: validatorEntry,
+  })
+}
+if (validatorEntry === undefined) {
+  const store = join(repoRoot, 'node_modules', '.pnpm')
+  if (existsSync(store)) {
+    validatorEntry = readdirSync(store)
+      .map(name => join(store, name, 'node_modules', '@deepseek-ai', 'dsh-plugin-market-index', 'lib', 'index.js'))
+      .find(entry => existsSync(entry))
+  }
+}
 assert.ok(validatorEntry, 'the official plugin index validator is installed with the DSH runtime')
 const { parseMarketIndex } = await import(pathToFileURL(validatorEntry).href)
+if (validatorTempDir !== undefined) rmSync(validatorTempDir, { recursive: true, force: true })
 
 const COMMIT = 'a'.repeat(40)
 const PNG = 'data:image/png;base64,' + Buffer.from('not really a png').toString('base64')
