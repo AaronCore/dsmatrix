@@ -28,7 +28,7 @@ index ede9ee2cb1..1662bbbc20 100644
    skipQuitConfirmation = true
    app.quit()
  }
-+let proHooks: ProExtensionHooks | undefined
++let proHooks: ProExtensionHooks | undefined; let activeHost: DesktopHostProcess | undefined
  const recovery = new DesktopFatalRecovery({
    messages: () => currentDesktopLocale().messages,
    show: options => dialog.showMessageBox(options),
@@ -81,7 +81,7 @@ index ede9ee2cb1..1662bbbc20 100644
      owner => isMandatory() || updateOverlays.input(owner).blocked)
    const backend = new DesktopBackendController((onFailure) => {
 -    const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
-+    const host = new DesktopHostProcess(resources.node, resources.dsh, resolveDesktopPaths(proHooks?.currentDshHome() ?? bootPro?.dshHome).profile, {
++    const host = activeHost = new DesktopHostProcess(resources.node, resources.dsh, resolveDesktopPaths(proHooks?.currentDshHome() ?? bootPro?.dshHome).profile, {
        inspectPort: developmentHostInspectPort(development),
 -      environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
 -      primaryRuntime,
@@ -102,7 +102,7 @@ index ede9ee2cb1..1662bbbc20 100644
      window.once('closed', () => { resolve() })
    })
 
-+  const proBridge = proHooks?.brandingAndBridge({ getMainWindow: () => mainWindow, focusPrimaryWindow: () => { focusPrimaryWindow() }, stopHost: () => backend.stop(), restartHost: async () => { if (!quitting) { app.relaunch(); quitWithoutConfirmation() } }, quitWithoutConfirmation: () => { quitWithoutConfirmation() }, getHostState: () => ({ url: hostUrl, pid: backend.host?.pid }), setHostUpdateControl: { updateTasks: a => backend.host?.updateTasks(a) ?? Promise.resolve(false), inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }) }, onUpdatePresentation: (p) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.updatesPresentation, p) }, appIconPath: development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png') })
++  const proBridge = proHooks?.brandingAndBridge({ getMainWindow: () => mainWindow, focusPrimaryWindow: () => { focusPrimaryWindow() }, stopHost: () => backend.stop(), restartHost: async () => { if (!quitting) { app.relaunch(); quitWithoutConfirmation() } }, quitWithoutConfirmation: () => { quitWithoutConfirmation() }, getHostState: () => ({ url: hostUrl, pid: backend.host !== undefined ? activeHost?.pid : undefined }), setHostUpdateControl: { updateTasks: a => backend.host?.updateTasks(a) ?? Promise.resolve(false), inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }) }, onUpdatePresentation: (p) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.updatesPresentation, p) }, appIconPath: development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png') })
    protocol.handle(SCHEME, (request) => {
 +    const proShell = proBridge?.handleShellRequest(request); if (proShell !== undefined) return proShell
      const url = new URL(request.url)

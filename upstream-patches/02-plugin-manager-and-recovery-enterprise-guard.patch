@@ -63,9 +63,9 @@ index 331ccb0ea1..1ad980bcf4 100644
 +}
 +
 +interface DesktopPluginPolicyCache {
-+  path?: string
-+  stamp?: string
-+  key?: string
++  path?: string | undefined
++  stamp?: string | undefined
++  key?: string | undefined
 +  policy: DesktopPluginPolicy
 +}
 +
