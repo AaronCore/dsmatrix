@@ -82,6 +82,13 @@ jobs:
       - name: 应用并校验上游补丁 / Apply and verify upstream patches
         run: pnpm run upstream:apply && pnpm run upstream:check
 
+      - name: 构建上游 Host 依赖库 / Build upstream host libraries
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
+
       - name: 校验客户端身份指纹 / Verify client identity fingerprint
         run: pnpm run check:identity
 

@@ -643,14 +643,21 @@ try {
     const noReasoningRow = piAiRow.config.providers.gw.models[1]
     assert.equal(noReasoningRow.reasoningEfforts, false)
 
-    const piAiPkgDir = readdirSync('node_modules/.pnpm').find(d => d.startsWith('@deepseek-ai+dsh-llm-pi-ai@'))
-    assert.ok(piAiPkgDir, 'dsh-llm-pi-ai package present in workspace')
-    const { Config: PiAiConfig, apply: applyPiAi } = await import(
-      pathToFileURL(join(process.cwd(), 'node_modules/.pnpm', piAiPkgDir, 'node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js')).href,
-    )
+    const upstreamPiAiEntry = join(process.cwd(), 'upstream', 'deepseek-harness', 'packages', 'llm', 'llm-pi-ai', 'lib', 'index.js')
+    let piAiEntry = existsSync(upstreamPiAiEntry) ? upstreamPiAiEntry : undefined
+    if (piAiEntry === undefined && existsSync('node_modules/.pnpm')) {
+      const piAiPkgDir = readdirSync('node_modules/.pnpm').find(d => d.startsWith('@deepseek-ai+dsh-llm-pi-ai@'))
+      if (piAiPkgDir !== undefined) {
+        piAiEntry = join(process.cwd(), 'node_modules/.pnpm', piAiPkgDir, 'node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js')
+      }
+    }
+    assert.ok(piAiEntry !== undefined && existsSync(piAiEntry), 'dsh-llm-pi-ai built entry present in upstream workspace')
+    const { Config: PiAiConfig, apply: applyPiAi } = await import(pathToFileURL(piAiEntry).href)
     let adapter
     const fakeCtx = {
       fiber: {},
+      reflect: { provide() {} },
+      get() { return undefined },
       llm: {
         registerAdapter(_providers, a) { adapter = a; return () => {} },
         registerConfigurableProviders() { return { update() {}, dispose() {} } },
