@@ -96,11 +96,19 @@ function copyRuntimeDependencies(rootManifest, targetNodeModules) {
   }
 }
 
+function resolveTarCommand() {
+  if (process.platform === 'win32') {
+    const systemTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+    if (existsSync(systemTar)) return systemTar
+  }
+  return 'tar'
+}
+
 export async function stageBundledMarket({ destinationDir = DEFAULT_DEST_DIR } = {}) {
   const tarball = await ensureTarball()
   const staging = mkdtempSync(join(tmpdir(), 'dsh-market-stage-'))
   try {
-    execFileSync('tar', ['-xzf', tarball, '-C', staging], { stdio: 'pipe' })
+    execFileSync(resolveTarCommand(), ['-xzf', tarball, '-C', staging], { stdio: 'pipe' })
     const unpackedRoot = join(staging, 'package')
     const manifestPath = join(unpackedRoot, 'package.json')
     if (!existsSync(manifestPath)) {

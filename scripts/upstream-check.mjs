@@ -18,10 +18,11 @@ const REQUIRED_MAIN_HOOKS = [
   'brandingAndBridge',
 ]
 
-function runGit(args) {
+function runGit(args, input) {
   const result = spawnSync('git', ['-C', UPSTREAM_DIR, ...args], {
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
+    input,
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   })
   if (result.status !== 0) {
     const detail = (result.stderr || result.stdout || '').trim()
@@ -71,8 +72,8 @@ function checkIpcContract(contract) {
 function checkReversibilityAndCleanTree(patches) {
   const changedFiles = new Set()
   for (const patchPath of patches) {
-    runGit(['apply', '--reverse', '--check', patchPath])
-    const text = readFileSync(patchPath, 'utf8')
+    const text = readFileSync(patchPath, 'utf8').replace(/\r\n/g, '\n')
+    runGit(['apply', '--reverse', '--check', '-'], text)
     for (const match of text.matchAll(/^diff --git a\/(.+?) b\/(.+?)$/gm)) {
       changedFiles.add(match[2])
     }

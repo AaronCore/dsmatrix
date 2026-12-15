@@ -61,6 +61,7 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
   const res = spawnSync('corepack', args, {
     cwd: UPSTREAM_DESKTOP_DIR,
     env,
+    shell: process.platform === 'win32',
     stdio: 'inherit',
   })
   if (res.status !== 0) {

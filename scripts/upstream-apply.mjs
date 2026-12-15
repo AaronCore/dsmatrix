@@ -12,10 +12,11 @@ const PRESERVED_UNTRACKED_PATHS = new Set([
   '.desktop-build',
 ])
 
-function runGit(args) {
+function runGit(args, input) {
   const result = spawnSync('git', ['-C', UPSTREAM_DIR, ...args], {
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
+    input,
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   })
   if (result.status !== 0) {
     const detail = (result.stderr || result.stdout || '').trim()
@@ -66,8 +67,9 @@ export function applyUpstreamPatches({ verifyCommit = true } = {}) {
   cleanStagedOrTrackedArtifacts()
   const patches = listPatches()
   for (const patchPath of patches) {
-    runGit(['apply', '--check', patchPath])
-    runGit(['apply', patchPath])
+    const normalizedPatch = readFileSync(patchPath, 'utf8').replace(/\r\n/g, '\n')
+    runGit(['apply', '--check', '-'], normalizedPatch)
+    runGit(['apply', '-'], normalizedPatch)
   }
   return { commit: head, applied: patches }
 }
