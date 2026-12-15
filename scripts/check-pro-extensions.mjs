@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -136,6 +137,7 @@ try {
   const bundledRuntime = join(scratch, 'primary-runtime')
   mkdirSync(join(bundledRuntime, 'dependencies', 'python', 'bin'), { recursive: true })
   writeFileSync(join(bundledRuntime, 'dependencies', 'python', 'bin', 'python3'), '#!/bin/sh\n', 'utf8')
+  writeFileSync(join(bundledRuntime, 'dependencies', 'python', 'python.exe'), 'exe', 'utf8')
   writeFileSync(
     join(bundledRuntime, 'runtime.json'),
     JSON.stringify({ desktopVersion: '0.13.1', platform: process.platform, arch: process.arch, python: '3.12.16', pythonPackages: { pdfplumber: '0.11.0' } }),
@@ -145,6 +147,185 @@ try {
   assert.equal(rtState.legacyCleanup.present, true)
   assert.equal(runtimeMod.cleanupLegacyAgentRuntime(clientHome), true)
   assert.equal(existsSync(legacyDir), false)
+
+  const bundledBinDir = join(bundledRuntime, 'dependencies', 'python', 'bin')
+  if (process.platform !== 'win32') chmodSync(join(bundledBinDir, 'python3'), 0o755)
+  const systemBinDir = join(scratch, 'system-python-bin')
+  mkdirSync(systemBinDir, { recursive: true })
+  const systemPython = join(systemBinDir, 'python3')
+  writeFileSync(
+    systemPython,
+    '#!/bin/sh\nif [ "$1" = "-c" ]; then if [ "$DSH_PROBE_ENV_CHECK" = "override" ]; then echo "3 15 1"; else echo "3 14 4"; fi; exit 0; fi\nexit 0\n',
+    'utf8',
+  )
+  if (process.platform !== 'win32') chmodSync(systemPython, 0o755)
+
+  const oldBinDir = join(scratch, 'old-python-bin')
+  mkdirSync(oldBinDir, { recursive: true })
+  const oldPython = join(oldBinDir, 'python3')
+  writeFileSync(oldPython, '#!/bin/sh\nif [ "$1" = "-c" ]; then echo "3 9 18"; exit 0; fi\nexit 0\n', 'utf8')
+  if (process.platform !== 'win32') chmodSync(oldPython, 0o755)
+
+  const bundledState = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: bundledRuntime,
+    preferredMode: 'bundled',
+    platform: 'darwin',
+  })
+  const bundledLaunch = runtimeMod.buildAgentRuntimeLaunchEnv({
+    state: bundledState,
+    baseEnv: { PATH: `${systemBinDir}:/usr/bin:/bin` },
+    platform: 'darwin',
+  })
+  assert.equal(bundledLaunch.effectivePython, 'bundled')
+  assert.ok(bundledLaunch.env.PATH.startsWith(`${bundledBinDir}:`))
+  assert.equal(bundledLaunch.env.PYTHONNOUSERSITE, '1')
+  assert.equal(bundledLaunch.env.PYTHONDONTWRITEBYTECODE, '1')
+  assert.equal(bundledLaunch.env.PYTHONUTF8, '1')
+  assert.equal(bundledLaunch.env.MPLBACKEND, 'Agg')
+
+  if (process.platform !== 'win32') {
+    const resolvedPython = execFileSync('bash', ['-c', 'command -v python3'], {
+      env: bundledLaunch.env,
+      encoding: 'utf8',
+    }).trim()
+    assert.equal(resolvedPython, join(bundledBinDir, 'python3'))
+
+    const filteredProbe = runtimeMod.detectLocalPython({
+      env: { PATH: `${oldBinDir}:${systemBinDir}`, DSH_PROBE_ENV_CHECK: 'override' },
+      platform: 'darwin',
+      excludeDirs: [bundledBinDir],
+    })
+    assert.equal(filteredProbe.kind, 'found')
+    assert.equal(filteredProbe.version, '3.15.1')
+    assert.equal(filteredProbe.path, systemPython)
+
+    const tooOldOnlyProbe = runtimeMod.detectLocalPython({
+      env: { PATH: oldBinDir },
+      platform: 'darwin',
+    })
+    assert.equal(tooOldOnlyProbe.kind, 'none')
+  }
+
+  const winBundledRuntime = join(scratch, 'win-primary-runtime')
+  mkdirSync(join(winBundledRuntime, 'dependencies', 'python', 'Scripts'), { recursive: true })
+  writeFileSync(join(winBundledRuntime, 'dependencies', 'python', 'python.exe'), 'exe', 'utf8')
+  writeFileSync(
+    join(winBundledRuntime, 'runtime.json'),
+    JSON.stringify({ desktopVersion: '0.13.1', platform: 'win32', arch: 'x64', python: '3.12.16', pythonPackages: { pdfplumber: '0.11.0' } }),
+    'utf8',
+  )
+  const winState = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: winBundledRuntime,
+    preferredMode: 'bundled',
+    platform: 'win32',
+  })
+  assert.equal(winState.bundledReady, true)
+  assert.equal(
+    runtimeMod.readPathEnv({ Path: '', PATH: '"C:\\Program Files\\Python312";C:\\Windows\\System32' }, 'win32'),
+    '"C:\\Program Files\\Python312";C:\\Windows\\System32',
+  )
+  const winApplied = runtimeMod.applyPathEntries(
+    { Path: '', PATH: '"C:\\Program Files\\Python312";C:\\Windows\\System32' },
+    runtimeMod.resolvePythonBinDirs(winBundledRuntime, 'win32'),
+    'prepend',
+    'win32',
+  )
+  assert.equal(Object.keys(winApplied).filter((key) => key.toUpperCase() === 'PATH').length, 1)
+  assert.ok(String(winApplied.PATH).startsWith(`${join(winBundledRuntime, 'dependencies', 'python')};`))
+  assert.ok(String(winApplied.PATH).includes('C:\\Program Files\\Python312'))
+
+  const localFirstState = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: bundledRuntime,
+    preferredMode: 'local-first',
+    platform: 'darwin',
+  })
+  const injectedLocalProbe = { kind: 'found', version: '3.14.4', path: systemPython }
+  const localHitLaunch = runtimeMod.buildAgentRuntimeLaunchEnv({
+    state: localFirstState,
+    baseEnv: { PATH: `${systemBinDir}:${bundledBinDir}:/usr/bin:/bin` },
+    ...(process.platform === 'win32' ? { localPython: injectedLocalProbe } : {}),
+    platform: 'darwin',
+  })
+  assert.equal(localHitLaunch.effectivePython, 'local')
+  assert.equal(localHitLaunch.localPython?.kind, 'found')
+  assert.equal(localHitLaunch.localPython?.path, systemPython)
+  assert.equal(localHitLaunch.env.PYTHONNOUSERSITE, undefined)
+  assert.ok(localHitLaunch.env.PATH.startsWith(`${systemBinDir}:`))
+  assert.equal(localHitLaunch.env.PATH.split(':').includes(bundledBinDir), false)
+
+  if (process.platform !== 'win32') {
+    const resolvedLocalPython = execFileSync(
+      'bash',
+      ['-c', 'command -v python3; command -v python || echo NO_PYTHON'],
+      { env: localHitLaunch.env, encoding: 'utf8' },
+    ).trim().split(/\r?\n/)
+    assert.equal(resolvedLocalPython[0], systemPython)
+    assert.equal(resolvedLocalPython[1] === join(bundledBinDir, 'python'), false)
+  }
+
+  const localOverlayPath = runtimeMod.syncAgentRuntimeOverlayPatch(clientHome, 'local')
+  assert.ok(localOverlayPath && existsSync(localOverlayPath))
+  const localOverlayContent = readFileSync(localOverlayPath, 'utf8')
+  assert.ok(localOverlayContent.includes('id: workspace-dependencies') && localOverlayContent.includes('disabled: true'))
+  assert.ok(localOverlayContent.includes('id: skill-office') && localOverlayContent.includes('pythonEnvironment: user'))
+
+  const missingOverlayYaml = runtimeMod.renderAgentRuntimeOverlayPatchYaml('missing')
+  assert.ok(missingOverlayYaml?.includes('id: workspace-dependencies') && missingOverlayYaml.includes('pythonEnvironment: user'))
+
+  assert.equal(runtimeMod.syncAgentRuntimeOverlayPatch(clientHome, 'bundled'), undefined)
+  assert.equal(existsSync(localOverlayPath), false)
+
+  const localDiagnostics = runtimeMod.buildAgentRuntimeDiagnosticsView({
+    state: localFirstState,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    autoImportDisabled: false,
+    localPython: localHitLaunch.localPython,
+    localOfficeReady: false,
+  })
+  assert.equal(localDiagnostics.python.kind, 'local')
+  assert.equal(localDiagnostics.python.version, '3.14.4')
+  assert.equal(localDiagnostics.officeLibraries, 'unavailable')
+
+  const localReportMissingOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstState, localHitLaunch.localPython, false)
+  assert.equal(localReportMissingOffice.pythonKind, 'local')
+  assert.equal(localReportMissingOffice.pythonVersion, '3.14.4')
+  assert.equal(localReportMissingOffice.officeLibraries, 'unavailable')
+  const localReportReadyOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstState, localHitLaunch.localPython, true)
+  assert.equal(localReportReadyOffice.officeLibraries, 'ready')
+
+  const emptyBinDir = join(scratch, 'empty-bin')
+  mkdirSync(emptyBinDir, { recursive: true })
+  const localMissLaunch = runtimeMod.buildAgentRuntimeLaunchEnv({
+    state: localFirstState,
+    baseEnv: { PATH: emptyBinDir },
+    platform: 'darwin',
+  })
+  assert.equal(localMissLaunch.effectivePython, 'bundled')
+  assert.equal(localMissLaunch.localPython?.kind, 'none')
+  assert.ok(localMissLaunch.env.PATH.startsWith(bundledBinDir))
+
+  const missingBundledState = { ...localFirstState, bundledReady: false }
+  const placeholderReport = runtimeMod.buildDeviceAgentRuntimeReport(missingBundledState, { kind: 'placeholder' })
+  assert.equal(placeholderReport.pythonKind, 'placeholder')
+  const bundledReport = runtimeMod.buildDeviceAgentRuntimeReport(bundledState)
+  assert.equal(bundledReport.pythonKind, 'bundled')
+  assert.equal(bundledReport.officeLibraries, 'ready')
+
+  const fallbackDiagnostics = runtimeMod.buildAgentRuntimeDiagnosticsView({
+    state: localFirstState,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    autoImportDisabled: false,
+    localPython: localMissLaunch.localPython,
+  })
+  assert.equal(fallbackDiagnostics.python.kind, 'bundled')
+  assert.equal(fallbackDiagnostics.officeLibraries, 'ready')
 
   const diagnosticsView = runtimeMod.buildAgentRuntimeDiagnosticsView({
     state: rtState,

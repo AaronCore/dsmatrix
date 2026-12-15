@@ -20,13 +20,21 @@ import {
 import { dump } from 'js-yaml'
 import {
   buildAgentRuntimeDiagnosticsView,
+  buildAgentRuntimeLaunchEnv,
   buildDeviceAgentRuntimeReport,
   cleanupLegacyAgentRuntime,
   currentRuntimePlatformKey,
+  detectLocalPython,
   inspectLegacyAgentRuntime,
   installEnterpriseCustomRuntime,
+  probeLocalOfficeLibraries,
+  readPathEnv,
+  removePathEntries,
   resolveEffectiveAgentRuntime,
+  resolvePythonBinDirs,
+  syncAgentRuntimeOverlayPatch,
   type AgentRuntimeState,
+  type LocalPythonProbe,
 } from './agent-runtime/index.ts'
 import {
   BUNDLED_PLUGIN_NAME,
@@ -186,7 +194,7 @@ function writeAtomicFile(filePath: string, content: string): void {
 }
 
 function toPythonMode(source: 'auto' | 'bundled' | undefined): 'bundled' | 'local-first' {
-  return source === 'auto' ? 'local-first' : 'bundled'
+  return source === 'bundled' ? 'bundled' : 'local-first'
 }
 
 function isChineseLocale(): boolean {
@@ -298,6 +306,9 @@ export function createProExtension(): ProExtensionHooks {
   let activeBundledDshVersion = desktopVersion
   let activePrimaryRuntimeDir = ''
   let activeAgentRuntime: AgentRuntimeState | undefined
+  let activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
+  let lastHostBaseEnv: NodeJS.ProcessEnv | undefined
+  let cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean } | undefined
   let resolvedSystemProxy: string | undefined
   let bridgeContext: ProBrandingBridgeContext | undefined
   let ipcRegistered = false
@@ -310,6 +321,54 @@ export function createProExtension(): ProExtensionHooks {
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
   let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string } = {}
   const managedSessions = new Set<Electron.Session>()
+
+  const effectiveRuntimePreferredMode = (settings: ClientSettings): 'bundled' | 'local-first' => (
+    enterprise.active() ? enterprise.pythonMode() : toPythonMode(settings.agentPythonSource)
+  )
+
+  const refreshActiveAgentRuntime = (
+    settings: ClientSettings,
+    bundledPrimaryRuntime = activePrimaryRuntimeDir,
+  ): AgentRuntimeState | undefined => {
+    if (!bundledPrimaryRuntime) return activeAgentRuntime
+    const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
+    activeAgentRuntime = resolveEffectiveAgentRuntime({
+      clientHome,
+      bundledPrimaryRuntime,
+      policy: runtimePolicy,
+      preferredMode: effectiveRuntimePreferredMode(settings),
+    })
+    return activeAgentRuntime
+  }
+
+  const getLocalPythonObservation = (
+    state: AgentRuntimeState | undefined,
+  ): { readonly probe?: LocalPythonProbe; readonly officeReady?: boolean } => {
+    if (state?.mode !== 'local-first') return {}
+    const runtimeDir = state.effectivePrimaryRuntime
+    const baseEnv = lastHostBaseEnv ?? process.env
+    const pathKey = readPathEnv(baseEnv)
+    if (cachedLocalPython?.pathKey === pathKey && cachedLocalPython.runtimeDir === runtimeDir) {
+      return {
+        probe: cachedLocalPython.probe,
+        ...(cachedLocalPython.officeReady !== undefined ? { officeReady: cachedLocalPython.officeReady } : {}),
+      }
+    }
+    const excludeDirs = resolvePythonBinDirs(runtimeDir)
+    const probe = detectLocalPython({ env: baseEnv, excludeDirs })
+    const probeEnv = removePathEntries(baseEnv, excludeDirs)
+    const officeReady = probe.kind === 'found' ? probeLocalOfficeLibraries(probe.path, probeEnv) : undefined
+    cachedLocalPython = {
+      pathKey,
+      runtimeDir,
+      probe,
+      ...(officeReady !== undefined ? { officeReady } : {}),
+    }
+    return {
+      probe,
+      ...(officeReady !== undefined ? { officeReady } : {}),
+    }
+  }
 
   const readDshEnvOverride = (): string | undefined => {
     const raw = process.env.DSH_HOME?.trim()
@@ -383,8 +442,13 @@ export function createProExtension(): ProExtensionHooks {
       }
     },
     dshVersion: () => activeBundledDshVersion,
-    agentRuntimeReport: () => (activeAgentRuntime ? buildDeviceAgentRuntimeReport(activeAgentRuntime) : undefined),
+    agentRuntimeReport: () => {
+      if (!activeAgentRuntime) return undefined
+      const local = getLocalPythonObservation(activeAgentRuntime)
+      return buildDeviceAgentRuntimeReport(activeAgentRuntime, local.probe, local.officeReady)
+    },
     onStatusChanged: () => {
+      refreshActiveAgentRuntime(settingsStore.loadSettings())
       syncPolicySnapshot()
       broadcastStatus()
     },
@@ -493,15 +557,9 @@ export function createProExtension(): ProExtensionHooks {
     const dshDataModeSelectable = readDshEnvOverride() === undefined && !enterprise.active()
     const dshDataMode: DshDataMode = enterprise.active() ? 'isolated' : normalizeDshDataMode(settings.dshDataMode)
     const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
-    const runtimeState = activePrimaryRuntimeDir
-      ? resolveEffectiveAgentRuntime({
-        clientHome,
-        bundledPrimaryRuntime: activePrimaryRuntimeDir,
-        policy: runtimePolicy,
-        preferredMode: toPythonMode(settings.agentPythonSource),
-      })
-      : activeAgentRuntime
+    const runtimeState = refreshActiveAgentRuntime(settings)
     const legacyCleanup = inspectLegacyAgentRuntime(clientHome)
+    const localObservation = getLocalPythonObservation(runtimeState)
     const diagnosticsView = runtimeState
       ? buildAgentRuntimeDiagnosticsView({
         state: runtimeState,
@@ -510,6 +568,8 @@ export function createProExtension(): ProExtensionHooks {
         personalPythonSource: settings.agentPythonSource ?? 'auto',
         autoImportDisabled: settings.agentRuntimeAutoImportDisabled === true,
         policy: runtimePolicy,
+        ...(localObservation.probe !== undefined ? { localPython: localObservation.probe } : {}),
+        ...(localObservation.officeReady !== undefined ? { localOfficeReady: localObservation.officeReady } : {}),
       })
       : undefined
     const hostState = bridgeContext?.getHostState() ?? {}
@@ -1326,17 +1386,63 @@ export function createProExtension(): ProExtensionHooks {
       })
       return { saved: true, dshDataMode: nextMode, applied: true }
     })
-    ipcMain.handle(PRO_IPC.agentRuntimeSetSource, (event, source: unknown) => {
+    ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown) => {
       assertProductSender(event)
+      if (enterprise.active()) {
+        return {
+          saved: false,
+          error: isChineseLocale()
+            ? '企业模式下由组织策略管理 Python 来源'
+            : 'Python source is managed by your organisation',
+        }
+      }
+      const previous = settingsStore.loadSettings().agentPythonSource ?? 'auto'
       const normalized = source === 'auto' ? 'auto' : 'bundled'
       settingsStore.patchSettings({ agentPythonSource: normalized })
+      refreshActiveAgentRuntime(settingsStore.loadSettings())
+      cachedLocalPython = undefined
       broadcastStatus()
+      if (previous !== normalized) {
+        const quitState = await bridgeContext?.setHostUpdateControl.inspectQuit?.().catch(() => undefined)
+        let shouldRestart = true
+        if (quitState?.activeTasks === true) {
+          const zh = isChineseLocale()
+          const parent = bridgeContext?.getMainWindow()
+          const opts = {
+            type: 'question' as const,
+            title: zh ? '切换 Python 来源' : 'Switch Python Source',
+            message: zh
+              ? '当前有正在执行的 Agent 任务，是否立即重启以应用新的 Python 环境？'
+              : 'An Agent task is currently running. Restart now to apply the new Python environment?',
+            buttons: zh ? ['立即重启', '稍后重启'] : ['Restart Now', 'Restart Later'],
+            defaultId: 0,
+            cancelId: 1,
+          }
+          const answer = parent && !parent.isDestroyed()
+            ? await dialog.showMessageBox(parent, opts)
+            : await dialog.showMessageBox(opts)
+          shouldRestart = answer.response === 0
+        }
+        if (shouldRestart) {
+          setImmediate(() => { relaunchClient() })
+        }
+      }
       return { saved: true, needsInstall: false }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeRecheck, (event) => {
       assertProductSender(event)
+      cachedLocalPython = undefined
+      const state = refreshActiveAgentRuntime(settingsStore.loadSettings())
+      let restartRequired = false
+      if (state !== undefined && activeHostEffectivePython !== undefined) {
+        const obs = getLocalPythonObservation(state)
+        const nextEffective: 'bundled' | 'local' | 'missing' = state.mode === 'local-first' && obs.probe?.kind === 'found'
+          ? 'local'
+          : (state.bundledReady ? 'bundled' : 'missing')
+        restartRequired = nextEffective !== activeHostEffectivePython
+      }
       broadcastStatus()
-      return { ok: true }
+      return { ok: true, restartRequired }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeCleanupLegacy, (event) => {
       assertProductSender(event)
@@ -1677,12 +1783,7 @@ export function createProExtension(): ProExtensionHooks {
           sha256: customPkg.sha256,
         }).catch((err: unknown) => { console.warn('[pro] custom agent runtime install failed:', err) })
       }
-      activeAgentRuntime = resolveEffectiveAgentRuntime({
-        clientHome,
-        bundledPrimaryRuntime: options.defaultPrimaryRuntime,
-        policy: runtimePolicy,
-        preferredMode: toPythonMode(loaded.settings.agentPythonSource),
-      })
+      const resolvedRuntime = refreshActiveAgentRuntime(loaded.settings, options.defaultPrimaryRuntime)
 
       if (shouldShowOnboarding({
         hasSettingsFile,
@@ -1703,7 +1804,7 @@ export function createProExtension(): ProExtensionHooks {
       showBootSplash()
       return {
         dshHome,
-        primaryRuntime: activeAgentRuntime.effectivePrimaryRuntime,
+        primaryRuntime: resolvedRuntime?.effectivePrimaryRuntime ?? options.defaultPrimaryRuntime,
       }
     },
     async afterApplyRelease(options) {
@@ -1780,6 +1881,11 @@ export function createProExtension(): ProExtensionHooks {
       }
 
       const policySnapshotPath = enterprise.active() ? syncPolicySnapshot() : undefined
+      lastHostBaseEnv = { ...base.environment }
+      const runtimeDir = activePrimaryRuntimeDir || base.primaryRuntime
+      if (runtimeDir) {
+        refreshActiveAgentRuntime(settings, runtimeDir)
+      }
       const baseEnv: NodeJS.ProcessEnv = { ...base.environment, DSH_HOME: dshHome }
       const networkOverlay = runtimeNetworkEnv({
         proxyMode: settings.networkProxyMode ?? 'system',
@@ -1793,8 +1899,46 @@ export function createProExtension(): ProExtensionHooks {
         else env[key] = value
       }
       if (policySnapshotPath !== undefined) env[DESKTOP_PLUGIN_POLICY_ENV] = policySnapshotPath
+      let launchEnv = env
+      let runtimePatchFile: string | undefined
+      if (activeAgentRuntime !== undefined) {
+        const runtimeEnv = buildAgentRuntimeLaunchEnv({
+          state: activeAgentRuntime,
+          baseEnv: env,
+        })
+        launchEnv = runtimeEnv.env
+        activeHostEffectivePython = runtimeEnv.effectivePython
+        runtimePatchFile = syncAgentRuntimeOverlayPatch(clientHome, runtimeEnv.effectivePython)
+        if (runtimeEnv.localPython !== undefined) {
+          const pathKey = readPathEnv(env)
+          const effectiveDir = activeAgentRuntime.effectivePrimaryRuntime
+          const canReuseOffice = cachedLocalPython !== undefined
+            && cachedLocalPython.pathKey === pathKey
+            && cachedLocalPython.runtimeDir === effectiveDir
+            && cachedLocalPython.probe.kind === 'found'
+            && runtimeEnv.localPython.kind === 'found'
+            && cachedLocalPython.probe.path === runtimeEnv.localPython.path
+          const existingReady = canReuseOffice ? cachedLocalPython?.officeReady : undefined
+          const probeEnv = removePathEntries(env, resolvePythonBinDirs(effectiveDir))
+          const officeReady = existingReady ?? (runtimeEnv.localPython.kind === 'found'
+            ? probeLocalOfficeLibraries(runtimeEnv.localPython.path, probeEnv)
+            : undefined)
+          cachedLocalPython = {
+            pathKey,
+            runtimeDir: effectiveDir,
+            probe: runtimeEnv.localPython,
+            ...(officeReady !== undefined ? { officeReady } : {}),
+          }
+        }
+      } else {
+        activeHostEffectivePython = undefined
+        syncAgentRuntimeOverlayPatch(clientHome, 'missing')
+      }
+      if (runtimePatchFile !== undefined && !patchFiles.includes(runtimePatchFile)) {
+        patchFiles.push(runtimePatchFile)
+      }
       return {
-        environment: env,
+        environment: launchEnv,
         primaryRuntime: activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime,
         patchFiles,
       }

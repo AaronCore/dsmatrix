@@ -49,26 +49,30 @@ export function protectedFolderOf(path: string, home: string): ProtectedFolder |
   return /^\/Volumes\/[^/]+(?:\/|$)/.test(path) ? 'volumes' : undefined
 }
 
+function tryReadWorkspacePaths(dshHome: string): string[] | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(join(dshHome, 'storages', 'workspace.json'), 'utf8')) as {
+      unit?: { name?: unknown; version?: unknown }
+      tables?: { workspaces?: unknown }
+    } | null
+    if (parsed?.unit?.name !== 'workspace' || parsed.unit.version !== 2) return undefined
+    const table = parsed.tables?.workspaces
+    if (table === undefined || table === null || typeof table !== 'object') return undefined
+    return Object.values(table as Record<string, { path?: unknown } | null>)
+      .map(record => record?.path)
+      .filter((path): path is string => typeof path === 'string' && path.startsWith('/'))
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Workspace paths from `<DSH_HOME>/storages/workspace.json`. The file carries
  * its own domain header; anything but the version this was written against
  * yields nothing, so a format change silences the hint instead of misreading.
  */
 export function readWorkspacePaths(dshHome: string): string[] {
-  try {
-    const parsed = JSON.parse(readFileSync(join(dshHome, 'storages', 'workspace.json'), 'utf8')) as {
-      unit?: { name?: unknown; version?: unknown }
-      tables?: { workspaces?: unknown }
-    }
-    if (parsed?.unit?.name !== 'workspace' || parsed.unit.version !== 2) return []
-    const table = parsed.tables?.workspaces
-    if (table === null || typeof table !== 'object') return []
-    return Object.values(table as Record<string, { path?: unknown } | null>)
-      .map(record => record?.path)
-      .filter((path): path is string => typeof path === 'string' && path.startsWith('/'))
-  } catch {
-    return []
-  }
+  return tryReadWorkspacePaths(dshHome) ?? []
 }
 
 /**
@@ -181,16 +185,17 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
   // Each location is raised at most once per run, answered or not. A user
   // who said Later is not asked again until the next launch.
   const raised = new Set<ProtectedFolder>()
+  let knownWorkspaces = new Set<string>()
+  let pendingTargets: Set<string> | 'all' | undefined
   let running: Promise<void> | undefined
-  let rerun = false
   let watcher: FSWatcher | undefined
   let watchedHome: string | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
 
-  async function checkOnce(): Promise<void> {
-    if (!options.managesRuntime()) return
+  async function checkPaths(workspaces: readonly string[]): Promise<void> {
+    if (!options.managesRuntime() || workspaces.length === 0) return
     const skip = new Set([...options.dismissed(), ...raised])
-    const denied = await findDeniedFolders(readWorkspacePaths(options.dshHome()), options.home, skip, options.probe)
+    const denied = await findDeniedFolders(workspaces, options.home, skip, options.probe)
     // The runtime may have been replaced while probing.
     if (denied.length === 0 || !options.managesRuntime()) return
     for (const entry of denied) raised.add(entry.folder)
@@ -199,19 +204,30 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
     if (answer.response === 0) options.openSettings()
   }
 
-  /** Probe now; a request made mid-check runs once more afterwards. */
-  function check(): Promise<void> {
-    if (platform !== 'darwin') return Promise.resolve()
-    if (running !== undefined) {
-      rerun = true
-      return running
+  function mergePendingTargets(targetWorkspaces?: readonly string[]): void {
+    if (targetWorkspaces === undefined) {
+      pendingTargets = 'all'
+      return
     }
+    if (pendingTargets === 'all') return
+    const next = pendingTargets ?? new Set<string>()
+    for (const workspace of targetWorkspaces) next.add(workspace)
+    pendingTargets = next
+  }
+
+  /** Probe now; a request made mid-check runs once more afterwards. */
+  function check(targetWorkspaces?: readonly string[]): Promise<void> {
+    if (platform !== 'darwin') return Promise.resolve()
+    mergePendingTargets(targetWorkspaces)
+    if (running !== undefined) return running
     running = (async () => {
       try {
-        do {
-          rerun = false
-          await checkOnce()
-        } while (rerun)
+        while (pendingTargets !== undefined) {
+          const next = pendingTargets
+          pendingTargets = undefined
+          const paths = next === 'all' ? readWorkspacePaths(options.dshHome()) : [...next]
+          await checkPaths(paths)
+        }
       } catch (error) {
         console.warn('[desktop] folder access check failed: ' + (error instanceof Error ? error.message : String(error)))
       } finally {
@@ -222,20 +238,34 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
   }
 
   /**
-   * Re-check when the user registers a workspace. The store is replaced by
-   * rename, so the directory is watched, not the file.
+   * Re-check only newly registered workspaces. Existing workspaces are already
+   * recorded at startup so launching does not trigger macOS TCC dialogs for
+   * previously known folders. The store is replaced by rename, so the directory
+   * is watched, not the file.
    */
   function watchWorkspaces(): void {
     const home = options.dshHome()
     if (watchedHome === home) return
+    if (debounce !== undefined) {
+      clearTimeout(debounce)
+      debounce = undefined
+    }
     watcher?.close()
     watcher = undefined
     watchedHome = home
+    knownWorkspaces = new Set(tryReadWorkspacePaths(home) ?? [])
     try {
       watcher = watch(join(home, 'storages'), (_event, name) => {
         if (name !== null && name !== 'workspace.json') return
         if (debounce !== undefined) clearTimeout(debounce)
-        debounce = setTimeout(() => { void check() }, options.debounceMs ?? 1_500)
+        debounce = setTimeout(() => {
+          debounce = undefined
+          const current = tryReadWorkspacePaths(home)
+          if (current === undefined) return
+          const added = current.filter(path => !knownWorkspaces.has(path))
+          knownWorkspaces = new Set(current)
+          if (added.length > 0) void check(added)
+        }, options.debounceMs ?? 1_500)
         debounce.unref()
       })
       watcher.unref()
@@ -247,14 +277,19 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
   function onWebUiLoaded(): Promise<void> {
     if (platform !== 'darwin' || !options.managesRuntime()) return Promise.resolve()
     watchWorkspaces()
-    return check()
+    return Promise.resolve()
   }
 
   function dispose(): void {
-    if (debounce !== undefined) clearTimeout(debounce)
+    if (debounce !== undefined) {
+      clearTimeout(debounce)
+      debounce = undefined
+    }
     watcher?.close()
     watcher = undefined
     watchedHome = undefined
+    knownWorkspaces = new Set()
+    pendingTargets = undefined
   }
 
   return { check, onWebUiLoaded, dispose }

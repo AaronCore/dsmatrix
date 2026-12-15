@@ -225,6 +225,96 @@ writeStore({ a: HOME + '/Documents/app' })
   equal('a check requested mid-probe reruns once instead of probing in parallel', [h.asked.length, probes], [1, 1])
 }
 {
+  const probed = []
+  const h = harness({
+    probe: async path => {
+      probed.push(path)
+      return path.startsWith(HOME + '/Desktop/') ? 'denied' : denyDocumentsAndDownloads(path)
+    },
+  })
+  writeStore({ a: HOME + '/Documents/existing', b: HOME + '/Downloads/existing' })
+  await h.controller.onWebUiLoaded()
+  equal('existing protected workspaces are not probed on startup', probed, [])
+  equal('no startup TCC prompt when existing workspaces are present', h.asked.length, 0)
+
+  // Only a newly added workspace is probed (proves watcher is active).
+  for (let i = 0; i < 100 && h.asked.length === 0; i++) {
+    if (i % 10 === 0) writeStore({ a: HOME + '/Documents/existing', b: HOME + '/Downloads/existing', c: HOME + '/Desktop/added' })
+    await settle(50)
+  }
+  equal('only newly added workspace is probed', probed, [HOME + '/Desktop/added'])
+  equal('newly added workspace raises hint', h.asked.length, 1)
+
+  // Rewriting the same workspace set after watcher is active must not trigger probing.
+  probed.length = 0
+  writeStore({ a: HOME + '/Documents/existing', b: HOME + '/Downloads/existing', c: HOME + '/Desktop/added' })
+  await settle(150)
+  equal('unchanged workspace store rewrite triggers no probe', probed, [])
+
+  // Transient JSON corruption must not wipe knownWorkspaces or re-probe existing entries.
+  writeFileSync(join(dshHome, 'storages', 'workspace.json'), '{torn')
+  await settle(150)
+  writeStore({ a: HOME + '/Documents/existing', b: HOME + '/Downloads/existing', c: HOME + '/Desktop/added' })
+  await settle(150)
+  equal('transient store corruption does not re-probe existing workspaces', probed, [])
+  h.controller.dispose()
+}
+
+{
+  let releaseFirst
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  const probed = []
+  const h = harness({
+    probe: async path => {
+      probed.push(path)
+      if (path === HOME + '/Documents/a') await firstGate
+      return denyDocumentsAndDownloads(path)
+    },
+  })
+  const first = h.controller.check([HOME + '/Documents/a'])
+  const second = h.controller.check([HOME + '/Downloads/b'])
+  releaseFirst()
+  await Promise.all([first, second])
+  equal('concurrent incremental targets merge without parallel probing', probed, [HOME + '/Documents/a', HOME + '/Downloads/b'])
+  h.controller.dispose()
+}
+
+{
+  const dshHomeA = join(outDir, 'dsh-home-switch-a')
+  const dshHomeB = join(outDir, 'dsh-home-switch-b')
+  mkdirSync(join(dshHomeA, 'storages'), { recursive: true })
+  mkdirSync(join(dshHomeB, 'storages'), { recursive: true })
+  const writeStoreAt = (homeDir, workspaces) => {
+    const dest = join(homeDir, 'storages', 'workspace.json')
+    const tmp = dest + '.tmp'
+    writeFileSync(tmp, JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { initialized: true, workspaceIds: Object.keys(workspaces) },
+      tables: { workspaces: Object.fromEntries(Object.entries(workspaces).map(([id, path]) => [id, { path, title: id, sessionIds: [] }])) },
+    }))
+    renameSync(tmp, dest)
+  }
+  writeStoreAt(dshHomeA, { a: HOME + '/code/a' })
+  writeStoreAt(dshHomeB, { b: HOME + '/Documents/b-existing' })
+  let currentHome = dshHomeA
+  const probed = []
+  const h = harness({
+    dshHome: () => currentHome,
+    debounceMs: 60,
+    probe: async path => { probed.push(path); return denyDocumentsAndDownloads(path) },
+  })
+  await h.controller.onWebUiLoaded()
+  // Trigger a pending debounce on A, then immediately switch dshHome to B.
+  writeStoreAt(dshHomeA, { a: HOME + '/code/a', a2: HOME + '/Documents/a-stale' })
+  await settle(15)
+  currentHome = dshHomeB
+  await h.controller.onWebUiLoaded()
+  await settle(150)
+  equal('switching dshHome cancels pending debounce from previous directory', probed, [])
+  h.controller.dispose()
+}
+
+{
   const h = harness({ probe: denyDocumentsAndDownloads })
   writeStore({ a: HOME + '/code/app' })
   await h.controller.onWebUiLoaded()

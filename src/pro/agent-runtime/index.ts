@@ -1,8 +1,14 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, posix } from 'node:path'
+import { dump } from 'js-yaml'
 import type { AgentRuntimePolicy, AgentRuntimePythonMode, DeviceAgentRuntimeReport } from '@dsh-desktop-pro/protocol'
+
+export type LocalPythonProbe =
+  | { readonly kind: 'found'; readonly version: string; readonly path: string }
+  | { readonly kind: 'placeholder' }
+  | { readonly kind: 'none' }
 
 export interface PrimaryRuntimeInfo {
   readonly desktopVersion: string
@@ -57,6 +63,360 @@ export function resolvePythonExecutable(runtimeDir: string, platform: NodeJS.Pla
     : join(runtimeDir, 'dependencies', 'python', 'bin', 'python3')
 }
 
+export function resolvePythonBinDirs(runtimeDir: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform === 'win32') {
+    const pyDir = join(runtimeDir, 'dependencies', 'python')
+    const scriptsDir = join(pyDir, 'Scripts')
+    return existsSync(scriptsDir) ? [pyDir, scriptsDir] : [pyDir]
+  }
+  return [join(runtimeDir, 'dependencies', 'python', 'bin')]
+}
+
+function stripPathQuotes(value: string, platform: NodeJS.Platform): string {
+  const trimmed = value.trim()
+  if (platform === 'win32' && trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+export function readPathEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return env['PATH'] ?? ''
+  let fallback = ''
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== 'PATH' || typeof value !== 'string') continue
+    if (value.trim() !== '') return value
+    fallback = value
+  }
+  return fallback
+}
+
+function normalizePathEntry(dir: string, platform: NodeJS.Platform): string {
+  const unquoted = stripPathQuotes(dir, platform)
+  if (platform === 'win32') return unquoted.replaceAll('/', '\\').replace(/[\\/]+$/, '').toLowerCase()
+  return unquoted.replace(/\/+$/, '')
+}
+
+function rewritePathEntries(
+  env: NodeJS.ProcessEnv,
+  entries: readonly string[],
+  placement: 'prepend' | 'append' | 'remove',
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env }
+  const cleanEntries = entries.map((entry) => stripPathQuotes(entry, platform)).filter((entry) => entry !== '')
+  if (cleanEntries.length === 0) return next
+
+  const sep = platform === 'win32' ? ';' : ':'
+  let pathKey = 'PATH'
+  let hasAnyKey = false
+  let hasNonEmptyKey = false
+  const rawSegments: string[] = []
+  for (const [key, value] of Object.entries(next)) {
+    const matches = platform === 'win32' ? key.toUpperCase() === 'PATH' : key === 'PATH'
+    if (!matches) continue
+    hasAnyKey = true
+    if (typeof value === 'string') {
+      if (value.trim() !== '') {
+        rawSegments.push(value)
+        if (!hasNonEmptyKey) {
+          pathKey = key
+          hasNonEmptyKey = true
+        }
+      } else if (!hasNonEmptyKey) {
+        pathKey = key
+      }
+    }
+    Reflect.deleteProperty(next, key)
+  }
+
+  if (placement === 'remove' && !hasAnyKey) return next
+
+  const entrySet = new Set(cleanEntries.map((entry) => normalizePathEntry(entry, platform)))
+  const seen = new Set<string>()
+  const existing: string[] = []
+  for (const segment of rawSegments.join(sep).split(sep)) {
+    const cleaned = stripPathQuotes(segment, platform)
+    if (cleaned === '') continue
+    const norm = normalizePathEntry(cleaned, platform)
+    if (entrySet.has(norm) || seen.has(norm)) continue
+    seen.add(norm)
+    existing.push(cleaned)
+  }
+
+  const combined = placement === 'prepend'
+    ? [...cleanEntries, ...existing]
+    : placement === 'append'
+      ? [...existing, ...cleanEntries]
+      : existing
+  next[pathKey] = combined.join(sep)
+  return next
+}
+
+export function applyPathEntries(
+  env: NodeJS.ProcessEnv,
+  entries: readonly string[],
+  placement: 'prepend' | 'append',
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  return rewritePathEntries(env, entries, placement, platform)
+}
+
+export function removePathEntries(
+  env: NodeJS.ProcessEnv,
+  entries: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  return rewritePathEntries(env, entries, 'remove', platform)
+}
+
+function isWindowsAppsDir(dir: string): boolean {
+  return dir.toLowerCase().split(/[\\/]/).includes('windowsapps')
+}
+
+function isUsableWindowsPython(candidate: string): 'ok' | 'placeholder' | 'skip' {
+  let stat: ReturnType<typeof lstatSync>
+  try {
+    stat = lstatSync(candidate)
+  } catch {
+    return 'skip'
+  }
+  if (stat.isSymbolicLink()) {
+    try {
+      const resolved = realpathSync(candidate)
+      if (isWindowsAppsDir(dirname(resolved))) return 'placeholder'
+      const targetStat = statSync(resolved)
+      return targetStat.isFile() && targetStat.size > 0 ? 'ok' : 'placeholder'
+    } catch {
+      return 'placeholder'
+    }
+  }
+  if (stat.size === 0) return 'placeholder'
+  return stat.isFile() ? 'ok' : 'skip'
+}
+
+function resolvePosixSymlinkChain(targetPath: string): string {
+  try {
+    return realpathSync(targetPath)
+  } catch {
+    let cur = targetPath
+    for (let depth = 0; depth < 8; depth++) {
+      try {
+        const stat = lstatSync(cur)
+        if (!stat.isSymbolicLink()) return cur
+        const link = readlinkSync(cur)
+        cur = link.startsWith('/') ? link : posix.resolve(posix.dirname(cur), link)
+      } catch {
+        return cur
+      }
+    }
+    return cur
+  }
+}
+
+export function detectLocalPython(options: {
+  env: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  excludeDirs?: readonly string[]
+}): LocalPythonProbe {
+  const platform = options.platform ?? process.platform
+  const pathVar = readPathEnv(options.env, platform)
+  if (pathVar.trim() === '') return { kind: 'none' }
+
+  const sep = platform === 'win32' ? ';' : ':'
+  const excluded = new Set((options.excludeDirs ?? []).map((dir) => normalizePathEntry(dir, platform)))
+  const probeEnv = removePathEntries(options.env, options.excludeDirs ?? [], platform)
+  const names = platform === 'win32' ? ['python.exe', 'python3.exe'] : ['python3']
+  const dirs = pathVar.split(sep).map((dir) => stripPathQuotes(dir, platform)).filter((dir) => dir !== '')
+  let sawPlaceholder = false
+  let cltChecked: boolean | undefined
+
+  const hasMacClt = (): boolean => {
+    if (cltChecked !== undefined) return cltChecked
+    try {
+      const res = spawnSync('/usr/bin/xcode-select', ['-p'], { encoding: 'utf8', timeout: 2_000, windowsHide: true })
+      cltChecked = res.status === 0 && res.stdout.trim() !== ''
+    } catch {
+      cltChecked = false
+    }
+    return cltChecked
+  }
+
+  for (const dir of dirs) {
+    if (excluded.has(normalizePathEntry(dir, platform))) continue
+    if (platform === 'win32' && isWindowsAppsDir(dir)) {
+      for (const name of names) {
+        if (existsSync(join(dir, name))) sawPlaceholder = true
+      }
+      continue
+    }
+
+    for (const name of names) {
+      const candidate = join(dir, name)
+      if (!existsSync(candidate)) continue
+
+      if (platform === 'win32') {
+        const status = isUsableWindowsPython(candidate)
+        if (status === 'placeholder') {
+          sawPlaceholder = true
+          continue
+        }
+        if (status === 'skip') continue
+      } else {
+        let stat: ReturnType<typeof lstatSync>
+        try {
+          stat = lstatSync(candidate)
+        } catch {
+          continue
+        }
+        if (!stat.isFile() && !stat.isSymbolicLink()) continue
+        if (platform === 'darwin') {
+          const resolved = candidate === '/usr/bin/python3' ? candidate : resolvePosixSymlinkChain(candidate)
+          if (resolved === '/usr/bin/python3' && !hasMacClt()) {
+            sawPlaceholder = true
+            continue
+          }
+        }
+      }
+
+      try {
+        const probe = spawnSync(candidate, ['-c', 'import sys;print(*sys.version_info[:3])'], {
+          env: probeEnv,
+          encoding: 'utf8',
+          timeout: 3_000,
+          windowsHide: true,
+        })
+        if (probe.status !== 0 || probe.error !== undefined) continue
+        const parts = probe.stdout.trim().split(/\s+/).map(Number)
+        const major = parts[0] ?? 0
+        const minor = parts[1] ?? 0
+        const patch = parts[2] ?? 0
+        if (!Number.isInteger(major) || !Number.isInteger(minor)) continue
+        if (major > 3 || (major === 3 && minor >= 10)) {
+          return {
+            kind: 'found',
+            version: `${String(major)}.${String(minor)}.${String(Number.isInteger(patch) ? patch : 0)}`,
+            path: candidate,
+          }
+        }
+      } catch {
+        // Ignore non-working candidates on PATH.
+      }
+    }
+  }
+
+  return sawPlaceholder ? { kind: 'placeholder' } : { kind: 'none' }
+}
+
+export function probeLocalOfficeLibraries(pythonPath: string, env?: NodeJS.ProcessEnv): boolean {
+  try {
+    const res = spawnSync(pythonPath, ['-c', 'import openpyxl, docx, pptx'], {
+      ...(env !== undefined ? { env } : {}),
+      encoding: 'utf8',
+      timeout: 3_000,
+      windowsHide: true,
+    })
+    return res.status === 0 && res.error === undefined
+  } catch {
+    return false
+  }
+}
+
+export function buildAgentRuntimeLaunchEnv(options: {
+  state: AgentRuntimeState
+  baseEnv: NodeJS.ProcessEnv
+  localPython?: LocalPythonProbe
+  platform?: NodeJS.Platform
+}): {
+  readonly env: NodeJS.ProcessEnv
+  readonly effectivePython: 'bundled' | 'local' | 'missing'
+  readonly localPython?: LocalPythonProbe
+} {
+  const platform = options.platform ?? process.platform
+  const { state, baseEnv } = options
+  const binDirs = resolvePythonBinDirs(state.effectivePrimaryRuntime, platform)
+  const bundledVars: Record<string, string> = {
+    PYTHONNOUSERSITE: '1',
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONUTF8: '1',
+    MPLBACKEND: 'Agg',
+  }
+
+  if (state.mode === 'bundled') {
+    if (!state.bundledReady) {
+      return { env: { ...baseEnv }, effectivePython: 'missing' }
+    }
+    return {
+      env: {
+        ...applyPathEntries(baseEnv, binDirs, 'prepend', platform),
+        ...bundledVars,
+      },
+      effectivePython: 'bundled',
+    }
+  }
+
+  const local = options.localPython ?? detectLocalPython({ env: baseEnv, platform, excludeDirs: binDirs })
+  if (local.kind === 'found') {
+    const env = removePathEntries(baseEnv, binDirs, platform)
+    return { env, effectivePython: 'local', localPython: local }
+  }
+
+  if (state.bundledReady) {
+    return {
+      env: {
+        ...applyPathEntries(baseEnv, binDirs, 'prepend', platform),
+        ...bundledVars,
+      },
+      effectivePython: 'bundled',
+      localPython: local,
+    }
+  }
+
+  return {
+    env: { ...baseEnv },
+    effectivePython: 'missing',
+    localPython: local,
+  }
+}
+
+export function renderAgentRuntimeOverlayPatchYaml(
+  effectivePython: 'bundled' | 'local' | 'missing',
+): string | undefined {
+  if (effectivePython === 'bundled') return undefined
+  const rows = [
+    { id: 'workspace-dependencies', disabled: true },
+    { id: 'skill-office', config: { pythonEnvironment: 'user' } },
+  ]
+  return `# Generated by DSH Desktop Pro on launch; do not edit.\n${dump(rows, { lineWidth: -1 })}`
+}
+
+export function syncAgentRuntimeOverlayPatch(
+  clientHome: string,
+  effectivePython: 'bundled' | 'local' | 'missing',
+): string | undefined {
+  const file = join(clientHome, 'desktop-agent-runtime.patch.yml')
+  const content = renderAgentRuntimeOverlayPatchYaml(effectivePython)
+  if (content === undefined) {
+    rmSync(file, { force: true })
+    return undefined
+  }
+  mkdirSync(dirname(file), { recursive: true })
+  const temporary = `${file}.${String(process.pid)}.tmp`
+  writeFileSync(temporary, content, { mode: 0o600 })
+  try {
+    renameSync(temporary, file)
+  } catch {
+    try {
+      rmSync(file, { force: true })
+      renameSync(temporary, file)
+    } catch (error) {
+      rmSync(temporary, { force: true })
+      throw error
+    }
+  }
+  return file
+}
+
 export function inspectLegacyAgentRuntime(clientHome: string): LegacyRuntimeCleanupState {
   const legacyDir = join(clientHome, 'runtimes', 'agent')
   return { legacyDir, present: existsSync(legacyDir) }
@@ -80,6 +440,7 @@ export function resolveEffectiveAgentRuntime(options: {
   bundledPrimaryRuntime: string
   policy?: AgentRuntimePolicy
   preferredMode?: AgentRuntimePythonMode
+  platform?: NodeJS.Platform
 }): AgentRuntimeState {
   const customStateFile = join(options.clientHome, 'runtimes', 'custom-agent', 'active.json')
   let customDir: string | undefined
@@ -98,7 +459,7 @@ export function resolveEffectiveAgentRuntime(options: {
 
   const effectiveDir = customDir ?? options.bundledPrimaryRuntime
   const info = readPrimaryRuntimeInfo(effectiveDir)
-  const pythonExecutable = resolvePythonExecutable(effectiveDir)
+  const pythonExecutable = resolvePythonExecutable(effectiveDir, options.platform)
   const bundledReady = info !== undefined && existsSync(pythonExecutable)
   const mode: AgentRuntimePythonMode = options.policy?.python ?? options.preferredMode ?? 'bundled'
 
@@ -115,16 +476,31 @@ export function resolveEffectiveAgentRuntime(options: {
   }
 }
 
-export function buildDeviceAgentRuntimeReport(state: AgentRuntimeState): DeviceAgentRuntimeReport {
+export function buildDeviceAgentRuntimeReport(
+  state: AgentRuntimeState,
+  localPython?: LocalPythonProbe,
+  localOfficeReady?: boolean,
+): DeviceAgentRuntimeReport {
+  const foundLocal = state.mode === 'local-first' && localPython?.kind === 'found' ? localPython : undefined
+  const pythonKind: DeviceAgentRuntimeReport['pythonKind'] = foundLocal !== undefined
+    ? 'local'
+    : state.bundledReady
+      ? 'bundled'
+      : localPython?.kind === 'placeholder'
+        ? 'placeholder'
+        : 'missing'
+  const officeLibraries: DeviceAgentRuntimeReport['officeLibraries'] = foundLocal !== undefined
+    ? (localOfficeReady === true ? 'ready' : localOfficeReady === false ? 'unavailable' : 'unknown')
+    : (state.bundledReady && Object.hasOwn(state.packages, 'pdfplumber') ? 'ready' : 'unavailable')
   return {
-    pythonKind: state.bundledReady ? 'bundled' : 'missing',
-    pythonVersion: state.pythonVersion,
+    pythonKind,
+    pythonVersion: foundLocal !== undefined ? foundLocal.version : state.pythonVersion,
     installedVersion: state.customVersion ?? state.pythonVersion,
     bundledVersion: state.pythonVersion,
     mode: state.mode,
     trust: state.customVersion ? 'org-pinned' : 'official-signed',
     integrity: state.bundledReady ? 'ok' : 'none',
-    officeLibraries: state.bundledReady && Object.hasOwn(state.packages, 'pdfplumber') ? 'ready' : 'unavailable',
+    officeLibraries,
   }
 }
 
@@ -135,6 +511,8 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   personalPythonSource: 'auto' | 'bundled'
   autoImportDisabled: boolean
   policy?: AgentRuntimePolicy
+  localPython?: LocalPythonProbe
+  localOfficeReady?: boolean
 }) {
   const { state } = options
   const platform = currentRuntimePlatformKey()
@@ -142,6 +520,40 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   const hasOfficeLibs = ready && Object.hasOwn(state.packages, 'pdfplumber')
   const pinnedCustom = platform ? options.policy?.packages?.[platform] : undefined
   const version = state.customVersion ?? state.pythonVersion ?? '3.12'
+  const foundLocal = state.mode === 'local-first' && options.localPython?.kind === 'found'
+    ? options.localPython
+    : undefined
+  const localOfficeReady = options.localOfficeReady === true
+
+  let python:
+    | { kind: 'bundled'; version: string; dir: string }
+    | { kind: 'local'; version: string; path: string }
+    | { kind: 'placeholder' }
+    | { kind: 'missing'; enforced: boolean }
+  if (foundLocal !== undefined) {
+    python = { kind: 'local', version: foundLocal.version, path: foundLocal.path }
+  } else if (ready) {
+    python = { kind: 'bundled', version, dir: state.effectivePrimaryRuntime }
+  } else if (options.localPython?.kind === 'placeholder') {
+    python = { kind: 'placeholder' }
+  } else {
+    python = { kind: 'missing', enforced: options.enterpriseEnforced }
+  }
+
+  const officeLibraries: 'ready' | 'unavailable' | 'unknown' = foundLocal !== undefined
+    ? (options.localOfficeReady === true ? 'ready' : (options.localOfficeReady === false ? 'unavailable' : 'unknown'))
+    : (ready ? (hasOfficeLibs ? 'ready' : 'unavailable') : 'unknown')
+
+  const capabilities = foundLocal !== undefined
+    ? { word: localOfficeReady, excel: localOfficeReady, ppt: localOfficeReady, pdf: false, data: false }
+    : {
+      word: ready && Object.hasOwn(state.packages, 'python-docx'),
+      excel: ready && Object.hasOwn(state.packages, 'openpyxl'),
+      ppt: ready && Object.hasOwn(state.packages, 'python-pptx'),
+      pdf: ready && Object.hasOwn(state.packages, 'pdfplumber'),
+      data: ready && Object.hasOwn(state.packages, 'pandas'),
+    }
+
   return {
     ...(platform !== undefined ? { platform } : {}),
     supportedPlatform: platform !== undefined,
@@ -151,17 +563,9 @@ export function buildAgentRuntimeDiagnosticsView(options: {
     enterpriseEnforced: options.enterpriseEnforced,
     personalPythonSource: options.personalPythonSource,
     autoImportDisabled: options.autoImportDisabled,
-    python: ready
-      ? { kind: 'bundled' as const, version, dir: state.effectivePrimaryRuntime }
-      : { kind: 'missing' as const, enforced: options.enterpriseEnforced },
-    officeLibraries: ready ? (hasOfficeLibs ? 'ready' as const : 'unavailable' as const) : 'unknown' as const,
-    capabilities: {
-      word: ready && Object.hasOwn(state.packages, 'python-docx'),
-      excel: ready && Object.hasOwn(state.packages, 'openpyxl'),
-      ppt: ready && Object.hasOwn(state.packages, 'python-pptx'),
-      pdf: ready && Object.hasOwn(state.packages, 'pdfplumber'),
-      data: ready && Object.hasOwn(state.packages, 'pandas'),
-    },
+    python,
+    officeLibraries,
+    capabilities,
     ...(state.pythonVersion !== undefined ? { bundledVersion: state.pythonVersion } : {}),
     ...(ready ? { installedVersion: state.customVersion ?? state.pythonVersion } : {}),
     ...(state.pythonVersion !== undefined ? { installedPythonVersion: state.pythonVersion } : {}),
