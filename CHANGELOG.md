@@ -4,11 +4,11 @@
 
 ## [Unreleased]
 
-## [0.14.0-rc.2] - 2026-12-16
+## [0.14.0-rc.3] - 2026-12-16
 
 - **桌面端安全加固与边界校验**：非 macOS 凭据加密默认改为 fail-closed（仅在显式设置 `DSH_DESKTOP_ALLOW_PLAINTEXT_SECRETS=1` 时允许明文回退）；企业插件策略缓存引入 HMAC-SHA256 完整性签名；更新器强制校验 HTTPS、域名白名单、SHA-256 与 macOS 签名证书延续性；补齐自定义运行时压缩包路径遍历/符号链接校验（支持带查询参数的预签名 `.zip` URL）、弹窗 IPC 发送方校验与 Skill 投稿载荷限额。
 - **更新弹窗、生命周期与运行时设置体验修复**：对更新下载进度做节流并在弹窗内就地刷新进度条，捕获导航中断异常、支持更新日志外链外部打开，并修复 Linux 手动安装阶段（`restartRequired`）关闭与强制更新退出流程；阻断 `beforeBoot` 退出时的启动竞态；移除正常状态快照中的空 `lastError` 字段；补齐存在活跃任务切换 Python 来源的 `restartRequired` 反馈与区分来源切换/重新检测的重启横幅文案。
-- **构建与发布流水线清理**：移除迁移遗留的旧版工作流、安装器与 `electron-builder.yml` 冗余配置，统一由 `scripts/pro-builder-overlay.mjs` 与上游补丁层驱动打包；修复 CI/Release 安装上游子模块依赖时 `corepack` 版本解析问题。
+- **构建与发布流水线清理**：移除迁移遗留的旧版工作流、安装器与 `electron-builder.yml` 冗余配置，统一由 `scripts/pro-builder-overlay.mjs` 与上游补丁层驱动打包；修复 CI/Release 安装上游子模块依赖与校验前构建上游 Host 依赖库流程。
 
 ## [0.14.0-rc.1] - 2026-12-15
 
