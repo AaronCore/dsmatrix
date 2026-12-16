@@ -68,6 +68,37 @@ function mergePythonPackages(existing, installed) {
   return merged
 }
 
+function prunePythonPackageTests(pythonBin) {
+  const script = [
+    'import csv, importlib.metadata, io, shutil',
+    'for name in ("numpy", "pandas"):',
+    '  try:',
+    '    dist = importlib.metadata.distribution(name)',
+    '  except importlib.metadata.PackageNotFoundError:',
+    '    continue',
+    '  site_root = dist.locate_file("")',
+    '  pkg_root = dist.locate_file(name)',
+    '  if not pkg_root.is_dir():',
+    '    continue',
+    '  removed = []',
+    '  for path in sorted(pkg_root.rglob("tests"), key=lambda p: len(p.parts), reverse=True):',
+    '    if path.is_dir():',
+    '      removed.append(path.relative_to(site_root).as_posix() + "/")',
+    '      shutil.rmtree(path)',
+    '  if not removed:',
+    '    continue',
+    '  record_path = dist._path / "RECORD"',
+    '  if not record_path.is_file():',
+    '    continue',
+    '  rows = list(csv.reader(io.StringIO(record_path.read_text(encoding="utf-8"))))',
+    '  retained = [r for r in rows if not (r and any(r[0].startswith(prefix) for prefix in removed))]',
+    '  buf = io.StringIO()',
+    '  csv.writer(buf, lineterminator="\\n").writerows(retained)',
+    '  record_path.write_text(buf.getvalue(), encoding="utf-8")',
+  ].join('\n')
+  execFileSync(pythonBin, ['-I', '-B', '-c', script], { stdio: 'inherit' })
+}
+
 function installExtraPythonPackages(runtimeRoot, manifest) {
   const pythonBin = resolvePythonBin(runtimeRoot, manifest)
   if (!existsSync(pythonBin)) {
@@ -85,6 +116,7 @@ function installExtraPythonPackages(runtimeRoot, manifest) {
     ['pip', 'install', '--python', pythonBin, '--require-hashes', '--requirement', requirementsLock],
     { stdio: 'inherit', env },
   )
+  prunePythonPackageTests(pythonBin)
   execFileSync(pythonBin, ['-I', '-B', '-m', 'pip', 'check'], { stdio: 'inherit' })
   execFileSync(
     pythonBin,

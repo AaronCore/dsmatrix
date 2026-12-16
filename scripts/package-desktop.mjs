@@ -63,6 +63,13 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
     env.NODE_USE_ENV_PROXY = '1'
     env.ELECTRON_GET_USE_PROXY = '1'
   }
+  if (process.platform === 'win32') {
+    const silenceFlag = '/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS'
+    const existingCl = env.CL ?? ''
+    if (!existingCl.includes(silenceFlag)) {
+      env.CL = existingCl ? `${existingCl} ${silenceFlag}` : silenceFlag
+    }
+  }
 
   const args = [
     'pnpm',
