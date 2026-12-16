@@ -541,8 +541,11 @@ export async function renderDetail(ctx, id, tab = 'config') {
   if (normalizedTab === 'assign') body = assignTab(ctx, profile, mine, departments, users, devices, reach)
   else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable)
   else if (normalizedTab === 'extensions') {
-    const librarySkills = await api('GET', '/admin/api/skills').catch(() => [])
-    body = extensionsTab(draft, changed, editable, librarySkills)
+    const [librarySkills, libraryMcps] = await Promise.all([
+      api('GET', '/admin/api/skills').catch(() => []),
+      api('GET', '/admin/api/mcps').catch(() => []),
+    ])
+    body = extensionsTab(draft, changed, editable, librarySkills, libraryMcps)
   }
   else if (normalizedTab === 'advanced') body = advancedTab(ctx, profile, users, draft, changed, editable, tab === 'json')
   else {
@@ -839,14 +842,16 @@ async function promoteInlineSkill(skill, spec, libraryRef, redraw) {
     : tf('已将「{name}」转入 Skill 库并建立引用，请保存场景包生效', { name: id }))
 }
 
-function extensionsTab(draft, changed, writable, librarySkills = []) {
+function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps = []) {
   const spec = draft.spec
   const libraryRef = { items: librarySkills }
+  const mcpLibraryRef = { items: libraryMcps }
   const host = h('div')
   const redraw = () => { changed(); host.replaceChildren(...sections()) }
   const sections = () => {
     const skillById = new Map(libraryRef.items.map(item => [item.id, item]))
     const globalSkills = libraryRef.items.filter(item => item.distribution === 'everyone')
+    const globalMcps = mcpLibraryRef.items.filter(item => item.distribution === 'everyone' && item.config?.enabled !== false)
     return [
     // plugins
     panel({
@@ -958,26 +963,33 @@ function extensionsTab(draft, changed, writable, librarySkills = []) {
       title: 'MCP',
       description: t('随场景包自动同步到员工客户端；若与 MCP 库同名，以场景包配置为准'),
       actions: writable ? [
-        button(t('从 MCP 库选择'), { kind: 'small', iconName: 'plug', onclick: () => pickMcpFromLibrary(spec, redraw) }),
+        button(t('从 MCP 库选择'), { kind: 'small', iconName: 'plug', onclick: () => pickMcpFromLibrary(spec, mcpLibraryRef, redraw) }),
         button(t('粘贴 JSON'), { kind: 'small', iconName: 'copy', onclick: () => pasteMcpToProfile(spec, redraw) }),
       ] : [],
-      body: table([
-        { label: 'MCP', cell: server => h('span', { class: 'mono cell-title' }, server.name) },
-        { label: t('协议'), cell: server => badge(server.library ? t('MCP 库') : server.transport === 'streamable-http' ? 'Streamable HTTP' : 'Stdio', 'plain') },
-        { label: t('服务地址 / 命令'), className: 'wrap', cell: server => server.library
-          ? h('a', { href: '#/mcps' }, t('同步自 MCP 库'))
-          : h('span', { class: 'mono' }, server.transport === 'streamable-http' ? server.url : [server.command, ...(server.args ?? [])].join(' ')) },
-        { label: '', className: 'right', cell: server => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: server.name }), onclick: () => {
-          if (server.library) {
-            spec.mcpLibrary = spec.mcpLibrary.filter(id => id !== server.name)
-            if (spec.mcpLibrary.length === 0) delete spec.mcpLibrary
-          } else {
-            spec.mcp = spec.mcp.filter(item => item !== server)
-            if (spec.mcp.length === 0) delete spec.mcp
-          }
-          redraw()
-        } }) },
-      ], [...(spec.mcpLibrary ?? []).map(name => ({ name, library: true })), ...(spec.mcp ?? [])], { emptyState: h('p', { class: 'faint' }, t('暂无场景包专属 MCP')) }),
+      body: [
+        globalMcps.length > 0 && callout('info', h('span', {},
+          tf('以下 {n} 个 MCP 已在 MCP 库中设为「全员下发」：', { n: globalMcps.length }),
+          ...globalMcps.flatMap((item, index) => [index > 0 && '、', item.title || item.id]),
+          ' ',
+          h('a', { href: '#/mcps' }, t('前往 MCP 库调整')))),
+        table([
+          { label: 'MCP', cell: server => h('span', { class: 'mono cell-title' }, server.name) },
+          { label: t('协议'), cell: server => badge(server.library ? t('MCP 库') : server.transport === 'streamable-http' ? 'Streamable HTTP' : 'Stdio', 'plain') },
+          { label: t('服务地址 / 命令'), className: 'wrap', cell: server => server.library
+            ? h('a', { href: '#/mcps' }, t('同步自 MCP 库'))
+            : h('span', { class: 'mono' }, server.transport === 'streamable-http' ? server.url : [server.command, ...(server.args ?? [])].join(' ')) },
+          { label: '', className: 'right', cell: server => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: server.name }), onclick: () => {
+            if (server.library) {
+              spec.mcpLibrary = spec.mcpLibrary.filter(id => id !== server.name)
+              if (spec.mcpLibrary.length === 0) delete spec.mcpLibrary
+            } else {
+              spec.mcp = spec.mcp.filter(item => item !== server)
+              if (spec.mcp.length === 0) delete spec.mcp
+            }
+            redraw()
+          } }) },
+        ], [...(spec.mcpLibrary ?? []).map(name => ({ name, library: true })), ...(spec.mcp ?? [])], { emptyState: h('p', { class: 'faint' }, t('暂无场景包专属 MCP')) }),
+      ].filter(Boolean),
     }),
     ]
   }
@@ -1038,11 +1050,13 @@ async function pickSkillFromLibrary(spec, libraryRef, redraw) {
   redraw()
 }
 
-async function pickMcpFromLibrary(spec, redraw) {
+async function pickMcpFromLibrary(spec, mcpLibraryRef, redraw) {
   const list = await api('GET', '/admin/api/mcps')
+  mcpLibraryRef.items = list
   const inline = new Set((spec.mcp ?? []).map(item => item.name))
   const chosen = new Set(spec.mcpLibrary ?? [])
   const initial = new Set(chosen)
+  const distLabels = { profile: t('按场景包下发'), everyone: t('全员下发'), optional: t('员工自选') }
   const picked = await openDialog({
     title: t('从 MCP 库选择'),
     wide: true,
@@ -1057,7 +1071,12 @@ async function pickMcpFromLibrary(spec, redraw) {
               if (event.target.checked) chosen.add(item.id); else chosen.delete(item.id)
               event.target.closest('.check').classList.toggle('on', event.target.checked)
             } }),
-            h('div', {}, h('div', { class: 'check-title' }, item.title, item.config.enabled === false && badge(t('已停用'), 'warn')), h('div', { class: 'check-desc mono' }, item.id + ' / ' + item.config.transport))))),
+            h('div', {},
+              h('div', { class: 'check-title title-line' },
+                item.title,
+                badge(distLabels[item.distribution] ?? item.distribution, 'plain'),
+                item.config.enabled === false && badge(t('已停用'), 'warn')),
+              h('div', { class: 'check-desc mono' }, item.id + ' / ' + item.config.transport))))),
         ],
       actions: list.length === 0 ? [] : [button(t('取消'), { onclick: () => close() }), button(t('确定'), { kind: 'primary', onclick: () => close(true) })],
     }),

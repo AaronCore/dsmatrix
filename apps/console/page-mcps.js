@@ -9,6 +9,7 @@ import { badge, busy, button, callout, cardGrid, confirmAction, empty, field, h,
 const MCP_ID = /^[A-Za-z0-9_-]{1,32}$/
 
 const DISTRIBUTION = {
+  profile: { label: t('按场景包下发'), help: t('保存在 MCP 库中，仅下发给引用它的场景包，修改后自动同步') },
   everyone: { label: t('全员下发'), help: t('自动同步到所有员工的客户端并立即生效') },
   optional: { label: t('员工自选'), help: t('展示在企业 MCP 库中，由员工按需开启') },
 }
@@ -135,7 +136,7 @@ export async function render(ctx) {
           item.proxy && { label: t('代理地址'), value: (ctx.me.mcpGatewayUrl ?? '/mcp') + '/' + encodeURIComponent(item.id), wide: true, mono: true },
           item.proxy && (item.identityHeaders?.length ?? 0) > 0 && { label: t('身份头透传'), value: item.identityHeaders.map(rule => rule.header).join('、'), mono: true },
           { label: t('下发方式'), value: badge(DISTRIBUTION[item.distribution].label, 'plain') },
-          { label: t('启用范围'), value: item.distribution === 'everyone' ? t('全员') : tf('{n} 人', { n: full(item.subscribers) }) },
+          { label: t('启用范围'), value: item.distribution === 'everyone' ? t('全员') : item.distribution === 'profile' ? t('按场景包') : tf('{n} 人', { n: full(item.subscribers) }) },
           { label: t('场景包'), value: (usedIn.get(item.id)?.length ?? 0) === 0
             ? '—'
             : usedIn.get(item.id).map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
@@ -239,7 +240,7 @@ function pasteImportDialog(ctx, existingIds, attributeKeys = []) {
 }
 
 function batchPasteSaveDialog(ctx, entries, existingIds) {
-  let distribution = 'everyone'
+  let distribution = 'profile'
   const conflicts = new Set(entries.filter(entry => existingIds.has(entry.name)).map(entry => entry.name))
   const selected = new Set(entries.filter(entry => !conflicts.has(entry.name)).map(entry => entry.name))
   const initialCount = selected.size
@@ -249,7 +250,7 @@ function batchPasteSaveDialog(ctx, entries, existingIds) {
     isDirty: () => selected.size !== initialCount,
     build: (close) => {
       const distHost = h('div')
-      const drawDist = () => distHost.replaceChildren(h('div', { class: 'checks two' }, Object.entries(DISTRIBUTION).map(([value, info]) => h('label', { class: 'check' + (distribution === value ? ' on' : '') },
+      const drawDist = () => distHost.replaceChildren(h('div', { class: 'checks three' }, Object.entries(DISTRIBUTION).map(([value, info]) => h('label', { class: 'check' + (distribution === value ? ' on' : '') },
         h('input', { type: 'radio', name: 'mcp-batch-dist', checked: distribution === value, onchange: () => { distribution = value; drawDist() } }),
         h('div', {}, h('div', { class: 'check-title' }, info.label), h('div', { class: 'check-desc' }, info.help))))))
       drawDist()
@@ -292,7 +293,7 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
     id: item?.id ?? pasted?.name ?? preset?.id ?? '',
     title: item?.title ?? pasted?.title ?? preset?.title ?? '',
     description: item?.description ?? pasted?.description ?? loc(preset?.description) ?? '',
-    distribution: item?.distribution ?? 'everyone',
+    distribution: item?.distribution ?? 'profile',
     transport: srcConfig.transport ?? 'streamable-http',
     url: srcConfig.url ?? '',
     headersText: kvToText(srcConfig.headers),
@@ -379,7 +380,11 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
           config,
         })
         toast(creating
-          ? (draft.distribution === 'everyone' ? t('已添加 MCP，在线设备将自动同步') : t('已添加 MCP 服务'))
+          ? (draft.distribution === 'everyone'
+            ? t('已添加 MCP，在线设备将自动同步')
+            : draft.distribution === 'profile'
+              ? t('已添加 MCP，可在场景包的「插件、Skill 与 MCP」页签中引用下发')
+              : t('已添加 MCP 服务'))
           : t('已保存 MCP 服务'))
         close(true)
         ctx.refresh()
@@ -463,7 +468,7 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
             field(t('环境变量（可选）'), h('textarea', { rows: 2, class: 'mono', value: draft.envText, placeholder: 'API_KEY=…', oninput: (e) => { draft.envText = e.target.value } }), t('每行一条，格式为 KEY=VALUE。已保存的密钥以掩码显示，保持不变则沿用原值')),
           ],
           field(t('运行状态'), select([['true', t('启用')], ['false', t('停用（保留配置）')]], String(draft.enabled), (v) => { draft.enabled = v === 'true' }, t('运行状态')), t('停用后暂不下发给员工，但保留当前配置')),
-          field(t('下发方式'), h('div', { class: 'checks two' }, Object.entries(DISTRIBUTION).map(([value, info]) => h('label', { class: 'check' + (draft.distribution === value ? ' on' : '') },
+          field(t('下发方式'), h('div', { class: 'checks three' }, Object.entries(DISTRIBUTION).map(([value, info]) => h('label', { class: 'check' + (draft.distribution === value ? ' on' : '') },
             h('input', { type: 'radio', name: 'mcp-dist', checked: draft.distribution === value, onchange: () => { draft.distribution = value; draw() } }),
             h('div', {}, h('div', { class: 'check-title' }, info.label), h('div', { class: 'check-desc' }, info.help)))))),
         ].flat().filter(Boolean))

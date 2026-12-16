@@ -97,7 +97,7 @@ export function OverviewTab({
   const skillsInstalled = safeSkills.filter(s => s.installed).length
   const skillsRequired = safeSkills.filter(s => s.distribution === 'everyone' || s.distribution === 'profile').length
   const mcpsEnabled = safeMcps.filter(m => m.installed).length
-  const mcpsEveryone = safeMcps.filter(m => m.distribution === 'everyone').length
+  const mcpsEveryone = safeMcps.filter(m => m.distribution === 'everyone' || m.distribution === 'profile').length
   const exhaustedCount = safeQuotas.filter(q => q.spent).length
 
   const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined

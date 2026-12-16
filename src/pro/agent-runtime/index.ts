@@ -528,6 +528,7 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   policy?: AgentRuntimePolicy
   localPython?: LocalPythonProbe
   localOfficeReady?: boolean
+  restartRequired?: boolean
 }) {
   const { state } = options
   const platform = currentRuntimePlatformKey()
@@ -590,6 +591,7 @@ export function buildAgentRuntimeDiagnosticsView(options: {
     integrity: ready ? 'ok' as const : 'none' as const,
     repairing: false,
     currentDir: state.effectivePrimaryRuntime,
+    ...(options.restartRequired === true ? { restartRequired: true } : {}),
   }
 }
 

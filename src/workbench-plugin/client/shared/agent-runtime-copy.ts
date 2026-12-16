@@ -59,6 +59,7 @@ export interface AgentRuntimeDiagnosticsView {
   lastError?: string
   currentDir?: string
   nodePath?: string
+  restartRequired?: boolean
 }
 
 export type AgentRuntimeTone = 'neutral' | 'ok' | 'warn' | 'bad'

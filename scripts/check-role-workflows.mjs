@@ -222,6 +222,55 @@ try {
   assert.equal(daveSkills.find(s => s.id === 'finance-audit'), undefined, 'Dave must NOT see Finance profile Skill')
   console.log('✓ P0-2: profile-distributed Skills surfaced accurately per user effective profiles')
 
+  // Profile-distributed MCP and optional MCP referenced by profile
+  const createProfileMcp = await req('PUT', '/admin/api/mcps/finance-ledger', {
+    title: '财务总账 MCP',
+    distribution: 'profile',
+    config: { transport: 'streamable-http', url: 'https://mcp.acme.example/ledger', enabled: true },
+  }, adminCookie)
+  assert.equal(createProfileMcp.status, 200)
+  const createOptionalMcp = await req('PUT', '/admin/api/mcps/finance-export', {
+    title: '财务导出助手',
+    distribution: 'optional',
+    config: { transport: 'streamable-http', url: 'https://mcp.acme.example/export', enabled: true },
+  }, adminCookie)
+  assert.equal(createOptionalMcp.status, 200)
+  const updateProfileWithMcp = await req('PUT', `/admin/api/profiles/${createProfile.body.id}`, {
+    baseVersion: 1,
+    spec: {
+      skillLibrary: ['finance-audit'],
+      mcpLibrary: ['finance-ledger', 'finance-export'],
+      tools: { deny: ['web_fetch'] },
+    },
+  }, adminCookie)
+  assert.equal(updateProfileWithMcp.status, 200)
+
+  const carolState = await carolDev1.fetchDesiredState()
+  assert.deepEqual((carolState.mcp ?? []).map(m => m.name).sort(), ['finance-export', 'finance-ledger'])
+  const daveState = await daveDev.fetchDesiredState()
+  assert.equal((daveState.mcp ?? []).some(m => m.name === 'finance-ledger' || m.name === 'finance-export'), false)
+
+  const carolMcps = await carolDev1.listMcps()
+  const carolLedgerMcp = carolMcps.find(m => m.id === 'finance-ledger')
+  assert.ok(carolLedgerMcp, 'Carol must see profile-distributed MCP from her assigned profile')
+  assert.equal(carolLedgerMcp.distribution, 'profile')
+  assert.equal(carolLedgerMcp.installed, true)
+  assert.deepEqual(carolLedgerMcp.sourceProfiles, ['财务岗位场景包'])
+
+  const carolExportMcp = carolMcps.find(m => m.id === 'finance-export')
+  assert.ok(carolExportMcp, 'Carol must see optional MCP upgraded to profile when enforced by profile')
+  assert.equal(carolExportMcp.distribution, 'profile')
+  assert.equal(carolExportMcp.installed, true)
+  assert.deepEqual(carolExportMcp.sourceProfiles, ['财务岗位场景包'])
+
+  const daveMcps = await daveDev.listMcps()
+  assert.equal(daveMcps.find(m => m.id === 'finance-ledger'), undefined, 'Dave must NOT see Finance profile MCP')
+  const daveExportMcp = daveMcps.find(m => m.id === 'finance-export')
+  assert.ok(daveExportMcp)
+  assert.equal(daveExportMcp.distribution, 'optional')
+  assert.equal(daveExportMcp.installed, false)
+  console.log('✓ profile-distributed MCPs surfaced and delivered strictly per user effective profiles')
+
   // ---- P0-1 & P1-6: Account overview, device self-revoke, and password change ----
   const overview = await carolDev1.getAccount()
   assert.equal(overview.user.email, 'carol@acme.example')

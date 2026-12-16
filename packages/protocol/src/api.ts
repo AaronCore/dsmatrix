@@ -191,8 +191,10 @@ export interface CompanyMcpServer {
   title: string
   description?: string
   transport: 'stdio' | 'streamable-http'
-  /** `everyone`: always installed. `optional`: the person chooses. */
-  distribution: 'everyone' | 'optional'
+  /** `everyone`: always installed. `optional`: the person chooses. `profile`: installed via assigned profile(s). */
+  distribution: 'everyone' | 'optional' | 'profile'
+  /** Profile names that deliver this MCP server when `distribution === 'profile'`. */
+  sourceProfiles?: string[]
   version: number
   updatedAt: string
   installed: boolean

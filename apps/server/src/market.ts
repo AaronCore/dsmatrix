@@ -29,7 +29,7 @@ import { parsePluginTarball } from './tarball.ts'
 
 export const SKILL_DISTRIBUTIONS = ['everyone', 'optional', 'profile'] as const
 export type SkillDistribution = typeof SKILL_DISTRIBUTIONS[number]
-export const MCP_DISTRIBUTIONS = ['everyone', 'optional'] as const
+export const MCP_DISTRIBUTIONS = ['everyone', 'optional', 'profile'] as const
 export type McpDistribution = typeof MCP_DISTRIBUTIONS[number]
 
 /** Literal text, or translations keyed by language with an English fallback (the official LocalizedText). */
@@ -1057,9 +1057,10 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   // ---------- mcp ----------
 
   function toMcp(row: McpRow, count: number): LibraryMcp {
+    const distribution: McpDistribution = row.distribution === 'optional' ? 'optional' : row.distribution === 'profile' ? 'profile' : 'everyone'
     return {
       id: row.id, title: row.title, description: row.description,
-      distribution: row.distribution === 'optional' ? 'optional' : 'everyone',
+      distribution,
       version: row.version, config: JSON.parse(openMcpConfig(row.config)) as ManagedMcpServer, proxy: Number(row.proxy) === 1,
       identityHeaders: parseStoredIdentityHeaders(row.identity_headers),
       subscribers: count, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
@@ -1154,16 +1155,28 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return row !== undefined
   }
 
-  async function mcpsForClient(userId: string) {
+  async function mcpsForClient(userId: string, profileMcps?: Map<string, string[]>) {
     const mine = await subscribedMcps(userId)
     return (await mcps())
       .filter(item => item.config.enabled !== false)
-      .map(item => ({
-        id: item.id, title: item.title, ...item.description !== null && { description: item.description },
-        transport: item.config.transport, distribution: item.distribution, version: item.version,
-        updatedAt: new Date(item.updatedAt).toISOString(),
-        installed: item.distribution === 'everyone' || mine.has(item.id),
-      }))
+      .filter(item => item.distribution !== 'profile' || (profileMcps?.has(item.id) ?? false))
+      .map(item => {
+        const sourceProfiles = profileMcps?.get(item.id)
+        const enforcedByProfile = sourceProfiles !== undefined && sourceProfiles.length > 0
+        return {
+          id: item.id, title: item.title, ...item.description !== null && { description: item.description },
+          transport: item.config.transport,
+          distribution: item.distribution === 'optional'
+            ? (enforcedByProfile ? 'profile' as const : 'optional' as const)
+            : item.distribution === 'profile'
+              ? 'profile' as const
+              : 'everyone' as const,
+          ...enforcedByProfile && { sourceProfiles },
+          version: item.version,
+          updatedAt: new Date(item.updatedAt).toISOString(),
+          installed: item.distribution === 'everyone' || item.distribution === 'profile' || enforcedByProfile || mine.has(item.id),
+        }
+      })
   }
 
   async function subscribeMcp(userId: string, id: string, on: boolean): Promise<boolean> {
@@ -1222,7 +1235,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       blocked: all.filter(item => item.status === 'blocked').map(item => item.name),
       skills: library.map(item => ({ name: item.id, files: item.files })),
       skillsById: new Map<string, ManagedSkill>(allSkills.map(item => [item.id, { name: item.id, files: item.files }])),
-      mcp: enabledMcps.filter(item => item.distribution === 'everyone' || mineMcp.has(item.id)).map(item => item.config),
+      mcp: enabledMcps.filter(item => item.distribution === 'everyone' || (item.distribution === 'optional' && mineMcp.has(item.id))).map(item => item.config),
       mcpById: new Map(enabledMcps.map(item => [item.id, item.config])),
       proxiedMcpIds: new Set(mcpLibrary.filter(item => item.proxy && item.config.transport === 'streamable-http').map(item => item.id)),
     }

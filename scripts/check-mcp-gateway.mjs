@@ -500,6 +500,37 @@ try {
   assert.equal((await mcpPost(bobKey, 'web-search', { jsonrpc: '2.0', id: 33, method: 'tools/list' })).status, 401)
   console.log('✓ revoking a device or disabling a user rejects MCP proxy requests at once')
 
+  // Profile-distributed MCP proxy authorization: allowed only for bound users, even if previously subscribed as optional.
+  await app.store.createUser({ email: 'charlie@acme.example', name: 'Charlie', role: 'member', status: 'active', departmentId: eng.id })
+  const charlieSession = new ServerSession({ enrollment, home: join(work, 'charlie'), secrets: PLAIN_CODEC, openBrowser: browserFor('charlie@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
+  await charlieSession.signIn()
+  const charlieKey = (await charlieSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+
+  await app.store.createUser({ email: 'dave@acme.example', name: 'Dave', role: 'member', status: 'active' })
+  const daveSession = new ServerSession({ enrollment, home: join(work, 'dave'), secrets: PLAIN_CODEC, openBrowser: browserFor('dave@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
+  await daveSession.signIn()
+  const daveKey = (await daveSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+
+  assert.equal((await admin('PUT', '/admin/api/mcps/dept-secret', {
+    title: 'Dept Secret', distribution: 'optional', proxy: true,
+    config: { transport: 'streamable-http', url: upstreamMcpBase + '/dept', enabled: true },
+  })).status, 200)
+  await daveSession.setMcp('dept-secret', true)
+  assert.equal((await mcpPost(daveKey, 'dept-secret', { jsonrpc: '2.0', id: 60, method: 'tools/list' })).status, 200)
+
+  assert.equal((await admin('PUT', '/admin/api/mcps/dept-secret', {
+    title: 'Dept Secret', distribution: 'profile', proxy: true,
+    config: { transport: 'streamable-http', url: upstreamMcpBase + '/dept', enabled: true },
+  })).status, 200)
+  const deptProfile = (await admin('POST', '/admin/api/profiles', { name: 'Eng Secret', spec: { mcpLibrary: ['dept-secret'] } })).body
+  assert.equal((await admin('POST', '/admin/api/bindings', { profileId: deptProfile.id, targetType: 'department', targetId: eng.id })).status, 200)
+
+  assert.equal((await mcpPost(charlieKey, 'dept-secret', { jsonrpc: '2.0', id: 61, method: 'tools/list' })).status, 200)
+  const daveRefused = await mcpPost(daveKey, 'dept-secret', { jsonrpc: '2.0', id: 62, method: 'tools/list' })
+  assert.equal(daveRefused.status, 403)
+  assert.equal((await daveRefused.json()).error.data.type, 'mcp_not_allowed')
+  console.log('✓ profile-distributed MCP proxy enforces assigned profile membership strictly')
+
   // Retention prunes expired mcp_requests.
   const beforeCount = (await app.store.db.get('SELECT COUNT(*) AS n FROM mcp_requests WHERE tenant_id = $1', [app.store.tenantId])).n
   assert.ok(beforeCount > 0)

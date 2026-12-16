@@ -284,13 +284,22 @@ export function AgentRuntimeSection({
       ? { text: model.friendlyLastError, isError: true }
       : null
   )
+  const policyRestartNotice = restartReason === null && agentRuntime.restartRequired === true
 
   void connectionMode
   return (
     <>
-      {restartReason !== null && (
+      {(restartReason !== null || policyRestartNotice) && (
         <div className="dsh_wb_notice is-warn" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <span>{t(restartReason === 'rechecked' ? 'set.runtime.recheckedRestart' : 'set.runtime.savedRestart')}</span>
+          <span>
+            {t(
+              policyRestartNotice
+                ? 'set.runtime.policyRestart'
+                : restartReason === 'rechecked'
+                  ? 'set.runtime.recheckedRestart'
+                  : 'set.runtime.savedRestart',
+            )}
+          </span>
           <button
             type="button"
             className="dsh_wb_btn is-primary"

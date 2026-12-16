@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { SearchIcon } from '../icons.tsx'
 import type { CompanyMcpItem, TranslateFn } from '../types.ts'
 
-type McpFilter = 'all' | 'stdio' | 'streamable-http' | 'enabled'
+type McpFilter = 'all' | 'profile' | 'stdio' | 'streamable-http' | 'enabled'
 
 export interface McpsTabProps {
   mode: 'file' | 'server' | 'invalid'
@@ -28,14 +28,17 @@ export function McpsTab({
   const [busyId, setBusyId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
 
+  const hasProfileMcps = useMemo(() => mcps.some(item => item.distribution === 'profile'), [mcps])
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return mcps.filter((item) => {
+      if (filter === 'profile' && item.distribution !== 'profile') return false
       if (filter === 'stdio' && item.transport !== 'stdio') return false
       if (filter === 'streamable-http' && item.transport !== 'streamable-http') return false
-      if (filter === 'enabled' && item.distribution !== 'everyone' && !item.installed) return false
+      if (filter === 'enabled' && !item.installed) return false
       if (q !== '') {
-        const hay = `${item.title} ${item.description ?? ''} ${item.id}`.toLowerCase()
+        const hay = `${item.title} ${item.description ?? ''} ${item.id} ${(item.sourceProfiles ?? []).join(' ')}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -81,6 +84,7 @@ export function McpsTab({
         <div className="dsh_wb_filters">
           {([
             ['all', 'wb.filter.all'],
+            ...(!readOnly && hasProfileMcps ? [['profile', 'wb.filter.profile'] as const] : []),
             ['stdio', 'wb.filter.stdio'],
             ['streamable-http', 'wb.filter.http'],
             ...(!readOnly ? [['enabled', 'wb.filter.enabled'] as const] : []),
@@ -134,8 +138,15 @@ export function McpsTab({
                 {mcp.description !== undefined && mcp.description !== '' && (
                   <p className="dsh_wb_cardDesc">{mcp.description}</p>
                 )}
+                {mcp.sourceProfiles !== undefined && mcp.sourceProfiles.length > 0 && (
+                  <p className="dsh_wb_cardDesc" style={{ marginTop: 4 }}>
+                    {t('wb.mcps.fromProfile', { names: mcp.sourceProfiles.join(' / ') })}
+                  </p>
+                )}
                 <div className="dsh_wb_cardFoot">
-                  {mcp.distribution === 'everyone' || readOnly ? (
+                  {mcp.distribution === 'profile' ? (
+                    <span className="dsh_wb_badge is-ok">{t('wb.mcps.profileBadge')}</span>
+                  ) : mcp.distribution === 'everyone' || readOnly ? (
                     <span className="dsh_wb_badge is-ok">{t('wb.mcps.everyoneBadge')}</span>
                   ) : (
                     <>

@@ -548,8 +548,20 @@ function reconcilePatch(
 
   if (options.lockedOverlayPath !== undefined) {
     const cleanLegacyHome = homeSource.includes(MANAGED_BLOCK_START)
-    const nextHomePatch = cleanLegacyHome ? patchWithManagedBlock(homeSource, [], LOCKED_PATCH_IDS) : homeSource
-    if (nextHomePatch === undefined) throw new Error('the home patch layer is not a YAML list')
+    const homePatchExists = existsSync(homePatch)
+    const validatedHomePatch = homePatchExists && homeSource.trim() !== ''
+      ? patchWithManagedBlock(homeSource, [], LOCKED_PATCH_IDS)
+      : homeSource
+    let resetCorruptedHome = false
+    if (validatedHomePatch === undefined) {
+      const backupPath = `${homePatch}.corrupt-${String(Date.now())}.bak`
+      writeAtomic(backupPath, homeSource)
+      resetCorruptedHome = writeAtomic(homePatch, '[]\n')
+      if (resetCorruptedHome) result.changed = true
+      result.problems.push(zh(options,
+        '企业全局补丁文件格式损坏，已自动备份并重置为默认空配置，不影响企业策略生效。',
+        'The global DSH patch file was corrupted and could not be parsed as a YAML list; it was backed up and reset to an empty list.'))
+    }
 
     const editOverlay = locked.length > 0 || existsSync(options.lockedOverlayPath)
     const nextOverlay = locked.length > 0
@@ -560,7 +572,9 @@ function reconcilePatch(
     if (!Array.isArray(parsedOverlay)) throw new Error('the enterprise overlay layer is not a YAML list')
 
     if (editOverlay && writeAtomic(options.lockedOverlayPath, nextOverlay)) result.changed = true
-    if (cleanLegacyHome && writeAtomic(homePatch, nextHomePatch)) result.changed = true
+    if (!resetCorruptedHome && cleanLegacyHome && validatedHomePatch !== undefined && writeAtomic(homePatch, validatedHomePatch)) {
+      result.changed = true
+    }
     if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true
   } else {
     // Fallback path when no external --patch-file overlay is configured.

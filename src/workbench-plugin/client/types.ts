@@ -59,7 +59,8 @@ export interface CompanyMcpItem {
   title: string
   description?: string
   transport: 'stdio' | 'streamable-http'
-  distribution: 'everyone' | 'optional'
+  distribution: 'everyone' | 'optional' | 'profile'
+  sourceProfiles?: string[]
   version: number
   updatedAt: string
   installed: boolean

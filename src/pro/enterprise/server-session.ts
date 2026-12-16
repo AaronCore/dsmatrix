@@ -255,12 +255,19 @@ async function mcpList(response: Response, chinese?: () => boolean): Promise<Com
   if (!Array.isArray(body?.mcps)) throw new SessionError('invalid-response', malformedServerMessage(chinese, 'the MCP list is malformed'))
   return body.mcps.filter((item): item is CompanyMcpServer => item !== null && typeof item === 'object'
     && typeof (item as CompanyMcpServer).id === 'string' && typeof (item as CompanyMcpServer).title === 'string' && typeof (item as CompanyMcpServer).installed === 'boolean')
-    .map(item => ({
-      id: item.id, title: item.title.slice(0, 120), ...typeof item.description === 'string' && { description: item.description.slice(0, 500) },
-      transport: item.transport === 'streamable-http' ? 'streamable-http' : 'stdio',
-      distribution: item.distribution === 'optional' ? 'optional' : 'everyone', version: Number(item.version) || 1,
-      updatedAt: String(item.updatedAt), installed: item.installed,
-    }))
+    .map(item => {
+      const sourceProfiles = Array.isArray(item.sourceProfiles)
+        ? item.sourceProfiles.filter((name): name is string => typeof name === 'string' && name.trim() !== '').slice(0, 12)
+        : undefined
+      return {
+        id: item.id, title: item.title.slice(0, 120), ...typeof item.description === 'string' && { description: item.description.slice(0, 500) },
+        transport: item.transport === 'streamable-http' ? 'streamable-http' : 'stdio',
+        distribution: item.distribution === 'optional' ? 'optional' : item.distribution === 'profile' ? 'profile' : 'everyone',
+        ...sourceProfiles !== undefined && sourceProfiles.length > 0 && { sourceProfiles },
+        version: Number(item.version) || 1,
+        updatedAt: String(item.updatedAt), installed: item.installed,
+      }
+    })
 }
 
 /**

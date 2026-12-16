@@ -253,7 +253,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
 
   /** Real-time permission check combining library distribution/subscription with bound profiles. */
   async function personCanUseMcp(person: User, item: LibraryMcp): Promise<boolean> {
-    let allowed = item.distribution === 'everyone' || await market.isSubscribedMcp(person.id, item.id)
+    let allowed = item.distribution === 'everyone' || (item.distribution === 'optional' && await market.isSubscribedMcp(person.id, item.id))
     let enabled = item.config.enabled !== false
     for (const layer of await store.profilesFor(person)) {
       if (layer.spec.mcpLibrary?.includes(item.id) === true) {

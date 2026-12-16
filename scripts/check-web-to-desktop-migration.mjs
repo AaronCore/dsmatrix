@@ -94,7 +94,38 @@ try {
     assert.equal(readFileSync(join(desktopDir, 'cordis.patch.yml'), 'utf8'), '- id: updated-by-user\n')
   }
 
-  console.log('✓ check-web-to-desktop-migration ok (personal-shared, personal-isolated, enterprise, idempotent)')
+  // 4. Empty desktop cordis.patch.yml template created by initProfile before migration is replaced by valid legacy user patch.
+  {
+    const home = join(scratch, 'home-empty-template')
+    const webDir = join(home, 'profiles', 'web')
+    const desktopDir = join(home, 'profiles', 'desktop')
+    mkdirSync(webDir, { recursive: true })
+    mkdirSync(desktopDir, { recursive: true })
+    const legacyPatch = '- id: mcp-manager\n  config:\n    servers:\n      my-local:\n        transport: stdio\n        command: npx\n'
+    writeFileSync(join(webDir, 'cordis.patch.yml'), legacyPatch, 'utf8')
+    writeFileSync(join(desktopDir, 'cordis.patch.yml'), '# Generated empty patch\n[]\n', 'utf8')
+    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-isolated' })
+    assert.equal(res.migrated, true)
+    assert.ok(res.copiedEntries.includes('cordis.patch.yml'))
+    assert.equal(readFileSync(join(desktopDir, 'cordis.patch.yml'), 'utf8'), legacyPatch)
+  }
+
+  // 5. Non-empty desktop cordis.patch.yml is preserved, and corrupted legacy web cordis.patch.yml is skipped safely.
+  {
+    const home = join(scratch, 'home-corrupt-and-preserve')
+    const webDir = join(home, 'profiles', 'web')
+    const desktopDir = join(home, 'profiles', 'desktop')
+    mkdirSync(webDir, { recursive: true })
+    mkdirSync(desktopDir, { recursive: true })
+    writeFileSync(join(webDir, 'cordis.patch.yml'), 'not: a-yaml-list\n', 'utf8')
+    writeFileSync(join(desktopDir, 'cordis.patch.yml'), '# Generated empty patch\n[]\n', 'utf8')
+    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-shared' })
+    assert.equal(res.migrated, true)
+    assert.equal(res.copiedEntries.includes('cordis.patch.yml'), false)
+    assert.equal(readFileSync(join(desktopDir, 'cordis.patch.yml'), 'utf8'), '# Generated empty patch\n[]\n')
+  }
+
+  console.log('✓ check-web-to-desktop-migration ok (personal-shared, personal-isolated, enterprise, template-replace, corrupt-skip, idempotent)')
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

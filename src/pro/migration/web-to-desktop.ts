@@ -1,5 +1,6 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { parsePatch } from '../bundled-market/index.ts'
 
 export type WebToDesktopMigrationMode = 'personal-shared' | 'personal-isolated' | 'enterprise'
 
@@ -64,6 +65,31 @@ function readJsonObject(filePath: string): ProfilePackageJson | undefined {
   }
 }
 
+function isEmptyPatchContent(source: string): boolean {
+  const meaningful = source
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line !== '' && !line.startsWith('#'))
+  return meaningful.length === 0 || (meaningful.length === 1 && /^\[\s*\](?:\s+#.*)?$/.test(meaningful[0] ?? ''))
+}
+
+function isEmptyPatchTemplate(filePath: string): boolean {
+  try {
+    return isEmptyPatchContent(readFileSync(filePath, 'utf8'))
+  } catch {
+    return false
+  }
+}
+
+function isValidPatchList(source: string): boolean {
+  try {
+    return Array.isArray(parsePatch(source))
+  } catch {
+    return false
+  }
+}
+
 export function migrateWebProfileToDesktop(options: {
   readonly dshHome: string
   readonly mode: WebToDesktopMigrationMode
@@ -83,9 +109,30 @@ export function migrateWebProfileToDesktop(options: {
   const copiedEntries: string[] = []
   for (const entry of readdirSync(webDir, { withFileTypes: true })) {
     if (SKIPPED_ENTRIES.has(entry.name)) continue
+    const sourcePath = join(webDir, entry.name)
     const target = join(desktopDir, entry.name)
+    if (entry.name === 'cordis.patch.yml') {
+      if (existsSync(target) && !isEmptyPatchTemplate(target)) continue
+      try {
+        const rawPatch = readFileSync(sourcePath, 'utf8')
+        if (isEmptyPatchContent(rawPatch) || !isValidPatchList(rawPatch)) continue
+        mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+        const temporary = `${target}.${String(process.pid)}.tmp`
+        writeFileSync(temporary, rawPatch, { mode: 0o600 })
+        try {
+          renameSync(temporary, target)
+        } catch {
+          rmSync(target, { force: true })
+          renameSync(temporary, target)
+        }
+        copiedEntries.push(entry.name)
+      } catch {
+        // Leave target intact when the legacy patch file cannot be read or migrated.
+      }
+      continue
+    }
     if (existsSync(target)) continue
-    cpSync(join(webDir, entry.name), target, { recursive: true, errorOnExist: false })
+    cpSync(sourcePath, target, { recursive: true, errorOnExist: false })
     copiedEntries.push(entry.name)
   }
 

@@ -1548,7 +1548,25 @@ try {
       const badRemoveWithMarker = removeManagedConfiguration({ dshHome: badProfileOverlayDir, lockedOverlayPath: badOverlayPath })
       assert.equal(readFileSync(badOverlayPath, 'utf8'), '[]\n')
       assert.ok(badRemoveWithMarker.problems.some(problem => /profile patch layer/.test(problem)))
-      console.log('✓ Stage 3 & Stage 1 bad-profile decoupling: previewJoinOrganisation and locked overlay decoupling verified')
+
+      // Corrupted global dshHome/cordis.patch.yml with lockedOverlayPath: backs up corrupted file, resets to []\n, and still writes locked overlay.
+      const corruptHomeDir = home()
+      const corruptGlobalPatch = 'corrupt: true\n  bad: [yaml\n'
+      writeFileSync(join(corruptHomeDir, 'cordis.patch.yml'), corruptGlobalPatch)
+      const corruptOverlayPath = join(work, 'corrupt-home-locked.patch.yml')
+      const corruptApply = applyDesiredState(state, {
+        dshHome: corruptHomeDir,
+        lockedOverlayPath: corruptOverlayPath,
+        policyPluginAvailable: true,
+      })
+      assert.equal(read(corruptHomeDir, 'cordis.patch.yml'), '[]\n', 'corrupted global patch file is reset to empty list')
+      assert.ok(
+        readdirSync(corruptHomeDir).some(name => name.startsWith('cordis.patch.yml.corrupt-') && name.endsWith('.bak')),
+        'corrupted global patch file is backed up before reset',
+      )
+      assert.ok(corruptApply.problems.some(problem => /corrupted|损坏/.test(problem)), 'reports self-heal notice in problems')
+      assert.match(readFileSync(corruptOverlayPath, 'utf8'), /id: plugin-market/, 'locked overlay still written after global patch self-heal')
+      console.log('✓ Stage 3 & Stage 1 bad-profile decoupling: previewJoinOrganisation, locked overlay decoupling, and corrupted global patch self-heal verified')
     } finally {
       previewCtrl.stop()
       mockServer.closeAllConnections()

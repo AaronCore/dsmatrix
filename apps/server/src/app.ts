@@ -2731,6 +2731,25 @@ export async function createApp(options: AppOptions): Promise<App> {
     return out
   }
 
+  async function profileMcpsForPerson(person: User): Promise<Map<string, string[]>> {
+    const [layers, allProfiles] = await Promise.all([store.profilesFor(person), store.profiles({ includeArchived: true })])
+    const profileNames = new Map(allProfiles.map(item => [item.id, item.name]))
+    const out = new Map<string, string[]>()
+    for (const layer of layers) {
+      const name = profileNames.get(layer.id) ?? layer.id
+      const ids = new Set<string>([
+        ...(layer.spec.mcpLibrary ?? []),
+        ...(layer.spec.mcp ?? []).filter(entry => entry.enabled !== false).map(entry => entry.name),
+      ])
+      for (const mcpId of ids) {
+        const list = out.get(mcpId) ?? []
+        if (!list.includes(name)) list.push(name)
+        out.set(mcpId, list)
+      }
+    }
+    return out
+  }
+
   function clientSkillSubmission(item: SkillSubmissionRecord): ClientSkillSubmission {
     return {
       id: item.id,
@@ -2781,7 +2800,7 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get(API.mcp, async (ctx) => {
     const { person } = await device(ctx, { touchActivity: true })
-    sendJson(ctx.res, 200, { mcps: await market.mcpsForClient(person.id) } satisfies McpListResponse)
+    sendJson(ctx.res, 200, { mcps: await market.mcpsForClient(person.id, await profileMcpsForPerson(person)) } satisfies McpListResponse)
   })
   router.put(API.mcp + '/:id/subscription', async (ctx) => {
     const { person, deviceId, body: payload } = await device(ctx, { touchActivity: true })
@@ -2792,7 +2811,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       await store.bumpRevision()
       await store.audit({ actorType: 'user', actorId: person.id, action: body.installed ? 'mcp.installed' : 'mcp.removed', target: id, detail: { device: deviceId } })
     }
-    sendJson(ctx.res, 200, { mcps: await market.mcpsForClient(person.id) } satisfies McpListResponse)
+    sendJson(ctx.res, 200, { mcps: await market.mcpsForClient(person.id, await profileMcpsForPerson(person)) } satisfies McpListResponse)
   })
 
   router.get(API.quotas, async (ctx) => {

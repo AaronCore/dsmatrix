@@ -3384,4 +3384,8 @@ export const EN = {
   '审核时间': 'Reviewed at',
   '上架分发方式': 'Publishing distribution',
   '审核通过后将以此分发方式发布到公司 Skill 库': 'The skill will be published to the Company Skill Library with this distribution',
+  '保存在 MCP 库中，仅下发给引用它的场景包，修改后自动同步': 'Stored in the MCP library and delivered only to profiles that reference it; updates sync automatically',
+  '已添加 MCP，可在场景包的「插件、Skill 与 MCP」页签中引用下发': 'MCP added; attach it under a profile\'s Plugins, skills & MCP tab',
+  '以下 {n} 个 MCP 已在 MCP 库中设为「全员下发」：': '{n} MCP server(s) in the MCP library are already distributed to everyone: ',
+  '前往 MCP 库调整': 'Adjust in MCP library',
 }

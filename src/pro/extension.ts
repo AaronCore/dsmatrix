@@ -142,8 +142,12 @@ export function createProExtension(): ProExtensionHooks {
   let activeRuntimeAnchor = ''
   let activeBundledDshVersion = desktopVersion
   let activePrimaryRuntimeDir = ''
+  let activeHostPrimaryRuntimeDir: string | undefined
   let activeAgentRuntime: AgentRuntimeState | undefined
   let activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
+  let lastEnterpriseRuntimeSig = ''
+  let agentRuntimeRestartPending = false
+  let liveAgentRuntimeSyncChain: Promise<void> = Promise.resolve()
   let lastHostBaseEnv: NodeJS.ProcessEnv | undefined
   let cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean } | undefined
   let resolvedSystemProxy: string | undefined
@@ -193,6 +197,54 @@ export function createProExtension(): ProExtensionHooks {
       preferredMode: effectiveRuntimePreferredMode(settings),
     })
     return activeAgentRuntime
+  }
+
+  const enterpriseRuntimeSignature = (): string => JSON.stringify({
+    active: enterprise.active(),
+    mode: enterprise.pythonMode(),
+    policy: enterprise.agentRuntimePolicy() ?? null,
+  })
+
+  const syncLiveEnterpriseAgentRuntime = (): void => {
+    const nextSig = enterpriseRuntimeSignature()
+    if (!enterprise.active() || nextSig === lastEnterpriseRuntimeSig) return
+    lastEnterpriseRuntimeSig = nextSig
+    liveAgentRuntimeSyncChain = liveAgentRuntimeSyncChain.then(async () => {
+      if (!enterprise.active()) return
+      const runtimePolicy = enterprise.agentRuntimePolicy()
+      const platformKey = currentRuntimePlatformKey()
+      const customPkg = platformKey ? runtimePolicy?.packages?.[platformKey] : undefined
+      if (
+        customPkg?.url
+        && customPkg.sha256
+        && activeAgentRuntime?.customVersion !== customPkg.sha256.slice(0, 12)
+      ) {
+        await installEnterpriseCustomRuntime({
+          clientHome,
+          version: customPkg.sha256.slice(0, 12),
+          url: customPkg.url,
+          sha256: customPkg.sha256,
+        }).catch((err: unknown) => { console.warn('[pro] live custom agent runtime install failed:', err) })
+      }
+      cachedLocalPython = undefined
+      const state = refreshActiveAgentRuntime(settingsStore.loadSettings())
+      if (state !== undefined) {
+        const runtimeEnv = buildAgentRuntimeLaunchEnv({
+          state,
+          baseEnv: lastHostBaseEnv ?? process.env,
+        })
+        syncAgentRuntimeOverlayPatch(clientHome, runtimeEnv.effectivePython)
+        const hostRunning = bridgeContext?.getHostState().pid !== undefined
+        agentRuntimeRestartPending = hostRunning && (
+          runtimeEnv.effectivePython !== activeHostEffectivePython
+          || state.effectivePrimaryRuntime !== activeHostPrimaryRuntimeDir
+        )
+      }
+      broadcastStatus()
+      enterprise.reportAgentRuntimeChange()
+    }).catch((err: unknown) => {
+      console.warn('[pro] live agent runtime sync failed:', err)
+    })
   }
 
   const getLocalPythonObservation = (
@@ -322,6 +374,7 @@ export function createProExtension(): ProExtensionHooks {
       refreshActiveAgentRuntime(settingsStore.loadSettings())
       syncPolicySnapshot()
       broadcastStatus()
+      syncLiveEnterpriseAgentRuntime()
       const managedUpdate = enterprise.managedUpdates()
       if (managedUpdate !== undefined && (managedUpdate.force === true || managedUpdate.minVersion !== undefined)) {
         void checkAndEnforceMandatoryUpdate()
@@ -489,6 +542,7 @@ export function createProExtension(): ProExtensionHooks {
         policy: runtimePolicy,
         ...(localObservation.probe !== undefined ? { localPython: localObservation.probe } : {}),
         ...(localObservation.officeReady !== undefined ? { localOfficeReady: localObservation.officeReady } : {}),
+        ...(agentRuntimeRestartPending ? { restartRequired: true } : {}),
       })
       : undefined
     const hostState = bridgeContext?.getHostState() ?? {}
@@ -1765,13 +1819,13 @@ export function createProExtension(): ProExtensionHooks {
       assertProductSender(event)
       cachedLocalPython = undefined
       const state = refreshActiveAgentRuntime(settingsStore.loadSettings())
-      let restartRequired = false
+      let restartRequired = agentRuntimeRestartPending
       if (state !== undefined && activeHostEffectivePython !== undefined) {
         const obs = getLocalPythonObservation(state)
         const nextEffective: 'bundled' | 'local' | 'missing' = state.mode === 'local-first' && obs.probe?.kind === 'found'
           ? 'local'
           : (state.bundledReady ? 'bundled' : 'missing')
-        restartRequired = nextEffective !== activeHostEffectivePython
+        restartRequired = restartRequired || nextEffective !== activeHostEffectivePython || state.effectivePrimaryRuntime !== activeHostPrimaryRuntimeDir
       }
       broadcastStatus()
       enterprise.reportAgentRuntimeChange()
@@ -2217,6 +2271,7 @@ export function createProExtension(): ProExtensionHooks {
         }).catch((err: unknown) => { console.warn('[pro] custom agent runtime install failed:', err) })
       }
       const resolvedRuntime = refreshActiveAgentRuntime(loaded.settings, options.defaultPrimaryRuntime)
+      lastEnterpriseRuntimeSig = enterpriseRuntimeSignature()
 
       showBootSplash()
       return {
@@ -2360,9 +2415,12 @@ export function createProExtension(): ProExtensionHooks {
       if (runtimePatchFile !== undefined && !patchFiles.includes(runtimePatchFile)) {
         patchFiles.push(runtimePatchFile)
       }
+      const primaryRuntime = activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime
+      activeHostPrimaryRuntimeDir = primaryRuntime
+      agentRuntimeRestartPending = false
       return {
         environment: launchEnv,
-        primaryRuntime: activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime,
+        primaryRuntime,
         patchFiles,
       }
     },
