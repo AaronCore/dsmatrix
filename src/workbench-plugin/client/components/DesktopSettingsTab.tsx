@@ -641,7 +641,13 @@ export function PersonalDesktopPage({
     setJoinNote({ text: t('set.org.joining'), isError: false })
     try {
       const res = await bridge.connection.joinOrganisation(joinUrl)
-      if (!res.saved) throw new Error(res.error ?? 'Failed to join')
+      if (!res.saved) {
+        if (res.cancelled === true) {
+          setJoinNote(null)
+          return
+        }
+        throw new Error(res.error ?? 'Failed to join')
+      }
       setJoinNote(null)
     } catch (err) {
       setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })

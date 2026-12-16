@@ -20,6 +20,8 @@ export interface ShellEnterpriseLoginPayload extends ShellPageOptions {
   readonly orgName?: string
   readonly authKind?: string
   readonly error?: string
+  readonly personalAllowed?: boolean
+  readonly lockedServer?: boolean
 }
 
 export interface ShellUpdatePayload extends ShellPageOptions {
@@ -37,6 +39,31 @@ export interface ShellBootSplashPayload extends ShellPageOptions {
   readonly version: string
 }
 
+export interface ShellConfirmButton {
+  readonly label: string
+  readonly variant?: 'primary' | 'secondary' | 'danger'
+}
+
+export interface ShellConfirmPayload extends ShellPageOptions {
+  readonly eyebrow?: string
+  readonly title: string
+  readonly message: string
+  readonly detail?: string
+  readonly badge?: string
+  readonly tone?: 'default' | 'warning' | 'danger' | 'error'
+  readonly buttons: readonly ShellConfirmButton[]
+  readonly defaultId?: number
+}
+
+const USER_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<circle cx="12" cy="8" r="4"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg>'
+
+const ORG_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M4 20V5.6A1.6 1.6 0 0 1 5.6 4h7.8A1.6 1.6 0 0 1 15 5.6V20M15 10h3.4A1.6 1.6 0 0 1 20 11.6V20M2 20h20M8 8h3M8 12h3M8 16h3"></path></svg>'
+
+const CHECK_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M3.5 8.5l3 3 6-7"></path></svg>'
+
 function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -46,86 +73,186 @@ function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;')
 }
 
-function baseStyle(dark: boolean): string {
-  const bg = dark ? 'rgb(21,21,23)' : 'rgb(245,246,247)'
-  const card = dark ? 'rgb(35,35,36)' : '#ffffff'
-  const fg = dark ? 'rgb(249,250,251)' : 'rgb(15,17,21)'
-  const muted = dark ? 'rgb(173,178,184)' : 'rgb(97,102,107)'
-  const border = dark ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.12)'
-  const borderHover = dark ? 'rgba(255,255,255,.24)' : 'rgba(0,0,0,.22)'
-  const primaryBg = dark ? 'rgb(249,250,251)' : 'rgb(15,17,21)'
-  const primaryHover = dark ? 'rgb(235,238,242)' : 'rgb(67,69,74)'
-  const primaryActive = dark ? 'rgb(212,219,233)' : 'rgb(0,0,0)'
-  const primaryFg = dark ? 'rgb(15,17,21)' : '#ffffff'
-  const secondaryHover = dark ? 'rgba(255,255,255,.08)' : 'rgba(38,49,72,.06)'
-  const secondaryActive = dark ? 'rgba(255,255,255,.14)' : 'rgba(38,49,72,.1)'
-  const inputBg = dark ? 'rgb(27,27,28)' : 'rgb(249,250,251)'
-  const danger = dark ? 'rgb(242,90,90)' : 'rgb(236,19,19)'
+function baseStyle(): string {
   return `
     ${hostTokensCss()}
     * { box-sizing: border-box; font-family: var(--dsw-font-family); }
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: ${bg}; color: ${fg}; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
     body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-    .card { width: 100%; max-width: 520px; background: ${card}; border: 1px solid ${border}; border-radius: var(--dsw-radius-lg); padding: 28px; box-shadow: var(--dsw-shadow-lv3); }
-    h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; color: ${fg}; }
-    p { margin: 0 0 18px; color: ${muted}; font-size: 14px; line-height: 1.55; }
+    .card { width: 100%; max-width: 520px; background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); padding: 26px 24px 22px; box-shadow: var(--dsw-elevation-prominent); }
+    h1 { margin: 0 0 8px; font-size: 19px; line-height: 26px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+    p { margin: 0 0 16px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
     .stack { display: flex; flex-direction: column; gap: 10px; }
     .row { display: flex; gap: 10px; }
-    button { appearance: none; -webkit-appearance: none; outline: none; border: 1px solid ${border}; background: ${card}; color: ${fg}; border-radius: var(--dsw-radius-md); padding: 11px 16px; font-size: 14px; font-weight: 500; cursor: pointer; text-align: left; transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
-    button:hover { background: ${secondaryHover}; border-color: ${borderHover}; }
-    button:active { background: ${secondaryActive}; border-color: ${borderHover}; }
-    button:focus-visible { outline: 2px solid ${primaryBg}; outline-offset: 2px; }
-    button.primary { background: ${primaryBg}; color: ${primaryFg}; border-color: ${primaryBg}; text-align: center; }
-    button.primary:hover { background: ${primaryHover}; border-color: ${primaryHover}; }
-    button.primary:active { background: ${primaryActive}; border-color: ${primaryActive}; }
-    button.danger { border-color: ${danger}; color: ${danger}; }
-    input { width: 100%; padding: 10px 12px; border-radius: var(--dsw-radius-sm); border: 1px solid ${border}; background: ${inputBg}; color: ${fg}; font-size: 14px; outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
-    input:focus { border-color: ${primaryBg}; }
-    pre { background: ${inputBg}; border: 1px solid ${border}; border-radius: var(--dsw-radius-sm); padding: 12px; font-size: 12px; color: ${muted}; white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 0 0 16px; font-family: var(--ds-font-family-code); }
-    .notes { background: ${inputBg}; border: 1px solid ${border}; border-radius: var(--dsw-radius-sm); padding: 12px 14px; font-size: 13px; line-height: 1.55; color: ${fg}; max-height: 200px; overflow: auto; margin: 0 0 16px; }
+    button { font: inherit; appearance: none; -webkit-appearance: none; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); background: transparent; color: var(--dsw-alias-label-primary); border-radius: var(--dsw-radius-md); padding: 9px 14px; font-size: 13px; line-height: 20px; font-weight: 500; cursor: pointer; text-align: center; transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+    button:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
+    button.primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); box-shadow: none; }
+    button.primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }
+    button.primary:active:not(:disabled) { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
+    button.danger { color: var(--dsw-alias-state-error-primary); box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); }
+    button.danger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); }
+    input { font: inherit; width: 100%; height: 36px; padding: 0 12px; border-radius: var(--dsw-radius-md); border: .5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    input:focus { border-color: var(--dsw-alias-state-business-primary); }
+    input::placeholder { color: var(--dsw-alias-label-tertiary); }
+    pre { background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 0 0 16px; font-family: var(--ds-font-family-code); }
+    .notes { background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 12px 14px; font-size: 13px; line-height: 1.55; color: var(--dsw-alias-label-primary); max-height: 200px; overflow: auto; margin: 0 0 16px; }
     .notes h3 { margin: 8px 0 4px; font-size: 13px; font-weight: 600; }
     .notes h3:first-child { margin-top: 0; }
-    .notes p { margin: 4px 0 8px; font-size: 13px; color: ${fg}; }
+    .notes p { margin: 4px 0 8px; font-size: 13px; color: var(--dsw-alias-label-primary); }
     .notes ul { margin: 4px 0 8px; padding-left: 18px; }
     .notes li { margin: 3px 0; }
     .notes code { font-family: var(--ds-font-family-code); font-size: 12px; }
-    .progress { width: 100%; height: 6px; border-radius: 999px; background: ${border}; overflow: hidden; margin: 0 0 14px; }
-    .progress > div { height: 100%; background: ${primaryBg}; transition: width 0.2s ease; }
-    button:disabled { opacity: 0.55; cursor: not-allowed; }
-    .sub { display: block; font-size: 12px; color: ${muted}; margin-top: 3px; font-weight: 400; }
-    button.primary .sub { color: inherit; opacity: 0.78; }
-    .err { color: ${danger}; font-size: 13px; margin-bottom: 12px; }
+    .progress { width: 100%; height: 6px; border-radius: 999px; background: var(--dsw-alias-border-l2); overflow: hidden; margin: 0 0 14px; }
+    .progress > div { height: 100%; background: var(--dsw-alias-button-primary-fill); transition: width 0.2s ease; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .err { color: var(--dsw-alias-state-error-primary); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent); border-radius: var(--dsw-radius-md); padding: 8px 12px; font-size: 12px; line-height: 18px; margin-bottom: 12px; overflow-wrap: anywhere; }
   `
 }
 
 export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
   const zh = opts.chinese
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}"><head><meta charset="utf-8"><style>${baseStyle(opts.dark)}</style></head><body>
-    <div class="card">
-      <h1>${zh ? '欢迎使用 DSH Desktop Pro' : 'Welcome to DSH Desktop Pro'}</h1>
-      <p>${zh ? '请选择当前设备的使用方式：' : 'Choose how you want to use this device:'}</p>
-      <div class="stack">
-        <button class="primary" id="personal">
-          ${zh ? '个人使用' : 'Personal Use'}
-          <span class="sub">${zh ? '直接使用个人 DeepSeek 账号或 API Key' : 'Use your personal DeepSeek account or API key'}</span>
-        </button>
-        <button id="enterprise">
-          ${zh ? '加入组织' : 'Join Organisation'}
-          <span class="sub">${zh ? '连接企业服务地址或输入企业加入链接' : 'Connect to an organisation server or join link'}</span>
-        </button>
+  const h = (cn: string, en: string): string => (zh ? cn : en)
+  const item = (cn: string, en: string): string => `<li>${CHECK_SVG}<span>${escapeHtml(h(cn, en))}</span></li>`
+  const title = h('欢迎使用 DSH Desktop Pro', 'Welcome to DSH Desktop Pro')
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
+    ${hostTokensCss()}
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--dsw-font-family); }
+    html, body { height: 100%; }
+    body { display: flex; flex-direction: column; min-height: 100vh; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+    main { flex: 1; display: grid; place-items: center; padding: 28px 24px 16px; }
+    .shell { width: min(740px, 100%); }
+    .head { text-align: center; margin-bottom: 22px; }
+    .mark { width: 42px; height: 42px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; margin: 0 auto 12px; box-shadow: var(--dsw-elevation-panel); }
+    h1 { font-size: 20px; line-height: 28px; font-weight: 600; letter-spacing: -.01em; color: var(--dsw-alias-label-primary); }
+    .lead { margin-top: 4px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+    .card { display: flex; flex-direction: column; background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); padding: 22px 20px 18px; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    @media (hover: hover) { .card:hover { border-color: var(--dsw-alias-border-selected); } }
+    .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+    .badge-icon { width: 34px; height: 34px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; flex: none; }
+    .card h2 { font-size: 16px; line-height: 24px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+    .desc { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+    ul { list-style: none; margin: 14px 0 18px; display: grid; gap: 8px; flex: 1; }
+    li { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 18px; color: var(--dsw-alias-label-primary); }
+    li svg { flex: none; margin-top: 1px; color: var(--dsw-alias-state-success-primary); }
+    .card-foot { margin-top: auto; }
+    button { font: inherit; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 20px; cursor: pointer; border-radius: var(--dsw-radius-md); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .primary { display: flex; width: 100%; height: 36px; padding: 0 14px; border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; }
+    @media (hover: hover) { .primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); } }
+    .primary:active:not(:disabled) { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
+    .secondary { display: flex; width: 100%; height: 36px; padding: 0 14px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); background: transparent; color: var(--dsw-alias-label-primary); font-weight: 500; }
+    @media (hover: hover) { .secondary:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); } }
+    .secondary:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
+    .join-form { display: flex; flex-direction: column; gap: 8px; }
+    input { font: inherit; font-size: 13px; line-height: 20px; width: 100%; height: 34px; padding: 0 12px; border: .5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    input:focus { border-color: var(--dsw-alias-state-business-primary); }
+    input::placeholder { color: var(--dsw-alias-label-tertiary); }
+    .status { margin-top: 8px; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+    .status.error { color: var(--dsw-alias-state-error-primary); }
+    .status:empty { display: none; }
+    footer { display: flex; justify-content: center; gap: 8px; padding: 4px 20px 18px; }
+    .link { height: 28px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; padding: 0 12px; border-radius: var(--dsw-radius-sm); }
+    @media (hover: hover) { .link:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); } }
+    @media (max-width: 680px) { .grid { grid-template-columns: 1fr; } }
+  </style></head><body><main><div class="shell">
+    <div class="head">
+      <div class="mark" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 50 50" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="${PRO_BRAND_MARK_PATH}" fill="currentColor"/></svg>
       </div>
+      <h1>${escapeHtml(title)}</h1>
+      <p class="lead">${escapeHtml(h('选择使用方式，随时可在桌面设置中切换', 'Choose how to start. Switch any time in Desktop settings.'))}</p>
     </div>
-    <script>
-      document.getElementById('personal').addEventListener('click', () => window.dshProShell.invoke('pro-shell:onboarding-choose', 'personal'));
-      document.getElementById('enterprise').addEventListener('click', () => window.dshProShell.invoke('pro-shell:onboarding-choose', 'enterprise'));
-    </script>
-  </body></html>`
+    <div class="grid">
+      <section class="card">
+        <div class="card-head"><span class="badge-icon">${USER_SVG}</span><h2>${escapeHtml(h('个人使用', 'Personal use'))}</h2></div>
+        <p class="desc">${escapeHtml(h('使用个人账号或 API Key，本地即开即用', 'Start locally with your own account or API key'))}</p>
+        <ul>
+          ${item('内置官方 DSH 运行时', 'Bundled official DSH runtime')}
+          ${item('内置离线 Python 与 Word / Excel / PPT / PDF 办公库', 'Offline Python & Word / Excel / PPT / PDF libraries')}
+          ${item('独立个人数据与插件配置，内置 DSH Market Pro', 'Personal data, plugins, and bundled DSH Market Pro')}
+        </ul>
+        <div class="card-foot"><button id="personal-btn" class="primary" type="button">${escapeHtml(h('开始个人使用', 'Continue for personal use'))}</button></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><span class="badge-icon">${ORG_SVG}</span><h2>${escapeHtml(h('加入组织', 'Join organisation'))}</h2></div>
+        <p class="desc">${escapeHtml(h('输入 IT 提供的组织地址或加入链接，企业账号一键接入', 'Enter the organisation address or join link from IT'))}</p>
+        <ul>
+          ${item('自动配置企业模型、工具权限与托管 Python 运行时', 'Managed models, permissions, and Python runtime')}
+          ${item('自动同步团队插件、公司 Skill 与 MCP 服务', 'Synced team plugins, company skills, and MCPs')}
+          ${item('与个人数据目录完全隔离，随时可离开', 'Isolated from personal ~/.dsh; leave any time')}
+        </ul>
+        <div class="card-foot">
+          <div class="join-form">
+            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="https://dsh.example.com" aria-label="${escapeHtml(h('加入地址', 'Join address'))}" />
+            <button id="join-btn" class="secondary" type="button">${escapeHtml(h('登录并加入', 'Sign in and join'))}</button>
+          </div>
+          <p id="join-status" class="status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+    </div>
+  </div></main>
+  <footer>
+    <button id="quit-btn" class="link" type="button">${escapeHtml(h('退出', 'Quit'))}</button>
+  </footer>
+  <script>
+    const personalBtn = document.getElementById('personal-btn');
+    const joinBtn = document.getElementById('join-btn');
+    const joinInput = document.getElementById('join-url');
+    const joinStatus = document.getElementById('join-status');
+    const quitBtn = document.getElementById('quit-btn');
+    let busy = false;
+    personalBtn.addEventListener('click', () => {
+      if (busy) return;
+      busy = true;
+      personalBtn.disabled = true;
+      joinBtn.disabled = true;
+      quitBtn.disabled = true;
+      window.dshProShell.invoke('pro-shell:onboarding-choose', 'personal');
+    });
+    quitBtn.addEventListener('click', () => {
+      if (busy) return;
+      window.dshProShell.invoke('pro-shell:onboarding-choose', 'quit');
+    });
+    const submitJoin = async () => {
+      if (busy) return;
+      const address = joinInput.value.trim();
+      busy = true;
+      personalBtn.disabled = true;
+      joinBtn.disabled = true;
+      quitBtn.disabled = true;
+      joinStatus.className = 'status';
+      joinStatus.textContent = ${JSON.stringify(h('正在连接组织并准备登录…', 'Connecting to organisation…'))};
+      try {
+        const res = await window.dshProShell.invoke('pro-shell:onboarding-join', address);
+        if (res && res.saved) return;
+        if (res && res.cancelled) {
+          joinStatus.className = 'status';
+          joinStatus.textContent = ${JSON.stringify(h('已取消登录', 'Sign-in cancelled'))};
+        } else {
+          joinStatus.className = 'status error';
+          joinStatus.textContent = (res && res.error) ? res.error : ${JSON.stringify(h('加入组织失败', 'Failed to join organisation'))};
+        }
+      } catch (err) {
+        joinStatus.className = 'status error';
+        joinStatus.textContent = (err && err.message) ? err.message : String(err);
+      } finally {
+        busy = false;
+        personalBtn.disabled = false;
+        joinBtn.disabled = false;
+        quitBtn.disabled = false;
+      }
+    };
+    joinBtn.addEventListener('click', submitJoin);
+    joinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') void submitJoin(); });
+  </script></body></html>`
 }
 
 export function renderErrorHtml(opts: ShellErrorPayload): string {
   const zh = opts.chinese
   const title = opts.title || (zh ? '启动失败' : 'Failed to Start')
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}"><head><meta charset="utf-8"><style>${baseStyle(opts.dark)}</style></head><body>
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>${baseStyle()}</style></head><body>
     <div class="card">
       <h1>${escapeHtml(title)}</h1>
       <p>${escapeHtml(opts.message)}</p>
@@ -146,27 +273,94 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
 
 export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): string {
   const zh = opts.chinese
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}"><head><meta charset="utf-8"><style>${baseStyle(opts.dark)}</style></head><body>
+  const lockedServer = opts.lockedServer === true && typeof opts.serverUrl === 'string' && opts.serverUrl !== ''
+  const showPersonal = opts.personalAllowed !== false
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>${baseStyle()}
+    .server-box { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 9px 12px; word-break: break-all; }
+  </style></head><body>
     <div class="card">
       <h1>${escapeHtml(opts.orgName || (zh ? '连接企业工作区' : 'Connect to Organisation'))}</h1>
-      <p>${zh ? '输入企业服务端地址或企业加入链接（dsh-pro://join?...）：' : 'Enter your organisation server URL or join link (dsh-pro://join?...):'}</p>
+      <p>${lockedServer
+        ? (zh ? '需要使用组织账号在浏览器中完成登录，以同步企业配置与工作区权限。' : 'Sign in with your organisation account in the browser to sync configuration and workspace access.')
+        : (zh ? '输入企业服务端地址或企业加入链接（dsh-pro://join?...）：' : 'Enter your organisation server URL or join link (dsh-pro://join?...):')}</p>
       ${opts.error ? `<div class="err">${escapeHtml(opts.error)}</div>` : ''}
       <div class="stack">
-        <input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="https://dsh.example.com" />
+        ${lockedServer
+          ? `<div class="server-box">${escapeHtml(opts.serverUrl ?? '')}</div>`
+          : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="https://dsh.example.com" />`}
         <div class="row">
-          <button class="primary" style="flex:1" id="connect-btn">${zh ? '连接并登录' : 'Connect & Sign In'}</button>
-          <button id="personal-btn">${zh ? '切换个人模式' : 'Switch to Personal'}</button>
+          <button class="primary" style="flex:1" id="connect-btn">${lockedServer ? (zh ? '在浏览器中登录' : 'Sign In in Browser') : (zh ? '连接并登录' : 'Connect & Sign In')}</button>
+          ${showPersonal ? `<button id="personal-btn">${zh ? '切换个人模式' : 'Switch to Personal'}</button>` : ''}
         </div>
       </div>
     </div>
     <script>
       const input = document.getElementById('server-url');
-      const connect = () => window.dshProShell.invoke('pro-shell:enterprise-connect', input.value.trim());
-      document.getElementById('connect-btn').addEventListener('click', connect);
-      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
-      document.getElementById('personal-btn').addEventListener('click', () => window.dshProShell.invoke('pro-shell:enterprise-switch-personal'));
+      const connectBtn = document.getElementById('connect-btn');
+      const connect = () => {
+        connectBtn.disabled = true;
+        const val = input ? input.value.trim() : ${JSON.stringify(opts.serverUrl ?? '')};
+        window.dshProShell.invoke('pro-shell:enterprise-connect', val).finally(() => { connectBtn.disabled = false; });
+      };
+      connectBtn.addEventListener('click', connect);
+      if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
+      const personalBtn = document.getElementById('personal-btn');
+      if (personalBtn) personalBtn.addEventListener('click', () => window.dshProShell.invoke('pro-shell:enterprise-switch-personal'));
     </script>
   </body></html>`
+}
+
+export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
+  const zh = opts.chinese
+  const defaultId = opts.defaultId ?? 0
+  const toneColor = opts.tone === 'danger' || opts.tone === 'error'
+    ? 'var(--dsw-alias-state-error-primary)'
+    : opts.tone === 'warning'
+      ? 'var(--dsw-alias-state-warn-label)'
+      : 'var(--dsw-alias-state-business-primary)'
+  const buttonsHtml = opts.buttons.map((button, index) => {
+    const cls = button.variant === 'primary'
+      ? 'primary'
+      : button.variant === 'danger'
+        ? 'danger'
+        : 'secondary'
+    const idAttr = index === defaultId ? ' id="default-action"' : ''
+    return `<a role="button" href="dsh-pro-confirm:${String(index)}" class="${cls}"${idAttr}>${escapeHtml(button.label)}</a>`
+  }).join('')
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+    <meta name="color-scheme" content="light dark">
+    <title>${escapeHtml(opts.title)}</title>
+    <style>
+      ${hostTokensCss()}
+      * { box-sizing: border-box; font-family: var(--dsw-font-family); }
+      html, body { height: 100%; margin: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+      body:not(.kbd) a:focus-visible { outline: none; }
+      main { min-height: 100vh; padding: 24px 24px 20px; display: flex; flex-direction: column; gap: 16px; }
+      .content { flex: 1; overflow: auto; }
+      .eyebrow { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; line-height: 16px; font-weight: 500; color: ${toneColor}; margin-bottom: 8px; }
+      h1 { margin: 0 0 8px; font-size: 16px; line-height: 24px; font-weight: 600; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+      .badge { display: inline-block; margin: 0 0 10px; padding: 4px 10px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); word-break: break-all; }
+      p { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+      footer { flex-shrink: 0; margin-top: auto; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+      a { display: inline-flex; align-items: center; justify-content: center; min-width: 88px; min-height: 36px; padding: 7px 14px; text-decoration: none; font: inherit; font-size: 13px; line-height: 20px; font-weight: 500; border-radius: var(--dsw-radius-md); color: var(--dsw-alias-label-primary); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+      @media (hover: hover) { a:hover { background: var(--dsw-alias-interactive-bg-hover); } }
+      a:active { background: var(--dsw-alias-interactive-bg-active); }
+      a.primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); box-shadow: none; }
+      @media (hover: hover) { a.primary:hover { background: var(--dsw-alias-button-primary-hover); } }
+      a.primary:active { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
+      a.danger { background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-on-color); box-shadow: none; }
+      @media (hover: hover) { a.danger:hover { opacity: .9; background: var(--dsw-alias-state-error-primary); } }
+      a.danger:active { opacity: .82; }
+    </style></head><body><main>
+      <div class="content">
+        ${opts.eyebrow ? `<div class="eyebrow">${escapeHtml(opts.eyebrow)}</div>` : ''}
+        <h1>${escapeHtml(opts.message)}</h1>
+        ${opts.badge ? `<div class="badge">${escapeHtml(opts.badge)}</div>` : ''}
+        ${opts.detail ? `<p>${escapeHtml(opts.detail)}</p>` : ''}
+      </div>
+      <footer>${buttonsHtml}</footer>
+    </main></body></html>`
 }
 
 export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
@@ -187,7 +381,7 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   const manualHint = manualInstall
     ? `<p>${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端。' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
     : ''
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}"><head><meta charset="utf-8"><style>${baseStyle(opts.dark)}</style></head><body>
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>${baseStyle()}</style></head><body>
     <div class="card">
       <h1>${zh ? `发现新版本 v${escapeHtml(opts.availableVersion)}` : `Update Available: v${escapeHtml(opts.availableVersion)}`}</h1>
       <p>${zh ? `当前版本 v${escapeHtml(opts.currentVersion)}。` : `Current version: v${escapeHtml(opts.currentVersion)}.`}${opts.mandatory ? (zh ? ' 组织策略要求升级到此版本后方可继续使用。' : ' Organisation policy requires this update before continuing.') : ''}</p>
@@ -225,7 +419,7 @@ export function renderBootSplashHtml(opts: ShellBootSplashPayload): string {
   const track = dark ? 'rgba(255,255,255,.12)' : 'rgba(15,17,21,.1)'
   const bar = dark ? 'rgb(249,250,251)' : 'rgb(15,17,21)'
   const border = dark ? 'rgba(255,255,255,.12)' : 'rgba(0,0,0,.08)'
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}"><head><meta charset="utf-8"><style>
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>
     ${hostTokensCss()}
     * { box-sizing: border-box; font-family: var(--dsw-font-family); }
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: ${bg}; color: ${fg}; overflow: hidden; user-select: none; -webkit-app-region: drag; }

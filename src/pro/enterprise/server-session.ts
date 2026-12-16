@@ -597,8 +597,11 @@ export class ServerSession {
   }
 
   /** One authenticated API call, refreshing the access token once on a 401. */
-  private async call(method: string, path: string, body?: unknown, options: { proof?: boolean; query?: string; timeoutMs?: number; returnClientError?: boolean } = {}): Promise<Response> {
+  private async call(method: string, path: string, body?: unknown, options: { proof?: boolean; query?: string; timeoutMs?: number; returnClientError?: boolean; signal?: AbortSignal } = {}): Promise<Response> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (options.signal?.aborted === true) {
+        throw new SessionError('cancelled', 'request aborted')
+      }
       const headers: Record<string, string> = {
         authorization: 'Bearer ' + await this.bearer(),
         [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
@@ -620,13 +623,19 @@ export class ServerSession {
         headers[DEVICE_PROOF_HEADER] = createDeviceProof(device.privateKey, method, path, Date.now(), text ?? '')
       }
       let response: Response
+      const externalSignal = options.signal
+      const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 30_000)
+      const requestSignal = externalSignal !== undefined ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal
       try {
         // The device proof covers the path; a query only tunes the request.
         response = await this.fetch(new URL(path + (options.query ?? ''), this.server), {
-          method, headers, signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
+          method, headers, signal: requestSignal,
           ...text !== undefined && { body: text },
         })
       } catch (error) {
+        if (externalSignal?.aborted === true) {
+          throw new SessionError('cancelled', 'request aborted')
+        }
         throw new SessionError('network', unreachableMessage(this.options.chinese, 'cannot reach ' + this.server + ': ' + errorDetail(error)))
       }
       if (response.status === 401) {
@@ -723,8 +732,8 @@ export class ServerSession {
   }
 
   /** Wait (about a minute at most) for the server to say the document may have changed. */
-  async watch(revision: number): Promise<WatchResponse> {
-    const response = await this.call('GET', API.watch, undefined, { query: '?revision=' + String(revision), timeoutMs: 90_000 })
+  async watch(revision: number, signal?: AbortSignal): Promise<WatchResponse> {
+    const response = await this.call('GET', API.watch, undefined, { query: '?revision=' + String(revision), timeoutMs: 90_000, signal })
     const body = await response.json().catch(() => ({})) as Partial<WatchResponse>
     return { revision: typeof body.revision === 'number' ? body.revision : revision, changed: body.changed === true }
   }

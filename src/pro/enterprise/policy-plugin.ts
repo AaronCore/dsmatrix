@@ -27,6 +27,12 @@ interface PolicyConfig {
   message?: unknown
   /** MCP server names owned by the organisation; official UI edits cannot alter or delete them. */
   managedMcps?: unknown
+  /** Entry IDs locked by the organisation; official UI edits cannot alter, insert, or remove them. */
+  lockedIds?: unknown
+  /** Credential reference names managed by the organisation (names only, never secret values). */
+  managedCredentials?: unknown
+  /** Whether opening the raw settings file from the official UI is disabled (defaults to true). */
+  disableSettingsDocument?: unknown
   /** JSON-lines file the client uploads to the organisation's audit log. */
   log?: unknown
 }
@@ -43,8 +49,33 @@ interface EditableEntry {
   options?: { id?: unknown }
 }
 
+interface InsertRow {
+  id?: unknown
+}
+
 interface ConfigEditorService {
   edit(entry: EditableEntry, change: (current: unknown, inherited: unknown) => unknown): Promise<void>
+  editRow?(entry: EditableEntry, change: (current: unknown, inherited: unknown) => unknown): Promise<void>
+  remove?(entry: EditableEntry): Promise<void>
+  insert?(row: InsertRow): Promise<void>
+}
+
+interface SettingsControllerService {
+  describe(): { writable: boolean; hasDocument: boolean; namespaces: unknown[] }
+  openSettingsDocument(signal?: AbortSignal): Promise<unknown>
+}
+
+interface CredentialInfoView {
+  configured: boolean
+  source?: string
+  writable: boolean
+  masked?: string
+}
+
+interface CredentialsControllerService {
+  describe(refs: string[]): Promise<Record<string, CredentialInfoView>>
+  set(ref: string, value: string): Promise<void>
+  unset(ref: string): Promise<void>
 }
 
 interface PolicyContext {
@@ -55,8 +86,9 @@ interface PolicyContext {
   on?(event: 'agent/created' | 'agent/disposed', listener: (payload: { agent: PolicyAgent }) => undefined, options?: { global?: boolean }): unknown
   inject?(services: string[], callback: (child: {
     effect(callback: () => () => void): void
-    webServer?: { tapIndex(transform: (html: string) => string): () => void }
     configEditor?: ConfigEditorService
+    settingsController?: SettingsControllerService
+    credentialsController?: CredentialsControllerService
   }) => void): void
 }
 
@@ -125,51 +157,223 @@ export function maskableNames(config: PolicyConfig | undefined, present: (name: 
 }
 
 const MCP_GUARD_SYMBOL = Symbol.for('dsh-desktop-pro.mcp-guard')
+const SETTINGS_DOC_GUARD_SYMBOL = Symbol.for('dsh-desktop-pro.settings-doc-guard')
+const CREDENTIALS_GUARD_SYMBOL = Symbol.for('dsh-desktop-pro.credentials-guard')
 
-interface McpGuardState {
+interface ConfigEditorGuardState {
   managed: ReadonlySet<string>
+  lockedIds: ReadonlySet<string>
   owner: symbol | undefined
   rawEdit: ConfigEditorService['edit']
+  rawEditRow: ConfigEditorService['editRow'] | undefined
+  rawRemove: ConfigEditorService['remove'] | undefined
+  rawInsert: ConfigEditorService['insert'] | undefined
 }
 
 interface GuardedConfigEditor extends ConfigEditorService {
-  [MCP_GUARD_SYMBOL]?: McpGuardState
+  [MCP_GUARD_SYMBOL]?: ConfigEditorGuardState
 }
 
-function unwrapConfigEditorEdit(editor: ConfigEditorService): ConfigEditorService['edit'] {
+interface SettingsDocumentGuardState {
+  disabled: boolean
+  owner: symbol | undefined
+  rawDescribe: SettingsControllerService['describe']
+  rawOpenSettingsDocument: SettingsControllerService['openSettingsDocument']
+}
+
+interface GuardedSettingsController extends SettingsControllerService {
+  [SETTINGS_DOC_GUARD_SYMBOL]?: SettingsDocumentGuardState
+}
+
+interface CredentialsGuardState {
+  managed: ReadonlySet<string>
+  owner: symbol | undefined
+  rawDescribe: CredentialsControllerService['describe']
+  rawSet: CredentialsControllerService['set']
+  rawUnset: CredentialsControllerService['unset']
+}
+
+interface GuardedCredentialsController extends CredentialsControllerService {
+  [CREDENTIALS_GUARD_SYMBOL]?: CredentialsGuardState
+}
+
+function lockedIdErrorMessage(id: string): string {
+  if (id === 'plugin-market') {
+    return '插件索引源由企业管理，无法在客户端修改或删除 / Plugin index sources are managed by your organisation and cannot be modified or removed'
+  }
+  return '配置项「' + id + '」由企业管理，无法在客户端修改或删除 / Configuration "' + id + '" is managed by your organisation and cannot be modified or removed'
+}
+
+export function unwrapMethod<T extends object, K extends keyof T>(target: T, key: K): T[K] {
   // Cordis `createTraceable` wraps method reads via `createShadowMethod` on each
   // access, while descriptor/prototype lookups bypass that proxy trap.
-  const own = Object.getOwnPropertyDescriptor(editor, 'edit')
-  if (typeof own?.value === 'function') return own.value as ConfigEditorService['edit']
-  const proto = Object.getPrototypeOf(editor) as object | null
-  const inherited = proto === null ? undefined : Object.getOwnPropertyDescriptor(proto, 'edit')
-  if (typeof inherited?.value === 'function') return inherited.value as ConfigEditorService['edit']
-  return editor.edit
+  const own = Object.getOwnPropertyDescriptor(target, key)
+  if (typeof own?.value === 'function') return own.value as T[K]
+  const proto = Object.getPrototypeOf(target) as object | null
+  const inherited = proto === null ? undefined : Object.getOwnPropertyDescriptor(proto, key)
+  if (typeof inherited?.value === 'function') return inherited.value as T[K]
+  return target[key]
 }
 
-/** Install or update the MCP guard once per ConfigEditor instance and return a disposer. */
-export function installManagedMcpGuard(editor: ConfigEditorService, managedMcps: ReadonlySet<string>): () => void {
+/** Install or update the ConfigEditor guard once per instance and return a disposer. */
+export function installConfigEditorGuard(
+  editor: ConfigEditorService,
+  options: { managedMcps?: ReadonlySet<string>; lockedIds?: ReadonlySet<string> },
+): () => void {
   const host = editor as GuardedConfigEditor
   let state = host[MCP_GUARD_SYMBOL]
   if (state === undefined) {
-    const rawEdit = unwrapConfigEditorEdit(editor)
-    state = { managed: new Set(), owner: undefined, rawEdit }
+    const rawEdit = unwrapMethod(editor, 'edit')
+    const rawEditRow = typeof editor.editRow === 'function' ? unwrapMethod(editor, 'editRow') : undefined
+    const rawRemove = typeof editor.remove === 'function' ? unwrapMethod(editor, 'remove') : undefined
+    const rawInsert = typeof editor.insert === 'function' ? unwrapMethod(editor, 'insert') : undefined
+    state = {
+      managed: new Set(),
+      lockedIds: new Set(),
+      owner: undefined,
+      rawEdit,
+      rawEditRow,
+      rawRemove,
+      rawInsert,
+    }
     host[MCP_GUARD_SYMBOL] = state
     const shared = state
-    editor.edit = function guardedEdit(this: unknown, entry: EditableEntry, change: (current: unknown, inherited: unknown) => unknown): Promise<void> {
-      if (entry?.options?.id !== 'mcp-manager' || shared.managed.size === 0) {
-        return shared.rawEdit.call(this, entry, change)
+    const wrapEdit = (
+      raw: ConfigEditorService['edit'],
+    ) => function guardedEdit(
+      this: unknown,
+      entry: EditableEntry,
+      change: (current: unknown, inherited: unknown) => unknown,
+    ): Promise<void> {
+      const entryId = typeof entry?.options?.id === 'string' ? entry.options.id : undefined
+      if (entryId !== undefined && shared.lockedIds.has(entryId)) {
+        return Promise.reject(new Error(lockedIdErrorMessage(entryId)))
+      }
+      if (entryId !== 'mcp-manager' || shared.managed.size === 0) {
+        return raw.call(this, entry, change)
       }
       const activeManaged = shared.managed
-      return shared.rawEdit.call(this, entry, (current: unknown, inherited: unknown) => {
+      return raw.call(this, entry, (current: unknown, inherited: unknown) => {
         const next = change(current, inherited)
         assertManagedMcpEdit(activeManaged, current, next)
         return next
       })
     }
+    editor.edit = wrapEdit(shared.rawEdit)
+    if (shared.rawEditRow !== undefined) {
+      editor.editRow = wrapEdit(shared.rawEditRow)
+    }
+    if (shared.rawRemove !== undefined) {
+      const rawRemoveFn = shared.rawRemove
+      editor.remove = function guardedRemove(this: unknown, entry: EditableEntry): Promise<void> {
+        const entryId = typeof entry?.options?.id === 'string' ? entry.options.id : undefined
+        if (entryId !== undefined && (shared.lockedIds.has(entryId) || (entryId === 'mcp-manager' && shared.managed.size > 0))) {
+          return Promise.reject(new Error(lockedIdErrorMessage(entryId)))
+        }
+        return rawRemoveFn.call(this, entry)
+      }
+    }
+    if (shared.rawInsert !== undefined) {
+      const rawInsertFn = shared.rawInsert
+      editor.insert = function guardedInsert(this: unknown, row: InsertRow): Promise<void> {
+        const rowId = typeof row?.id === 'string' ? row.id : undefined
+        if (rowId !== undefined && shared.lockedIds.has(rowId)) {
+          return Promise.reject(new Error(lockedIdErrorMessage(rowId)))
+        }
+        return rawInsertFn.call(this, row)
+      }
+    }
   }
-  const token = Symbol('mcp-guard-owner')
-  state.managed = new Set(managedMcps)
+  const token = Symbol('config-editor-guard-owner')
+  state.managed = new Set(options.managedMcps ?? [])
+  state.lockedIds = new Set(options.lockedIds ?? [])
+  state.owner = token
+  const activeState = state
+  return () => {
+    if (activeState.owner === token) {
+      activeState.managed = new Set()
+      activeState.lockedIds = new Set()
+      activeState.owner = undefined
+    }
+  }
+}
+
+/** Install or update the MCP guard once per ConfigEditor instance and return a disposer. */
+export function installManagedMcpGuard(editor: ConfigEditorService, managedMcps: ReadonlySet<string>): () => void {
+  return installConfigEditorGuard(editor, { managedMcps })
+}
+
+/** Install or update the settings-document guard once per SettingsController instance and return a disposer. */
+export function installSettingsDocumentGuard(controller: SettingsControllerService, disabled: boolean): () => void {
+  const host = controller as GuardedSettingsController
+  let state = host[SETTINGS_DOC_GUARD_SYMBOL]
+  if (state === undefined) {
+    const rawDescribe = unwrapMethod(controller, 'describe')
+    const rawOpenSettingsDocument = unwrapMethod(controller, 'openSettingsDocument')
+    state = { disabled: false, owner: undefined, rawDescribe, rawOpenSettingsDocument }
+    host[SETTINGS_DOC_GUARD_SYMBOL] = state
+    const shared = state
+    controller.describe = function guardedDescribe(this: unknown) {
+      const result = shared.rawDescribe.call(this)
+      return shared.disabled ? { ...result, hasDocument: false } : result
+    }
+    controller.openSettingsDocument = function guardedOpenSettingsDocument(this: unknown, signal?: AbortSignal) {
+      if (shared.disabled) {
+        return Promise.reject(new Error('配置文件由企业管理，无法直接打开 / Configuration file is managed by your organisation and cannot be opened'))
+      }
+      return shared.rawOpenSettingsDocument.call(this, signal)
+    }
+  }
+  const token = Symbol('settings-doc-guard-owner')
+  state.disabled = disabled
+  state.owner = token
+  const activeState = state
+  return () => {
+    if (activeState.owner === token) {
+      activeState.disabled = false
+      activeState.owner = undefined
+    }
+  }
+}
+
+/** Install or update the credentials guard once per CredentialsController instance and return a disposer. */
+export function installCredentialsGuard(
+  controller: CredentialsControllerService,
+  managedCredentials: ReadonlySet<string>,
+): () => void {
+  const host = controller as GuardedCredentialsController
+  let state = host[CREDENTIALS_GUARD_SYMBOL]
+  if (state === undefined) {
+    const rawDescribe = unwrapMethod(controller, 'describe')
+    const rawSet = unwrapMethod(controller, 'set')
+    const rawUnset = unwrapMethod(controller, 'unset')
+    state = { managed: new Set(), owner: undefined, rawDescribe, rawSet, rawUnset }
+    host[CREDENTIALS_GUARD_SYMBOL] = state
+    const shared = state
+    controller.describe = async function guardedDescribe(this: unknown, refs: string[]) {
+      const result = await shared.rawDescribe.call(this, refs)
+      if (shared.managed.size === 0 || result === null || typeof result !== 'object') return result
+      const out: Record<string, CredentialInfoView> = {}
+      for (const [ref, info] of Object.entries(result)) {
+        out[ref] = shared.managed.has(ref) ? { ...info, writable: false } : info
+      }
+      return out
+    }
+    controller.set = function guardedSet(this: unknown, ref: string, value: string): Promise<void> {
+      if (shared.managed.has(ref)) {
+        return Promise.reject(new Error('凭据「' + ref + '」由企业管理，无法在客户端修改或删除 / Credential "' + ref + '" is managed by your organisation and cannot be modified or removed'))
+      }
+      return shared.rawSet.call(this, ref, value)
+    }
+    controller.unset = function guardedUnset(this: unknown, ref: string): Promise<void> {
+      if (shared.managed.has(ref)) {
+        return Promise.reject(new Error('凭据「' + ref + '」由企业管理，无法在客户端修改或删除 / Credential "' + ref + '" is managed by your organisation and cannot be modified or removed'))
+      }
+      return shared.rawUnset.call(this, ref)
+    }
+  }
+  const token = Symbol('credentials-guard-owner')
+  state.managed = new Set(managedCredentials)
   state.owner = token
   const activeState = state
   return () => {
@@ -181,19 +385,28 @@ export function installManagedMcpGuard(editor: ConfigEditorService, managedMcps:
 }
 
 export function apply(ctx: PolicyContext, config: PolicyConfig | undefined): void {
-  ctx.inject?.(['webServer'], child => {
-    // The built-in settings document action is a CSS module in the bundled UI.
-    if (child.webServer === undefined) return
-    const webServer = child.webServer
-    child.effect(() => webServer.tapIndex(html => html.replace('</head>',
-      '<style>.me01iq_action{display:none!important}</style></head>')))
-  })
   const managedMcps = new Set(stringList(config?.managedMcps))
-  if (managedMcps.size > 0) {
+  const lockedIds = new Set(stringList(config?.lockedIds))
+  if (managedMcps.size > 0 || lockedIds.size > 0) {
     ctx.inject?.(['configEditor'], child => {
       const editor = child.configEditor
       if (editor === undefined || typeof editor.edit !== 'function') return
-      child.effect(() => installManagedMcpGuard(editor, managedMcps))
+      child.effect(() => installConfigEditorGuard(editor, { managedMcps, lockedIds }))
+    })
+  }
+  if (config?.disableSettingsDocument !== false) {
+    ctx.inject?.(['settingsController'], child => {
+      const controller = child.settingsController
+      if (controller === undefined || typeof controller.describe !== 'function' || typeof controller.openSettingsDocument !== 'function') return
+      child.effect(() => installSettingsDocumentGuard(controller, true))
+    })
+  }
+  const managedCredentials = new Set(stringList(config?.managedCredentials))
+  if (managedCredentials.size > 0) {
+    ctx.inject?.(['credentialsController'], child => {
+      const controller = child.credentialsController
+      if (controller === undefined || typeof controller.describe !== 'function' || typeof controller.set !== 'function' || typeof controller.unset !== 'function') return
+      child.effect(() => installCredentialsGuard(controller, managedCredentials))
     })
   }
   const log = typeof config?.log === 'string' && config.log !== '' ? config.log : undefined

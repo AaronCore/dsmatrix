@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { validateDesiredState, type DesiredState } from '@dsh-desktop-pro/protocol'
+import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import { LOCKED_PATCH_IDS } from './reconcile.ts'
 
 export const DESKTOP_PLUGIN_POLICY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY'
@@ -63,10 +64,14 @@ export function serializeDesktopPluginPolicy(state: DesiredState | undefined): S
   if ((state.mcp?.length ?? 0) > 0 && !lockedIds.includes('mcp-manager')) {
     lockedIds.push('mcp-manager')
   }
+  const required = (state.plugins?.required ?? []).map(plugin => plugin.name)
+  if ((state.plugins?.indexes?.length ?? 0) > 0 && !required.includes(PLUGIN_MARKET_BUNDLE)) {
+    required.push(PLUGIN_MARKET_BUNDLE)
+  }
   return {
     available: true,
     blocked: [...(state.plugins?.blocked ?? [])],
-    required: (state.plugins?.required ?? []).map(plugin => plugin.name),
+    required,
     lockedIds,
   }
 }
@@ -107,10 +112,14 @@ export function createPluginPolicyReader(statePath: string): () => PluginPolicyS
       const cached = JSON.parse(readFileSync(statePath, 'utf8')) as { state?: unknown } | null
       const state = validateDesiredState(cached?.state)
       if (state.ok) {
+        const required = new Set(state.value.plugins?.required?.map(plugin => plugin.name))
+        if ((state.value.plugins?.indexes?.length ?? 0) > 0) {
+          required.add(PLUGIN_MARKET_BUNDLE)
+        }
         snapshot = {
           available: true,
           blocked: new Set(state.value.plugins?.blocked),
-          required: new Set(state.value.plugins?.required?.map(plugin => plugin.name)),
+          required,
           hasManagedMcps: (state.value.mcp?.length ?? 0) > 0,
         }
         fingerprint = current

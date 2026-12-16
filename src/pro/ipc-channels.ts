@@ -36,6 +36,7 @@ export const PRO_IPC = {
   workbenchNavigate: 'pro:workbench:navigate',
   workbenchOpenSettings: 'pro:workbench:open-settings',
   shellOnboardingChoose: 'pro-shell:onboarding-choose',
+  shellOnboardingJoin: 'pro-shell:onboarding-join',
   shellErrorAction: 'pro-shell:error-action',
   shellEnterpriseConnect: 'pro-shell:enterprise-connect',
   shellEnterpriseSwitchPersonal: 'pro-shell:enterprise-switch-personal',
@@ -45,6 +46,7 @@ export const PRO_IPC = {
 
 export const PRO_SHELL_ALLOWED_CHANNELS = new Set<string>([
   PRO_IPC.shellOnboardingChoose,
+  PRO_IPC.shellOnboardingJoin,
   PRO_IPC.shellErrorAction,
   PRO_IPC.shellEnterpriseConnect,
   PRO_IPC.shellEnterpriseSwitchPersonal,

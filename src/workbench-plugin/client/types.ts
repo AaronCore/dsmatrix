@@ -166,8 +166,8 @@ export interface DesktopBridge {
   connection: {
     restart(): Promise<{ started: boolean; error?: string }>
     getStatus(): Promise<ConnectionStatus>
-    enterpriseAction(action: 'sync' | 'diagnostics' | 'sign-out' | 'use-personal' | 'use-organisation'): Promise<{ ok: boolean; error?: string }>
-    joinOrganisation(server: string): Promise<{ saved: boolean; error?: string }>
+    enterpriseAction(action: 'sync' | 'diagnostics' | 'sign-out' | 'use-personal' | 'use-organisation'): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>
+    joinOrganisation(server: string): Promise<{ saved: boolean; cancelled?: boolean; error?: string }>
     enterpriseSkills(): Promise<{ ok: boolean; skills?: CompanySkillItem[]; error?: string }>
     setEnterpriseSkill(skill: { id: string; installed: boolean }): Promise<{ saved: boolean; skills?: CompanySkillItem[]; synced?: boolean; error?: string }>
     enterpriseMcps(): Promise<{ ok: boolean; mcps?: CompanyMcpItem[]; error?: string }>

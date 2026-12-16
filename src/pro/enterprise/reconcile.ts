@@ -124,6 +124,9 @@ export function writeManagedRequiredPlugins(dshHome: string, names: readonly str
   }
 }
 
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const SYNC_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4))
+
 /** Same-directory temporary file and rename: a torn read must never reach DSH. */
 function writeAtomic(file: string, content: string): boolean {
   let previous: string | undefined
@@ -131,18 +134,34 @@ function writeAtomic(file: string, content: string): boolean {
   if (previous === content) return false
   mkdirSync(dirname(file), { recursive: true })
   const temporary = file + '.' + String(process.pid) + '.managed.tmp'
+  const backup = file + '.' + String(process.pid) + '.managed.bak'
   writeFileSync(temporary, content, { mode: 0o600 })
-  try {
-    renameSync(temporary, file)
-  } catch {
+  const maxAttempts = process.platform === 'win32' ? 5 : 1
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      rmSync(file, { force: true })
       renameSync(temporary, file)
+      return true
     } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
+      const code = (error as NodeJS.ErrnoException).code
+      if (attempt + 1 < maxAttempts && code !== undefined && TRANSIENT_RENAME_CODES.has(code)) {
+        Atomics.wait(SYNC_SLEEP_ARRAY, 0, 0, 25 * (attempt + 1))
+        continue
+      }
+      break
     }
   }
+  try { rmSync(backup, { force: true }) } catch { /* nothing to clean up */ }
+  try {
+    try { renameSync(file, backup) } catch { /* nothing there yet */ }
+    renameSync(temporary, file)
+  } catch (error) {
+    if (!existsSync(file)) {
+      try { renameSync(backup, file) } catch { /* best effort */ }
+    }
+    try { rmSync(temporary, { force: true }) } catch { /* nothing to clean up */ }
+    throw error
+  }
+  try { rmSync(backup, { force: true }) } catch { /* best effort */ }
   return true
 }
 
@@ -244,6 +263,15 @@ export function managedPatchEntries(state: DesiredState, policyPluginPath?: stri
   // Search needs an enterprise-provisioned provider. Direct URL fetch is separate.
   const deny = [...new Set([...(state.tools?.deny ?? []), 'web_search'])]
   const managedMcps = mcps.map(server => server.name)
+  const lockedIds = [
+    ...new Set([
+      ...entries
+        .map(row => (row as { id?: unknown }).id)
+        .filter((id): id is string => typeof id === 'string' && LOCKED_PATCH_IDS.has(id)),
+      POLICY_PLUGIN_ID,
+    ]),
+  ]
+  const managedCredentials = Object.keys(state.credentials ?? {})
   if (policyPluginPath !== undefined) {
     entries.push({ insert: [{
       id: POLICY_PLUGIN_ID,
@@ -252,6 +280,9 @@ export function managedPatchEntries(state: DesiredState, policyPluginPath?: stri
         deny,
         ...state.tools?.message !== undefined && { message: state.tools.message },
         ...managedMcps.length > 0 && { managedMcps },
+        ...lockedIds.length > 0 && { lockedIds },
+        ...managedCredentials.length > 0 && { managedCredentials },
+        disableSettingsDocument: true,
         ...dshHome !== undefined && { log: join(dshHome, DENIAL_LOG_FILE) },
       },
     }] })
@@ -612,14 +643,14 @@ function reconcileSkills(dshHome: string, state: DesiredState | undefined, ledge
   }
   for (const [name, files] of desired) {
     const dir = join(root, name)
-    if (existsSync(dir) && !readMarker(dir)) {
+    if (existsSync(dir) && !readMarker(dir) && !ledger.skills.includes(name)) {
       result.problems.push(zh(options,
         '公司 Skill「' + name + '」没有安装：本机已有同名 Skill，而且不是客户端创建的，已保留原样。请改用自己的名称，或联系管理员/IT。',
         'Company skill "' + name + '" was not installed: a skill with the same name already exists and was not created by DSH Desktop Pro, so it was left unchanged. Rename your own skill or contact your administrator/IT.'))
       continue
     }
     if (!ledger.skills.includes(name)) ledger.skills.push(name)
-    if (sameFiles(skillContent(dir), files)) continue
+    if (readMarker(dir) && sameFiles(skillContent(dir), files)) continue
     // Stage the whole skill and swap it in: DSH watches this directory and
     // must never pick up a half-written skill.
     const staging = join(root, '.' + name + '.' + String(process.pid) + '.staging')

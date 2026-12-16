@@ -264,7 +264,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
   let session: ServerSession | undefined
+  let localProblems: string[] = []
+  let pluginProblems: string[] = []
   let problems: string[] = []
+  const syncProblems = (): void => {
+    problems = [...localProblems, ...pluginProblems]
+  }
   /** The newest revision whose local application finished, and whether it finished cleanly. */
   let lastApplication: { revision: number; applied: boolean } | undefined
   let pluginSyncFailures = 0
@@ -314,11 +319,37 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   const SYSTEM_IDLE_ACTIVE_THRESHOLD_S = 120
   let pollTimer: NodeJS.Timeout | undefined
   let activityTimer: NodeJS.Timeout | undefined
-  let pollTick: (() => Promise<SyncOutcome>) | undefined
+  let pollTick: ((forceReconcile?: boolean) => Promise<SyncOutcome>) | undefined
+  let watchAbort: AbortController | undefined
+  let applyQueue: Promise<unknown> = Promise.resolve()
   let screenLocked = false
   let suspended = false
   let lastInteractionAt = 0
   let lastActivityReportedAt = 0
+
+  function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = applyQueue.then(fn, fn)
+    applyQueue = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  function stop(): void {
+    stopped = true
+    if (pollTimer !== undefined) {
+      clearInterval(pollTimer)
+      pollTimer = undefined
+    }
+    if (activityTimer !== undefined) {
+      clearInterval(activityTimer)
+      activityTimer = undefined
+    }
+    if (offlineRetryTimer !== undefined) {
+      clearTimeout(offlineRetryTimer)
+      offlineRetryTimer = undefined
+    }
+    watchAbort?.abort()
+    watchAbort = undefined
+  }
 
   function noteUserActivity(): void {
     lastInteractionAt = Date.now()
@@ -477,28 +508,33 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   /** Remove everything this organisation put on the machine. */
   async function wipe(reason: string, notice?: RetiredNotice): Promise<void> {
-    options.log('[enterprise] removing managed configuration: ' + reason)
-    const cached = readCache()
-    const pluginProblems = await removeManagedPlugins(dshHome(), options.runPluginCommand, {
-      chinese: options.chinese,
-      registries: cached === undefined ? [] : pluginRegistries(cached.state),
-    }).catch((error: unknown) => [errorDetail(error)])
-    for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
-    removeManagedConfiguration({ dshHome: dshHome() })
-    rmSync(statePath, { force: true })
-    rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
-    if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
-    else clearRetiredNotice()
-    const current = serverSession()
-    if (current !== undefined) {
-      await current.signOut()
-      current.forgetDevice()
-    }
+    stop()
+    await runSerialized(async () => {
+      options.log('[enterprise] removing managed configuration: ' + reason)
+      const cached = readCache()
+      const pluginProblems = await removeManagedPlugins(dshHome(), options.runPluginCommand, {
+        chinese: options.chinese,
+        registries: cached === undefined ? [] : pluginRegistries(cached.state),
+      }).catch((error: unknown) => [errorDetail(error)])
+      for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
+      removeManagedConfiguration({ dshHome: dshHome() })
+      rmSync(statePath, { force: true })
+      rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
+      if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
+      else clearRetiredNotice()
+      const current = serverSession()
+      if (current !== undefined) {
+        await current.signOut()
+        current.forgetDevice()
+      }
+    })
   }
 
   /** Decide whether the runtime may start, signing in first when asked to. */
   async function prepare(interactive: boolean, signal?: AbortSignal): Promise<Readiness> {
-    problems = []
+    localProblems = []
+    pluginProblems = []
+    syncProblems()
     backOnline()
     if (source.kind === 'personal' || !active()) return { kind: 'ready' }
     if (source.kind === 'invalid') {
@@ -631,29 +667,76 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     })
   }
 
-  /** Apply a document to the serving runtime's files, then its plugin packages. */
-  async function applyLive(state: DesiredState): Promise<'applied' | 'partial'> {
+  function applyLocalFiles(state: DesiredState) {
     const policyPluginPath = options.policyPluginPath()
-    const result = applyDesiredState(state, { dshHome: dshHome(), ...policyPluginPath !== undefined && { policyPluginPath }, chinese: options.chinese })
-    const pluginProblems = await syncManagedPlugins(state, dshHome(), options.runPluginCommand, {
+    return applyDesiredState(state, { dshHome: dshHome(), ...policyPluginPath !== undefined && { policyPluginPath }, chinese: options.chinese })
+  }
+
+  /** Apply a document to the serving runtime's files, then its plugin packages (caller must hold `runSerialized`). */
+  async function applyLiveUnlocked(state: DesiredState): Promise<'applied' | 'partial' | 'unavailable'> {
+    if (stopped) return 'unavailable'
+    const result = applyLocalFiles(state)
+    const nextPluginProblems = await syncManagedPlugins(state, dshHome(), options.runPluginCommand, {
       chinese: options.chinese,
       registries: pluginRegistries(state),
     })
-    if (pluginProblems.length > 0 && result.problems.length === 0) {
+    if (stopped) return 'unavailable'
+    if (nextPluginProblems.length > 0 && result.problems.length === 0) {
       pluginSyncFailures += 1
       const base = options.pluginRetryBaseMs ?? 5 * 60_000
       nextPluginRetryAt = Date.now() + Math.min(30 * 60_000, base * 2 ** (pluginSyncFailures - 1))
-    } else if (pluginProblems.length === 0) {
+    } else if (nextPluginProblems.length === 0) {
       pluginSyncFailures = 0
       nextPluginRetryAt = 0
     }
-    problems = [...result.problems, ...pluginProblems]
+    localProblems = [...result.problems]
+    pluginProblems = [...nextPluginProblems]
+    syncProblems()
     lastApplication = { revision: state.revision, applied: problems.length === 0 }
     for (const problem of problems) options.log('[enterprise] ' + problem)
     await report(state, problems.length === 0 ? 'applied' : 'partial')
     await uploadDenials()
     options.onStatusChanged?.()
     return problems.length === 0 ? 'applied' : 'partial'
+  }
+
+  /** Apply a document to the serving runtime's files, then its plugin packages. */
+  async function applyLive(state: DesiredState): Promise<'applied' | 'partial' | 'unavailable'> {
+    return runSerialized(() => applyLiveUnlocked(state))
+  }
+
+  /** Heal local patch/bundle/credential/skill/plugin drift even when revision did not change. */
+  async function repairLocalDrift(state: DesiredState, forcePluginSync: boolean): Promise<'applied' | 'partial' | 'unchanged' | 'unavailable'> {
+    return runSerialized(async () => {
+      if (stopped) return 'unavailable'
+      const pluginWindowOpen = forcePluginSync || Date.now() >= nextPluginRetryAt
+      if (pluginWindowOpen && existsSync(join(dshHome(), 'profiles', DESKTOP_PROFILE, 'package.json'))) {
+        const plan = planPluginSync(state, dshHome())
+        if (plan.install.length > 0 || plan.remove.length > 0) {
+          return await applyLiveUnlocked(state)
+        }
+      }
+      const result = applyLocalFiles(state)
+      const localChanged = JSON.stringify(localProblems) !== JSON.stringify(result.problems)
+      let hadPluginProblems = false
+      if (pluginWindowOpen) {
+        hadPluginProblems = pluginProblems.length > 0
+        pluginProblems = []
+        pluginSyncFailures = 0
+        nextPluginRetryAt = 0
+      }
+      if (!result.changed && !localChanged && !hadPluginProblems) {
+        return 'unchanged'
+      }
+      localProblems = [...result.problems]
+      syncProblems()
+      lastApplication = { revision: state.revision, applied: problems.length === 0 }
+      for (const problem of problems) options.log('[enterprise] ' + problem)
+      await report(state, problems.length === 0 ? 'applied' : 'partial')
+      await uploadDenials()
+      options.onStatusChanged?.()
+      return problems.length === 0 ? 'applied' : 'partial'
+    })
   }
 
   /**
@@ -728,11 +811,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (source.kind !== 'server' || !active() || pollTimer !== undefined) return
     const { enrollment } = source
     let activeTick: Promise<SyncOutcome> | undefined
+    let activeTickForced = false
     let retired = false
     let retiringPromise: Promise<void> | undefined
     let reportingActivity = false
 
     const retireOnce = async (run: () => Promise<void>): Promise<void> => {
+      if (stopped) return
       if (retiringPromise !== undefined) {
         await retiringPromise
         return
@@ -755,11 +840,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       }
     })
 
-    const runTick = async (): Promise<SyncOutcome> => {
+    const runTick = async (forceReconcile = false): Promise<SyncOutcome> => {
       const current = serverSession()
-      if (current === undefined || !current.isSignedIn() || retired) return 'unavailable'
+      if (stopped || current === undefined || !current.isSignedIn() || retired) return 'unavailable'
+      if (forceReconcile) nextPluginRetryAt = 0
       try {
         const state = await current.fetchDesiredState()
+        if (stopped || retired) return 'unavailable'
         backOnline()
         lastCheckedAt = Date.now()
         if (state.wipe === true) {
@@ -784,19 +871,46 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         if (changed || lastApplication === undefined || lastApplication.revision < state.revision || (!lastApplication.applied && Date.now() >= nextPluginRetryAt)) {
           return await applyLive(state)
         }
-        return 'unchanged'
+        if (forceReconcile) {
+          return await applyLive(state)
+        }
+        return await repairLocalDrift(state, false)
       } catch (error) {
+        if (stopped || retired) return 'unavailable'
         if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
           await handleTerminalSessionError(error)
         } else {
           wentOffline(error)
           options.log('[enterprise] refresh failed: ' + (error instanceof Error ? error.message : String(error)))
+          if (forceReconcile) {
+            const cached = readCache()
+            if (cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+              await runSerialized(async () => {
+                if (stopped) return
+                const repaired = applyLocalFiles(cached.state)
+                const localChanged = JSON.stringify(localProblems) !== JSON.stringify(repaired.problems)
+                localProblems = [...repaired.problems]
+                syncProblems()
+                if (repaired.changed || localChanged) {
+                  options.onStatusChanged?.()
+                }
+              })
+            }
+          }
         }
         return 'failed'
       }
     }
-    const tick = (): Promise<SyncOutcome> => {
-      activeTick ??= runTick().finally(() => { activeTick = undefined })
+    const tick = (forceReconcile = false): Promise<SyncOutcome> => {
+      if (activeTick !== undefined) {
+        if (!forceReconcile || activeTickForced) return activeTick
+        return activeTick.then(() => tick(true))
+      }
+      activeTickForced = forceReconcile
+      activeTick = runTick(forceReconcile).finally(() => {
+        activeTick = undefined
+        activeTickForced = false
+      })
       return activeTick
     }
     pollTick = tick
@@ -849,10 +963,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         continue
       }
       const wasOffline = offlineReason !== undefined
+      watchAbort = new AbortController()
       try {
-        const answer = await current.watch(revision)
+        const answer = await current.watch(revision, watchAbort.signal)
+        if (stopped) return
         if (wasOffline || answer.changed) {
           const outcome = await tick()
+          if (stopped) return
           if (outcome === 'failed') {
             failures += 1
             const base = options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS
@@ -870,6 +987,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           await uploadDenials()
         }
       } catch (error) {
+        if (stopped || (error instanceof SessionError && error.kind === 'cancelled')) return
         failures += 1
         if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
           await onTerminalError(error)
@@ -883,14 +1001,45 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           ? Math.min(300_000, 15_000 * 2 ** Math.min(failures, 4))
           : Math.min(max, base * 2 ** Math.min(failures - 1, 3))
         await new Promise(resolve => setTimeout(resolve, delay).unref())
+      } finally {
+        watchAbort = undefined
       }
     }
   }
 
   /** Resume from sleep (and tests): run the poll now rather than within 5 minutes. */
-  function checkNow(): Promise<SyncOutcome> {
-    nextPluginRetryAt = 0
-    return pollTick?.() ?? Promise.resolve('unavailable')
+  async function checkNow(): Promise<SyncOutcome> {
+    if (stopped) return 'unavailable'
+    if (source.kind === 'file' && active()) {
+      const refreshed = loadManagedSource(options.managedDir, root)
+      source = refreshed
+      if (refreshed.kind === 'invalid') {
+        localProblems = [invalidSourceProblem()]
+        pluginProblems = []
+        syncProblems()
+        options.onStatusChanged?.()
+        return 'failed'
+      }
+      if (refreshed.kind === 'file') {
+        if (refreshed.state.wipe === true) {
+          await wipe('the managed file asks for removal', {
+            reason: zh('IT 管理员已移除这台设备的企业配置。', 'Your IT administrator removed the organisation configuration from this device.'),
+            kind: 'retired',
+          })
+          options.onStatusChanged?.()
+          return 'unavailable'
+        }
+        const outcome = accept(refreshed.state, 'file')
+        if (outcome === 'ignored') return 'unchanged'
+        return await applyLive(refreshed.state)
+      }
+      return 'unavailable'
+    }
+    if (pollTick === undefined) {
+      nextPluginRetryAt = 0
+      return 'unavailable'
+    }
+    return pollTick(true)
   }
 
   /** Enterprise mode fixes how the runtime is chosen and where its data lives. */
@@ -1082,6 +1231,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    * The organisation's sessions stay in its data home.
    */
   async function signOut(): Promise<void> {
+    stop()
     if (source.kind !== 'server') return
     const current = existsSync(join(root, LOCAL_SESSION_FILE)) ? await openServerSession() : serverSession()
     if (current !== undefined) await current.leave().catch(() => undefined)
@@ -1279,12 +1429,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
     managedUpdates, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
-    stop: () => {
-      stopped = true
-      if (pollTimer !== undefined) clearInterval(pollTimer)
-      if (activityTimer !== undefined) clearInterval(activityTimer)
-      if (offlineRetryTimer !== undefined) clearTimeout(offlineRetryTimer)
-    },
+    stop,
   }
 }
 

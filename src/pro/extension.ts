@@ -40,6 +40,7 @@ import {
 import {
   clearBundledMarketUninstallRecord,
   inspectBundledMarketInstallation,
+  PLUGIN_MARKET_BUNDLE,
   seatBundledMarketForDesktop,
   withdrawBundledPlugin,
 } from './bundled-market/index.ts'
@@ -89,10 +90,12 @@ import {
 import { createPlatformSecretCodecManager, defaultOpenMacKeychain } from './security/secret-codec.ts'
 import {
   renderBootSplashHtml,
+  renderConfirmDialogHtml,
   renderEnterpriseLoginHtml,
   renderErrorHtml,
   renderOnboardingHtml,
   renderUpdateDialogHtml,
+  type ShellConfirmButton,
 } from './shell-pages/index.ts'
 import { ProTrayAndDockController } from './tray-and-dock.ts'
 import type {
@@ -151,12 +154,14 @@ export function createProExtension(): ProExtensionHooks {
   let pendingLegacyConnectNotice = false
   let fatalErrorShowing = false
   let enterpriseRetiring = false
+  let signingOut = false
+  let signOutPrompting = false
   let mandatoryUpdateEnforcing = false
   let shellWindow: BrowserWindow | undefined
   let shellWindowRoute: 'onboarding' | 'error' | 'enterprise' | 'update' | undefined
   let shellWindowReload: (() => void) | undefined
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
-  let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string } = {}
+  let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string; personalAllowed?: boolean; lockedServer?: boolean } = {}
   const managedSessions = new Set<Electron.Session>()
   const policyHmacKey = createDesktopPluginPolicyKey()
   let lastActivityNotedAt = 0
@@ -323,6 +328,9 @@ export function createProExtension(): ProExtensionHooks {
   const onPowerResume = (): void => {
     enterprise.setSuspended(false)
     enterprise.noteUserActivity()
+    if (enterprise.active()) {
+      void enterprise.checkNow().catch(() => undefined)
+    }
   }
   powerMonitor.on('lock-screen', onPowerLockScreen)
   powerMonitor.on('unlock-screen', onPowerUnlockScreen)
@@ -733,16 +741,6 @@ export function createProExtension(): ProExtensionHooks {
     syncTray()
   }
 
-  const showFrontMessageBox = async (
-    options: Electron.MessageBoxOptions,
-  ): Promise<Electron.MessageBoxReturnValue> => {
-    const parent = bridgeContext?.getMainWindow()
-    if (parent && !parent.isDestroyed() && parent.isVisible() && !parent.isMinimized()) {
-      return await dialog.showMessageBox(parent, options)
-    }
-    return await dialog.showMessageBox(options)
-  }
-
   const focusAndRaisePrimaryWindow = (): void => {
     bridgeContext?.focusPrimaryWindow()
     const main = bridgeContext?.getMainWindow()
@@ -816,7 +814,7 @@ export function createProExtension(): ProExtensionHooks {
       ? {
         leaves: entStatus.joined === true,
         click: () => {
-          void enterprise.signOut().then(() => { relaunchClient() })
+          void confirmAndSignOutOrganisation()
         },
       }
       : undefined
@@ -869,6 +867,8 @@ export function createProExtension(): ProExtensionHooks {
         serverUrl: activeShellEnterprise.serverUrl,
         orgName: activeShellEnterprise.orgName,
         error: activeShellEnterprise.error,
+        personalAllowed: activeShellEnterprise.personalAllowed,
+        lockedServer: activeShellEnterprise.lockedServer,
       })
     }
     if (route === 'update') {
@@ -908,6 +908,133 @@ export function createProExtension(): ProExtensionHooks {
         })
       }
     }
+  }
+
+  const openShellConfirmModal = async (options: {
+    readonly eyebrow?: string
+    readonly title: string
+    readonly message: string
+    readonly detail?: string
+    readonly badge?: string
+    readonly tone?: 'default' | 'warning' | 'danger' | 'error'
+    readonly buttons: readonly ShellConfirmButton[]
+    readonly defaultId?: number
+    readonly cancelId?: number
+    readonly parentWindow?: BrowserWindow
+  }): Promise<number> => {
+    const cancelId = options.cancelId ?? Math.max(0, options.buttons.length - 1)
+    const mainWin = bridgeContext?.getMainWindow()
+    const candidateParent = options.parentWindow
+      ?? (shellWindow && !shellWindow.isDestroyed() ? shellWindow : undefined)
+      ?? (mainWin && !mainWin.isDestroyed() && mainWin.isVisible() && !mainWin.isMinimized() ? mainWin : undefined)
+    if (candidateParent === undefined) {
+      acquireBootKeepAlive()
+    }
+    const html = renderConfirmDialogHtml({
+      chinese: isChineseLocale(),
+      dark: nativeTheme.shouldUseDarkColors,
+      eyebrow: options.eyebrow,
+      title: options.title,
+      message: options.message,
+      detail: options.detail,
+      badge: options.badge,
+      tone: options.tone,
+      buttons: options.buttons,
+      defaultId: options.defaultId,
+    })
+    return await new Promise<number>((resolveResponse) => {
+      creatingInternalWindow = true
+      let prompt: BrowserWindow
+      try {
+        prompt = new BrowserWindow({
+          width: 480,
+          height: options.detail ? 330 : 250,
+          minWidth: 360,
+          minHeight: 220,
+          resizable: false,
+          minimizable: false,
+          maximizable: false,
+          show: false,
+          autoHideMenuBar: true,
+          title: options.title,
+          backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#ffffff',
+          modal: candidateParent !== undefined,
+          ...(candidateParent !== undefined ? { parent: candidateParent } : {}),
+          webPreferences: {
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+          },
+        })
+      } finally {
+        creatingInternalWindow = false
+      }
+      prompt.removeMenu()
+      let settled = false
+      let response = cancelId
+      const settle = (value: number): void => {
+        if (settled) return
+        settled = true
+        resolveResponse(value)
+      }
+      const handleActionUrl = (url: string): boolean => {
+        const match = /^dsh-pro-confirm:(\d+)$/.exec(url)
+        if (!match) return false
+        const index = Number(match[1])
+        if (Number.isInteger(index) && index >= 0 && index < options.buttons.length) {
+          response = index
+          if (!prompt.isDestroyed()) prompt.close()
+          return true
+        }
+        return false
+      }
+      prompt.webContents.setWindowOpenHandler(({ url }) => {
+        handleActionUrl(url)
+        return { action: 'deny' }
+      })
+      prompt.webContents.on('will-navigate', (event, url) => {
+        event.preventDefault()
+        handleActionUrl(url)
+      })
+      prompt.webContents.on('before-input-event', (event, input) => {
+        if (input.type !== 'keyDown') return
+        if (input.key === 'Escape') {
+          event.preventDefault()
+          if (!prompt.isDestroyed()) prompt.close()
+          return
+        }
+        if (input.key === ' ') {
+          event.preventDefault()
+          void prompt.webContents.executeJavaScript(
+            '(() => { const a = document.activeElement; if (a && a.matches("a[role=button]")) a.click(); })()',
+          ).catch(() => undefined)
+          return
+        }
+        if (input.key === 'ArrowLeft' || input.key === 'ArrowRight') {
+          event.preventDefault()
+          const delta = input.key === 'ArrowRight' ? 1 : -1
+          void prompt.webContents.executeJavaScript(
+            `(() => { document.body.classList.add("kbd"); const btns = Array.from(document.querySelectorAll("footer a[role=button]")); if (!btns.length) return; const idx = btns.indexOf(document.activeElement); const next = idx < 0 ? 0 : (idx + (${String(delta)}) + btns.length) % btns.length; btns[next].focus(); })()`,
+          ).catch(() => undefined)
+          return
+        }
+        if (input.key === 'Tab') {
+          void prompt.webContents.executeJavaScript('document.body.classList.add("kbd")').catch(() => undefined)
+        }
+      })
+      prompt.once('closed', () => {
+        settle(response)
+      })
+      void prompt.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+        .then(async () => {
+          if (prompt.isDestroyed()) return
+          await prompt.webContents.executeJavaScript('document.getElementById("default-action")?.focus()').catch(() => undefined)
+          if (!prompt.isDestroyed()) bringWindowToFront(prompt)
+        })
+        .catch(() => {
+          if (!prompt.isDestroyed()) prompt.close()
+        })
+    })
   }
 
   const openShellModal = async (
@@ -955,9 +1082,11 @@ export function createProExtension(): ProExtensionHooks {
       creatingInternalWindow = true
       let win: BrowserWindow
       try {
+        const width = route === 'onboarding' ? 820 : 560
+        const height = route === 'onboarding' ? 560 : route === 'update' ? 500 : 460
         win = new BrowserWindow({
-          width: 560,
-          height: route === 'update' ? 500 : 460,
+          width,
+          height,
           resizable: false,
           show: false,
           autoHideMenuBar: true,
@@ -1018,6 +1147,7 @@ export function createProExtension(): ProExtensionHooks {
 
       const channels = [
         PRO_IPC.shellOnboardingChoose,
+        PRO_IPC.shellOnboardingJoin,
         PRO_IPC.shellErrorAction,
         PRO_IPC.shellEnterpriseConnect,
         PRO_IPC.shellEnterpriseSwitchPersonal,
@@ -1033,6 +1163,22 @@ export function createProExtension(): ProExtensionHooks {
           return true
         }
         return false
+      })
+      ipcMain.handle(PRO_IPC.shellOnboardingJoin, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
+        assertModalSender(event)
+        const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
+        const joined = await handleJoinOrganisation(trimmed, win)
+        if (joined.saved) {
+          settingsStore.patchSettings({ onboardingCompleted: true })
+          settle('enterprise')
+          if (!win.isDestroyed()) win.close()
+          return { saved: true }
+        }
+        return {
+          saved: false,
+          ...(joined.cancelled === true ? { cancelled: true } : {}),
+          ...(joined.error !== undefined ? { error: joined.error } : {}),
+        }
       })
       ipcMain.handle(PRO_IPC.shellErrorAction, async (event: IpcMainInvokeEvent, action: unknown) => {
         assertModalSender(event)
@@ -1054,26 +1200,27 @@ export function createProExtension(): ProExtensionHooks {
         if (action === 'diagnostics-or-switch') {
           const zh = isChineseLocale()
           if (enterprise.active() && enterprise.personalOption()) {
-            const answer = await dialog.showMessageBox(win, {
-              type: 'question',
+            const answer = await openShellConfirmModal({
+              eyebrow: zh ? '故障恢复' : 'Recovery Options',
               title: zh ? '故障恢复' : 'Recovery Options',
               message: zh ? '选择恢复方式' : 'Choose recovery option',
               buttons: [
-                zh ? '导出诊断包' : 'Export Diagnostics',
-                zh ? '切换到个人模式' : 'Switch to Personal Mode',
-                zh ? '取消' : 'Cancel',
+                { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
+                { label: zh ? '导出诊断包' : 'Export Diagnostics', variant: 'secondary' },
+                { label: zh ? '切换到个人模式' : 'Switch to Personal Mode', variant: 'primary' },
               ],
-              defaultId: 0,
-              cancelId: 2,
+              defaultId: 1,
+              cancelId: 0,
+              parentWindow: win,
             })
-            if (answer.response === 1) {
+            if (answer === 2) {
               await enterprise.choosePersonal(true)
               settle('personal')
               if (!win.isDestroyed()) win.close()
               relaunchClient()
               return true
             }
-            if (answer.response !== 0) return false
+            if (answer !== 1) return false
           }
           await exportEnterpriseDiagnostics()
           return true
@@ -1105,8 +1252,9 @@ export function createProExtension(): ProExtensionHooks {
           loadCurrentRoute(win)
           return { ok: false }
         }
-        const joined = await handleJoinOrganisation(trimmed)
+        const joined = await handleJoinOrganisation(trimmed, win)
         if (joined.saved) {
+          settingsStore.patchSettings({ onboardingCompleted: true })
           settle('enterprise')
           if (!win.isDestroyed()) win.close()
           if (bridgeContext) {
@@ -1223,15 +1371,18 @@ export function createProExtension(): ProExtensionHooks {
     syncPolicySnapshot()
     syncTray()
     broadcastStatus()
-    if (readiness.kind === 'ready' || enterpriseRetiring) return
+    if (signingOut || readiness.kind === 'ready' || enterpriseRetiring) return
     enterpriseRetiring = true
     try {
       await bridgeContext?.stopHost().catch(() => undefined)
+      if (signingOut) return
       if (readiness.kind === 'sign-in') {
         activeShellEnterprise = {
           serverUrl: readiness.server,
           orgName: readiness.organization,
           error: readiness.reason,
+          personalAllowed: readiness.personalAllowed,
+          lockedServer: true,
         }
         const choice = await openShellModal('enterprise', { replace: true })
         if (choice === 'personal') {
@@ -1245,18 +1396,23 @@ export function createProExtension(): ProExtensionHooks {
       }
       if (readiness.kind === 'blocked') {
         const zh = isChineseLocale()
-        const buttons = readiness.personalAllowed === true
-          ? [zh ? '切换到个人模式' : 'Switch to Personal Mode', zh ? '退出' : 'Quit']
-          : [zh ? '退出' : 'Quit']
-        const answer = await showFrontMessageBox({
-          type: 'error',
+        const buttons: ShellConfirmButton[] = readiness.personalAllowed === true
+          ? [
+              { label: zh ? '退出' : 'Quit', variant: 'secondary' },
+              { label: zh ? '切换到个人模式' : 'Switch to Personal Mode', variant: 'primary' },
+            ]
+          : [{ label: zh ? '退出' : 'Quit', variant: 'primary' }]
+        const answer = await openShellConfirmModal({
+          eyebrow: zh ? '企业访问受限' : 'Organisation Access',
+          tone: 'error',
           title: readiness.title,
-          message: readiness.reason,
+          message: readiness.title,
+          detail: readiness.reason,
           buttons,
-          defaultId: 0,
-          cancelId: buttons.length - 1,
+          defaultId: buttons.length - 1,
+          cancelId: 0,
         })
-        if (readiness.personalAllowed === true && answer.response === 0) {
+        if (readiness.personalAllowed === true && answer === 1) {
           await enterprise.choosePersonal(true)
           relaunchClient()
           return
@@ -1283,46 +1439,121 @@ export function createProExtension(): ProExtensionHooks {
     }
     if (manual) {
       const zh = isChineseLocale()
-      const box = state.phase === 'error'
-        ? {
-          type: 'error' as const,
+      if (state.phase === 'error') {
+        await openShellConfirmModal({
+          eyebrow: zh ? '客户端更新' : 'Client Update',
+          tone: 'error',
           title: zh ? '检查更新失败' : 'Update Check Failed',
-          message: state.error ?? (zh ? '无法连接更新服务器' : 'Unable to reach update server'),
-        }
-        : {
-          type: 'info' as const,
+          message: zh ? '检查更新失败' : 'Update Check Failed',
+          detail: state.error ?? (zh ? '无法连接更新服务器' : 'Unable to reach update server'),
+          buttons: [{ label: zh ? '知道了' : 'OK', variant: 'primary' }],
+          defaultId: 0,
+          cancelId: 0,
+        })
+      } else {
+        await openShellConfirmModal({
+          eyebrow: zh ? '客户端更新' : 'Client Update',
           title: zh ? '检查更新' : 'Check for Updates',
           message: zh ? '当前已是最新版本' : 'You are up to date',
           detail: `DSH Desktop Pro v${desktopVersion}`,
-        }
-      await showFrontMessageBox(box)
+          buttons: [{ label: zh ? '确定' : 'OK', variant: 'primary' }],
+          defaultId: 0,
+          cancelId: 0,
+        })
+      }
     }
   }
 
-  const handleJoinOrganisation = async (serverInput: string): Promise<{ saved: boolean; error?: string }> => {
+  const handleJoinOrganisation = async (
+    serverInput: string,
+    parentWindow?: BrowserWindow,
+  ): Promise<{ saved: boolean; cancelled?: boolean; error?: string }> => {
     const result = await enterprise.joinOrganisation(serverInput, async (org, server, check) => {
       const zh = isChineseLocale()
-      const note = !check.checked
-        ? (zh ? '（无校验码，请确认地址正确）' : ' (no verification code; confirm the URL)')
+      const securityNote = !check.checked
+        ? (zh ? '（当前地址未附带公钥校验码，请确认地址来自管理员/IT）' : ' (No verification code in URL; verify this address came from your IT administrator.)')
         : check.plainHttp
-          ? (zh ? '（HTTP 明文连接）' : ' (plain HTTP)')
-          : ''
-      const res = await dialog.showMessageBox({
-        type: 'question',
+          ? (zh ? '（HTTP 明文连接，已附带公钥校验码）' : ' (Plain HTTP with verification code.)')
+          : (zh ? '（HTTPS 连接，已核验组织公钥校验码）' : ' (HTTPS with verified organisation key check code.)')
+      const detail = (zh
+        ? `会在浏览器里打开 ${server} 的登录页，使用你的企业账号登录。登录成功后客户端会重启并应用组织配置的模型、插件与工具权限，企业数据与个人 ~/.dsh 完全隔离。`
+        : `Your browser will open the sign-in page at ${server} for your organisation account. After signing in, the client restarts with organisation models, plugins, and policies, isolated from your personal ~/.dsh.`) + securityNote
+      const response = await openShellConfirmModal({
+        eyebrow: zh ? '加入企业组织' : 'Join Organisation',
         title: zh ? '加入企业组织' : 'Join Organisation',
         message: zh ? `确认加入「${org}」？` : `Join "${org}"?`,
-        detail: `${server}${note}`,
-        buttons: [zh ? '继续并在浏览器登录' : 'Continue in Browser', zh ? '取消' : 'Cancel'],
-        defaultId: 0,
-        cancelId: 1,
+        badge: server,
+        detail,
+        buttons: [
+          { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
+          { label: zh ? '继续并在浏览器登录' : 'Continue in Browser', variant: 'primary' },
+        ],
+        defaultId: 1,
+        cancelId: 0,
+        ...(parentWindow !== undefined ? { parentWindow } : {}),
       })
-      return res.response === 0
+      return response === 1
     })
     if (result.ok) {
       broadcastStatus()
       return { saved: true }
     }
-    return { saved: false, error: result.error }
+    return {
+      saved: false,
+      ...(result.cancelled === true ? { cancelled: true } : {}),
+      ...(result.error !== undefined ? { error: result.error } : {}),
+    }
+  }
+
+  const confirmAndSignOutOrganisation = async (): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> => {
+    if (signingOut || signOutPrompting) return { ok: false, error: 'Sign-out already in progress' }
+    const entStatus = enterprise.status()
+    if (entStatus.mode !== 'server') return { ok: false, error: 'Not in server mode' }
+    const zh = isChineseLocale()
+    const leaving = entStatus.joined === true
+    const organization = entStatus.organization ?? entStatus.available ?? ''
+    signOutPrompting = true
+    let answer = 0
+    try {
+      answer = await openShellConfirmModal({
+        eyebrow: leaving ? (zh ? '离开企业组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
+        tone: 'danger',
+        title: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
+        message: leaving
+          ? (zh ? `确定离开组织「${organization}」？` : `Leave "${organization}"?`)
+          : (zh ? `确定退出「${organization}」企业账号？` : `Sign out of "${organization}"?`),
+        detail: leaving
+          ? (zh
+            ? '将退出企业账号，移除组织下发的模型凭据、插件配置与 Skill，并重启客户端回到启动引导页，可重新选择个人使用或加入其他组织。企业的会话记录仍保留在本机。'
+            : 'This signs you out, removes organisation credentials, plugin settings, and skills, and restarts to the start guide so you can choose personal use or join another organisation. Existing sessions stay on this computer.')
+          : (zh
+            ? '将退出企业账号并清理组织下发的配置与凭据，重启后需重新登录企业账号。'
+            : 'This signs you out and clears organisation configuration and credentials. You will need to sign in again after restart.'),
+        buttons: [
+          { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
+          { label: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出账号' : 'Sign Out'), variant: 'danger' },
+        ],
+        defaultId: 0,
+        cancelId: 0,
+      })
+    } finally {
+      signOutPrompting = false
+    }
+    if (answer !== 1) return { ok: true, cancelled: true }
+    signingOut = true
+    try {
+      enterprise.stop()
+      await bridgeContext?.stopHost().catch(() => undefined)
+      await enterprise.signOut()
+      if (leaving) {
+        settingsStore.patchSettings({ onboardingCompleted: false })
+      }
+      relaunchClient()
+      return { ok: true }
+    } catch (error) {
+      signingOut = false
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
   }
 
   const registerIpcHandlers = (): void => {
@@ -1366,6 +1597,14 @@ export function createProExtension(): ProExtensionHooks {
     })
     ipcMain.handle(PRO_IPC.connectionSetPluginRegistry, (event, payload: unknown) => {
       assertProductSender(event)
+      if (enterprise.active()) {
+        return {
+          saved: false,
+          error: isChineseLocale()
+            ? '企业模式下由组织策略管理插件源'
+            : 'Plugin registry is managed by your organisation',
+        }
+      }
       const raw = (payload && typeof payload === 'object' ? payload : {}) as { mode?: unknown; url?: unknown }
       const mode = normalizePluginRegistryMode(raw.mode)
       let normalizedUrl: string | undefined
@@ -1390,18 +1629,24 @@ export function createProExtension(): ProExtensionHooks {
     })
     ipcMain.handle(PRO_IPC.connectionSetBundledMarket, (event, enabled: unknown) => {
       assertProductSender(event)
+      if (enterprise.active()) {
+        return {
+          enabled: false,
+          error: isChineseLocale()
+            ? '企业模式下由组织策略管理插件市场'
+            : 'Plugin market is managed by your organisation',
+        }
+      }
       const nextEnabled = enabled !== false
       settingsStore.patchSettings({ bundledMarketDisabled: !nextEnabled })
       const dshHome = activeDshHome ?? computeEffectiveDshHome(settingsStore.loadSettings(), join(userHome, '.dsh'))
-      if (!enterprise.active()) {
-        if (nextEnabled) {
-          clearBundledMarketUninstallRecord(dshHome, 'desktop')
-          const { bundledMarketDir } = resolveResourceDirs()
-          const runtimeAnchor = activeRuntimeAnchor || join(app.getAppPath(), 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-          seatBundledMarketForDesktop({ dshHome, profileName: 'desktop', pluginDir: bundledMarketDir, runtimeAnchor })
-        } else {
-          withdrawBundledPlugin(dshHome, 'desktop')
-        }
+      if (nextEnabled) {
+        clearBundledMarketUninstallRecord(dshHome, 'desktop')
+        const { bundledMarketDir } = resolveResourceDirs()
+        const runtimeAnchor = activeRuntimeAnchor || join(app.getAppPath(), 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+        seatBundledMarketForDesktop({ dshHome, profileName: 'desktop', pluginDir: bundledMarketDir, runtimeAnchor })
+      } else {
+        withdrawBundledPlugin(dshHome, 'desktop')
       }
       broadcastStatus()
       return { enabled: nextEnabled }
@@ -1447,21 +1692,21 @@ export function createProExtension(): ProExtensionHooks {
         let shouldRestart = true
         if (quitState?.activeTasks === true) {
           const zh = isChineseLocale()
-          const parent = bridgeContext?.getMainWindow()
-          const opts = {
-            type: 'question' as const,
+          const answer = await openShellConfirmModal({
+            eyebrow: zh ? '切换 Python 来源' : 'Switch Python Source',
             title: zh ? '切换 Python 来源' : 'Switch Python Source',
-            message: zh
-              ? '当前有正在执行的 Agent 任务，是否立即重启以应用新的 Python 环境？'
-              : 'An Agent task is currently running. Restart now to apply the new Python environment?',
-            buttons: zh ? ['立即重启', '稍后重启'] : ['Restart Now', 'Restart Later'],
-            defaultId: 0,
-            cancelId: 1,
-          }
-          const answer = parent && !parent.isDestroyed()
-            ? await dialog.showMessageBox(parent, opts)
-            : await dialog.showMessageBox(opts)
-          shouldRestart = answer.response === 0
+            message: zh ? '立即重启以应用新的 Python 环境？' : 'Restart to apply the new Python environment?',
+            detail: zh
+              ? '当前有正在执行的 Agent 任务，立即重启将会中断这些任务。'
+              : 'An Agent task is currently running. Restarting now will interrupt it.',
+            buttons: [
+              { label: zh ? '稍后重启' : 'Restart Later', variant: 'secondary' },
+              { label: zh ? '立即重启' : 'Restart Now', variant: 'primary' },
+            ],
+            defaultId: 1,
+            cancelId: 0,
+          })
+          shouldRestart = answer === 1
         }
         if (shouldRestart) {
           setImmediate(() => { relaunchClient() })
@@ -1537,17 +1782,32 @@ export function createProExtension(): ProExtensionHooks {
       assertProductSender(event)
       try {
         if (action === 'sync') {
-          await enterprise.checkNow()
+          const wasFileMode = enterprise.status().mode === 'file'
+          const outcome = await enterprise.checkNow()
           broadcastStatus()
-          return { ok: true }
+          if (wasFileMode && outcome === 'unavailable' && enterprise.source.kind === 'file' && enterprise.source.state.wipe === true) {
+            const zh = isChineseLocale()
+            void handleEnterpriseRetired({
+              kind: 'blocked',
+              title: zh ? '此设备已停用' : 'This device was retired',
+              reason: zh ? 'IT 管理员已移除这台设备的企业配置。' : 'Your IT administrator removed the organisation configuration from this device.',
+            })
+            return { ok: true }
+          }
+          if (outcome === 'applied' || outcome === 'unchanged') {
+            return { ok: true }
+          }
+          const firstProblem = enterprise.status().problems[0]
+          return {
+            ok: false,
+            error: firstProblem ?? (isChineseLocale() ? '同步企业配置失败，请检查网络或配置' : 'Failed to synchronise organisation configuration'),
+          }
         }
         if (action === 'diagnostics') {
           return await exportEnterpriseDiagnostics()
         }
         if (action === 'sign-out') {
-          await enterprise.signOut()
-          relaunchClient()
-          return { ok: true }
+          return await confirmAndSignOutOrganisation()
         }
         if (action === 'use-personal' || action === 'use-organisation') {
           const ok = await enterprise.choosePersonal(action === 'use-personal')
@@ -1704,14 +1964,16 @@ export function createProExtension(): ProExtensionHooks {
           }
           if (result.error) {
             const zh = isChineseLocale()
-            const parent = bridgeContext?.getMainWindow()
-            const box = {
-              type: 'error' as const,
+            await openShellConfirmModal({
+              eyebrow: zh ? '加入企业组织' : 'Join Organisation',
+              tone: 'error',
               title: zh ? '加入企业组织失败' : 'Failed to Join Organisation',
-              message: result.error,
-            }
-            if (parent && !parent.isDestroyed()) await dialog.showMessageBox(parent, box)
-            else await dialog.showMessageBox(box)
+              message: zh ? '加入企业组织失败' : 'Failed to Join Organisation',
+              detail: result.error,
+              buttons: [{ label: zh ? '知道了' : 'OK', variant: 'primary' }],
+              defaultId: 0,
+              cancelId: 0,
+            })
           }
         }
       }
@@ -1774,13 +2036,16 @@ export function createProExtension(): ProExtensionHooks {
         skipOnboarding: process.env.DSH_PRO_SKIP_ONBOARDING === '1',
       })) {
         const choice = await openShellModal('onboarding')
-        if (choice !== null) {
+        if (choice === 'personal') {
           settingsStore.patchSettings({ onboardingCompleted: true })
-        }
-        if (choice === 'enterprise') {
-          activeShellEnterprise = {}
-          await openShellModal('enterprise')
+        } else if (choice === 'enterprise') {
+          settingsStore.patchSettings({ onboardingCompleted: true })
           enterprise.reloadManagedSource()
+        } else {
+          closeBootSplash()
+          releaseBootKeepAlive()
+          quitClient()
+          return await new Promise<never>(() => {})
         }
       }
 
@@ -1791,6 +2056,8 @@ export function createProExtension(): ProExtensionHooks {
             serverUrl: readiness.server,
             orgName: readiness.organization,
             error: readiness.reason,
+            personalAllowed: readiness.personalAllowed,
+            lockedServer: true,
           }
           const choice = await openShellModal('enterprise')
           enterprise.reloadManagedSource()
@@ -1801,12 +2068,24 @@ export function createProExtension(): ProExtensionHooks {
           }
         }
         if (enterprise.active() && readiness.kind === 'blocked') {
-          await dialog.showMessageBox({
-            type: 'error',
+          const zh = isChineseLocale()
+          const buttons: ShellConfirmButton[] = readiness.personalAllowed === true
+            ? [
+                { label: zh ? '退出' : 'Quit', variant: 'secondary' },
+                { label: zh ? '切换到个人模式' : 'Switch to Personal Mode', variant: 'primary' },
+              ]
+            : [{ label: zh ? '退出' : 'Quit', variant: 'primary' }]
+          const answer = await openShellConfirmModal({
+            eyebrow: zh ? '企业访问受限' : 'Organisation Access',
+            tone: 'error',
             title: readiness.title,
-            message: readiness.reason,
+            message: readiness.title,
+            detail: readiness.reason,
+            buttons,
+            defaultId: buttons.length - 1,
+            cancelId: 0,
           })
-          if (readiness.personalAllowed === true) {
+          if (readiness.personalAllowed === true && answer === 1) {
             await enterprise.choosePersonal(true)
             enterprise.reloadManagedSource()
           } else {
@@ -1859,20 +2138,11 @@ export function createProExtension(): ProExtensionHooks {
       })
 
       if (enterprise.active()) {
-        const cached = enterprise.currentDesiredState()
-        const { policyPluginFile } = resolveResourceDirs()
-        if (cached !== undefined) {
-          applyDesiredState(cached, {
-            dshHome: options.dshHome,
-            ...(policyPluginFile !== undefined ? { policyPluginPath: policyPluginFile } : {}),
-            chinese: isChineseLocale,
-          })
-        }
+        await enterprise.afterRuntimeReady().catch(() => undefined)
         syncPolicySnapshot()
         enterprise.startPolling((readiness) => {
           void handleEnterpriseRetired(readiness)
         })
-        await enterprise.afterRuntimeReady().catch(() => undefined)
         const managedUpdate = enterprise.managedUpdates()
         if (managedUpdate !== undefined && (managedUpdate.force === true || managedUpdate.minVersion !== undefined)) {
           void checkAndEnforceMandatoryUpdate()
@@ -2068,6 +2338,7 @@ export function createProExtension(): ProExtensionHooks {
         ...new Set([
           ...readManagedRequiredPlugins(dshHome),
           ...(cached?.plugins?.required?.map((plugin) => plugin.name) ?? []),
+          ...((cached?.plugins?.indexes?.length ?? 0) > 0 ? [PLUGIN_MARKET_BUNDLE] : []),
         ]),
       ]
       const { policyPluginFile } = resolveResourceDirs()

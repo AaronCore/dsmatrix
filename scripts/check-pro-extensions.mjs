@@ -41,8 +41,8 @@ try {
   ])
   const { applyProBuilderOverlay } = await import('./pro-builder-overlay.mjs')
 
-  assert.equal(dataHomeMod.dshHomeForMode('shared', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh')
-  assert.equal(dataHomeMod.dshHomeForMode('isolated', '/u/me', '/u/me/.dsh-desktop'), '/u/me/.dsh-desktop/dsh')
+  assert.equal(dataHomeMod.dshHomeForMode('shared', '/u/me', '/u/me/.dsh-desktop'), join('/u/me', '.dsh'))
+  assert.equal(dataHomeMod.dshHomeForMode('isolated', '/u/me', '/u/me/.dsh-desktop'), join('/u/me/.dsh-desktop', 'dsh'))
 
   const resolveRoot = join(scratch, 'resolve-home')
   mkdirSync(resolveRoot, { recursive: true })
@@ -630,11 +630,50 @@ try {
   const onboardingHtml = shellMod.renderOnboardingHtml({ chinese: true, dark: false })
   const errorHtml = shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' })
   const enterpriseHtml = shellMod.renderEnterpriseLoginHtml({ chinese: true, dark: false })
+  const lockedEnterpriseHtml = shellMod.renderEnterpriseLoginHtml({
+    chinese: true,
+    dark: false,
+    orgName: 'Acme Corp',
+    serverUrl: 'https://dsh.acme.example',
+    personalAllowed: false,
+    lockedServer: true,
+  })
+  const confirmHtml = shellMod.renderConfirmDialogHtml({
+    chinese: true,
+    dark: false,
+    eyebrow: '加入企业组织',
+    title: '加入企业组织',
+    message: '确认加入「Acme <Corp>」？',
+    badge: 'https://dsh.acme.example',
+    detail: '将在浏览器中打开登录页',
+    tone: 'default',
+    buttons: [
+      { label: '取消', variant: 'secondary' },
+      { label: '继续并在浏览器登录', variant: 'primary' },
+    ],
+    defaultId: 1,
+  })
   const updateHtml = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '0.13.1', availableVersion: '0.14.0', phase: 'available' })
   assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingChoose))
+  assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingJoin))
+  assert.ok(onboardingHtml.includes('个人使用') && onboardingHtml.includes('加入组织'))
+  assert.ok(onboardingHtml.includes('data-theme="light"') && onboardingHtml.includes('quitBtn.disabled = true'))
+  assert.ok(errorHtml.includes('data-theme="dark"'))
   assert.ok(errorHtml.includes(ipcChannelsMod.PRO_IPC.shellErrorAction))
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseConnect))
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseSwitchPersonal))
+  assert.equal(lockedEnterpriseHtml.includes('id="personal-btn"'), false, 'personalAllowed: false must hide Switch to Personal button')
+  assert.equal(lockedEnterpriseHtml.includes('<input id="server-url"'), false, 'lockedServer: true must lock server input')
+  assert.ok(lockedEnterpriseHtml.includes('https://dsh.acme.example'))
+  assert.ok(confirmHtml.includes('dsh-pro-confirm:0') && confirmHtml.includes('dsh-pro-confirm:1'))
+  assert.ok(confirmHtml.includes('--dsw-alias-button-primary-fill') && confirmHtml.includes('Acme &lt;Corp&gt;'))
+  assert.ok(shellMod.renderConfirmDialogHtml({
+    chinese: false,
+    dark: true,
+    title: 'Confirm',
+    message: 'Confirm?',
+    buttons: [{ label: 'OK', variant: 'primary' }],
+  }).includes('data-theme="dark"'))
   assert.ok(updateHtml.includes(ipcChannelsMod.PRO_IPC.shellUpdateInstall))
   assert.ok(updateHtml.includes(ipcChannelsMod.PRO_IPC.shellUpdateLater))
   for (const ch of ipcChannelsMod.PRO_SHELL_ALLOWED_CHANNELS) {
