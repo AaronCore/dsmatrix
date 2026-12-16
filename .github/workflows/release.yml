@@ -101,6 +101,10 @@ jobs:
       - name: 代码检查 / Lint
         run: pnpm run lint
 
+      - name: 准备 Linux 图形测试环境 / Prepare Linux display
+        shell: bash
+        run: bash scripts/setup-linux-ci.sh
+
       - name: 验证 Pro 扩展、企业控制与服务端 / Verify Pro extensions, enterprise controls and server
         run: |
           pnpm run check:pro

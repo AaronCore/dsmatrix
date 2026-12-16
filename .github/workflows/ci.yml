@@ -88,6 +88,11 @@ jobs:
       - name: 校验客户端身份指纹 / Verify client identity fingerprint
         run: pnpm run check:identity
 
+      - name: 准备 Linux 图形测试环境 / Prepare Linux display
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/setup-linux-ci.sh
+
       - name: 校验 Pro 扩展与隔离约束 / Verify Pro extensions and isolation
         run: >-
           pnpm run check:pro &&
