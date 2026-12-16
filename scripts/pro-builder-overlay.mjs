@@ -11,14 +11,18 @@ const RESOURCES_DIR = join(ROOT_DIR, 'resources')
 const PRO_WIN_INSTALLER_SCRIPT = join(ROOT_DIR, 'scripts', 'prepare-pro-windows-installer.ps1')
 const PRO_TRAY_ICO = join(BUILD_DIR, 'tray-pro.ico')
 
-export function resolveProAppVersion(env = process.env) {
-  const fromEnv = env.DSH_PRO_APP_VERSION?.trim()
-  if (fromEnv) return fromEnv
+function readProPackageManifest() {
   const manifest = JSON.parse(readFileSync(PRO_PACKAGE_JSON, 'utf8'))
   if (typeof manifest.version !== 'string' || !manifest.version) {
     throw new Error('pro-builder-overlay: root package.json has no version')
   }
-  return manifest.version
+  return manifest
+}
+
+export function resolveProAppVersion(env = process.env) {
+  const fromEnv = env.DSH_PRO_APP_VERSION?.trim()
+  if (fromEnv) return fromEnv
+  return readProPackageManifest().version
 }
 
 function mergeSignIgnore(existing) {
@@ -42,6 +46,7 @@ function normalizeExtraEntries(existing) {
 }
 
 export function applyProBuilderOverlay(baseConfig, env = process.env) {
+  const proManifest = readProPackageManifest()
   const proVersion = resolveProAppVersion(env)
   const unsigned = env.DSH_DESKTOP_UNSIGNED === '1'
   const releaseMode = env.DSH_PRO_RELEASE === '1'
@@ -150,6 +155,12 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       name: 'dsh-desktop-pro',
       productName: 'DSH Desktop Pro',
       version: proVersion,
+      ...(typeof proManifest.description === 'string' ? { description: proManifest.description } : {}),
+      ...(typeof proManifest.homepage === 'string' ? { homepage: proManifest.homepage } : {}),
+      ...(proManifest.repository !== undefined ? { repository: proManifest.repository } : {}),
+      ...(proManifest.author !== undefined ? { author: proManifest.author } : {}),
+      ...(typeof proManifest.license === 'string' ? { license: proManifest.license } : {}),
+      ...(typeof proManifest.desktopName === 'string' ? { desktopName: proManifest.desktopName } : {}),
       dshDesktopAppId: 'io.github.bruc3van.dsh-desktop',
       dshProAppVersion: proVersion,
     },
