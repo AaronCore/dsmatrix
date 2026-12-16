@@ -31,6 +31,8 @@ export const MANAGED_BLOCK_END = '# --- end dsh-desktop-pro managed ---'
 export const LEDGER_FILE = '.dsh-desktop-pro-managed.json'
 export const SKILL_MARKER = '.dsh-desktop-pro-managed'
 export const POLICY_PLUGIN_ID = 'dsh-desktop-pro-policy'
+export const WORKBENCH_PLUGIN_ID = 'dsh-desktop-workbench'
+export const LOCKED_OVERLAY_FILENAME = 'enterprise-locked.patch.yml'
 export const LOCKED_PATCH_IDS = new Set([
   'ui-settings-account', 'ui-account-notifications', 'deepseek-account',
   'ui-settings-models', 'llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account', 'agent-default-model',
@@ -38,6 +40,7 @@ export const LOCKED_PATCH_IDS = new Set([
   'ui-cua', 'cua-runtime',
   'plugin-market',
   'plugin-manager',
+  WORKBENCH_PLUGIN_ID,
   POLICY_PLUGIN_ID,
 ])
 /** Top-level patch entry IDs written by `managedPatchEntries`, used to distinguish managed rows from user rows appended inside the block. */
@@ -52,8 +55,10 @@ export const MANAGED_RETRY_MAX_RETRIES = 5
 
 export interface ReconcileOptions {
   dshHome: string
-  /** Absolute path of the tool-policy plugin shipped with the client. */
-  policyPluginPath?: string
+  /** Dedicated read-only `--patch-file` overlay path for enterprise locked rows. */
+  lockedOverlayPath?: string
+  /** Whether the unified workbench/policy plugin is available in this build. */
+  policyPluginAvailable?: boolean
   /** Employee-facing problem copy follows the host UI language. */
   chinese?(): boolean
 }
@@ -170,8 +175,16 @@ function writeLedger(dshHome: string, ledger: Ledger): boolean {
 }
 
 /** The patch rows this document asks for, in the order they are written. */
-export function managedPatchEntries(state: DesiredState, policyPluginPath?: string, dshHome?: string, inheritedMcpServers: Record<string, unknown> = {}): unknown[] {
+export function managedPatchEntries(
+  state: DesiredState,
+  options: {
+    policyPluginAvailable?: boolean
+    dshHome?: string
+    inheritedMcpServers?: Record<string, unknown>
+  } = {},
+): unknown[] {
   const entries: unknown[] = []
+  const inheritedMcpServers = options.inheritedMcpServers ?? {}
   // A managed data home must not offer a personal DeepSeek account as a way
   // around the organisation. Disabling the provider alone leaves the settings
   // launcher entry mounted, and the notification row injects the same account
@@ -227,9 +240,9 @@ export function managedPatchEntries(state: DesiredState, policyPluginPath?: stri
     entries.push({ id: 'llm-pi-ai', disabled: true })
   }
   const indexes = state.plugins?.indexes ?? []
-  if (indexes.length > 0) entries.push({ id: 'plugin-market', config: { indexes } })
+  if (indexes.length > 0) entries.push({ id: 'plugin-market', disabled: false, config: { indexes } })
   if (state.plugins?.registry !== undefined || state.plugins?.fallbackRegistries !== undefined) {
-    entries.push({ id: 'plugin-manager', config: {
+    entries.push({ id: 'plugin-manager', disabled: false, config: {
       ...state.plugins.registry !== undefined && { registry: state.plugins.registry },
       fallbackRegistries: state.plugins.fallbackRegistries ?? [],
     } })
@@ -268,24 +281,25 @@ export function managedPatchEntries(state: DesiredState, policyPluginPath?: stri
       ...entries
         .map(row => (row as { id?: unknown }).id)
         .filter((id): id is string => typeof id === 'string' && LOCKED_PATCH_IDS.has(id)),
-      POLICY_PLUGIN_ID,
+      WORKBENCH_PLUGIN_ID,
     ]),
   ]
   const managedCredentials = Object.keys(state.credentials ?? {})
-  if (policyPluginPath !== undefined) {
-    entries.push({ insert: [{
-      id: POLICY_PLUGIN_ID,
-      name: policyPluginPath,
+  if (options.policyPluginAvailable === true) {
+    entries.push({
+      id: WORKBENCH_PLUGIN_ID,
+      disabled: false,
       config: {
+        enterprise: true,
         deny,
         ...state.tools?.message !== undefined && { message: state.tools.message },
         ...managedMcps.length > 0 && { managedMcps },
         ...lockedIds.length > 0 && { lockedIds },
         ...managedCredentials.length > 0 && { managedCredentials },
         disableSettingsDocument: true,
-        ...dshHome !== undefined && { log: join(dshHome, DENIAL_LOG_FILE) },
+        ...options.dshHome !== undefined && { log: join(options.dshHome, DENIAL_LOG_FILE) },
       },
-    }] })
+    })
   }
   return entries
 }
@@ -503,17 +517,15 @@ function reconcilePatch(
   let source = ''
   try { source = readFileSync(file, 'utf8') } catch { source = '' }
   const personalMcps = collectPersonalMcpServers(source, new Set(ledger.mcps), hasMcpsLedger)
-  const rows = state === undefined ? [] : managedPatchEntries(state, options.policyPluginPath, dshHome, personalMcps.effective)
-  // DSH watches the home patch and applies it after the editable profile patch.
+  const rows = state === undefined
+    ? []
+    : managedPatchEntries(state, {
+        policyPluginAvailable: options.policyPluginAvailable === true,
+        dshHome,
+        inheritedMcpServers: personalMcps.effective,
+      })
   const homePatch = join(dshHome, 'cordis.patch.yml')
   const locked = rows.filter(row => isManagedPatchEntry(row, LOCKED_PATCH_IDS))
-  let homeSource = ''
-  try { homeSource = readFileSync(homePatch, 'utf8') } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  const editHome = locked.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
-  const nextHomePatch = editHome ? patchWithManagedBlock(homeSource, locked, LOCKED_PATCH_IDS) : homeSource
-  if (nextHomePatch === undefined) throw new Error('the home patch layer is not a YAML list')
   const entries = rows.filter(row => !locked.includes(row))
   const hasManagedMcpRow = entries.some(row => isManagedPatchEntry(row, new Set(['mcp-manager'])))
   const rescuedMcpRows: string[] = []
@@ -526,14 +538,43 @@ function reconcilePatch(
     result.problems.push(zh(options,
       '企业配置没有完全应用：本机 DSH 配置补丁的格式无法安全修改，已保留原样。请联系管理员/IT 重新下发或修复配置。（the profile patch layer is not a YAML list）',
       'Some organisation settings were not applied: the local DSH profile patch layer is not in a format this client can safely edit, so it was left unchanged. Contact your administrator/IT. (the profile patch layer is not a YAML list)'))
-    return
+    if (options.lockedOverlayPath === undefined) return
   }
-  // Validate both layers before changing either. Each file is replaced atomically
-  // and the next reconciliation retries both if an I/O failure interrupts the pair.
-  if (editHome && writeAtomic(homePatch, nextHomePatch)) result.changed = true
-  if (editProfile && writeAtomic(file, next)) result.changed = true
-  ledger.mcps = (state?.mcp ?? []).map(server => server.name)
-  if (state !== undefined && options.policyPluginPath === undefined) {
+
+  let homeSource = ''
+  try { homeSource = readFileSync(homePatch, 'utf8') } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+
+  if (options.lockedOverlayPath !== undefined) {
+    const cleanLegacyHome = homeSource.includes(MANAGED_BLOCK_START)
+    const nextHomePatch = cleanLegacyHome ? patchWithManagedBlock(homeSource, [], LOCKED_PATCH_IDS) : homeSource
+    if (nextHomePatch === undefined) throw new Error('the home patch layer is not a YAML list')
+
+    const editOverlay = locked.length > 0 || existsSync(options.lockedOverlayPath)
+    const nextOverlay = locked.length > 0
+      ? '# Generated by DSH Desktop Pro (enterprise locked overlay; edits here are replaced)\n'
+        + dump(locked, { lineWidth: -1, noRefs: true, quotingType: '"' })
+      : '[]\n'
+    const parsedOverlay = parsePatch(nextOverlay)
+    if (!Array.isArray(parsedOverlay)) throw new Error('the enterprise overlay layer is not a YAML list')
+
+    if (editOverlay && writeAtomic(options.lockedOverlayPath, nextOverlay)) result.changed = true
+    if (cleanLegacyHome && writeAtomic(homePatch, nextHomePatch)) result.changed = true
+    if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true
+  } else {
+    // Fallback path when no external --patch-file overlay is configured.
+    const editHome = locked.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
+    const nextHomePatch = editHome ? patchWithManagedBlock(homeSource, locked, LOCKED_PATCH_IDS) : homeSource
+    if (nextHomePatch === undefined) throw new Error('the home patch layer is not a YAML list')
+    if (editHome && writeAtomic(homePatch, nextHomePatch)) result.changed = true
+    if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true
+  }
+
+  if (next !== undefined) {
+    ledger.mcps = (state?.mcp ?? []).map(server => server.name)
+  }
+  if (state !== undefined && options.policyPluginAvailable !== true) {
     result.problems.push(zh(options,
       '企业工具限制没有生效：此客户端安装包缺少策略插件。请联系管理员/IT 重新安装或升级客户端。（the tool policy plugin is not available in this build）',
       'Organisation tool restrictions are not enforced: this client build does not include the policy plugin. Contact your administrator/IT to reinstall or upgrade the client. (the tool policy plugin is not available in this build)'))

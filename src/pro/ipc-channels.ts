@@ -8,6 +8,7 @@ export const PRO_IPC = {
   connectionSetTrayIcon: 'pro:connection:set-tray-icon',
   connectionSetDataMode: 'pro:connection:set-data-mode',
   enterpriseAction: 'pro:enterprise:action',
+  enterpriseJoinPreview: 'pro:enterprise:join-preview',
   enterpriseJoin: 'pro:enterprise:join',
   enterpriseSkills: 'pro:enterprise:skills',
   enterpriseSetSkill: 'pro:enterprise:set-skill',

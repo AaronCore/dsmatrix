@@ -6,6 +6,7 @@ import {
   type AgentRuntimeTone,
 } from '../shared/agent-runtime-copy.ts'
 import type { DesktopBridge, TranslateFn } from '../types.ts'
+import { ConfirmModal } from './ConfirmModal.tsx'
 
 export interface AgentRuntimeSectionProps {
   agentRuntime: AgentRuntimeDiagnosticsView | undefined
@@ -37,6 +38,7 @@ export function AgentRuntimeSection({
 }: AgentRuntimeSectionProps) {
   const [busy, setBusy] = useState(false)
   const [confirmRemove, setConfirmRemove] = useState(false)
+  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false)
   const [restartReason, setRestartReason] = useState<'saved' | 'rechecked' | null>(null)
   const [actionStatus, setActionStatus] = useState<{
     text: string
@@ -96,8 +98,11 @@ export function AgentRuntimeSection({
     setBusy(true)
     setActionStatus({ text: t('set.runtime.saving'), isError: false })
     try {
-      const res = await runtimeBridge.setSource(source)
+      const res = await runtimeBridge.setSource(source, { confirmInPage: true })
       if (!res.saved) throw new Error(res.error ?? 'Failed')
+      if (res.activeTasks === true) {
+        setRestartConfirmOpen(true)
+      }
       if (res.restartRequired === true) {
         setRestartReason('saved')
         setActionStatus({ text: t('set.runtime.savedRestart'), isError: false })
@@ -585,6 +590,21 @@ export function AgentRuntimeSection({
           {feedback.text}
         </div>
       )}
+
+      <ConfirmModal
+        open={restartConfirmOpen}
+        tone="warning"
+        eyebrow={t('modal.runtimeRestart.eyebrow')}
+        title={t('modal.runtimeRestart.title')}
+        detail={t('modal.runtimeRestart.detail')}
+        confirmLabel={t('modal.runtimeRestart.now')}
+        cancelLabel={t('modal.runtimeRestart.later')}
+        onCancel={() => { setRestartConfirmOpen(false) }}
+        onConfirm={() => {
+          setRestartConfirmOpen(false)
+          void bridge.connection.restart()
+        }}
+      />
     </>
   )
 }

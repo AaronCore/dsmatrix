@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -55,7 +56,7 @@ import {
   serializeDesktopPluginPolicy,
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
-import { applyDesiredState, readManagedRequiredPlugins } from './enterprise/reconcile.ts'
+import { applyDesiredState, readManagedRequiredPlugins, WORKBENCH_PLUGIN_ID } from './enterprise/reconcile.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
@@ -163,6 +164,15 @@ export function createProExtension(): ProExtensionHooks {
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
   let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string; personalAllowed?: boolean; lockedServer?: boolean } = {}
   const managedSessions = new Set<Electron.Session>()
+  const pendingJoinConfirmations = new Map<string, {
+    input: string
+    server: string
+    orgId: string
+    orgName: string
+    checked: boolean
+    plainHttp: boolean
+    expiresAt: number
+  }>()
   const policyHmacKey = createDesktopPluginPolicyKey()
   let lastActivityNotedAt = 0
 
@@ -251,7 +261,7 @@ export function createProExtension(): ProExtensionHooks {
     managedDir: (!app.isPackaged ? process.env.DSH_DESKTOP_MANAGED_DIR?.trim() : undefined) || systemManagedDir(),
     clientVersion: desktopVersion,
     chinese: isChineseLocale,
-    policyPluginPath: () => resolveResourceDirs().policyPluginFile,
+    policyPluginAvailable: () => resolveResourceDirs().workbenchPluginEntry !== undefined,
     secrets: () => secretCodec(),
     openBrowser: async (url) => {
       await shell.openExternal(url)
@@ -899,11 +909,12 @@ export function createProExtension(): ProExtensionHooks {
     }
     if (enterprise.active()) {
       const cached = enterprise.currentDesiredState()
-      const { policyPluginFile } = resolveResourceDirs()
+      const { workbenchPluginEntry } = resolveResourceDirs()
       if (cached !== undefined) {
         applyDesiredState(cached, {
           dshHome,
-          ...(policyPluginFile !== undefined ? { policyPluginPath: policyPluginFile } : {}),
+          lockedOverlayPath: enterprise.lockedOverlayPath(),
+          policyPluginAvailable: workbenchPluginEntry !== undefined,
           chinese: isChineseLocale,
         })
       }
@@ -1167,7 +1178,7 @@ export function createProExtension(): ProExtensionHooks {
       ipcMain.handle(PRO_IPC.shellOnboardingJoin, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
         assertModalSender(event)
         const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
-        const joined = await handleJoinOrganisation(trimmed, win)
+        const joined = await handleJoinOrganisation(trimmed, { parentWindow: win })
         if (joined.saved) {
           settingsStore.patchSettings({ onboardingCompleted: true })
           settle('enterprise')
@@ -1252,7 +1263,7 @@ export function createProExtension(): ProExtensionHooks {
           loadCurrentRoute(win)
           return { ok: false }
         }
-        const joined = await handleJoinOrganisation(trimmed, win)
+        const joined = await handleJoinOrganisation(trimmed, { parentWindow: win })
         if (joined.saved) {
           settingsStore.patchSettings({ onboardingCompleted: true })
           settle('enterprise')
@@ -1466,9 +1477,29 @@ export function createProExtension(): ProExtensionHooks {
 
   const handleJoinOrganisation = async (
     serverInput: string,
-    parentWindow?: BrowserWindow,
+    options?: {
+      parentWindow?: BrowserWindow
+      confirmedPreview?: {
+        server: string
+        orgId: string
+        orgName: string
+        checked: boolean
+        plainHttp: boolean
+      }
+    },
   ): Promise<{ saved: boolean; cancelled?: boolean; error?: string }> => {
-    const result = await enterprise.joinOrganisation(serverInput, async (org, server, check) => {
+    const result = await enterprise.joinOrganisation(serverInput, async (org, server, check, orgId) => {
+      const expected = options?.confirmedPreview
+      if (
+        expected !== undefined
+        && org === expected.orgName
+        && server === expected.server
+        && check.checked === expected.checked
+        && check.plainHttp === expected.plainHttp
+        && orgId === expected.orgId
+      ) {
+        return true
+      }
       const zh = isChineseLocale()
       const securityNote = !check.checked
         ? (zh ? '（当前地址未附带公钥校验码，请确认地址来自管理员/IT）' : ' (No verification code in URL; verify this address came from your IT administrator.)')
@@ -1490,7 +1521,7 @@ export function createProExtension(): ProExtensionHooks {
         ],
         defaultId: 1,
         cancelId: 0,
-        ...(parentWindow !== undefined ? { parentWindow } : {}),
+        ...(options?.parentWindow !== undefined ? { parentWindow: options.parentWindow } : {}),
       })
       return response === 1
     })
@@ -1505,41 +1536,43 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const confirmAndSignOutOrganisation = async (): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> => {
+  const confirmAndSignOutOrganisation = async (skipConfirm = false): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> => {
     if (signingOut || signOutPrompting) return { ok: false, error: 'Sign-out already in progress' }
+    if (enterprise.source.kind !== 'server') return { ok: false, error: 'Not in server mode' }
     const entStatus = enterprise.status()
-    if (entStatus.mode !== 'server') return { ok: false, error: 'Not in server mode' }
     const zh = isChineseLocale()
     const leaving = entStatus.joined === true
     const organization = entStatus.organization ?? entStatus.available ?? ''
-    signOutPrompting = true
-    let answer = 0
-    try {
-      answer = await openShellConfirmModal({
-        eyebrow: leaving ? (zh ? '离开企业组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
-        tone: 'danger',
-        title: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
-        message: leaving
-          ? (zh ? `确定离开组织「${organization}」？` : `Leave "${organization}"?`)
-          : (zh ? `确定退出「${organization}」企业账号？` : `Sign out of "${organization}"?`),
-        detail: leaving
-          ? (zh
-            ? '将退出企业账号，移除组织下发的模型凭据、插件配置与 Skill，并重启客户端回到启动引导页，可重新选择个人使用或加入其他组织。企业的会话记录仍保留在本机。'
-            : 'This signs you out, removes organisation credentials, plugin settings, and skills, and restarts to the start guide so you can choose personal use or join another organisation. Existing sessions stay on this computer.')
-          : (zh
-            ? '将退出企业账号并清理组织下发的配置与凭据，重启后需重新登录企业账号。'
-            : 'This signs you out and clears organisation configuration and credentials. You will need to sign in again after restart.'),
-        buttons: [
-          { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
-          { label: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出账号' : 'Sign Out'), variant: 'danger' },
-        ],
-        defaultId: 0,
-        cancelId: 0,
-      })
-    } finally {
-      signOutPrompting = false
+    if (!skipConfirm) {
+      signOutPrompting = true
+      let answer = 0
+      try {
+        answer = await openShellConfirmModal({
+          eyebrow: leaving ? (zh ? '离开企业组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
+          tone: 'danger',
+          title: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
+          message: leaving
+            ? (zh ? `确定离开组织「${organization}」？` : `Leave "${organization}"?`)
+            : (zh ? `确定退出「${organization}」企业账号？` : `Sign out of "${organization}"?`),
+          detail: leaving
+            ? (zh
+              ? '将退出企业账号，移除组织下发的模型凭据、插件配置与 Skill，并重启客户端回到启动引导页，可重新选择个人使用或加入其他组织。企业的会话记录仍保留在本机。'
+              : 'This signs you out, removes organisation credentials, plugin settings, and skills, and restarts to the start guide so you can choose personal use or join another organisation. Existing sessions stay on this computer.')
+            : (zh
+              ? '将退出企业账号并清理组织下发的配置与凭据，重启后需重新登录企业账号。'
+              : 'This signs you out and clears organisation configuration and credentials. You will need to sign in again after restart.'),
+          buttons: [
+            { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
+            { label: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出账号' : 'Sign Out'), variant: 'danger' },
+          ],
+          defaultId: 0,
+          cancelId: 0,
+        })
+      } finally {
+        signOutPrompting = false
+      }
+      if (answer !== 1) return { ok: true, cancelled: true }
     }
-    if (answer !== 1) return { ok: true, cancelled: true }
     signingOut = true
     try {
       enterprise.stop()
@@ -1670,7 +1703,7 @@ export function createProExtension(): ProExtensionHooks {
       setImmediate(() => { relaunchClient() })
       return { saved: true, dshDataMode: nextMode, applied: true }
     })
-    ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown) => {
+    ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown, rawOptions?: unknown) => {
       assertProductSender(event)
       if (enterprise.active()) {
         return {
@@ -1680,6 +1713,7 @@ export function createProExtension(): ProExtensionHooks {
             : 'Python source is managed by your organisation',
         }
       }
+      const confirmInPage = (rawOptions !== null && typeof rawOptions === 'object' ? (rawOptions as { confirmInPage?: unknown }).confirmInPage : undefined) === true
       const previous = settingsStore.loadSettings().agentPythonSource ?? 'auto'
       const normalized = source === 'auto' ? 'auto' : 'bundled'
       settingsStore.patchSettings({ agentPythonSource: normalized })
@@ -1687,26 +1721,32 @@ export function createProExtension(): ProExtensionHooks {
       cachedLocalPython = undefined
       broadcastStatus()
       let restartRequired = false
+      let activeTasks = false
       if (previous !== normalized) {
         const quitState = await bridgeContext?.setHostUpdateControl.inspectQuit?.().catch(() => undefined)
         let shouldRestart = true
         if (quitState?.activeTasks === true) {
-          const zh = isChineseLocale()
-          const answer = await openShellConfirmModal({
-            eyebrow: zh ? '切换 Python 来源' : 'Switch Python Source',
-            title: zh ? '切换 Python 来源' : 'Switch Python Source',
-            message: zh ? '立即重启以应用新的 Python 环境？' : 'Restart to apply the new Python environment?',
-            detail: zh
-              ? '当前有正在执行的 Agent 任务，立即重启将会中断这些任务。'
-              : 'An Agent task is currently running. Restarting now will interrupt it.',
-            buttons: [
-              { label: zh ? '稍后重启' : 'Restart Later', variant: 'secondary' },
-              { label: zh ? '立即重启' : 'Restart Now', variant: 'primary' },
-            ],
-            defaultId: 1,
-            cancelId: 0,
-          })
-          shouldRestart = answer === 1
+          if (confirmInPage) {
+            shouldRestart = false
+            activeTasks = true
+          } else {
+            const zh = isChineseLocale()
+            const answer = await openShellConfirmModal({
+              eyebrow: zh ? '切换 Python 来源' : 'Switch Python Source',
+              title: zh ? '切换 Python 来源' : 'Switch Python Source',
+              message: zh ? '立即重启以应用新的 Python 环境？' : 'Restart to apply the new Python environment?',
+              detail: zh
+                ? '当前有正在执行的 Agent 任务，立即重启将会中断这些任务。'
+                : 'An Agent task is currently running. Restarting now will interrupt it.',
+              buttons: [
+                { label: zh ? '稍后重启' : 'Restart Later', variant: 'secondary' },
+                { label: zh ? '立即重启' : 'Restart Now', variant: 'primary' },
+              ],
+              defaultId: 1,
+              cancelId: 0,
+            })
+            shouldRestart = answer === 1
+          }
         }
         if (shouldRestart) {
           setImmediate(() => { relaunchClient() })
@@ -1714,7 +1754,12 @@ export function createProExtension(): ProExtensionHooks {
           restartRequired = true
         }
       }
-      return { saved: true, needsInstall: false, ...(restartRequired ? { restartRequired: true } : {}) }
+      return {
+        saved: true,
+        needsInstall: false,
+        ...(restartRequired ? { restartRequired: true } : {}),
+        ...(activeTasks ? { activeTasks: true } : {}),
+      }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeRecheck, (event) => {
       assertProductSender(event)
@@ -1807,7 +1852,10 @@ export function createProExtension(): ProExtensionHooks {
           return await exportEnterpriseDiagnostics()
         }
         if (action === 'sign-out') {
-          return await confirmAndSignOutOrganisation()
+          return await confirmAndSignOutOrganisation(false)
+        }
+        if (action === 'sign-out-confirmed') {
+          return await confirmAndSignOutOrganisation(true)
         }
         if (action === 'use-personal' || action === 'use-organisation') {
           const ok = await enterprise.choosePersonal(action === 'use-personal')
@@ -1821,10 +1869,62 @@ export function createProExtension(): ProExtensionHooks {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
     })
-    ipcMain.handle(PRO_IPC.enterpriseJoin, async (event, server: unknown) => {
+    ipcMain.handle(PRO_IPC.enterpriseJoinPreview, async (event, server: unknown) => {
+      assertProductSender(event)
+      if (typeof server !== 'string') return { ok: false, error: 'Invalid server URL' }
+      const preview = await enterprise.previewJoinOrganisation(server)
+      if (!preview.ok) return preview
+      const now = Date.now()
+      for (const [token, item] of pendingJoinConfirmations.entries()) {
+        if (item.expiresAt <= now) pendingJoinConfirmations.delete(token)
+      }
+      while (pendingJoinConfirmations.size >= 8) {
+        const oldestKey = pendingJoinConfirmations.keys().next().value
+        if (oldestKey === undefined) break
+        pendingJoinConfirmations.delete(oldestKey)
+      }
+      const confirmationToken = randomBytes(16).toString('hex')
+      pendingJoinConfirmations.set(confirmationToken, {
+        input: server,
+        server: preview.server,
+        orgId: preview.organization.id,
+        orgName: preview.organization.name,
+        checked: preview.check.checked,
+        plainHttp: preview.check.plainHttp,
+        expiresAt: now + 5 * 60_000,
+      })
+      return { ...preview, confirmationToken }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseJoin, async (event, server: unknown, joinOptions?: unknown) => {
       assertProductSender(event)
       if (typeof server !== 'string') return { saved: false, error: 'Invalid server URL' }
-      const result = await handleJoinOrganisation(server)
+      const rawToken = joinOptions !== null && typeof joinOptions === 'object'
+        ? (joinOptions as { confirmationToken?: unknown }).confirmationToken
+        : undefined
+      let confirmedPreview: {
+        server: string
+        orgId: string
+        orgName: string
+        checked: boolean
+        plainHttp: boolean
+      } | undefined
+      if (typeof rawToken === 'string' && rawToken !== '') {
+        const record = pendingJoinConfirmations.get(rawToken)
+        pendingJoinConfirmations.delete(rawToken)
+        if (record !== undefined && record.expiresAt > Date.now() && record.input === server) {
+          confirmedPreview = {
+            server: record.server,
+            orgId: record.orgId,
+            orgName: record.orgName,
+            checked: record.checked,
+            plainHttp: record.plainHttp,
+          }
+        }
+      }
+      const result = await handleJoinOrganisation(
+        server,
+        confirmedPreview !== undefined ? { confirmedPreview } : undefined,
+      )
       if (result.saved) {
         relaunchClient()
       }
@@ -2172,11 +2272,10 @@ export function createProExtension(): ProExtensionHooks {
         existingConfig: readExistingPluginManagerPatchConfig(profileDir, dshHome),
       })
 
-      const { workbenchPluginDir, bundledOverlayFile } = resolveResourceDirs()
-      const workbenchEntryPath = join(workbenchPluginDir, 'lib', 'index.js')
+      const { workbenchPluginEntry, bundledOverlayFile } = resolveResourceDirs()
       const pluginsOverlayPath = join(clientHome, 'desktop-plugins-overlay.patch.yml')
-      const pluginOverlayRows: unknown[] = existsSync(workbenchEntryPath)
-        ? [{ insert: [{ id: 'dsh-desktop-workbench', name: workbenchEntryPath.replaceAll('\\', '/') }] }]
+      const pluginOverlayRows: unknown[] = workbenchPluginEntry !== undefined
+        ? [{ insert: [{ id: WORKBENCH_PLUGIN_ID, name: workbenchPluginEntry.replaceAll('\\', '/') }] }]
         : []
       const patchFiles: string[] = []
       if (bundledOverlayFile) patchFiles.push(bundledOverlayFile)
@@ -2186,6 +2285,13 @@ export function createProExtension(): ProExtensionHooks {
       if (pluginOverlayRows.length > 0) {
         writeAtomicFile(pluginsOverlayPath, `# Generated by DSH Desktop Pro on launch\n${dump(pluginOverlayRows, { lineWidth: -1 })}`)
         patchFiles.push(pluginsOverlayPath)
+      }
+      if (enterprise.active()) {
+        const lockedOverlay = enterprise.lockedOverlayPath()
+        if (!existsSync(lockedOverlay)) {
+          writeAtomicFile(lockedOverlay, '[]\n')
+        }
+        patchFiles.push(lockedOverlay)
       }
       for (const existing of base.patchFiles ?? []) {
         if (!patchFiles.includes(existing)) patchFiles.push(existing)
@@ -2291,16 +2397,18 @@ export function createProExtension(): ProExtensionHooks {
         pendingLegacyConnectNotice = false
         const zh = isChineseLocale()
         const parent = context.getMainWindow()
-        const noticeBox = {
-          type: 'info' as const,
-          title: 'DSH Desktop Pro',
+        void openShellConfirmModal({
+          eyebrow: 'DSH Desktop Pro',
+          title: zh ? '已切换为官方内置桌面运行时' : 'Switched to Official Built-in Desktop Runtime',
           message: zh ? '已切换为官方内置桌面运行时' : 'Switched to Official Built-in Desktop Runtime',
           detail: zh
             ? '新版 DSH Desktop Pro 已升级为官方桌面内核架构，原有的自定义地址/连接模式设置已不再使用；你的工作区、对话与凭据已保留。'
             : 'DSH Desktop Pro now uses the official built-in desktop runtime. Legacy custom Web UI connection settings are no longer used; your workspaces, sessions, and credentials have been preserved.',
-        }
-        if (parent && !parent.isDestroyed()) void dialog.showMessageBox(parent, noticeBox)
-        else void dialog.showMessageBox(noticeBox)
+          buttons: [{ label: zh ? '知道了' : 'OK', variant: 'primary' }],
+          defaultId: 0,
+          cancelId: 0,
+          ...(parent && !parent.isDestroyed() ? { parentWindow: parent } : {}),
+        })
       }
       if (pendingDeepLinks.length > 0) {
         void drainPendingDeepLinks()
@@ -2341,14 +2449,15 @@ export function createProExtension(): ProExtensionHooks {
           ...((cached?.plugins?.indexes?.length ?? 0) > 0 ? [PLUGIN_MARKET_BUNDLE] : []),
         ]),
       ]
-      const { policyPluginFile } = resolveResourceDirs()
+      const { workbenchPluginEntry } = resolveResourceDirs()
       return [
         managedBundles,
         async () => {
           if (cached !== undefined) {
             applyDesiredState(cached, {
               dshHome,
-              ...(policyPluginFile !== undefined ? { policyPluginPath: policyPluginFile } : {}),
+              lockedOverlayPath: enterprise.lockedOverlayPath(),
+              policyPluginAvailable: workbenchPluginEntry !== undefined,
               chinese: isChineseLocale,
             })
           }

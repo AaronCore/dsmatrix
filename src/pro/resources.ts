@@ -52,7 +52,7 @@ export function shellPreloadPath(moduleUrl: string): string {
 export function resolveResourceDirs(): {
   readonly resourcesDir: string
   readonly workbenchPluginDir: string
-  readonly policyPluginFile: string | undefined
+  readonly workbenchPluginEntry: string | undefined
   readonly iconsDir: string
   readonly bundledMarketDir: string | undefined
   readonly bundledOverlayFile: string | undefined
@@ -69,13 +69,8 @@ export function resolveResourceDirs(): {
       ? devWorkbench
       : packagedWorkbench
 
-  const packagedPolicy = join(resourcesDir, 'policy-plugin.mjs')
-  const devPolicy = join(process.cwd(), '.build', 'policy-plugin.mjs')
-  const policyPluginFile = existsSync(packagedPolicy)
-    ? packagedPolicy
-    : !packaged && existsSync(devPolicy)
-      ? devPolicy
-      : undefined
+  const entryCandidate = join(workbenchPluginDir, 'lib', 'index.js')
+  const workbenchPluginEntry = existsSync(entryCandidate) ? entryCandidate : undefined
 
   const packagedIcons = join(resourcesDir, 'pro-icons')
   const devIcons = join(process.cwd(), 'resources')
@@ -103,7 +98,7 @@ export function resolveResourceDirs(): {
       ? devOverlay
       : undefined
 
-  return { resourcesDir, workbenchPluginDir, policyPluginFile, iconsDir, bundledMarketDir, bundledOverlayFile }
+  return { resourcesDir, workbenchPluginDir, workbenchPluginEntry, iconsDir, bundledMarketDir, bundledOverlayFile }
 }
 
 export function readPackageVersion(): string {

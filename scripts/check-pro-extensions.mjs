@@ -24,7 +24,7 @@ async function bundleAndImport(relPath, outName) {
 }
 
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, enterpriseIndexMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
@@ -33,6 +33,7 @@ try {
     bundleAndImport('src/pro/shell-pages/index.ts', 'shell-pages'),
     bundleAndImport('src/pro/enterprise/reconcile.ts', 'enterprise-reconcile'),
     bundleAndImport('src/pro/enterprise/plugin-policy-cache.ts', 'enterprise-policy-cache'),
+    bundleAndImport('src/pro/enterprise/index.ts', 'enterprise-index'),
     bundleAndImport('src/pro/security/secret-codec.ts', 'security-secret-codec'),
     bundleAndImport('src/pro/ipc-channels.ts', 'ipc-channels'),
     bundleAndImport('src/pro/ipc-validation.ts', 'ipc-validation'),
@@ -376,6 +377,10 @@ try {
   assert.deepEqual(overlayApplied.appImage.executableArgs, [])
   assert.ok(overlayApplied.mac.extendInfo.NSMicrophoneUsageDescription.includes('DSH Desktop Pro'))
   assert.ok(overlayApplied.extraResources.some((entry) => typeof entry === 'object' && entry.to === 'tray.ico' && entry.from.endsWith('tray-pro.ico')))
+  assert.equal(overlayApplied.extraResources.some((entry) => typeof entry === 'object' && entry.to === 'policy-plugin.mjs'), false, 'unified plugin removes standalone policy-plugin.mjs resource')
+  if (existsSync(join(process.cwd(), '.build', 'workbench-plugin'))) {
+    assert.ok(overlayApplied.extraResources.some((entry) => typeof entry === 'object' && entry.to === 'workbench-plugin'))
+  }
 
   // P0 hardening regression checks: non-macOS secret codec fail-closed & opt-in plaintext
   const linuxLockedCodec = secretCodecMod.createPlatformSecretCodecManager({
@@ -685,6 +690,7 @@ try {
 
   assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('ui-cua'))
   assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('cua-runtime'))
+  assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('dsh-desktop-workbench'))
   const entHome = join(scratch, 'ent-dsh-home')
   mkdirSync(join(entHome, 'profiles', 'desktop'), { recursive: true })
   const entState = {
@@ -696,11 +702,13 @@ try {
     plugins: { blocked: ['bad-plugin'], required: [{ name: 'corp-plugin', spec: 'corp-plugin@1.0.0' }] },
     cua: { disabled: true },
   }
-  const applied = reconcileMod.applyDesiredState(entState, { dshHome: entHome })
+  const entOverlay = join(scratch, 'enterprise-locked.patch.yml')
+  const applied = reconcileMod.applyDesiredState(entState, { dshHome: entHome, lockedOverlayPath: entOverlay, policyPluginAvailable: true })
   assert.equal(applied.changed, true)
-  const homePatch = readFileSync(join(entHome, 'cordis.patch.yml'), 'utf8')
-  assert.ok(homePatch.includes('id: ui-cua') && homePatch.includes('disabled: true'))
-  assert.ok(homePatch.includes('id: cua-runtime') && homePatch.includes('disabled: true'))
+  const overlayPatch = readFileSync(entOverlay, 'utf8')
+  assert.ok(overlayPatch.includes('id: ui-cua') && overlayPatch.includes('disabled: true'))
+  assert.ok(overlayPatch.includes('id: cua-runtime') && overlayPatch.includes('disabled: true'))
+  assert.ok(overlayPatch.includes('id: dsh-desktop-workbench') && overlayPatch.includes('enterprise: true'))
   const serializedPolicy = policyCacheMod.serializeDesktopPluginPolicy(entState)
   const policyOutFile = policyCacheMod.writeDesktopPluginPolicyFile(join(scratch, 'plugin-policy.json'), serializedPolicy)
   const parsedPolicy = JSON.parse(readFileSync(policyOutFile, 'utf8'))
@@ -716,6 +724,12 @@ try {
     false,
     'tampered plugin policy payload must fail HMAC verification',
   )
+
+  assert.equal(ipcChannelsMod.PRO_IPC.enterpriseJoinPreview, 'pro:enterprise:join-preview')
+  assert.equal(typeof enterpriseIndexMod.createEnterpriseController, 'function')
+  assert.equal(typeof enterpriseIndexMod.applyDesiredState, 'function')
+  assert.equal(typeof enterpriseIndexMod.applyEnterprisePolicy, 'function')
+  assert.equal(typeof enterpriseIndexMod.ServerSession, 'function')
 
   console.log('✓ check-pro-extensions ok')
 } finally {

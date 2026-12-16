@@ -31,6 +31,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.workbench-plugin.json --noEmit",
     "lint": "oxlint -c .oxlintrc.json src scripts packages apps",
     "check:pro": "node scripts/check-pro-extensions.mjs",
+    "check:architecture": "node scripts/check-architecture-boundaries.mjs",
     "check:web-to-desktop-migration": "node scripts/check-web-to-desktop-migration.mjs",
     "check:workbench-plugin": "node scripts/check-workbench-plugin.mjs",
     "check:identity": "node scripts/check-identity.mjs",

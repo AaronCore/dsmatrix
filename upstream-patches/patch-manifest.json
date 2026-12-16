@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "policy": "readonly-submodule-no-upstream-pr",
+  "patches": [
+    {
+      "file": "01-desktop-host-pro-hooks.patch",
+      "purpose": "Pass --patch-file and subprocess environment overrides into upstream desktop-host without modifying upstream bundles.",
+      "cannotMoveToPluginReason": "CLI flag parsing and child process environment injection run before Cordis profile composition and plugins load.",
+      "allowedTargets": [
+        "apps/desktop-host/src/index.ts",
+        "apps/desktop/src/host-process.ts",
+        "packages/subprocess/subprocess/src/index.ts"
+      ],
+      "maxAddedLines": 23
+    },
+    {
+      "file": "02-plugin-manager-and-recovery-enterprise-guard.patch",
+      "purpose": "Enforce HMAC-verified enterprise plugin/bundle lockouts in PluginManager and preserve managed bundles during recovery.",
+      "cannotMoveToPluginReason": "PluginManager runs inside boot/management before Cordis user plugins and requires pre-unload protection on recovery.",
+      "allowedTargets": [
+        "apps/desktop/src/project-manager.ts",
+        "packages/boot/plugin-manager/src/index.ts"
+      ],
+      "maxAddedLines": 142
+    },
+    {
+      "file": "03-main-and-preload-pro-hooks.patch",
+      "purpose": "Mount minimal Electron main/preload extension slots, dsh-app://shell router, and single-instance deep-link hooks.",
+      "cannotMoveToPluginReason": "Electron main process lifecycle, preload contextBridge, and custom protocol registration run outside Cordis Host.",
+      "allowedTargets": [
+        "apps/desktop/src/ipc.ts",
+        "apps/desktop/src/main.ts",
+        "apps/desktop/src/paths.ts",
+        "apps/desktop/src/preload-app.ts",
+        "apps/desktop/src/single-instance.ts",
+        "apps/desktop/tests/preload-app.spec.ts"
+      ],
+      "maxAddedLines": 130
+    },
+    {
+      "file": "04-packaging-pro-overlay.patch",
+      "purpose": "Apply Pro electron-builder overlay config and package-time environment configuration.",
+      "cannotMoveToPluginReason": "Electron Forge / electron-builder packaging executes at build time on host build configuration.",
+      "allowedTargets": [
+        "apps/desktop/electron-builder.config.mjs",
+        "apps/desktop/scripts/desktop-build-paths.mjs",
+        "apps/desktop/scripts/desktop-package-environment.mjs",
+        "apps/desktop/scripts/electron-builder-config.mjs",
+        "apps/desktop/scripts/package-target.ts",
+        "apps/desktop/tests/desktop-policy-environment.spec.ts"
+      ],
+      "maxAddedLines": 65
+    },
+    {
+      "file": "05-windows-installer-polish.patch",
+      "purpose": "Adjust Windows NSIS installer UI text encoding/sizing and restart banner alignment.",
+      "cannotMoveToPluginReason": "Native NSIS installer scripts and Win32 C++ resources are compiled directly into the installer binary.",
+      "allowedTargets": [
+        "apps/desktop/installer/extract-report.h",
+        "apps/desktop/installer/pages.nsh",
+        "apps/desktop/installer/restart-banner.h",
+        "apps/desktop/installer/restart-status.h",
+        "apps/desktop/installer/uninstall-report.h",
+        "apps/desktop/installer/window-frame.cpp"
+      ],
+      "maxAddedLines": 10
+    },
+    {
+      "file": "06-subprocess-runner-electron-node-mode.patch",
+      "purpose": "Support packaged Electron Node mode in subprocess-local and ptc-runtime-node worker.",
+      "cannotMoveToPluginReason": "Worker spawn logic inside packaged ASAR executes before plugin workers start.",
+      "allowedTargets": [
+        "packages/ptc-runtime/ptc-runtime-node/src/worker.ts",
+        "packages/subprocess/subprocess-local/src/runner-launch.ts",
+        "packages/subprocess/subprocess-local/src/spawn.ts"
+      ],
+      "maxAddedLines": 46
+    },
+    {
+      "file": "07-desktop-welcome-optional-account.patch",
+      "purpose": "Allow desktop welcome flow without forcing upstream account login when enterprise mode manages authentication.",
+      "cannotMoveToPluginReason": "Welcome and account backend run in Electron main shell before Host UI mounts.",
+      "allowedTargets": [
+        "apps/desktop/src/account-backend.ts",
+        "apps/desktop/src/welcome-backend.ts",
+        "apps/desktop/tests/welcome-host.spec.ts"
+      ],
+      "maxAddedLines": 79
+    }
+  ]
+}

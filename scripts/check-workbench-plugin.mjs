@@ -27,6 +27,95 @@ assert.equal(manifest.exports?.['./client'], './lib/client.js')
 const hostModule = await import(pathToFileURL(join(PLUGIN_DIR, 'lib', 'index.js')).href)
 assert.equal(typeof hostModule.apply, 'function')
 
+{
+  // Host entry in personal mode is a strict no-op (never injects tools/configEditor/settingsController/credentialsController).
+  const personalInjects = []
+  hostModule.apply({
+    inject: (services) => { personalInjects.push(...services) },
+  }, undefined)
+  hostModule.apply({
+    inject: (services) => { personalInjects.push(...services) },
+  }, { enterprise: false, deny: ['bash'] })
+  assert.deepEqual(personalInjects, [], 'personal mode host apply must not inject enterprise services or guards')
+
+  // Host entry in enterprise mode attaches tools, configEditor, settingsController, and credentialsController guards.
+  const injectedServices = []
+  const guards = []
+  let agentCreatedListener
+  let deniedRestricted = []
+  let settingsRawOpenCalls = 0
+  let credSetCalls = 0
+  let editorEditCalls = 0
+  const hostEditor = {
+    edit: async (_entry, change) => {
+      change({ servers: { corp: { transport: 'stdio', command: 'x' } } }, {})
+      editorEditCalls += 1
+    },
+    remove: async () => {},
+    insert: async () => {},
+  }
+  const hostSettings = {
+    describe: () => ({ writable: true, hasDocument: true, namespaces: [] }),
+    openSettingsDocument: async () => { settingsRawOpenCalls += 1 },
+  }
+  const hostCreds = {
+    describe: async (refs) => Object.fromEntries(refs.map(r => [r, { configured: true, writable: true }])),
+    set: async () => { credSetCalls += 1 },
+    unset: async () => { credSetCalls += 1 },
+  }
+  const hostTools = {
+    guard: (fn) => { guards.push(fn); return () => {} },
+    get: (name) => name === 'bash' ? { name: 'bash' } : undefined,
+  }
+  const hostCtx = {
+    inject: (services, cb) => {
+      injectedServices.push(...services)
+      const disposers = []
+      const child = {
+        effect: (fn) => {
+          const d = fn()
+          if (typeof d === 'function') disposers.push(d)
+        },
+        tools: hostTools,
+        on: (event, listener) => {
+          if (event === 'agent/created') agentCreatedListener = listener
+        },
+        configEditor: hostEditor,
+        settingsController: hostSettings,
+        credentialsController: hostCreds,
+      }
+      cb(child)
+    },
+  }
+  hostModule.apply(hostCtx, {
+    enterprise: true,
+    deny: ['bash'],
+    managedMcps: ['corp'],
+    lockedIds: ['plugin-market', 'dsh-desktop-workbench'],
+    managedCredentials: ['DSH_ORG_KEY'],
+    disableSettingsDocument: true,
+  })
+  assert.ok(injectedServices.includes('tools') && injectedServices.includes('configEditor') && injectedServices.includes('settingsController') && injectedServices.includes('credentialsController'))
+  assert.equal(guards.length, 1)
+  assert.ok(typeof guards[0]({ name: 'bash' }) === 'string')
+  assert.equal(guards[0]({ name: 'read' }), undefined)
+  agentCreatedListener({ agent: { ctx: { tools: { restrict: (f) => { deniedRestricted = f.deny } } } } })
+  assert.deepEqual(deniedRestricted, ['bash'])
+  await assert.rejects(() => hostEditor.edit({ options: { id: 'plugin-market' } }, () => ({})), /插件索引源由企业管理/)
+  await assert.rejects(() => hostEditor.remove({ options: { id: 'dsh-desktop-workbench' } }), /dsh-desktop-workbench/)
+  await assert.rejects(() => hostEditor.insert({ id: 'plugin-market' }), /插件索引源由企业管理/)
+  await assert.rejects(() => hostEditor.edit({ options: { id: 'mcp-manager' } }, () => ({ servers: {} })), /corp/)
+  assert.equal(editorEditCalls, 0)
+  assert.equal(hostSettings.describe().hasDocument, false)
+  await assert.rejects(() => hostSettings.openSettingsDocument(), /配置文件由企业管理/)
+  assert.equal(settingsRawOpenCalls, 0)
+  assert.equal((await hostCreds.describe(['DSH_ORG_KEY', 'OWN'])).DSH_ORG_KEY.writable, false)
+  assert.equal((await hostCreds.describe(['DSH_ORG_KEY', 'OWN'])).OWN.writable, true)
+  await assert.rejects(() => hostCreds.set('DSH_ORG_KEY', 'x'), /DSH_ORG_KEY/)
+  assert.equal(credSetCalls, 0)
+}
+console.log('✓ .build/workbench-plugin host dual-mode (personal no-op + enterprise policy guards) verified')
+
 const clientBundle = readFileSync(join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8')
 assert.match(clientBundle, /^window\.__ModuleLoader__\.load\(\{\s*id:\s*'@dsh-desktop-pro\/workbench-plugin'/, 'client bundle uses ModuleLoader handshake')
 assert.ok(clientBundle.includes('require("react")') || clientBundle.includes("require('react')"), 'client bundle keeps react external')
@@ -504,7 +593,142 @@ try {
   assert.ok(disabledCopy.includes('未登记加载'), 'disabled user-installed market must report unregistered')
   assert.ok(disabledCopy.includes('当前已在插件管理中停用'), 'disabled market must display the disabledInProfile hint')
   assert.ok(!disabledCopy.includes('用户安装或残留阻止自动接入'), 'disabled market must not misreport leftover blocking copy')
-  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding)')
+
+  // Verify Personal Desktop Settings renders offerOrg return + leave button cleanly when switched from a joined org.
+  statusListener({
+    ...enterpriseStatus,
+    enterprise: { mode: 'personal', available: 'Acme Corp', joined: true, problems: [] },
+  })
+  personalProps.hooks.workbench.patch({ activeTab: 'enterprise' })
+  const offerOrgJson = JSON.stringify(renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k })))
+  assert.ok(offerOrgJson.includes('set.org.returnBtn') && offerOrgJson.includes('set.org.leaveBtn'), 'offerOrg with joined org must render return and leave buttons')
+
+  // Verify Stage 3 in-page ConfirmModal component & modal.* zh/en locale parity.
+  assert.ok(clientBundle.includes('dsh_wb_modalBackdrop') && clientBundle.includes('sign-out-confirmed') && clientBundle.includes('previewJoinOrganisation') && clientBundle.includes('confirmInPage'), 'client bundle includes in-page ConfirmModal and Stage 3 flows')
+
+  const localesOut = join(tempDir, 'locales.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'locales.ts')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: localesOut,
+    logLevel: 'silent',
+  })
+  const localeDictionaries = await import(pathToFileURL(localesOut).href)
+  const zhModalKeys = Object.keys(localeDictionaries.zh).filter(k => k.startsWith('modal.')).sort()
+  const enModalKeys = Object.keys(localeDictionaries.en).filter(k => k.startsWith('modal.')).sort()
+  assert.ok(zhModalKeys.length >= 16, 'modal.* translations populated')
+  assert.deepEqual(zhModalKeys, enModalKeys, 'modal.* zh and en dictionary keys match')
+
+  const confirmModalOut = join(tempDir, 'confirm-modal.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ConfirmModal.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : 'export const useEffect = (fn) => { const c = fn(); if (typeof c === "function") (globalThis.__modalCleanups ??= []).push(c); }; export const useRef = (v) => ({ current: v });',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: confirmModalOut,
+    logLevel: 'silent',
+  })
+  const confirmModalMod = await import(pathToFileURL(confirmModalOut).href)
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const keyListeners = new Map()
+  let restoredFocusCount = 0
+  let modalFocusCount = 0
+  globalThis.__modalCleanups = []
+  globalThis.window = {
+    addEventListener: (type, fn) => { keyListeners.set(type, fn) },
+    removeEventListener: (type, fn) => { if (keyListeners.get(type) === fn) keyListeners.delete(type) },
+  }
+  globalThis.document = {
+    activeElement: { focus: () => { restoredFocusCount += 1 } },
+  }
+  try {
+    const closedModal = confirmModalMod.ConfirmModal({
+      open: false,
+      title: 'Join?',
+      detail: 'Detail',
+      confirmLabel: 'Confirm',
+      cancelLabel: 'Cancel',
+      onConfirm: () => {},
+      onCancel: () => {},
+    })
+    assert.equal(closedModal, null, 'ConfirmModal returns null when closed')
+    let modalConfirmed = 0
+    let modalCancelled = 0
+    const openTree = confirmModalMod.ConfirmModal({
+      open: true,
+      tone: 'danger',
+      eyebrow: 'Leave',
+      title: 'Leave Acme?',
+      badge: 'https://dsh.acme.example',
+      detail: 'All org config will be removed.',
+      confirmLabel: 'Leave Organisation',
+      cancelLabel: 'Cancel',
+      onConfirm: () => { modalConfirmed += 1 },
+      onCancel: () => { modalCancelled += 1 },
+    })
+    const openJson = JSON.stringify(openTree)
+    assert.ok(openJson.includes('"role":"dialog"') && openJson.includes('"aria-modal":"true"'))
+    assert.ok(openJson.includes('Leave Acme?') && openJson.includes('https://dsh.acme.example'))
+    const collectButtons = (node, out = []) => {
+      if (!node || typeof node !== 'object') return out
+      if (Array.isArray(node)) { for (const child of node) collectButtons(child, out); return out }
+      if (node.type === 'button') out.push(node)
+      if (node.props?.children !== undefined) collectButtons(node.props.children, out)
+      return out
+    }
+    const buttons = collectButtons(openTree)
+    assert.equal(buttons.length, 2)
+    buttons[0].props.ref.current = { focus: () => { modalFocusCount += 1 } }
+    buttons[0].props.onClick()
+    buttons[1].props.onClick()
+    assert.equal(modalCancelled, 1)
+    assert.equal(modalConfirmed, 1)
+
+    // Verify Escape closes when busy=false, and both Escape & backdrop are ignored when busy=true.
+    keyListeners.get('keydown')?.({ key: 'Escape' })
+    assert.equal(modalCancelled, 2, 'Escape invokes onCancel when not busy')
+    for (const cleanup of globalThis.__modalCleanups.splice(0)) cleanup()
+    assert.equal(restoredFocusCount, 1, 'ConfirmModal restores previous focus on close')
+
+    const busyTree = confirmModalMod.ConfirmModal({
+      open: true,
+      title: 'Busy',
+      detail: 'Working',
+      confirmLabel: 'OK',
+      cancelLabel: 'Cancel',
+      busy: true,
+      onConfirm: () => {},
+      onCancel: () => { modalCancelled += 1 },
+    })
+    keyListeners.get('keydown')?.({ key: 'Escape' })
+    busyTree.props.onClick()
+    assert.equal(modalCancelled, 2, 'Escape and backdrop click do nothing while busy=true')
+    for (const cleanup of globalThis.__modalCleanups.splice(0)) cleanup()
+  } finally {
+    delete globalThis.__modalCleanups
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+  }
+  assert.equal(modalFocusCount, 0) // useEffect ran synchronously during render before ref assignment, cleanup/listener verified above
+
+  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding & ConfirmModal)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })
 }

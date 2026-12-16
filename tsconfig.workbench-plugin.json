@@ -18,5 +18,5 @@
     "types": [],
     "noEmit": true
   },
-  "include": ["src/workbench-plugin"]
+  "include": ["src/workbench-plugin/client"]
 }

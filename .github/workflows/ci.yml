@@ -95,6 +95,7 @@ jobs:
 
       - name: 校验 Pro 扩展与隔离约束 / Verify Pro extensions and isolation
         run: >-
+          pnpm run check:architecture &&
           pnpm run check:pro &&
           pnpm run check:web-to-desktop-migration &&
           pnpm run check:workbench-plugin &&

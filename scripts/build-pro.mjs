@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
@@ -8,6 +8,7 @@ const UPSTREAM_DESKTOP_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'app
 
 export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
   mkdirSync(BUILD_DIR, { recursive: true })
+  rmSync(join(BUILD_DIR, 'policy-plugin.mjs'), { force: true })
 
   await Promise.all([
     build({
@@ -36,14 +37,6 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
       target: 'es2024',
       external: ['electron'],
       outfile: join(BUILD_DIR, 'pro-shell-preload.cjs'),
-    }),
-    build({
-      entryPoints: [join(ROOT_DIR, 'src', 'pro', 'enterprise', 'policy-plugin.ts')],
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      target: 'node24',
-      outfile: join(BUILD_DIR, 'policy-plugin.mjs'),
     }),
   ])
 

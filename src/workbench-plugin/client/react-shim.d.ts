@@ -47,6 +47,7 @@ declare namespace React {
     'aria-current'?: string | boolean
     'aria-live'?: 'off' | 'polite' | 'assertive'
     'aria-labelledby'?: string
+    'aria-modal'?: boolean | 'true' | 'false'
   }
   interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {
     type?: 'button' | 'submit' | 'reset'
@@ -112,7 +113,7 @@ declare namespace JSX {
     footer: React.HTMLAttributes<HTMLElement>
     form: React.HTMLAttributes<HTMLFormElement> & { onSubmit?: (event: React.FormEvent<HTMLFormElement>) => void }
     label: React.HTMLAttributes<HTMLLabelElement>
-    button: React.ButtonHTMLAttributes<HTMLButtonElement>
+    button: React.ButtonHTMLAttributes<HTMLButtonElement> & { ref?: React.RefObject<HTMLButtonElement | null> }
     input: React.InputHTMLAttributes<HTMLInputElement>
     textarea: React.TextareaHTMLAttributes<HTMLTextAreaElement>
     details: React.HTMLAttributes<HTMLDetailsElement> & { open?: boolean }

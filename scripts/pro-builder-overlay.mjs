@@ -69,9 +69,6 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
   const proExtraResources = [
     { from: join(RESOURCES_DIR, 'icon-win.png'), to: 'icon.png' },
     ...(useProTrayIco ? [{ from: PRO_TRAY_ICO, to: 'tray.ico' }] : []),
-    ...(existsSync(join(BUILD_DIR, 'policy-plugin.mjs'))
-      ? [{ from: join(BUILD_DIR, 'policy-plugin.mjs'), to: 'policy-plugin.mjs' }]
-      : []),
     ...(existsSync(join(BUILD_DIR, 'workbench-plugin'))
       ? [{ from: join(BUILD_DIR, 'workbench-plugin'), to: 'workbench-plugin', filter: ['**/*'] }]
       : []),

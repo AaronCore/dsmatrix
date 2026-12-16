@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { validatePatchManifest } from './check-architecture-boundaries.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const UPSTREAM_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness')
@@ -170,6 +171,7 @@ export function checkUpstream() {
   const mainCheck = checkMainHooksIfPatched(patches)
   const channelCount = checkIpcContract(contract)
   checkNoUpstreamImportsInPro()
+  validatePatchManifest(PATCHES_DIR)
 
   return { commit: head, patches: patches.length, channelCount, mainCheck }
 }

@@ -25,7 +25,7 @@ export interface WorkbenchPageProps {
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
-  onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out') => Promise<{ ok: boolean; error?: string }>
+  onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<{ ok: boolean; error?: string }>
   bridge: DesktopBridge
 }
 
@@ -108,7 +108,7 @@ export function WorkbenchPage({
           ? t('wb.status.issues')
           : t('wb.status.online')
 
-  const handleAction = async (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out'): Promise<void> => {
+  const handleAction = async (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed'): Promise<void> => {
     setActionBusy(true)
     if (action === 'sync') setBanner({ text: t('wb.syncing'), isError: false })
     try {

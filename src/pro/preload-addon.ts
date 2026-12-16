@@ -23,7 +23,8 @@ export function installProPreload(): void {
       restart: () => ipcRenderer.invoke(PRO_IPC.connectionRestart),
       getStatus: () => ipcRenderer.invoke(PRO_IPC.connectionStatusGet),
       enterpriseAction: (action: string) => ipcRenderer.invoke(PRO_IPC.enterpriseAction, action),
-      joinOrganisation: (server: string) => ipcRenderer.invoke(PRO_IPC.enterpriseJoin, server),
+      previewJoinOrganisation: (server: string) => ipcRenderer.invoke(PRO_IPC.enterpriseJoinPreview, server),
+      joinOrganisation: (server: string, options?: { confirmed?: boolean; confirmationToken?: string }) => ipcRenderer.invoke(PRO_IPC.enterpriseJoin, server, options),
       enterpriseSkills: () => ipcRenderer.invoke(PRO_IPC.enterpriseSkills),
       setEnterpriseSkill: (skill: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSetSkill, skill),
       enterpriseMcps: () => ipcRenderer.invoke(PRO_IPC.enterpriseMcps),
@@ -42,7 +43,7 @@ export function installProPreload(): void {
       subscribe: (listener: (status: unknown) => void) => subscribeChannel(PRO_IPC.connectionStatusChanged, listener),
     },
     agentRuntime: {
-      setSource: (source: 'auto' | 'bundled') => ipcRenderer.invoke(PRO_IPC.agentRuntimeSetSource, source),
+      setSource: (source: 'auto' | 'bundled', options?: { confirmInPage?: boolean }) => ipcRenderer.invoke(PRO_IPC.agentRuntimeSetSource, source, options),
       importZip: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeImportZip),
       installBuiltin: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeInstallBuiltin),
       recheck: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeRecheck),

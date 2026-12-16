@@ -13,8 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
-import { generateOrganizationKey, signDocument } from '@dsh-desktop-pro/protocol'
-import { applyDesiredState, LEDGER_FILE, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, removeManagedConfiguration } from '../src/pro/enterprise/reconcile.ts'
+import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsh-desktop-pro/protocol'
+import { applyDesiredState, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
 import { PLAIN_CODEC } from '../src/pro/enterprise/server-session.ts'
 import { loadManagedSource } from '../src/pro/enterprise/managed-source.ts'
@@ -43,7 +43,6 @@ const state = {
   skills: [{ name: 'acme', files: { 'SKILL.md': 'v1', 'ref/notes.md': 'notes' } }],
   tools: { deny: ['bash'] },
 }
-const policy = '/opt/dsh-desktop/policy-plugin.mjs'
 
 try {
   {
@@ -68,8 +67,8 @@ try {
   {
     const userCredentials = 'version: 1\nrefs:\n  MY_OWN_KEY: mine\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: s\n'
     const dir = home({ credentials: userCredentials })
-    assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
-    assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: false }, 'idempotent')
+    assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
+    assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: false }, 'idempotent')
     const credentials = read(dir, '.credentials.yaml')
     assert.match(credentials, /DSH_ORG_KEY: sk-1/)
     assert.match(credentials, /MY_OWN_KEY: mine/, 'the person\'s own credential stays')
@@ -85,14 +84,14 @@ try {
     const drifted = read(dir, 'cordis.patch.yml').replace('- bash', '- nothing')
     writeFileSync(join(dir, 'cordis.patch.yml'), drifted)
     rmSync(join(dir, 'skills', 'acme'), { recursive: true })
-    assert.equal(applyDesiredState(state, { dshHome: dir, policyPluginPath: policy }).changed, true)
+    assert.equal(applyDesiredState(state, { dshHome: dir, policyPluginAvailable: true }).changed, true)
     assert.match(read(dir, 'cordis.patch.yml'), /- bash/)
     assert.ok(existsSync(join(dir, 'skills', 'acme', 'SKILL.md')))
     console.log('✓ apply is idempotent, keeps the person\'s credentials, and corrects drift')
 
     // A narrower document removes exactly what the old one added.
     const next = { ...base, revision: 2, skills: [{ name: 'acme', files: { 'SKILL.md': 'v2' } }] }
-    applyDesiredState(next, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState(next, { dshHome: dir, policyPluginAvailable: true })
     assert.doesNotMatch(read(dir, '.credentials.yaml'), /DSH_ORG_KEY/)
     assert.match(read(dir, '.credentials.yaml'), /MY_OWN_KEY/)
     assert.equal(existsSync(join(dir, 'skills', 'acme', 'ref')), false, 'stale skill files go')
@@ -136,13 +135,13 @@ try {
         { name: 'enterprise', transport: 'streamable-http', url: 'https://mcp.acme.example/mcp' },
       ],
     }
-    assert.deepEqual(applyDesiredState(mcpState, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
+    assert.deepEqual(applyDesiredState(mcpState, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
     const patch = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.match(patch, /personal:/, 'personal static MCP entries survive the wholesale servers-map replacement')
     assert.match(patch, /enterprise:/, 'enterprise MCP is written')
     assert.match(patch, /command: enterprise-shared/, 'enterprise wins a same-named entry')
     assert.equal((patch.match(/--volume/g) ?? []).length, 2, 'repeated flags survive')
-    applyDesiredState({ ...base, revision: 2 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...base, revision: 2 }, { dshHome: dir, policyPluginAvailable: true })
     const removed = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.doesNotMatch(removed, /enterprise-shared|mcp\.acme\.example/, 'removed enterprise MCP entries leave with the managed block')
     assert.match(removed, /personal:/, 'personal entries remain when enterprise MCP is removed')
@@ -157,10 +156,10 @@ try {
     const badProfile = home({ patch: '[{ id: webserver }]\n' })
     writeFileSync(join(badProfile, 'cordis.patch.yml'), TEMPLATE)
     const stateNeedingProfile = { ...state, mcp: [{ name: 'corp', transport: 'streamable-http', url: 'https://mcp.acme.example/mcp' }] }
-    assert.ok(applyDesiredState(stateNeedingProfile, { dshHome: badProfile, policyPluginPath: policy }).problems.some(problem => /profile patch layer/.test(problem)))
+    assert.ok(applyDesiredState(stateNeedingProfile, { dshHome: badProfile, policyPluginAvailable: true }).problems.some(problem => /profile patch layer/.test(problem)))
     assert.equal(read(badProfile, 'cordis.patch.yml'), TEMPLATE, 'a malformed profile leaves the home patch untouched')
     const unreadable = home({ credentials: 'version: 1\nrefs: [broken\n' })
-    const result = applyDesiredState(state, { dshHome: unreadable, policyPluginPath: policy })
+    const result = applyDesiredState(state, { dshHome: unreadable, policyPluginAvailable: true })
     assert.ok(result.problems.some(problem => /credential file/.test(problem)))
     assert.equal(read(unreadable, '.credentials.yaml'), 'version: 1\nrefs: [broken\n', 'an unparsable credential file is never overwritten')
     console.log('✓ patch and credential files in shapes the client cannot edit are left untouched')
@@ -168,7 +167,7 @@ try {
   {
     const dir = home()
     const stateWithMcp = { ...state, mcp: [{ name: 'corp-mcp', transport: 'streamable-http', url: 'https://mcp.acme.example/mcp' }] }
-    assert.deepEqual(applyDesiredState(stateWithMcp, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
+    assert.deepEqual(applyDesiredState(stateWithMcp, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
     const patchFile = join(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const current = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const userSettings = [
@@ -184,7 +183,7 @@ try {
     writeFileSync(patchFile, current.replace(MANAGED_BLOCK_END, userSettings + MANAGED_BLOCK_END))
 
     const nextState = { ...stateWithMcp, revision: 2, tools: { deny: ['bash', 'pwsh'] } }
-    assert.deepEqual(applyDesiredState(nextState, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
+    assert.deepEqual(applyDesiredState(nextState, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
     const updated = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const blockStart = updated.indexOf(MANAGED_BLOCK_START)
     assert.ok(blockStart > 0, 'user entries are placed before the managed block')
@@ -194,7 +193,7 @@ try {
     assert.match(beforeBlock, /id:\s*ui-settings-general[\s\S]*welcomeNoticeVersion:\s*1/, 'ui-settings-general survives outside managed block')
     assert.doesNotMatch(insideBlock, /ui-theme|ui-settings-general/, 'user entries are no longer inside managed block')
     assert.match(read(dir, 'cordis.patch.yml'), /- pwsh/, 'new enterprise policy is applied to locked home patch')
-    assert.deepEqual(applyDesiredState(nextState, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: false }, 'idempotent after rescuing user entries')
+    assert.deepEqual(applyDesiredState(nextState, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: false }, 'idempotent after rescuing user entries')
 
     const withExtraSetting = updated.replace(
       MANAGED_BLOCK_END,
@@ -220,8 +219,8 @@ try {
     const upgrade = planPluginSync({ ...base, plugins: { required: [{ name: 'a', spec: 'a@1.1.0' }] } }, dir)
     assert.deepEqual(upgrade.install, [{ name: 'a', spec: 'a@1.1.0' }], 'a different pinned version is reinstalled')
     // Reconcile emits plugin-manager row even when only fallbackRegistries is set (e.g. air-gapped []).
-    const fallbackEntries = managedPatchEntries({ ...base, plugins: { fallbackRegistries: [] } }, policy, dir)
-    assert.deepEqual(fallbackEntries.find(e => e && e.id === 'plugin-manager'), { id: 'plugin-manager', config: { fallbackRegistries: [] } })
+    const fallbackEntries = managedPatchEntries({ ...base, plugins: { fallbackRegistries: [] } }, { policyPluginAvailable: true, dshHome: dir })
+    assert.deepEqual(fallbackEntries.find(e => e && e.id === 'plugin-manager'), { id: 'plugin-manager', disabled: false, config: { fallbackRegistries: [] } })
     // pluginRegistries & runPluginSync pass --registry= and --config.registry= in order.
     const regs = pluginRegistries({ ...base, plugins: { registry: 'https://primary.example/', fallbackRegistries: ['https://fallback.example/', 'https://primary.example/'] } })
     assert.deepEqual(regs, ['https://primary.example/', 'https://fallback.example/'])
@@ -271,7 +270,7 @@ try {
     writeFileSync(join(signed, 'managed.json'), JSON.stringify(state))
     assert.equal(loadManagedSource(signed).kind, 'invalid', 'pinned keys require a signature')
     const tampered = signDocument(state, org.privateKeyPem)
-    tampered.payload.tools.deny = []
+    tampered.payload = { ...tampered.payload, tools: { deny: [] } }
     writeFileSync(join(signed, 'managed.json'), JSON.stringify(tampered))
     assert.match(loadManagedSource(signed).reason, /does not verify/)
 
@@ -302,7 +301,7 @@ try {
     console.log('✓ managed sources: personal, file, signed file, server, and fail-closed invalid files')
   }
   {
-    const entries = managedPatchEntries(state, policy, '/tmp/dsh-home')
+    const entries = managedPatchEntries(state, { policyPluginAvailable: true, dshHome: '/tmp/dsh-home' })
     const piAi = entries.find(entry => entry && typeof entry === 'object' && entry.id === 'llm-pi-ai')
     const gw = piAi?.config?.providers?.gw
     assert.ok(gw, 'managedPatchEntries includes llm-pi-ai gateway provider')
@@ -367,7 +366,7 @@ try {
     }))
     const ctrl = createEnterpriseController({
       clientHome, managedDir: emptyManaged, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true }), dshVersion: () => undefined, log: () => {},
       pollIntervalMs: 60_000, offlineRetryBaseMs: 40, offlineRetryMaxMs: 120,
     })
@@ -406,7 +405,7 @@ try {
     writeFileSync(join(managedDir, 'managed.json'), JSON.stringify(policyState))
     const ctrl = createEnterpriseController({
       clientHome, managedDir, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => ({ encrypted: false, seal: x => x, open: x => x }),
+      policyPluginAvailable: () => true, secrets: () => ({ encrypted: false, seal: x => x, open: x => x }),
       openBrowser: async () => {}, runPluginCommand: async () => ({ ok: true }), dshVersion: () => undefined, log: () => {},
     })
     assert.deepEqual(await ctrl.prepare(false), { kind: 'ready' })
@@ -476,7 +475,7 @@ try {
     let pluginRuns = 0
     const ctrl = createEnterpriseController({
       clientHome, managedDir: emptyManaged, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => {
         pluginRuns += 1
         return { ok: false, output: 'ERR_PNPM_FETCH_404 GET https://dsh.acme.example/v1/market/usr1.bucket.sig/registry/missing-plugin' }
@@ -555,7 +554,7 @@ try {
     }))
     const ctrl = createEnterpriseController({
       clientHome, managedDir: emptyManaged, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }),
       dshVersion: () => undefined, log: (line) => { logs.push(line) }, pollIntervalMs: 60_000,
     })
@@ -575,7 +574,8 @@ try {
       assert.equal(ctrl.status().revision, 5, 'cache keeps the newer revision')
       assert.equal(JSON.parse(readFileSync(join(entRoot, 'state.json'), 'utf8')).state.revision, 5)
       assert.equal(read(join(entRoot, 'dsh'), 'skills', 'policy', 'SKILL.md'), 'revision-five', 'disk is not rolled back to the older document')
-      const patches = read(join(entRoot, 'dsh'), 'profiles', 'desktop', 'cordis.patch.yml') + '\n' + (existsSync(join(entRoot, 'dsh', 'cordis.patch.yml')) ? read(join(entRoot, 'dsh'), 'cordis.patch.yml') : '')
+      const patches = read(join(entRoot, 'dsh'), 'profiles', 'desktop', 'cordis.patch.yml')
+        + '\n' + (existsSync(ctrl.lockedOverlayPath()) ? readFileSync(ctrl.lockedOverlayPath(), 'utf8') : '')
       assert.doesNotMatch(patches, /- pwsh/)
       assert.match(patches, /- bash/)
       assert.ok(logs.some(line => line.includes('ignored revision 3 older than 5')), 'the older document is logged as ignored')
@@ -633,7 +633,7 @@ try {
       },
       credentials: { DSH_ORG_KEY: 'sk-cap' },
     }
-    assert.deepEqual(applyDesiredState(capState, { dshHome: dir, policyPluginPath: policy }), { problems: [], changed: true })
+    assert.deepEqual(applyDesiredState(capState, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
     const homePatch = parseYaml(read(dir, 'cordis.patch.yml'))
     const piAiRow = homePatch.find(row => row?.id === 'llm-pi-ai')
     assert.ok(piAiRow && piAiRow.disabled === false)
@@ -693,7 +693,7 @@ try {
     writeFileSync(join(renameEnt, 'state.json'), JSON.stringify({ receivedAt: Date.now(), source: 'server', state: capState }))
     const renameCtrl = createEnterpriseController({
       clientHome: renameClient, managedDir: renameManaged, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined, log: () => {},
     })
     assert.equal(renameCtrl.status().organization, 'Acme Renamed', 'status() reads latest organization name from cached DesiredState')
@@ -803,9 +803,9 @@ try {
       ...base,
       mcp: [{ name: 'corp-docs', transport: 'streamable-http', url: 'https://mcp.acme.example/docs' }],
     }
-    applyDesiredState(withCorpMcp, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState(withCorpMcp, { dshHome: dir, policyPluginAvailable: true })
     const homePatch = parseYaml(read(dir, 'cordis.patch.yml'))
-    const policyRow = homePatch.find(row => Array.isArray(row?.insert))?.insert?.[0]
+    const policyRow = homePatch.find(row => row?.id === WORKBENCH_PLUGIN_ID)
     assert.deepEqual(policyRow?.config?.managedMcps, ['corp-docs'], 'policy plugin receives managedMcps in locked home patch')
 
     // Simulate ConfigEditor.edit() adding a personal MCP into the managed block's mcp-manager row.
@@ -819,11 +819,11 @@ try {
     writeFileSync(patchPath, edited)
 
     // Subsequent sync keeps personal MCP alongside corp-docs.
-    applyDesiredState({ ...withCorpMcp, revision: 2 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...withCorpMcp, revision: 2 }, { dshHome: dir, policyPluginAvailable: true })
     assert.match(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'), /my-personal:/, 'personal MCP added inside managed block survives enterprise sync')
 
     // Removing all enterprise MCPs rescues the personal MCP outside the managed block and drops corp-docs.
-    applyDesiredState({ ...base, revision: 3 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...base, revision: 3 }, { dshHome: dir, policyPluginAvailable: true })
     const afterRetract = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.doesNotMatch(afterRetract, /corp-docs/, 'retracted enterprise MCP is removed')
     assert.doesNotMatch(afterRetract, new RegExp(MANAGED_BLOCK_START), 'managed block is removed when no profile entries remain')
@@ -831,7 +831,7 @@ try {
 
     // Re-adding enterprise MCP, then deleting the originally-outside personal MCP via official UI (inside managed block),
     // must NOT resurrect it on next sync or after enterprise MCP retraction.
-    applyDesiredState({ ...withCorpMcp, revision: 4 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...withCorpMcp, revision: 4 }, { dshHome: dir, policyPluginAvailable: true })
     assert.match(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'), /my-personal:/)
     const rawWithBoth = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     const splitAt = rawWithBoth.indexOf(MANAGED_BLOCK_START)
@@ -842,17 +842,17 @@ try {
     )
     assert.notEqual(managedTail, rawWithBoth.slice(splitAt))
     writeFileSync(patchPath, rawWithBoth.slice(0, splitAt) + managedTail)
-    applyDesiredState({ ...withCorpMcp, revision: 5 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...withCorpMcp, revision: 5 }, { dshHome: dir, policyPluginAvailable: true })
     const afterDeleteBlock = read(dir, 'profiles', 'desktop', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
     assert.doesNotMatch(afterDeleteBlock, /my-personal:/, 'deleted personal MCP does not resurrect in managed block')
-    applyDesiredState({ ...base, revision: 6 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...base, revision: 6 }, { dshHome: dir, policyPluginAvailable: true })
     const finalPatchRows = parseYaml(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'))
     const lastMcpRow = finalPatchRows.filter(row => row?.id === 'mcp-manager').at(-1)
     assert.deepEqual(lastMcpRow?.config?.servers, {}, 'deleted personal MCP stays deleted after enterprise MCP retraction')
 
     // Re-adding an enterprise MCP later must respect Cordis override semantics (latest outside row is `{}`),
     // so the earlier deleted `my-personal` never resurrects; managed row also sets `disabled: false`.
-    applyDesiredState({ ...withCorpMcp, revision: 7 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...withCorpMcp, revision: 7 }, { dshHome: dir, policyPluginAvailable: true })
     const readdedBlock = read(dir, 'profiles', 'desktop', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
     assert.doesNotMatch(readdedBlock, /my-personal:/, 'deleted personal MCP never resurrects when enterprise MCP is re-added')
     assert.match(readdedBlock, /disabled: false/, 'managed mcp-manager row explicitly sets disabled: false')
@@ -861,7 +861,7 @@ try {
       .replace('disabled: false\n', 'disabled: true\n')
       .replace('        enabled: true\n', '        enabled: true\n      surviving-personal:\n        transport: stdio\n        command: npx\n')
     writeFileSync(patchPath, withPersonalAndDisabled)
-    applyDesiredState({ ...withCorpMcp, revision: 8 }, { dshHome: dir, policyPluginPath: policy })
+    applyDesiredState({ ...withCorpMcp, revision: 8 }, { dshHome: dir, policyPluginAvailable: true })
     const healedBlock = read(dir, 'profiles', 'desktop', 'cordis.patch.yml').split(MANAGED_BLOCK_START)[1] ?? ''
     assert.match(healedBlock, /disabled: false/, 'disabled managed mcp-manager row is re-enabled on sync')
     assert.match(healedBlock, /surviving-personal:/, 'personal MCP inside disabled managed row is preserved')
@@ -1006,7 +1006,7 @@ try {
     let statusChanges = 0
     const ctrl = createEnterpriseController({
       clientHome, managedDir: emptyManaged, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined,
       onStatusChanged: () => { statusChanges += 1 },
       log: () => {}, pollIntervalMs: 60_000, offlineRetryBaseMs: 80, offlineRetryMaxMs: 240,
@@ -1060,7 +1060,7 @@ try {
     writeFileSync(join(modeDirDefault, 'managed.json'), JSON.stringify(state))
     const defaultCtrl = createEnterpriseController({
       clientHome: modeClientDefault, managedDir: modeDirDefault, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined, log: () => {},
     })
     assert.equal(defaultCtrl.pythonMode(), 'local-first', 'enterprise pythonMode defaults to local-first when unspecified')
@@ -1073,7 +1073,7 @@ try {
     writeFileSync(join(modeDirBundled, 'managed.json'), JSON.stringify({ ...state, agentRuntime: { python: 'bundled' } }))
     const bundledCtrl = createEnterpriseController({
       clientHome: modeClientBundled, managedDir: modeDirBundled, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined, log: () => {},
     })
     assert.equal(bundledCtrl.pythonMode(), 'bundled', 'explicit agentRuntime.python = bundled still enforces bundled mode')
@@ -1283,7 +1283,7 @@ try {
     let failPluginSync = false
     const ctrl = createEnterpriseController({
       clientHome, managedDir: emptyManaged, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => (failPluginSync ? { ok: false, output: 'registry unreachable' } : { ok: true, output: '' }), dshVersion: () => undefined,
       log: () => {}, pollIntervalMs: 60_000,
     })
@@ -1296,11 +1296,11 @@ try {
       assert.ok(pluginProblemsBeforeOffline.length > 0, 'plugin failure populates problems')
 
       // Offline checkNow() heals local file drift without wiping existing plugin problems.
-      const homePatchFile = join(entRoot, 'dsh', 'cordis.patch.yml')
-      writeFileSync(homePatchFile, readFileSync(homePatchFile, 'utf8').replace(/plugin-market/g, 'removed-market'))
+      const lockedOverlayFile = ctrl.lockedOverlayPath()
+      writeFileSync(lockedOverlayFile, readFileSync(lockedOverlayFile, 'utf8').replace(/plugin-market/g, 'removed-market'))
       desiredStateOffline = true
       assert.equal(await ctrl.checkNow(), 'failed')
-      assert.match(readFileSync(homePatchFile, 'utf8'), /id: plugin-market/, 'offline forceReconcile restores deleted plugin-market')
+      assert.match(readFileSync(lockedOverlayFile, 'utf8'), /id: plugin-market/, 'offline forceReconcile restores deleted plugin-market in locked overlay')
       const offlineStatus = ctrl.status()
       assert.equal(offlineStatus.offline, true)
       for (const problem of pluginProblemsBeforeOffline) {
@@ -1314,7 +1314,7 @@ try {
       assert.deepEqual(ctrl.status().problems, [])
 
       // Simulate user manually deleting plugin-market row, market bundle, and skill marker while keeping same revision.
-      writeFileSync(homePatchFile, readFileSync(homePatchFile, 'utf8').replace(/plugin-market/g, 'removed-market'))
+      writeFileSync(lockedOverlayFile, readFileSync(lockedOverlayFile, 'utf8').replace(/plugin-market/g, 'removed-market'))
       const pkgFile = join(entRoot, 'dsh', 'profiles', 'desktop', 'package.json')
       const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'))
       pkg.dsh.profile.bundles = []
@@ -1322,7 +1322,7 @@ try {
       rmSync(join(entRoot, 'dsh', 'skills', 'acme', '.dsh-desktop-pro-managed'), { force: true })
 
       assert.equal(await ctrl.checkNow(), 'applied')
-      assert.match(readFileSync(homePatchFile, 'utf8'), /id: plugin-market/, 'same-revision sync restores deleted plugin-market index source')
+      assert.match(readFileSync(lockedOverlayFile, 'utf8'), /id: plugin-market/, 'same-revision sync restores deleted plugin-market index source in locked overlay')
       assert.ok(JSON.parse(readFileSync(pkgFile, 'utf8')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'), 'same-revision sync restores market bundle')
       assert.equal(existsSync(join(entRoot, 'dsh', 'skills', 'acme', '.dsh-desktop-pro-managed')), true, 'same-revision sync restores managed skill marker')
 
@@ -1352,7 +1352,7 @@ try {
     writeFileSync(join(fileManagedDir, 'managed.json'), JSON.stringify({ ...state, revision: 1 }))
     const fileCtrl = createEnterpriseController({
       clientHome: fileClientHome, managedDir: fileManagedDir, clientVersion: '1.0.0', chinese: () => true,
-      policyPluginPath: () => policy, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined,
       log: () => {},
     })
@@ -1369,6 +1369,190 @@ try {
       console.log('✓ file-mode checkNow handles wipe: true cleanly')
     } finally {
       fileCtrl.stop()
+    }
+  }
+  {
+    // Stage 1 + Stage 2: locked rows write to dedicated read-only --patch-file overlay,
+    // legacy dshHome/cordis.patch.yml managed blocks migrate away while keeping user rows,
+    // and Cordis applyEntryPatches composes dsh-desktop-workbench insert + enterprise config cleanly.
+    const dir = home()
+    const homePatchPath = join(dir, 'cordis.patch.yml')
+    const legacyHomePatch = [
+      '# user header',
+      '- id: user-home-plugin',
+      '  config:',
+      '    enabled: true',
+      MANAGED_BLOCK_START,
+      '- id: plugin-market',
+      '  config:',
+      '    indexes:',
+      '      - https://stale.example/index.json',
+      '- insert:',
+      '    - id: dsh-desktop-pro-policy',
+      '      name: /old/policy-plugin.mjs',
+      '      config:',
+      '        deny:',
+      '          - bash',
+      MANAGED_BLOCK_END,
+      '',
+    ].join('\n')
+    writeFileSync(homePatchPath, legacyHomePatch)
+    const overlayPath = join(work, 'stage12-enterprise-locked.patch.yml')
+
+    assert.deepEqual(applyDesiredState(state, { dshHome: dir, lockedOverlayPath: overlayPath, policyPluginAvailable: true }), { problems: [], changed: true })
+    assert.deepEqual(applyDesiredState(state, { dshHome: dir, lockedOverlayPath: overlayPath, policyPluginAvailable: true }), { problems: [], changed: false }, 'overlay reconcile is idempotent')
+
+    const overlayText = readFileSync(overlayPath, 'utf8')
+    const overlayRows = parseYaml(overlayText)
+    assert.ok(Array.isArray(overlayRows))
+    assert.equal(overlayText.includes('dsh-desktop-pro-policy'), false, 'unified plugin replaces legacy dsh-desktop-pro-policy in overlay')
+    const workbenchPolicyRow = overlayRows.find(row => row?.id === WORKBENCH_PLUGIN_ID)
+    assert.equal(workbenchPolicyRow?.disabled, false)
+    assert.equal(workbenchPolicyRow?.config?.enterprise, true)
+    assert.equal(overlayRows.find(row => row?.id === 'plugin-market')?.disabled, false)
+    assert.ok(workbenchPolicyRow?.config?.lockedIds?.includes(WORKBENCH_PLUGIN_ID))
+    assert.ok(workbenchPolicyRow?.config?.lockedIds?.includes('plugin-market'))
+    assert.deepEqual(workbenchPolicyRow?.config?.managedCredentials, ['DSH_ORG_KEY'])
+
+    const migratedHomePatch = readFileSync(homePatchPath, 'utf8')
+    assert.equal(migratedHomePatch.includes(MANAGED_BLOCK_START), false, 'legacy managed block is stripped from dshHome/cordis.patch.yml')
+    assert.equal(migratedHomePatch.includes('dsh-desktop-pro-policy'), false)
+    assert.match(migratedHomePatch, /id: user-home-plugin/, 'user rows in dshHome/cordis.patch.yml stay intact')
+
+    // Real Cordis applyEntryPatches verification across desktop-plugins-overlay + enterprise-locked.patch.yml.
+    const includeEntry = join(process.cwd(), 'upstream', 'deepseek-harness', 'packages', 'boot', 'app-boot', 'node_modules', '@deepseek-ai', 'cordis-plugin-include', 'lib', 'index.js')
+    if (existsSync(includeEntry)) {
+      const { applyEntryPatches } = await import(pathToFileURL(includeEntry).href)
+      const composed = applyEntryPatches([], [
+        { insert: [{ id: WORKBENCH_PLUGIN_ID, name: '/opt/workbench-plugin/lib/index.js' }] },
+        ...overlayRows,
+      ])
+      const composedWorkbench = composed.data.find(row => row.id === WORKBENCH_PLUGIN_ID)
+      assert.equal(composedWorkbench?.name, '/opt/workbench-plugin/lib/index.js')
+      assert.equal(composedWorkbench?.config?.enterprise, true)
+      assert.ok(composedWorkbench?.config?.deny?.includes('bash'))
+    }
+
+    // Tampered overlay self-heals on next applyDesiredState.
+    writeFileSync(overlayPath, '[]\n')
+    assert.equal(applyDesiredState(state, { dshHome: dir, lockedOverlayPath: overlayPath, policyPluginAvailable: true }).changed, true)
+    assert.match(readFileSync(overlayPath, 'utf8'), /id: dsh-desktop-workbench/)
+
+    // Removing managed config keeps overlay as valid empty YAML list `[]\n` so live Host HMR never sees ENOENT.
+    assert.deepEqual(removeManagedConfiguration({ dshHome: dir, lockedOverlayPath: overlayPath }), { problems: [], changed: true })
+    assert.equal(readFileSync(overlayPath, 'utf8'), '[]\n')
+    assert.match(readFileSync(homePatchPath, 'utf8'), /id: user-home-plugin/)
+    assert.ok(LOCKED_PATCH_IDS.has(WORKBENCH_PLUGIN_ID))
+    console.log('✓ Stage 1+2: locked overlay isolates enterprise rows, cleans legacy home patch, and composes cleanly with Cordis')
+  }
+  {
+    // Stage 3: previewJoinOrganisation discovers and validates join targets without launching a browser or writing files.
+    const org = generateOrganizationKey()
+    const fp = keyFingerprint([org.record])
+    let browserOpens = 0
+    const mockServer = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (path === API.discovery) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          protocol: PROTOCOL_VERSION,
+          organization: { id: 'acme', name: 'Acme Preview' },
+          signIn: [],
+          keyFingerprint: fp,
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise(resolve => mockServer.listen(0, '127.0.0.1', resolve))
+    const addr = mockServer.address()
+    const baseUrl = 'http://127.0.0.1:' + String(addr.port)
+    const previewClient = join(work, 'preview-join-client')
+    const emptyManaged = join(work, 'preview-join-managed')
+    mkdirSync(previewClient, { recursive: true })
+    mkdirSync(emptyManaged, { recursive: true })
+    const previewCtrl = createEnterpriseController({
+      clientHome: previewClient,
+      managedDir: emptyManaged,
+      clientVersion: '1.0.0',
+      chinese: () => true,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => { browserOpens += 1 },
+      runPluginCommand: async () => ({ ok: true }),
+      dshVersion: () => undefined,
+      log: () => {},
+    })
+    try {
+      const emptyRes = await previewCtrl.previewJoinOrganisation('')
+      assert.equal(emptyRes.ok, false)
+      const remoteHttpNoCode = await previewCtrl.previewJoinOrganisation('http://intranet.example.com')
+      assert.equal(remoteHttpNoCode.ok, false)
+      assert.match(remoteHttpNoCode.error, /#key=/)
+
+      const badFp = await previewCtrl.previewJoinOrganisation(baseUrl + '/#key=0000-0000-0000-0000')
+      assert.equal(badFp.ok, false)
+      assert.match(badFp.error, /校验码/)
+
+      const okRes = await previewCtrl.previewJoinOrganisation(baseUrl + '/#key=' + fp)
+      assert.deepEqual(okRes, {
+        ok: true,
+        organization: { id: 'acme', name: 'Acme Preview' },
+        server: baseUrl,
+        check: { checked: true, plainHttp: true },
+      })
+      assert.equal(browserOpens, 0, 'previewJoinOrganisation must never open browser')
+      assert.equal(existsSync(join(previewClient, 'enterprise', 'enrollment.json')), false, 'previewJoinOrganisation must not write enrollment')
+
+      let confirmOrgId
+      const declinedJoin = await previewCtrl.joinOrganisation(baseUrl + '/#key=' + fp, async (_name, _srv, _chk, orgId) => {
+        confirmOrgId = orgId
+        return false
+      })
+      assert.deepEqual(declinedJoin, { ok: false, cancelled: true })
+      assert.equal(confirmOrgId, 'acme', 'joinOrganisation passes organization.id to confirm callback')
+
+      // Bad profile patch (flow list) + lockedOverlayPath: problem reported, profile patch untouched,
+      // lockedOverlayPath still updates & legacy home patch is stripped, and wipe still clears overlay to []\n.
+      const badProfileOverlayDir = home({ patch: '[{ id: ui-theme }]\n' })
+      writeFileSync(join(badProfileOverlayDir, 'cordis.patch.yml'), [
+        '- id: user-home-plugin',
+        '  config:',
+        '    enabled: true',
+        MANAGED_BLOCK_START,
+        '- insert:',
+        '    - id: dsh-desktop-pro-policy',
+        '      name: /old/policy-plugin.mjs',
+        MANAGED_BLOCK_END,
+        '',
+      ].join('\n'))
+      const badOverlayPath = join(work, 'bad-profile-locked.patch.yml')
+      const badApply = applyDesiredState({ ...state, mcp: [{ name: 'corp', transport: 'streamable-http', url: 'https://mcp.acme.example/mcp' }] }, {
+        dshHome: badProfileOverlayDir,
+        lockedOverlayPath: badOverlayPath,
+        policyPluginAvailable: true,
+      })
+      assert.ok(badApply.problems.some(problem => /profile patch layer/.test(problem)))
+      assert.equal(read(badProfileOverlayDir, 'profiles', 'desktop', 'cordis.patch.yml'), '[{ id: ui-theme }]\n')
+      assert.match(readFileSync(badOverlayPath, 'utf8'), /id: plugin-market/, 'locked overlay updates despite uneditable profile patch')
+      assert.equal(read(badProfileOverlayDir, 'cordis.patch.yml').includes(MANAGED_BLOCK_START), false, 'legacy home managed block cleaned despite uneditable profile patch')
+      const badRemove = removeManagedConfiguration({ dshHome: badProfileOverlayDir, lockedOverlayPath: badOverlayPath })
+      assert.equal(readFileSync(badOverlayPath, 'utf8'), '[]\n', 'wipe resets locked overlay even when profile patch is uneditable')
+      assert.deepEqual(badRemove.problems, [])
+      assert.equal(read(badProfileOverlayDir, 'profiles', 'desktop', 'cordis.patch.yml'), '[{ id: ui-theme }]\n')
+
+      // Uneditable object profile patch with managed markers still resets the locked overlay while reporting the profile patch problem.
+      writeFileSync(badOverlayPath, '- id: plugin-market\n')
+      writeFileSync(join(badProfileOverlayDir, 'profiles', 'desktop', 'cordis.patch.yml'), `not: a-list\n${MANAGED_BLOCK_START}\n${MANAGED_BLOCK_END}\n`)
+      const badRemoveWithMarker = removeManagedConfiguration({ dshHome: badProfileOverlayDir, lockedOverlayPath: badOverlayPath })
+      assert.equal(readFileSync(badOverlayPath, 'utf8'), '[]\n')
+      assert.ok(badRemoveWithMarker.problems.some(problem => /profile patch layer/.test(problem)))
+      console.log('✓ Stage 3 & Stage 1 bad-profile decoupling: previewJoinOrganisation and locked overlay decoupling verified')
+    } finally {
+      previewCtrl.stop()
+      mockServer.closeAllConnections()
+      await new Promise(resolve => mockServer.close(resolve))
     }
   }
 } finally {

@@ -6,6 +6,7 @@ import type { WorkbenchTabId } from '../bridge.ts'
 import { DesktopMonitorIcon, PinIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { ConnectionStatus, DesktopBridge, TranslateFn, UpdateState } from '../types.ts'
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
+import { ConfirmModal } from './ConfirmModal.tsx'
 
 export interface DesktopSettingsTabProps {
   useWorkbench: UseWorkbenchHook
@@ -21,7 +22,7 @@ export interface EnterpriseClientSettingsTabProps {
   useWorkbench: UseWorkbenchHook
   t: TranslateFn
   isChinese: () => boolean
-  onAction: (action: 'use-personal' | 'sign-out') => Promise<void>
+  onAction: (action: 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<void>
   onRefreshStatus: () => Promise<void>
   actionBusy: boolean
   bridge: DesktopBridge
@@ -402,6 +403,7 @@ export function EnterpriseClientSettingsTab({
   const status = useWorkbench(s => s.status)
   const update = useWorkbench(s => s.update)
   const [updateBusy, setUpdateBusy] = useState(false)
+  const [signOutModalOpen, setSignOutModalOpen] = useState(false)
   const chinese = isChinese()
 
   if (status === null) {
@@ -533,7 +535,7 @@ export function EnterpriseClientSettingsTab({
                   type="button"
                   className="dsh_wb_btn is-danger"
                   disabled={actionBusy}
-                  onClick={() => { void onAction('sign-out') }}
+                  onClick={() => { setSignOutModalOpen(true) }}
                 >
                   {ent.joined === true ? t('wb.overview.leaveOrg') : t('wb.overview.signOut')}
                 </button>
@@ -541,6 +543,26 @@ export function EnterpriseClientSettingsTab({
             </div>
           </div>
         </div>
+      )}
+
+      {ent?.mode === 'server' && (
+        <ConfirmModal
+          open={signOutModalOpen}
+          tone="danger"
+          eyebrow={ent.joined === true ? t('modal.leave.eyebrow') : t('modal.signOut.eyebrow')}
+          title={ent.joined === true
+            ? t('modal.leave.title', { org: ent.organization ?? ent.available ?? '' })
+            : t('modal.signOut.title', { org: ent.organization ?? ent.available ?? '' })}
+          detail={ent.joined === true ? t('modal.leave.detail') : t('modal.signOut.detail')}
+          confirmLabel={ent.joined === true ? t('modal.leave.confirm') : t('modal.signOut.confirm')}
+          cancelLabel={t('modal.cancel')}
+          busy={actionBusy}
+          onCancel={() => { setSignOutModalOpen(false) }}
+          onConfirm={() => {
+            setSignOutModalOpen(false)
+            void onAction('sign-out-confirmed')
+          }}
+        />
       )}
     </div>
   )
@@ -569,6 +591,15 @@ export function PersonalDesktopPage({
   const [joinUrl, setJoinUrl] = useState('')
   const [joinBusy, setJoinBusy] = useState(false)
   const [joinNote, setJoinNote] = useState<{ text: string; isError: boolean } | null>(null)
+  const [joinPreview, setJoinPreview] = useState<{
+    input: string
+    organization: string
+    server: string
+    check: { checked: boolean; plainHttp: boolean }
+    confirmationToken?: string
+  } | null>(null)
+  const [leaveOrgModalOpen, setLeaveOrgModalOpen] = useState(false)
+  const [leaveBusy, setLeaveBusy] = useState(false)
 
   const [marketBusy, setMarketBusy] = useState(false)
   const [marketChanged, setMarketChanged] = useState(false)
@@ -636,11 +667,16 @@ export function PersonalDesktopPage({
     }
   }
 
-  const handleJoin = async (): Promise<void> => {
+  const completeJoin = async (targetInput: string, confirmed: boolean, confirmationToken?: string): Promise<void> => {
     setJoinBusy(true)
     setJoinNote({ text: t('set.org.joining'), isError: false })
     try {
-      const res = await bridge.connection.joinOrganisation(joinUrl)
+      const res = await bridge.connection.joinOrganisation(
+        targetInput,
+        confirmed
+          ? { confirmed: true, ...(confirmationToken !== undefined ? { confirmationToken } : {}) }
+          : undefined,
+      )
       if (!res.saved) {
         if (res.cancelled === true) {
           setJoinNote(null)
@@ -653,6 +689,48 @@ export function PersonalDesktopPage({
       setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
     } finally {
       setJoinBusy(false)
+    }
+  }
+
+  const handleJoin = async (): Promise<void> => {
+    if (typeof bridge.connection.previewJoinOrganisation !== 'function') {
+      await completeJoin(joinUrl, false)
+      return
+    }
+    const submittedUrl = joinUrl
+    setJoinBusy(true)
+    setJoinNote(null)
+    try {
+      const preview = await bridge.connection.previewJoinOrganisation(submittedUrl)
+      if (!preview.ok || preview.organization === undefined || preview.server === undefined || preview.check === undefined) {
+        throw new Error(preview.error ?? 'Failed to join')
+      }
+      setJoinPreview({
+        input: submittedUrl,
+        organization: preview.organization.name,
+        server: preview.server,
+        check: preview.check,
+        ...(preview.confirmationToken !== undefined ? { confirmationToken: preview.confirmationToken } : {}),
+      })
+      setJoinBusy(false)
+    } catch (err) {
+      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
+      setJoinBusy(false)
+    }
+  }
+
+  const confirmLeaveFromPersonal = async (): Promise<void> => {
+    setLeaveBusy(true)
+    try {
+      const res = await bridge.connection.enterpriseAction('sign-out-confirmed')
+      if (!res.ok) {
+        setJoinNote({ text: res.error ?? 'Operation failed', isError: true })
+      }
+    } catch (err) {
+      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
+    } finally {
+      setLeaveBusy(false)
+      setLeaveOrgModalOpen(false)
     }
   }
 
@@ -844,29 +922,38 @@ export function PersonalDesktopPage({
               <h2 className="dsh_wb_groupTitle">{t('set.org.title')}</h2>
               <div className="dsh_wb_groupCard">
                 {offerOrg ? (
-                  <div className="dsh_wb_groupRow">
-                    <div className="dsh_wb_groupMain">
-                      <div className="dsh_wb_groupLabel">{t('set.org.returnTitle', { org: ent.available ?? '' })}</div>
-                      <div className="dsh_wb_groupHint">{t('set.org.joinDesc')}</div>
-                    </div>
-                    <div className="dsh_wb_groupControl">
-                      <button
-                        type="button"
-                        className="dsh_wb_btn is-primary"
-                        onClick={() => { void bridge.connection.enterpriseAction('use-organisation') }}
-                      >
-                        {t('set.org.returnBtn')}
-                      </button>
-                      {ent.joined === true && (
+                  <div className="dsh_wb_groupRow is-col">
+                    <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
+                      <div className="dsh_wb_groupMain">
+                        <div className="dsh_wb_groupLabel">{t('set.org.returnTitle', { org: ent.available ?? '' })}</div>
+                        <div className="dsh_wb_groupHint">{t('set.org.joinDesc')}</div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
                         <button
                           type="button"
-                          className="dsh_wb_btn is-danger"
-                          onClick={() => { void bridge.connection.enterpriseAction('sign-out') }}
+                          className="dsh_wb_btn is-primary"
+                          disabled={leaveBusy}
+                          onClick={() => { void bridge.connection.enterpriseAction('use-organisation') }}
                         >
-                          {t('set.org.leaveBtn')}
+                          {t('set.org.returnBtn')}
                         </button>
-                      )}
+                        {ent.joined === true && (
+                          <button
+                            type="button"
+                            className="dsh_wb_btn is-danger"
+                            disabled={leaveBusy}
+                            onClick={() => { setLeaveOrgModalOpen(true) }}
+                          >
+                            {t('set.org.leaveBtn')}
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {joinNote !== null && (
+                      <div className={`dsh_wb_notice ${joinNote.isError ? 'is-err' : ''}`} role={joinNote.isError ? 'alert' : 'status'}>
+                        {joinNote.text}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="dsh_wb_groupRow is-col">
@@ -880,6 +967,7 @@ export function PersonalDesktopPage({
                         spellCheck={false}
                         className="dsh_wb_input"
                         value={joinUrl}
+                        disabled={joinBusy || joinPreview !== null}
                         placeholder={t('set.org.joinPlaceholder')}
                         onChange={(event) => { setJoinUrl(event.target.value) }}
                       />
@@ -973,6 +1061,47 @@ export function PersonalDesktopPage({
           )}
         </div>
       </div>
+
+      <ConfirmModal
+        open={joinPreview !== null}
+        eyebrow={t('modal.join.eyebrow')}
+        title={t('modal.join.title', { org: joinPreview?.organization ?? '' })}
+        badge={joinPreview?.server}
+        detail={joinPreview === null
+          ? ''
+          : t('modal.join.detail', {
+            server: joinPreview.server,
+            security: !joinPreview.check.checked
+              ? t('modal.join.secUnchecked')
+              : joinPreview.check.plainHttp
+                ? t('modal.join.secPlainHttp')
+                : t('modal.join.secHttps'),
+          })}
+        confirmLabel={t('modal.join.confirm')}
+        cancelLabel={t('modal.cancel')}
+        busy={joinBusy}
+        onCancel={() => { setJoinPreview(null) }}
+        onConfirm={() => {
+          if (joinPreview === null) return
+          const targetInput = joinPreview.input
+          const token = joinPreview.confirmationToken
+          setJoinPreview(null)
+          void completeJoin(targetInput, true, token)
+        }}
+      />
+
+      <ConfirmModal
+        open={leaveOrgModalOpen}
+        tone="danger"
+        eyebrow={t('modal.leave.eyebrow')}
+        title={t('modal.leave.title', { org: ent?.available ?? '' })}
+        detail={t('modal.leave.detail')}
+        confirmLabel={t('modal.leave.confirm')}
+        cancelLabel={t('modal.cancel')}
+        busy={leaveBusy}
+        onCancel={() => { setLeaveOrgModalOpen(false) }}
+        onConfirm={() => { void confirmLeaveFromPersonal() }}
+      />
     </div>
   )
 }

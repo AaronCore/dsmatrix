@@ -689,11 +689,9 @@ try {
   const joinHome = join(work, 'join-client')
   const noSystem = join(work, 'join-system')
   mkdirSync(noSystem)
-  const policyPlugin = join(work, 'policy-plugin.mjs')
-  writeFileSync(policyPlugin, 'export default {}\n')
   let joinBrowsersOpened = 0
   const controllerFor = (managedDir = noSystem, email = 'jo@acme.example') => createEnterpriseController({
-    clientHome: joinHome, managedDir, clientVersion: '1.0.0', chinese: () => false, policyPluginPath: () => policyPlugin,
+    clientHome: joinHome, managedDir, clientVersion: '1.0.0', chinese: () => false, policyPluginAvailable: () => true,
     secrets: () => PLAIN_CODEC, openBrowser: async (url) => { joinBrowsersOpened += 1; await browserFor(email)(url) },
     runPluginCommand: async () => ({ ok: true }),
     dshVersion: () => undefined, log: () => {},
@@ -897,7 +895,7 @@ try {
   let recoveryBrowsers = 0
   const makeRecoveryController = () => createEnterpriseController({
     clientHome: recoveryHome, managedDir: recoveryManaged, clientVersion: '1.0.0', chinese: () => true,
-    policyPluginPath: () => policyPlugin, secrets: () => PLAIN_CODEC,
+    policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC,
     openBrowser: async (url) => { recoveryBrowsers += 1; await browserFor('jo@acme.example')(url) },
     runPluginCommand: async () => ({ ok: true }), dshVersion: () => undefined, log: () => {},
   })
@@ -928,7 +926,7 @@ try {
   writeFileSync(join(retiredManaged, 'enrollment.json'), JSON.stringify({ ...enrollment.value }))
   const makeRetiredController = () => createEnterpriseController({
     clientHome: retiredHome, managedDir: retiredManaged, clientVersion: '1.0.0', chinese: () => true,
-    policyPluginPath: () => policyPlugin, secrets: () => PLAIN_CODEC, openBrowser: browserFor('jo@acme.example'),
+    policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: browserFor('jo@acme.example'),
     runPluginCommand: async () => ({ ok: true }), dshVersion: () => undefined, log: () => {},
   })
   const activeCtrl = makeRetiredController()

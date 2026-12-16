@@ -24,7 +24,7 @@ import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
 import { planPluginSync, pluginRegistries, redactMarketTokens, removeManagedPlugins, syncManagedPlugins, type PluginCommandRunner } from './plugin-sync.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
-import { applyDesiredState, DENIAL_LOG_FILE, removeManagedConfiguration } from './reconcile.ts'
+import { applyDesiredState, DENIAL_LOG_FILE, LOCKED_OVERLAY_FILENAME, removeManagedConfiguration } from './reconcile.ts'
 import { discoverServer, LOCAL_SESSION_FILE, ServerSession, SessionError, type SecretCodec } from './server-session.ts'
 
 export { MANAGED_STATE_VARIABLE }
@@ -50,8 +50,8 @@ export interface EnterpriseOptions {
   managedDir: string
   clientVersion: string
   chinese(): boolean
-  /** Absolute path of the shipped policy plugin, when this build has one. */
-  policyPluginPath(): string | undefined
+  /** Whether the unified workbench/policy plugin is present in this build. */
+  policyPluginAvailable(): boolean
   secrets(): SecretCodec | Promise<SecretCodec>
   openBrowser(url: string): Promise<void>
   /** Bring the client back in front once the browser sign-in has finished. */
@@ -223,6 +223,10 @@ export interface JoinCheck {
   plainHttp: boolean
 }
 
+export type JoinPreviewResult =
+  | { ok: true; organization: { id: string; name: string }; server: string; check: JoinCheck }
+  | { ok: false; error: string }
+
 export function createEnterpriseController(options: EnterpriseOptions) {
   const root = join(options.clientHome, 'enterprise')
   let source: ManagedSource = loadManagedSource(options.managedDir, root)
@@ -233,6 +237,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   const retiredNoticePath = join(root, 'retired-notice.json')
   /** Present when the person chose personal mode on an enrolled machine that allows it. */
   const personalChoicePath = join(root, 'personal-mode.json')
+  /** Dedicated read-only `--patch-file` overlay for enterprise locked settings. */
+  const lockedOverlayFile = join(root, LOCKED_OVERLAY_FILENAME)
   // Server mode: synced DesiredState overrides enrollment default so IT can tighten or relax centrally.
   function isPersonalAllowed(): boolean {
     if (source.kind === 'file') return source.state.allowPersonal === true
@@ -517,7 +523,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         registries: cached === undefined ? [] : pluginRegistries(cached.state),
       }).catch((error: unknown) => [errorDetail(error)])
       for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
-      removeManagedConfiguration({ dshHome: dshHome() })
+      removeManagedConfiguration({ dshHome: dshHome(), lockedOverlayPath: lockedOverlayFile })
       rmSync(statePath, { force: true })
       rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
       if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
@@ -617,8 +623,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function launchRequest(): string | undefined {
     if (!active() || (source.kind !== 'file' && source.kind !== 'server')) return undefined
     if (readCache() === undefined) return undefined
-    const policyPluginPath = options.policyPluginPath()
-    const request: ManagedBootRequest = { home: dshHome(), statePath, ...policyPluginPath !== undefined && { policyPluginPath } }
+    const policyPluginAvailable = options.policyPluginAvailable()
+    const request: ManagedBootRequest = {
+      home: dshHome(),
+      statePath,
+      lockedOverlayPath: lockedOverlayFile,
+      ...policyPluginAvailable && { policyPluginAvailable: true },
+    }
     return JSON.stringify(request)
   }
 
@@ -668,8 +679,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   }
 
   function applyLocalFiles(state: DesiredState) {
-    const policyPluginPath = options.policyPluginPath()
-    return applyDesiredState(state, { dshHome: dshHome(), ...policyPluginPath !== undefined && { policyPluginPath }, chinese: options.chinese })
+    return applyDesiredState(state, {
+      dshHome: dshHome(),
+      lockedOverlayPath: lockedOverlayFile,
+      policyPluginAvailable: options.policyPluginAvailable(),
+      chinese: options.chinese,
+    })
   }
 
   /** Apply a document to the serving runtime's files, then its plugin packages (caller must hold `runSerialized`). */
@@ -1243,14 +1258,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
-  /**
-   * Join an organisation from the client's settings, on a machine IT does not
-   * manage. The person signs in first, in their own browser; only then does
-   * the server hand over the organisation's keys, and only then is anything
-   * written. `confirm` is asked between finding the server and opening the
-   * browser, with the organisation's name. The caller restarts on success.
-   */
-  async function joinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck) => Promise<boolean>): Promise<JoinResult> {
+  async function prepareJoinTarget(input: string): Promise<
+    | { ok: true; organization: { id: string; name: string }; server: string; fingerprint?: string; check: JoinCheck; checkCodeMismatch(): string }
+    | { ok: false; error: string }
+  > {
     if (source.kind !== 'personal') return { ok: false, error: zh('这台电脑已经由组织管理', 'This computer is already managed by an organisation') }
     const address = parseJoinAddress(input)
     if ('problem' in address) {
@@ -1283,7 +1294,40 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (fingerprint !== undefined && discoveredFingerprint !== undefined && discoveredFingerprint !== fingerprint) {
       return { ok: false, error: checkCodeMismatch() }
     }
-    if (!await confirm(organization.name, server, { checked: fingerprint !== undefined, plainHttp: server.startsWith('http:') })) return { ok: false, cancelled: true }
+    return {
+      ok: true,
+      organization,
+      server,
+      ...(fingerprint !== undefined && { fingerprint }),
+      check: { checked: fingerprint !== undefined, plainHttp: server.startsWith('http:') },
+      checkCodeMismatch,
+    }
+  }
+
+  /** Discover and validate an organisation join target without opening the browser or writing files. */
+  async function previewJoinOrganisation(input: string): Promise<JoinPreviewResult> {
+    const target = await prepareJoinTarget(input)
+    if (!target.ok) return target
+    return {
+      ok: true,
+      organization: target.organization,
+      server: target.server,
+      check: target.check,
+    }
+  }
+
+  /**
+   * Join an organisation from the client's settings, on a machine IT does not
+   * manage. The person signs in first, in their own browser; only then does
+   * the server hand over the organisation's keys, and only then is anything
+   * written. `confirm` is asked between finding the server and opening the
+   * browser, with the organisation's name. The caller restarts on success.
+   */
+  async function joinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck, organizationId?: string) => Promise<boolean>): Promise<JoinResult> {
+    const target = await prepareJoinTarget(input)
+    if (!target.ok) return { ok: false, error: target.error }
+    const { organization, server, fingerprint, check, checkCodeMismatch } = target
+    if (!await confirm(organization.name, server, check, organization.id)) return { ok: false, cancelled: true }
     let secrets: SecretCodec
     try {
       secrets = await options.secrets()
@@ -1423,9 +1467,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   return {
     get source() { return source },
-    reloadManagedSource, active, dshHome, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
+    reloadManagedSource, active, dshHome, lockedOverlayPath: () => lockedOverlayFile, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
-    overlaySettings, status, diagnostics, signOut, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyQuotas,
+    overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
     managedUpdates, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,

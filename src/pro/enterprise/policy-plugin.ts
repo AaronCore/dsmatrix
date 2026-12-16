@@ -19,10 +19,8 @@
 
 import { appendFileSync } from 'node:fs'
 
-export const name = 'dsh-desktop-pro-policy'
-export const inject = ['tools']
-
-interface PolicyConfig {
+export interface PolicyConfig {
+  enterprise?: unknown
   deny?: unknown
   message?: unknown
   /** MCP server names owned by the organisation; official UI edits cannot alter or delete them. */
@@ -78,14 +76,18 @@ interface CredentialsControllerService {
   unset(ref: string): Promise<void>
 }
 
-interface PolicyContext {
-  tools: {
-    guard(guard: (execution: Readonly<ToolExecution>) => string | undefined): () => void
-    get(name: string, scope?: unknown): unknown
-  }
+export interface PolicyToolsService {
+  guard(guard: (execution: Readonly<ToolExecution>) => string | undefined): () => void
+  get(name: string, scope?: unknown): unknown
+}
+
+export interface PolicyContext {
+  tools?: PolicyToolsService
   on?(event: 'agent/created' | 'agent/disposed', listener: (payload: { agent: PolicyAgent }) => undefined, options?: { global?: boolean }): unknown
   inject?(services: string[], callback: (child: {
     effect(callback: () => () => void): void
+    tools?: PolicyToolsService
+    on?(event: 'agent/created' | 'agent/disposed', listener: (payload: { agent: PolicyAgent }) => undefined, options?: { global?: boolean }): unknown
     configEditor?: ConfigEditorService
     settingsController?: SettingsControllerService
     credentialsController?: CredentialsControllerService
@@ -384,9 +386,30 @@ export function installCredentialsGuard(
   }
 }
 
-export function apply(ctx: PolicyContext, config: PolicyConfig | undefined): void {
-  const managedMcps = new Set(stringList(config?.managedMcps))
-  const lockedIds = new Set(stringList(config?.lockedIds))
+function mountToolsPolicy(
+  scope: Pick<PolicyContext, 'on'>,
+  tools: PolicyToolsService,
+  config: PolicyConfig | undefined,
+  record: ((tool: string) => void) | undefined,
+): void {
+  // The registration is scoped to this context and is removed with it.
+  // It refuses every denied call, including tools registered after an agent starts.
+  tools.guard(createGuard(config, record))
+  // So the model is not offered what it may not use, mask the denied tools out
+  // of each agent's list as it is created. The guard above stays the backstop.
+  scope.on?.('agent/created', ({ agent }) => {
+    const names = maskableNames(config, item => tools.get(item, agent) !== undefined)
+    if (names.length > 0) {
+      try { agent.ctx.tools.restrict({ deny: names }) } catch { /* a scope-local tool cannot be masked; the guard refuses it */ }
+    }
+    return undefined
+  }, { global: true })
+}
+
+export function applyEnterprisePolicy(ctx: PolicyContext, config: PolicyConfig | undefined): void {
+  if (config?.enterprise !== true) return
+  const managedMcps = new Set(stringList(config.managedMcps))
+  const lockedIds = new Set(stringList(config.lockedIds))
   if (managedMcps.size > 0 || lockedIds.size > 0) {
     ctx.inject?.(['configEditor'], child => {
       const editor = child.configEditor
@@ -394,14 +417,14 @@ export function apply(ctx: PolicyContext, config: PolicyConfig | undefined): voi
       child.effect(() => installConfigEditorGuard(editor, { managedMcps, lockedIds }))
     })
   }
-  if (config?.disableSettingsDocument !== false) {
+  if (config.disableSettingsDocument !== false) {
     ctx.inject?.(['settingsController'], child => {
       const controller = child.settingsController
       if (controller === undefined || typeof controller.describe !== 'function' || typeof controller.openSettingsDocument !== 'function') return
       child.effect(() => installSettingsDocumentGuard(controller, true))
     })
   }
-  const managedCredentials = new Set(stringList(config?.managedCredentials))
+  const managedCredentials = new Set(stringList(config.managedCredentials))
   if (managedCredentials.size > 0) {
     ctx.inject?.(['credentialsController'], child => {
       const controller = child.credentialsController
@@ -409,23 +432,24 @@ export function apply(ctx: PolicyContext, config: PolicyConfig | undefined): voi
       child.effect(() => installCredentialsGuard(controller, managedCredentials))
     })
   }
-  const log = typeof config?.log === 'string' && config.log !== '' ? config.log : undefined
+  const log = typeof config.log === 'string' && config.log !== '' ? config.log : undefined
   const record = log === undefined
     ? undefined
     : (tool: string): void => {
         // Names and times only: never the call's arguments.
         try { appendFileSync(log, JSON.stringify({ at: new Date().toISOString(), tool }) + '\n', { mode: 0o600 }) } catch { /* the guard still refuses */ }
       }
-  // The registration is scoped to this plugin's context and is removed with it.
-  // It refuses every denied call, including tools registered after an agent starts.
-  ctx.tools.guard(createGuard(config, record))
-  // So the model is not offered what it may not use, mask the denied tools out
-  // of each agent's list as it is created. The guard above stays the backstop.
-  ctx.on?.('agent/created', ({ agent }) => {
-    const names = maskableNames(config, item => ctx.tools.get(item, agent) !== undefined)
-    if (names.length > 0) {
-      try { agent.ctx.tools.restrict({ deny: names }) } catch { /* a scope-local tool cannot be masked; the guard refuses it */ }
-    }
-    return undefined
-  }, { global: true })
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], child => {
+      const tools = child.tools
+      if (tools === undefined || typeof tools.guard !== 'function') return
+      mountToolsPolicy(child, tools, config, record)
+    })
+  } else if (ctx.tools !== undefined && typeof ctx.tools.guard === 'function') {
+    mountToolsPolicy(ctx, ctx.tools, config, record)
+  }
+}
+
+export function apply(ctx: PolicyContext, config: PolicyConfig | undefined): void {
+  applyEnterprisePolicy(ctx, config)
 }

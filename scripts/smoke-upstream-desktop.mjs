@@ -183,7 +183,7 @@ export async function runSmoke() {
   const cuaAnimator = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-animations', 'native', 'bin', `darwin-${process.arch}`, 'dsh-cua-animator')
   for (const required of [
     proOverlay,
-    join(resources, 'policy-plugin.mjs'),
+    join(resources, 'workbench-plugin', 'lib', 'index.js'),
     join(resources, 'workbench-plugin', 'package.json'),
     join(resources, 'bundled-plugins', 'dsh-market-pro', 'package.json'),
     join(resources, 'NOTICE'),

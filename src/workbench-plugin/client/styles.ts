@@ -1083,6 +1083,77 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.dsh_wb_modalBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(10, 12, 18, 0.48);
+  backdrop-filter: blur(4px);
+}
+.dsh_wb_modalCard {
+  width: 100%;
+  max-width: 440px;
+  border-radius: var(--dsw-radius-xl, 16px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, .14));
+  background: var(--dsw-alias-bg-layer-2, #fff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  padding: 22px 24px 20px;
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dsh_wb_modalEyebrow {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.dsh_wb_modalCard.is-danger .dsh_wb_modalEyebrow {
+  color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.dsh_wb_modalCard.is-warning .dsh_wb_modalEyebrow {
+  color: var(--dsw-alias-state-warn-primary, #d97706);
+}
+.dsh_wb_modalTitle {
+  margin: 0;
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.dsh_wb_modalBadge {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: var(--dsw-alias-bg-module-platform, rgba(127, 127, 127, .08));
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  word-break: break-all;
+}
+.dsh_wb_modalDetail {
+  margin: 2px 0 4px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  white-space: pre-wrap;
+}
+.dsh_wb_modalActions {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
 `
 
 export function adoptStyles(): () => void {

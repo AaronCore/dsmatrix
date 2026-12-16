@@ -166,8 +166,9 @@ export interface DesktopBridge {
   connection: {
     restart(): Promise<{ started: boolean; error?: string }>
     getStatus(): Promise<ConnectionStatus>
-    enterpriseAction(action: 'sync' | 'diagnostics' | 'sign-out' | 'use-personal' | 'use-organisation'): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>
-    joinOrganisation(server: string): Promise<{ saved: boolean; cancelled?: boolean; error?: string }>
+    enterpriseAction(action: 'sync' | 'diagnostics' | 'sign-out' | 'sign-out-confirmed' | 'use-personal' | 'use-organisation'): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>
+    previewJoinOrganisation?(server: string): Promise<{ ok: boolean; organization?: { id: string; name: string }; server?: string; check?: { checked: boolean; plainHttp: boolean }; confirmationToken?: string; error?: string }>
+    joinOrganisation(server: string, options?: { confirmed?: boolean; confirmationToken?: string }): Promise<{ saved: boolean; cancelled?: boolean; error?: string }>
     enterpriseSkills(): Promise<{ ok: boolean; skills?: CompanySkillItem[]; error?: string }>
     setEnterpriseSkill(skill: { id: string; installed: boolean }): Promise<{ saved: boolean; skills?: CompanySkillItem[]; synced?: boolean; error?: string }>
     enterpriseMcps(): Promise<{ ok: boolean; mcps?: CompanyMcpItem[]; error?: string }>
@@ -186,7 +187,7 @@ export interface DesktopBridge {
     subscribe?(listener: (status: ConnectionStatus) => void): () => void
   }
   agentRuntime?: {
-    setSource(source: 'auto' | 'bundled'): Promise<{ saved: boolean; needsInstall?: boolean; restartRequired?: boolean; error?: string }>
+    setSource(source: 'auto' | 'bundled', options?: { confirmInPage?: boolean }): Promise<{ saved: boolean; needsInstall?: boolean; restartRequired?: boolean; activeTasks?: boolean; error?: string }>
     importZip(): Promise<{ ok: boolean; version?: string; activated?: boolean; error?: string; cancelled?: boolean }>
     installBuiltin?(): Promise<{ ok: boolean; version?: string; error?: string }>
     recheck?(): Promise<{ ok: boolean; restartRequired?: boolean; error?: string }>
