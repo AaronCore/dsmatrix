@@ -25,11 +25,11 @@ With an organisation configuration present, the client is in **enterprise mode**
 - File mode works immediately. Server mode shows "Sign in to <organisation>" with what signing in sets up, completed in the system browser.
 - The default model is preselected; no API-key prompt appears.
 - The runtime is always the bundled DSH (the version IT tested), in the client's own directory (`~/.dsmatrix/enterprise/dsh`). **Neither personal `~/.dsh` nor personal mode `~/.dsmatrix/dsh` is touched.**
-- Connection mode, runtime source and data environment cannot be changed; settings say who manages them.
+- Runtime environment and managed data directory are governed by the organisation; settings show who manages them.
 - The tray adds "Export Diagnostics…" (names and states only, never secrets) and, in server mode, "Sign Out of Organisation…".
 - Offline, the last configuration keeps working for a grace period (7 days by default).
 
-By default a person cannot opt out of the organisation. For personally owned machines, choose "Allow" under Distribution in the console before downloading `enrollment.json` (it then carries `"allowPersonal": true`): the sign-in page, tray and settings offer "Use personal mode" — the person's own model key and isolated `~/.dsmatrix/dsh`, with no organisation configuration — and the organisation's data waits untouched until they switch back. The console marks such a device as switched to personal mode. In file mode, set `"allowPersonal": true` in `managed.json`.
+In **server mode**, organisations allow switching to personal mode by default (`allow_personal = 1`). To keep company-owned machines strictly managed after sign-in, set **Personal mode policy** to disallowed under **Devices & onboarding → Employee onboarding** in the console; to also hide the personal-mode entry on the pre-sign-in screen before any server state is cached, deploy an MDM `enrollment.json` with personal mode disabled (deploying MDM `enrollment.json` alone is overridden once the client signs in and fetches the server's `allowPersonal` policy). In **file mode**, switching to personal mode is disallowed by default unless `managed.json` explicitly sets `"allowPersonal": true`. When allowed, the sign-in page, tray, and settings offer "Use personal mode" — the person's own model key and isolated `~/.dsmatrix/dsh`, with no organisation configuration — while the organisation's data waits untouched until they switch back. The console marks such a device as switched to personal mode.
 
 Machines without an organisation configuration behave exactly as the personal client.
 
@@ -47,7 +47,7 @@ IT places files in a system directory (not writable by standard users), via MDM,
 
 ### Without MDM: people join themselves
 
-Server mode also works without distributing any file. Enrollment in the console shows a **join address** such as `https://dsmatrix.example.com/#key=7F3A-92C1-…` (or a `dsmatrix://join` deep link), ending in the check code of the organisation's signing keys. Send it to people through chat or email. After installing the client, a person opens Desktop settings → Organisation, pastes the join address and clicks "Sign in and join":
+Server mode also works without distributing any file. **Devices & onboarding → Employee onboarding** in the console shows a **join address** such as `https://dsmatrix.example.com/#key=7F3A-92C1-…` (or a `dsmatrix://join` deep link), ending in the check code of the organisation's signing keys. Send it to people through chat or email. After installing the client, a person opens Desktop settings → Organisation, pastes the join address and clicks "Sign in and join":
 
 1. The client asks for confirmation, naming the organisation and its server.
 2. The browser opens the company sign-in page, and the person signs in with their company account.
@@ -55,7 +55,7 @@ Server mode also works without distributing any file. Enrollment in the console 
 
 **No HTTPS on the internal network**: the server can use HTTP, but people must use the join address with its check code; a typed `http://` address is refused. The code guarantees the keys are the organisation's own, so nobody on the same network can pose as it. Sign-in tokens and gateway keys still cross that network unencrypted; switch to HTTPS when you can — a certificate from an internal CA, trusted by the employees' operating systems, works too.
 
-Only members in the console can sign in, so only members can join. Someone who joined can "Leave organisation" from settings or the tray at any time and return to personal use; the organisation's conversations stay on the computer. When IT has placed configuration in the system directory, that wins and settings no longer offer joining. See [ADR-0009](adr/0009-join-from-settings.md) for the reasoning.
+Only members in the console can sign in, so only members can join. Someone who joined can "Leave organisation" from settings or the tray at any time and return to personal use; the organisation's conversations stay on the computer. When IT has placed configuration in the system directory, that wins and settings no longer offer joining. On Linux, joining an organisation requires an active system keyring (GNOME Keyring, KWallet, or `libsecret`) to encrypt credentials; without one, sign-in is refused rather than falling back to plaintext. See [ADR-0009](adr/0009-join-from-settings.md) for the reasoning.
 
 ## File mode
 
@@ -85,7 +85,19 @@ Set at least `DSMATRIX_PUBLIC_URL`, `DSMATRIX_SERVER_SECRET` (32+ random charact
 
 A member is first recognised by e-mail, **only when the provider marks it verified** (`email_verified`), and by the provider's subject after that. For a provider that never sends `email_verified` and lets only its administrators set addresses, set `OIDC_TRUST_EMAIL=1`; otherwise anyone able to register at the provider could claim a member's address. To collect employee IDs or other custom claims from `id_token` and `userinfo_endpoint`, configure `OIDC_SCOPES`, `OIDC_CLAIM_MAPPINGS` (e.g. `employee_id=employeeNumber`), `OIDC_CAPTURE_EXTRA_CLAIMS=1`, or optional `OIDC_MATCH_ATTRIBUTE` (either in `.env` or in the console). Proxied Streamable HTTP MCP servers (`proxy: true`) can forward these attributes as server-injected, tamper-proof HTTP headers (such as `X-Employee-Id: {{user.attr.employee_id}}`) to downstream internal systems.
 
-Deployments run on **PostgreSQL**. SQLite is for single-machine trials and demos, with no upgrade or backup promises:
+Deployments run on **PostgreSQL**. To run the server directly from source without Docker, install **Node.js 24** and **`corepack pnpm`**:
+
+```bash
+corepack enable
+pnpm install --frozen-lockfile
+DATABASE_URL=postgres://user:pass@127.0.0.1:5432/dsmatrix \
+  DSMATRIX_PUBLIC_URL=https://dsmatrix.example.com \
+  DSMATRIX_SERVER_SECRET=$(openssl rand -base64 48) \
+  DSMATRIX_BOOTSTRAP_TOKEN=change-me \
+  pnpm run server
+```
+
+Omit `DATABASE_URL` to use built-in SQLite for single-machine trials and demos (with no upgrade or backup promises):
 
 ```bash
 DSMATRIX_PUBLIC_URL=http://127.0.0.1:8080 DSMATRIX_SERVER_SECRET=$(openssl rand -base64 48) DSMATRIX_DEV_LOGIN=1 DSMATRIX_BOOTSTRAP_TOKEN=change-me pnpm run server
@@ -122,7 +134,7 @@ If directory sync deactivates the last administrator, a server operator can prom
 docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover-admin <member-id>
 ```
 
-For a source deployment, run `npm run server -- recover-admin <member-id>` from the repository root with the server's database and tenant configuration. Recovery requires zero active administrators and writes an audit event. The new administrator signs in with their organisation account.
+For a source deployment, run `pnpm run server -- recover-admin <member-id>` from the repository root with the server's database and tenant configuration. Recovery requires zero active administrators and writes an audit event. The new administrator signs in with their organisation account.
 
 **Plugin market.** Add public plugin indexes as sources (the format the Discover page reads, such as the community picks at `https://dsh-market-pro.com/index.json`); the server reads them and you search and pick in the console. Each approved plugin is pinned to one version, with a review note and an optional recommendation; later changes at the source do not reach it until you change the version. Admins can also upload `.tgz` plugin packages directly in the console (packed with `npm pack` / `pnpm pack`, max 32 MB by default via `DSMATRIX_MARKET_PACKAGE_MAX_MB`) — the management server hosts them through a built-in read-only npm registry without requiring external Internet, Git, or a separate registry server. Organisation-wide default npm mirrors and fallback registries (kept empty for air-gapped intranets) are configured under *Plugin market → Mirrors & registries*, and profile-level registry settings override them. Internal plugins (an intranet npm registry or a Git repository pinned to a commit) can also be added by hand. Once something is approved, everyone's Discover page lists "<organisation> plugins" first. People decide what to install; to install a plugin for a group, use *Choose from the plugin market* under a profile's required plugins. Blocked plugins join everyone's blocked list, so they are removed, never installed, and blocked from the built-in registry. Each person has their own rotating 24-hour token for the market index and built-in registry, which stops working when they are disabled. The list itself is not signed and only recommends; required and blocked plugins come from the signed configuration.
 
@@ -147,21 +159,21 @@ Profiles apply everyone → departments (top down) → person. Settings follow t
 | `tools.deny` / `message` | Tools refused before they run, and the reason the model sees |
 | `updates.feedUrl` / `autoCheck` | Intranet update feed, or no automatic checks |
 | `offline.graceDays` | Days a cached configuration keeps working offline |
-| `allowPersonal` | File mode only: allow switching to personal mode (server mode sets it in `enrollment.json`) |
-| `agentRuntime.python` | Offline Python policy: `bundled` (default, enforced) or `local-first` (prefer local Python 3.10+) |
+| `allowPersonal` | Allow enrolled devices to switch to personal mode: set in `managed.json` for file mode (default `false`); governed in server mode under **Devices & onboarding → Employee onboarding** and synced via desired state (default `true`), with `enrollment.json` controlling only the pre-sign-in prompt |
+| `agentRuntime.python` | Offline Python policy: `local-first` (default, prefer local Python 3.10+ and fall back to built-in) or `bundled` (enforce built-in runtime) |
 | `agentRuntime.packages` | Optional per-platform (`win-x64` / `mac-arm64`) `{ sha256, url? }` overriding the client's built-in runtime pack |
 
 Denied tools are taken out of the model's tool list. A call that still arrives (a tool from a plugin installed mid-session) is refused with the configured reason and reported to the audit log — tool name and time only, never arguments. `run_code`, the code-mode transport, cannot be unlisted, only refused. If a profile denies terminal tools such as `bash` or `pwsh`, Python scripts cannot run regardless of the offline Python runtime setting.
 
 ### Offline Agent runtime (Python + office libraries)
 
-- **Default behavior**: Windows x64 and macOS Apple Silicon (arm64) enterprise clients enforce the built-in offline Python 3.12 runtime and office libraries (`defusedxml`, `lxml`, `python-docx`, `openpyxl`, `python-pptx`, `pypdf`, `pdfplumber`, `reportlab`, `Pillow`, `pandas`, `numpy`, `matplotlib`, plus CommonJS `docx`, `pptxgenjs`, `react`, `react-dom`, `react-icons`, `sharp`, and `pdf-lib` via `NODE_PATH`). When not yet ready, missing-runtime shims fail explicitly rather than falling back to local Python.
+- **Default behavior**: Enterprise clients default to `local-first` (local Python 3.10+ first, falling back to the built-in runtime). When a profile sets `bundled`, Windows x64 and macOS Apple Silicon (arm64) clients enforce the built-in offline Python 3.12 runtime and office libraries (`defusedxml`, `lxml`, `python-docx`, `openpyxl`, `python-pptx`, `pypdf`, `pdfplumber`, `reportlab`, `Pillow`, `pandas`, `numpy`, `matplotlib`, plus CommonJS `docx`, `pptxgenjs`, `react`, `react-dom`, `react-icons`, `sharp`, and `pdf-lib` via `NODE_PATH`). When not yet ready, missing-runtime shims fail explicitly rather than falling back to local Python.
 - **Soft control (ADR-0004)**: enforcing the built-in pack keeps Python and library versions consistent across employee machines; the extracted files still live in the user's data directory.
 - **Custom distribution (Channels A / B)**:
   - **MDM push (A)**: place the runtime zip under `<systemManagedDir>/runtimes/` (`%ProgramData%\DSMatrix\runtimes\` on Windows; `/Library/Application Support/DSMatrix/runtimes/` on macOS). Packs placed there must carry a valid release signature or match the `sha256` pinned in desired state.
   - **Intranet download & server-hosted packs (B)**: pin `sha256` (and optional `url`, HTTP/HTTPS without credentials) under `agentRuntime.packages` in `managed.json` or the console's **Profile → Advanced & history → Agent runtime**. In server mode, administrators can also upload runtime zips directly in that panel to host them on the management server (`DSMATRIX_RUNTIME_PACKS_DIR`, defaulting to `runtime-packs/` beside SQLite or `./data/runtime-packs/`, and `DSMATRIX_RUNTIME_PACK_MAX_MB`, defaulting to 512 MB) and fill the download URL in one click. Pinned enterprise packs do not require an official release signature.
 - **Hardened deployment (optional)**: IT may place an extracted runtime directory under `<systemManagedDir>/runtimes/agent/<version>/` with administrator-only write permissions. After confirming the current user cannot write it and verifying its signature or pinned hash, the client points `current` directly to it without copying into the user directory. If writable by the user, it is ignored; if startup verification detects tampering, the client disables `current` and reports the corruption without attempting repair.
-- **Device reporting, allowlisting & supply-chain verification**: clients include sanitized Agent runtime diagnostics (Python status, pack version, trust, hardened flag, and integrity alerts) in status reports displayed under **Devices & access**. Every pack contains `runtime.json` listing all file sizes and SHA-256 digests, and releases ship with a CycloneDX SBOM (`*.sbom.cdx.json`) and GitHub build provenance (`gh attestation verify`).
+- **Device reporting, allowlisting & supply-chain verification**: clients include sanitized Agent runtime diagnostics (Python status, pack version, trust, hardened flag, and integrity alerts) in status reports displayed under **Devices & onboarding**. Every pack contains `runtime.json` listing all file sizes and SHA-256 digests, and releases ship with a CycloneDX SBOM (`*.sbom.cdx.json`) and GitHub build provenance (`gh attestation verify`).
 
 ## Known limitations
 
@@ -175,7 +187,7 @@ Denied tools are taken out of the model's tool list. A call that still arrives (
 - A person in several departments gets their primary department.
 - The Feishu, DingTalk and WeCom connectors are checked against the documented endpoints and shapes; only a real organisation's app confirms the platforms still answer that way, so preview the first sync in the console.
 - Staged rollout is planned.
-- **Offline runtime limitations**: LibreOffice (`soffice`) and Poppler (`pdftoppm`) are not bundled, so Excel formula recalculation, PPT thumbnail grids, and Word tracked-change acceptance scripts are unavailable; macOS Intel (x64) and Linux x64 installers do not bundle an offline Python runtime; `PYTHONNOUSERSITE=1` and `PIP_NO_INDEX=1` are inherited by stdio MCP servers spawned by `dsh` when the built-in Python is active (configure an absolute interpreter path for MCP servers that rely on user-site Python packages); Smart-mode reuse of a terminal-started `dsh` or custom remote Web UI targets does not receive the client's built-in Python environment.
+- **Offline runtime limitations**: LibreOffice (`soffice`) and Poppler (`pdftoppm`) are not bundled, so Excel formula recalculation, PPT thumbnail grids, and Word tracked-change acceptance scripts are unavailable; macOS Intel (x64) and Linux x64 installers do not bundle the offline office-library Python pack; `PYTHONNOUSERSITE=1` and `PIP_NO_INDEX=1` are inherited by stdio MCP servers spawned by `dsh` when the built-in Python is active (configure an absolute interpreter path for MCP servers that rely on user-site Python packages).
 
 ## Upgrading from Legacy DSH Desktop Pro
 
@@ -204,5 +216,5 @@ DSMatrix does not interoperate with legacy server environment variables, encrypt
 ## Troubleshooting
 
 - **Management server `/healthz` is unreachable or restarts in a loop**: check `docker compose logs server` first. On startup the server logs `[db] connecting to database at <host>:<port>/<db>` (without credentials); if it stalls there or fails to connect, verify the PostgreSQL container is healthy, both containers share the Docker Compose network, and the host/port in `DATABASE_URL` are reachable.
-- **Standalone SQLite fails to start**: confirm Node.js matches `^22.19.0 || >=24.0.0` (`node:sqlite` is required) and the directory for `DATABASE_URL` (default `sqlite:./data/dsmatrix-server.sqlite`) is writable.
-- **Client reports signature or public-key mismatches**: verify that `enrollment.json` or the join address check code matches the running server under Enrollment & distribution in the console, and that `DSMATRIX_PUBLIC_URL` matches the URL employees actually reach.
+- **Standalone SQLite fails to start**: confirm Node.js matches `>=24.0.0` (`node:sqlite` and server package require Node 24+) and the directory for `DATABASE_URL` (default `sqlite:./data/dsmatrix-server.sqlite`) is writable.
+- **Client reports signature or public-key mismatches**: verify that `enrollment.json` or the join address check code matches the running server under **Devices & onboarding → Employee onboarding** in the console, and that `DSMATRIX_PUBLIC_URL` matches the URL employees actually reach.

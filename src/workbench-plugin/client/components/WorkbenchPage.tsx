@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import { EnterpriseBrandMark, PinIcon, WorkbenchNavIcon, type UseWorkbenchHook } from '../icons.tsx'
@@ -52,6 +52,19 @@ export function WorkbenchPage({
   const chinese = isChinese()
   const [actionBusy, setActionBusy] = useState(false)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
+  const onLoadQuotasRef = useRef<(() => Promise<void>) | null>(onLoadQuotas)
+  onLoadQuotasRef.current = onLoadQuotas
+  const activeTabRef = useRef<WorkbenchTabId>(state.activeTab)
+  activeTabRef.current = state.activeTab
+
+  const entMode = state.status?.enterprise?.mode
+  const entUser = state.status?.enterprise?.user
+  useEffect(() => {
+    if (entMode !== 'server' || entUser === undefined) return
+    if (activeTabRef.current === 'overview' || activeTabRef.current === 'quotas') {
+      void onLoadQuotasRef.current?.()
+    }
+  }, [entMode, entUser])
 
   const status = state.status
   if (status === null) {

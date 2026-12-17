@@ -93,6 +93,7 @@ export interface StartupSignInSummary {
   methods: Array<{ id: string; source: 'env' | 'database' | 'bootstrap'; detail?: string }>
   devLogin: boolean
   hasFormal: boolean
+  bootstrapOpen: boolean
 }
 
 export interface App {
@@ -3632,9 +3633,13 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
   router.put('/admin/api/mcps/:id', async (ctx) => {
     const me = await admin(ctx)
-    const input = await readJson(ctx.req) as Record<string, unknown>
-    restoreMaskedMcpSecrets(input['config'], (await market.mcp(ctx.params['id'] ?? ''))?.config)
-    const result = await market.saveMcp(ctx.params['id'] ?? '', input, me.id)
+    const id = ctx.params['id'] ?? ''
+    const input = await readJsonObject(ctx.req)
+    const createOnly = input['createOnly'] === true
+    if (!createOnly) {
+      restoreMaskedMcpSecrets(input['config'], (await market.mcp(id))?.config)
+    }
+    const result = await market.saveMcp(id, input, me.id, { createOnly })
     await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: result.created ? 'mcp.created' : 'mcp.updated', target: result.mcp.id, detail: {
       version: result.mcp.version, distribution: result.mcp.distribution, transport: result.mcp.config.transport, proxy: result.mcp.proxy,
@@ -3752,6 +3757,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         methods,
         devLogin: config.devLogin,
         hasFormal: dir !== undefined || activeOidcConfig() !== undefined || mode !== 'off',
+        bootstrapOpen,
       }
     },
     listen: () => new Promise((resolve) => {

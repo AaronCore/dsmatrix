@@ -84,13 +84,13 @@ export async function renderDistribution(ctx) {
   const idleMinutes = ctx.me.organization.idleTimeoutMinutes ?? 120
   const customDeviceError = h('div', { class: 'error', role: 'alert' })
   const customDeviceInput = h('input', {
-    type: 'number', min: 1, max: 100, value: maxDevices > 0 ? String(maxDevices) : '5', style: 'width:96px',
+    type: 'number', min: 1, max: 100, value: maxDevices > 0 ? String(maxDevices) : '5', class: 'input-w-sm',
     'aria-label': t('单人同时在线设备上限'),
     oninput: () => setFieldError(customDeviceInput, customDeviceError, ''),
   })
   const customIdleError = h('div', { class: 'error', role: 'alert' })
   const customIdleInput = h('input', {
-    type: 'number', min: 15, max: 1440, value: String(idleMinutes), style: 'width:110px',
+    type: 'number', min: 15, max: 1440, value: String(idleMinutes), class: 'input-w-md',
     'aria-label': t('静默超时时长（分钟）'),
     oninput: () => setFieldError(customIdleInput, customIdleError, ''),
   })

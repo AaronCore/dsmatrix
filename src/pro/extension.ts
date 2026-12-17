@@ -20,6 +20,7 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron'
 import { dump } from 'js-yaml'
+import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
   buildAgentRuntimeDiagnosticsView,
   buildAgentRuntimeLaunchEnv,
@@ -645,17 +646,17 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
+  let lastAppliedBrandName: string | undefined
+
   const applyBrandTitle = (title: string): string => {
     const targetName = resolveBrandName()
-    for (const prefix of ['DeepSeek Harness', 'DSH 本地构建', 'DSH Local Build']) {
-      if (title.startsWith(prefix)) {
-        return `${targetName}${title.slice(prefix.length)}`
-      }
-    }
-    return title
+    const rewritten = rewriteBrandTitle(title, targetName, lastAppliedBrandName)
+    if (rewritten.matched) lastAppliedBrandName = targetName
+    return rewritten.title
   }
 
   let brandedWindow: BrowserWindow | undefined
+  const titleGuards = new Map<BrowserWindow, { enforce: () => void; cleanup: () => void }>()
   let splashWindow: BrowserWindow | undefined
   let creatingInternalWindow = false
   let initialWindowRaised = false
@@ -770,9 +771,43 @@ export function createProExtension(): ProExtensionHooks {
     win.focus()
   }
 
+  const attachBrandTitleGuard = (win: BrowserWindow): void => {
+    if (win.isDestroyed() || win === splashWindow || win === shellWindow) return
+    const enforceTitle = (): void => {
+      if (win.isDestroyed()) return
+      const next = applyBrandTitle(win.getTitle() || 'DeepSeek Harness')
+      if (win.getTitle() !== next) win.setTitle(next)
+    }
+    if (!titleGuards.has(win)) {
+      const handleTitleUpdated = (event: Electron.Event, title: string): void => {
+        const next = applyBrandTitle(title)
+        if (next !== title && !win.isDestroyed()) {
+          event.preventDefault()
+          win.setTitle(next)
+        }
+      }
+      const cleanup = (): void => {
+        titleGuards.delete(win)
+        if (!win.isDestroyed()) {
+          win.off('page-title-updated', handleTitleUpdated)
+          win.off('show', enforceTitle)
+          win.off('closed', cleanup)
+          win.webContents.off('did-finish-load', enforceTitle)
+        }
+      }
+      titleGuards.set(win, { enforce: enforceTitle, cleanup })
+      win.on('page-title-updated', handleTitleUpdated)
+      win.webContents.on('did-finish-load', enforceTitle)
+      win.on('show', enforceTitle)
+      win.once('closed', cleanup)
+    }
+    enforceTitle()
+  }
+
   const onBrowserWindowCreated = (_event: Electron.Event, win: BrowserWindow): void => {
     if (creatingInternalWindow) return
     attachInitialWindowRaise(win)
+    attachBrandTitleGuard(win)
   }
 
   const attachInitialWindowRaise = (win: BrowserWindow): void => {
@@ -784,7 +819,6 @@ export function createProExtension(): ProExtensionHooks {
     const raiseOnce = (): void => {
       if (initialWindowRaised || win.isDestroyed() || win === splashWindow || win === shellWindow) return
       initialWindowRaised = true
-      app.off('browser-window-created', onBrowserWindowCreated)
       finishBoot()
       bringWindowToFront(win)
     }
@@ -799,14 +833,6 @@ export function createProExtension(): ProExtensionHooks {
 
   app.on('browser-window-created', onBrowserWindowCreated)
 
-  const onTitleUpdated = (event: Electron.Event, title: string): void => {
-    const next = applyBrandTitle(title)
-    if (next !== title && brandedWindow && !brandedWindow.isDestroyed()) {
-      event.preventDefault()
-      brandedWindow.setTitle(next)
-    }
-  }
-
   const onMainWindowUserActivity = (): void => {
     const now = Date.now()
     if (now - lastActivityNotedAt < 10_000) return
@@ -815,9 +841,14 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const syncWindowBranding = (): void => {
+    for (const [candidate, guard] of [...titleGuards.entries()]) {
+      if (candidate.isDestroyed()) guard.cleanup()
+      else guard.enforce()
+    }
     const win = bridgeContext?.getMainWindow()
     if (!win || win.isDestroyed()) return
     attachInitialWindowRaise(win)
+    attachBrandTitleGuard(win)
     if (!mainWindowRaised) {
       const raiseMain = (): void => {
         if (mainWindowRaised || win.isDestroyed()) return
@@ -831,18 +862,14 @@ export function createProExtension(): ProExtensionHooks {
     }
     trayController.watchTaskbarTheme(win)
     if (brandedWindow !== win) {
-      brandedWindow?.off('page-title-updated', onTitleUpdated)
       brandedWindow?.off('focus', onMainWindowUserActivity)
       if (brandedWindow && !brandedWindow.isDestroyed()) {
         brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)
       }
       brandedWindow = win
-      win.on('page-title-updated', onTitleUpdated)
       win.on('focus', onMainWindowUserActivity)
       win.webContents.on('before-input-event', onMainWindowUserActivity)
     }
-    const nextTitle = applyBrandTitle(win.getTitle() || 'DeepSeek Harness')
-    if (win.getTitle() !== nextTitle) win.setTitle(nextTitle)
   }
 
   const broadcastStatus = (): void => {
@@ -2717,7 +2744,7 @@ export function createProExtension(): ProExtensionHooks {
       powerMonitor.off('suspend', onPowerSuspend)
       powerMonitor.off('resume', onPowerResume)
       managedSessions.clear()
-      brandedWindow?.off('page-title-updated', onTitleUpdated)
+      for (const guard of [...titleGuards.values()]) guard.cleanup()
       brandedWindow?.off('focus', onMainWindowUserActivity)
       if (brandedWindow && !brandedWindow.isDestroyed()) {
         brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)

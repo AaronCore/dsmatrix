@@ -2,7 +2,7 @@
 
 [中文](user-guide.zh.md) | English
 
-This guide covers the desktop client in detail: installing on Linux, connection modes, data and security, importing from a legacy install, background operation and updates, the bundled runtime, and the preset plugin subscription. For an overview and downloads see the [README](../README_EN.md); for company rollouts see the [enterprise deployment guide](enterprise.md).
+This guide covers the desktop client in detail: installing on Linux, local runtime and settings, data and security, importing from a legacy install, background operation and updates, the bundled runtime, and the preset plugin subscription. For an overview and downloads see the [README](../README_EN.md); for company rollouts see the [enterprise deployment guide](enterprise.md).
 
 ## Install on Linux x64
 
@@ -22,34 +22,15 @@ If FUSE 2 is missing, Ubuntu 24.04 users can install `libfuse2t64`. Alternativel
 
 The current validation environment is Ubuntu 24.04 under WSL, with X11 and WSLg Wayland checks. Other distributions and full native GNOME/KDE desktop behavior need separate validation; the AppImage format does not establish compatibility with every Linux system. Tray integration, system notifications, and input methods depend on the desktop environment.
 
-## Connection modes
+**Enterprise mode keyring requirement:** Joining an organisation on Linux requires a working system keyring service (such as GNOME Keyring, KWallet, or a `libsecret`-compatible daemon) to encrypt enterprise credentials. Without an active keyring, the client refuses plaintext fallback and asks you to enable a system keyring first.
 
-| Mode | Behavior |
-|---|---|
-| **Smart** (default) | Tries a running official instance, a `dsh` on PATH, an npx-cached package, then the bundled runtime. |
-| **Custom** | Connects to a specified Web UI address without starting a local runtime. |
+## Local runtime and settings
 
-Smart mode uses only runtimes already on the machine. It does not download or install Node.js. Connection settings can disable individual sources, but at least one must remain. The desktop client uses an isolated `~/.dsmatrix/dsh` data directory and does not reuse instances running on CLI/browser `~/.dsh`, so an installed, npx-cached, or bundled runtime must remain enabled. Source changes are staged until **Apply and reconnect** is selected. Unapplied changes can be undone.
+The client runs the bundled official `@deepseek-ai/dsh` runtime (`desktop-host`) against its isolated `~/.dsmatrix/dsh` directory on a loopback address with an OS-assigned port. It does not reuse external CLI or browser instances running on `~/.dsh`, and requires no separate Node.js installation or manual port setup.
 
-For local services, automatic port selection tries 3080, then 13080, then an OS-assigned port. A fixed port can also be configured. A fixed port does not change automatically when occupied.
+Open **Desktop settings** from the sidebar, the tray menu, the macOS/Linux application menu, or with `Cmd+,` on macOS and `Ctrl+,` on Windows/Linux to manage personal data and legacy import, the bundled plugin marketplace, outbound network proxy (System / Custom / Direct), plugin npm registries, Agent Python runtime, organisation onboarding, and client updates.
 
-Open **Desktop settings** from the tray menu, the macOS/Linux application menu, or with `Cmd+,` on macOS and `Ctrl+,` on Windows/Linux.
-
-![Desktop settings: connection mode, runtime sources, and version information](images/dsh-desktop-setting.png)
-
-Connection status values:
-
-| Status | Meaning |
-|---|---|
-| Already running | Reuses a user-started instance |
-| Client-started · bundled | Uses the runtime in the installer |
-| Client-started · npx cache | Uses the npx-cached runtime |
-| Client-started · installed | Uses the `dsh` on PATH |
-| Custom address | Connects to an address without starting a runtime |
-
-Client-started Web UIs use a loopback address. A Custom address can connect to a Web UI you manage; that deployment must provide authentication and network access. The client saves only the scheme, host, and port, dropping paths, query parameters, and fragments. For connections across machines, consult the [official documentation](https://github.com/deepseek-ai/deepseek-harness) for your runtime version.
-
-See the [development guide](development.md#source-setup) for runtime selection, port, and authentication details.
+See the [development guide](development.md#source-setup) for source build and runtime details.
 
 ## Data and security
 
@@ -78,7 +59,7 @@ Security controls include:
 - Restricts navigation to the current Web UI origin and opens external links in the system browser.
 - Ignores environment overrides for update sources, data directories, and connection probes in packaged builds by default, unless unsafe debugging is explicitly enabled.
 - Validates update metadata and installer filenames and verifies installer SHA-256.
-- Allows capabilities such as file picking and voice input for client-managed local Web UIs; reused instances and Custom addresses receive more restricted permissions. Cross-origin frames, USB/HID/serial, geolocation, display capture, and storage escalation are denied by default.
+- Allows capabilities such as file picking and voice input for client-managed local Web UIs; cross-origin frames, USB/HID/serial, geolocation, display capture, and storage escalation are denied by default.
 - The preset subscription only writes an index address. The plugin list is fetched only when you open the Discover page, and the client never installs a plugin for you.
 
 Windows installers support system notifications. Linux uses Chromium notifications. Current macOS packages are not fully signed, so notifications fall back to Dock badges, Dock attention, and in-app notices.
@@ -88,11 +69,10 @@ Use of this client remains subject to the terms and privacy policies of DeepSeek
 ## Desktop behavior
 
 - Closing the main window keeps the app running; reopen it from the tray or menu bar. On Linux without a tray, launch the installed app or the same AppImage again to restore the window. Use **Application → Quit** in the window menu or `Ctrl+Q` to exit.
-- **Restart client** restarts client-managed local runtimes but does not stop a `dsh web` process started by the user.
+- **Restart client** restarts the client-managed local runtime.
 - A local Web UI that exits unexpectedly receives a limited number of restart attempts.
 - After system resume or a long idle, an invalid page reloads after the service becomes available.
-- If a reused Smart-mode instance disappears, the client can try other enabled sources. A failed Custom address does not switch automatically.
-- Uses runtime locks and local service probes to avoid starting duplicate runtimes on the same `DSH_HOME`. If it cannot safely adopt or stop an old process, it refuses to start a new one. These checks cannot stop users from launching additional instances through other terminals or tools.
+- Uses runtime locks to avoid starting duplicate runtimes on the same `DSH_HOME`. If it cannot safely adopt or stop an old process, it refuses to start a new one.
 - If plugins prevent startup, remove the confirmed problematic plugins and retry.
 
 Release builds check GitHub Releases (`dsmatrix-latest.json`) after startup and do not repeat automatic checks within 12 hours. Manual checks are available from settings, the tray, and the macOS/Linux application menu.
@@ -115,7 +95,7 @@ On Linux, updates download and verify the current package format (DEB or AppImag
   - In personal mode, when no usable local Python 3.10+ is found (or only Windows Store / macOS CLT placeholders exist), the client automatically imports the built-in Python 3.12 and office libraries in the background after the window opens. If a local Python 3.10+ is already installed, nothing is imported automatically; if it lacks office libraries, switch **Python source** to **Prefer built-in** under **Desktop settings → Agent runtime**.
   - **Desktop settings → Agent runtime** shows Python status, office library availability, pack version and trust origin, and actions to **Import runtime pack** (signed packs only), **Repair**, **Remove** (which disables auto-import), and **Copy environment info**.
   - **Do not extract runtime zip files manually in Finder or File Explorer** — that attaches macOS quarantine attributes or Windows MOTW markers; always import through Desktop settings.
-  - **Known limitations**: LibreOffice (`soffice`) and Poppler (`pdftoppm`) are not bundled; the runtime directory is read-only under the sandbox so Agent commands cannot `pip install` extra packages offline; applies only to `dsh` instances launched by the desktop client (not reused terminal instances or Custom remote URLs); macOS Intel (x64) and Linux installers do not bundle an offline Python runtime; matplotlib's first run builds its font cache in the temp directory and may take a few extra seconds.
+  - **Known limitations**: LibreOffice (`soffice`) and Poppler (`pdftoppm`) are not bundled; the runtime directory is read-only under the sandbox so Agent commands cannot `pip install` extra packages offline; macOS Intel (x64) and Linux installers do not bundle the offline office-library Python pack; matplotlib's first run builds its font cache in the temp directory and may take a few extra seconds.
 
 See [Desktop client architecture](desktop-client-architecture.md) and the [development guide](development.md) for implementation details.
 
@@ -136,7 +116,6 @@ Rules:
 
 - **Added once.** Once on first initialization of the personal data directory (`~/.dsmatrix/dsh`). If you remove the subscription or turn the Custom plugin market off, the client does not add it back.
 - **Your configuration wins.** If the profile already configures the Custom plugin market, the client changes nothing.
-- **Only for runtimes the client starts.** Reusing a running local instance or connecting to a Custom address leaves that service's configuration alone.
 - The edits are the bundle list in `~/.dsmatrix/dsh/profiles/desktop/package.json` and one commented block appended to `cordis.patch.yml`; existing content and comments are kept as they are.
 
 **Bundled plugin marketplace & upgrading:** the installer bundles [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) (`dsh-market-pro`). When the client starts the local service it seeds the market into the desktop profile and registers its exact version as a profile dependency, so it appears in the official **Plugins → Installed** list and supports official update checks, upgrades, disabling, and uninstalling. Client upgrades update copies still owned by the client; once you upgrade it through the official plugin manager, ownership transfers to you and the client will not overwrite or downgrade it. If you disable or uninstall it from the official Plugins page, the client respects that across restarts; reinstall it from Plugins or toggle the switch off and back on under **Desktop settings → Personal data → Bundled plugin marketplace** to restore the bundled copy. To opt out, turn that switch off and the next client-managed launch removes the client-owned copy. Legacy `safer-dsh-market` is not carried into DSMatrix automatically; if present manually, uninstall it from the Plugins page first so it does not block DSH Market Pro.

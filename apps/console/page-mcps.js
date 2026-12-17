@@ -174,14 +174,14 @@ function mcpPickerDialog(ctx, existingIds, attributeKeys = []) {
         if (!parsed) return
         event.preventDefault()
         close()
-        if (parsed.length === 1) void mcpDialog(ctx, { pasted: parsed[0] }, attributeKeys)
+        if (parsed.length === 1) void mcpDialog(ctx, { pasted: parsed[0], existingIds }, attributeKeys)
         else void batchPasteSaveDialog(ctx, parsed, existingIds)
       })
       const draw = () => {
         const q = query.trim().toLowerCase()
         const matched = MCP_PRESETS.filter(p => q === '' || p.id.includes(q) || p.title.toLowerCase().includes(q) || loc(p.description).toLowerCase().includes(q))
         host.replaceChildren(h('div', { class: 'preset-grid' }, matched.map(preset => h('button', {
-          type: 'button', class: 'preset-tile', onclick: () => { close(); void mcpDialog(ctx, { preset }, attributeKeys) },
+          type: 'button', class: 'preset-tile', onclick: () => { close(); void mcpDialog(ctx, { preset, existingIds }, attributeKeys) },
         },
         h('span', { class: 'preset-tile-name' }, preset.title),
         h('span', { class: 'preset-tile-note' }, loc(preset.description))))))
@@ -192,7 +192,7 @@ function mcpPickerDialog(ctx, existingIds, attributeKeys = []) {
           h('div', { class: 'paste-bar' },
             search,
             button(t('粘贴 JSON'), { iconName: 'copy', onclick: () => { close(); void pasteImportDialog(ctx, existingIds, attributeKeys) } }),
-            button(t('自定义 MCP'), { iconName: 'plus', onclick: () => { close(); void mcpDialog(ctx, {}, attributeKeys) } })),
+            button(t('自定义 MCP'), { iconName: 'plus', onclick: () => { close(); void mcpDialog(ctx, { existingIds }, attributeKeys) } })),
           h('div', { class: 'preset-group-title' }, t('常用官方 MCP 预设')),
           host,
         ],
@@ -218,7 +218,7 @@ function pasteImportDialog(ctx, existingIds, attributeKeys = []) {
       const next = button(t('识别并导入'), { kind: 'primary', disabled: true, onclick: () => {
         if (!parsed) return
         close()
-        if (parsed.length === 1) void mcpDialog(ctx, { pasted: parsed[0] }, attributeKeys)
+        if (parsed.length === 1) void mcpDialog(ctx, { pasted: parsed[0], existingIds }, attributeKeys)
         else void batchPasteSaveDialog(ctx, parsed, existingIds)
       } })
       input.addEventListener('input', () => {
@@ -256,12 +256,36 @@ function batchPasteSaveDialog(ctx, entries, existingIds) {
       drawDist()
       const save = button(tf('导入 {n} 个 MCP', { n: selected.size }), { kind: 'primary', disabled: selected.size === 0, onclick: () => busy(save, async () => {
         const chosen = entries.filter(e => selected.has(e.name))
+        let importedCount = 0
+        const skippedConflicts = []
         for (const entry of chosen) {
-          await api('PUT', '/admin/api/mcps/' + encodeURIComponent(entry.name), {
-            title: entry.title, description: entry.description, distribution, config: entry.config,
-          })
+          const allowOverwrite = conflicts.has(entry.name)
+          try {
+            await api('PUT', '/admin/api/mcps/' + encodeURIComponent(entry.name), {
+              title: entry.title,
+              description: entry.description,
+              distribution,
+              config: entry.config,
+              ...!allowOverwrite && { createOnly: true },
+            })
+            importedCount += 1
+          } catch (error) {
+            if (!allowOverwrite && error?.status === 409 && error?.code === 'mcp_already_exists') {
+              skippedConflicts.push(entry.name)
+              continue
+            }
+            throw error
+          }
         }
-        toast(tf('已导入 {n} 个 MCP 服务', { n: chosen.length }))
+        if (skippedConflicts.length > 0) {
+          toast(tf('已导入 {n} 个 MCP 服务，{skipped} 个因 ID 已存在被跳过：{names}', {
+            n: importedCount,
+            skipped: skippedConflicts.length,
+            names: skippedConflicts.join('、'),
+          }))
+        } else {
+          toast(tf('已导入 {n} 个 MCP 服务', { n: importedCount }))
+        }
         close(true)
         ctx.refresh()
       }) })
@@ -286,7 +310,7 @@ function batchPasteSaveDialog(ctx, entries, existingIds) {
   })
 }
 
-function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
+function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKeys = []) {
   const srcConfig = item?.config ?? pasted?.config ?? preset?.config ?? { transport: 'streamable-http', url: '' }
   const creating = item === undefined
   const draft = {
@@ -353,16 +377,10 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
           if (ruleErr !== '') firstInvalid ??= identityError
         }
         if (firstInvalid) { firstInvalid.focus?.(); return }
-        if (creating) {
-          const existing = await api('GET', '/admin/api/mcps/' + encodeURIComponent(id)).catch((error) => {
-            if (error.status === 404) return null
-            throw error
-          })
-          if (existing !== null) {
-            setFieldError(idInput, idError, tf('MCP ID「{id}」已存在，请换一个 ID 或在列表编辑', { id }))
-            idInput?.focus()
-            return
-          }
+        if (creating && existingIds?.has(id)) {
+          setFieldError(idInput, idError, tf('MCP ID「{id}」已存在，请换一个 ID 或在列表编辑', { id }))
+          idInput?.focus()
+          return
         }
         const headers = textToKv(draft.headersText)
         const env = textToKv(draft.envText)
@@ -371,14 +389,24 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
           ? { name: id, transport: 'streamable-http', url: draft.url.trim(), ...Object.keys(headers).length > 0 && { headers }, enabled: draft.enabled }
           : { name: id, transport: 'stdio', command: draft.command.trim(), ...args.length > 0 && { args }, ...Object.keys(env).length > 0 && { env }, ...draft.cwd.trim() && { cwd: draft.cwd.trim() }, enabled: draft.enabled }
         const proxy = draft.transport === 'streamable-http' && draft.proxy
-        await api('PUT', '/admin/api/mcps/' + encodeURIComponent(id), {
-          title: draft.title.trim() || id,
-          description: draft.description,
-          distribution: draft.distribution,
-          proxy,
-          identityHeaders: proxy ? identityHeaders : [],
-          config,
-        })
+        try {
+          await api('PUT', '/admin/api/mcps/' + encodeURIComponent(id), {
+            title: draft.title.trim() || id,
+            description: draft.description,
+            distribution: draft.distribution,
+            proxy,
+            identityHeaders: proxy ? identityHeaders : [],
+            config,
+            ...creating && { createOnly: true },
+          })
+        } catch (error) {
+          if (creating && error?.status === 409 && error?.code === 'mcp_already_exists') {
+            setFieldError(idInput, idError, tf('MCP ID「{id}」已存在，请换一个 ID 或在列表编辑', { id }))
+            idInput?.focus()
+            return
+          }
+          throw error
+        }
         toast(creating
           ? (draft.distribution === 'everyone'
             ? t('已添加 MCP，在线设备将自动同步')
@@ -431,7 +459,7 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
                 h('div', { class: 'check-desc' }, t('开启后，真实地址与密钥仅保存在服务端，客户端改由服务端转发请求，并支持权限校验、调用限额与用量统计')))),
             ctx.me.gateway !== 'direct' ? t('仅内置托管模式（DSMATRIX_GATEWAY=direct）支持 MCP 服务端代理') : null),
             draft.proxy && field(t('透传员工身份头（服务端注入，防篡改）'), h('div', {},
-              ...draft.identityHeaders.map((rule, index) => h('div', { class: 'field-row', style: 'grid-template-columns: 1fr 1.4fr auto auto; align-items: center; margin-bottom: 8px;' },
+              ...draft.identityHeaders.map((rule, index) => h('div', { class: 'field-row mcp-identity-row' },
                 h('input', {
                   class: 'mono', value: rule.header, placeholder: 'X-Employee-Id',
                   oninput: (e) => { rule.header = e.target.value; identityError.textContent = '' },
@@ -441,19 +469,18 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
                   onfocus: () => { lastTemplateInput = index },
                   oninput: (e) => { rule.value = e.target.value; lastTemplateInput = index; identityError.textContent = '' },
                 }),
-                h('label', { class: 'title-line', style: 'font-size: 13px; white-space: nowrap; cursor: pointer;' },
+                h('label', { class: 'title-line mcp-required-toggle' },
                   h('input', { type: 'checkbox', checked: rule.required, onchange: (e) => { rule.required = e.target.checked } }),
                   t('必填')),
                 button(t('删除'), { kind: 'small ghost', onclick: () => { draft.identityHeaders.splice(index, 1); draw() } }))),
-              h('div', { class: 'title-line', style: 'margin-top: 6px; flex-wrap: wrap;' },
+              h('div', { class: 'title-line mcp-identity-actions' },
                 button(t('添加身份头'), { kind: 'small', iconName: 'plus', onclick: () => {
                   draft.identityHeaders.push(draft.identityHeaders.length === 0 ? { header: 'X-Employee-Id', value: '{{user.attr.employee_id}}', required: true } : { header: '', value: '', required: false })
                   draw()
                 } }),
                 ...templateVars.map(token => h('button', {
                   type: 'button',
-                  class: 'chip mono',
-                  style: 'cursor: pointer; margin: 0;',
+                  class: 'chip mono mcp-var-chip',
                   title: t('点击插入变量'),
                   onclick: () => insertVar(token),
                 }, token)))),

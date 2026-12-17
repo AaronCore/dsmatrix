@@ -35,6 +35,7 @@ export interface AgentRuntimeDiagnosticsView {
   platform?: 'win-x64' | 'mac-arm64'
   supportedPlatform: boolean
   hasBuiltinPack?: boolean
+  bundledHasOfficeLibraries?: boolean
   managedByUnifiedRuntime?: boolean
   mode: 'bundled' | 'local-first'
   enterpriseActive: boolean
@@ -284,6 +285,10 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
   const effectiveSource: 'auto' | 'bundled' = effectiveBundled ? 'bundled' : 'auto'
   const sourceLocked = a.enterpriseActive || !a.supportedPlatform
 
+  const canUseBuiltinSource = a.supportedPlatform && a.hardened !== true && (a.hasBuiltinPack !== false || a.enterpriseActive)
+  const builtinHasOfficeLibs = a.bundledHasOfficeLibraries ?? (a.platform !== undefined)
+  const canOfferBuiltinForOffice = canUseBuiltinSource && builtinHasOfficeLibs
+
   let sourceNote: string
   if (a.enterpriseActive) {
     sourceNote = (chinese ? '由组织管理：当前策略为 ' : 'Managed by your organisation: ')
@@ -295,18 +300,24 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
       ? '本平台暂不提供内置运行时，使用本机 Python 3.10+'
       : 'No built-in runtime on this platform; using local Python 3.10+'
   } else if (a.personalPythonSource === 'bundled') {
-    sourceNote = chinese
-      ? '内置优先：始终使用客户端离线 Python 3.12 与完整办公库，不依赖本机环境'
-      : 'Prefer built-in: always use the bundled offline Python 3.12 and office libraries'
+    sourceNote = builtinHasOfficeLibs
+      ? (chinese
+        ? '内置优先：始终使用客户端离线 Python 3.12 与完整办公库，不依赖本机环境'
+        : 'Prefer built-in: always use the bundled offline Python 3.12 and office libraries')
+      : (chinese
+        ? '内置优先：始终使用客户端内置 Python 运行脚本，不依赖本机环境'
+        : 'Prefer built-in: always use the client\'s built-in Python without relying on local Python')
   } else {
-    sourceNote = chinese
-      ? '自动：本机有 Python 3.10+ 时优先用本机，否则自动导入内置运行时'
-      : 'Auto: use local Python 3.10+ when available, else auto-import built-in runtime'
+    sourceNote = a.managedByUnifiedRuntime === true
+      ? (chinese
+        ? '自动：本机有 Python 3.10+ 时优先用本机，否则自动使用内置运行时'
+        : 'Auto: use local Python 3.10+ when available, else use the built-in runtime')
+      : (chinese
+        ? '自动：本机有 Python 3.10+ 时优先用本机，否则自动导入内置运行时'
+        : 'Auto: use local Python 3.10+ when available, else auto-import built-in runtime')
   }
-
-  const canUseBuiltinSource = a.supportedPlatform && a.hardened !== true && (a.hasBuiltinPack !== false || a.enterpriseActive)
   const caps = a.capabilities ?? (
-    py.kind === 'bundled'
+    py.kind === 'bundled' && a.officeLibraries === 'ready'
       ? { word: true, excel: true, ppt: true, pdf: true, data: true }
       : a.officeLibraries === 'ready'
         ? { word: true, excel: true, ppt: true, pdf: false, data: false }
@@ -346,27 +357,42 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
       : 'First-time extraction runs quietly in the background (duration depends on disk speed and antivirus scanning). You can browse or chat normally; it activates automatically with no restart needed.'
   } else if (py.kind === 'bundled') {
     heroTone = 'ok'
-    heroTitle = chinese ? '环境已就绪，可直接运行 Python 与办公文档任务' : 'Ready for Python scripts and office documents'
-    heroSummary = chinese
-      ? '已启用离线签名 Python 与完整 Word / Excel / PPT / PDF / 数据分析库，无需联网或手动配置环境。'
-      : 'Signed offline Python and full Word / Excel / PPT / PDF / data libraries are active.'
+    if (a.officeLibraries === 'ready') {
+      heroTitle = chinese ? '环境已就绪，可直接运行 Python 与办公文档任务' : 'Ready for Python scripts and office documents'
+      heroSummary = chinese
+        ? '已启用离线签名 Python 与完整 Word / Excel / PPT / PDF / 数据分析库，无需联网或手动配置环境。'
+        : 'Signed offline Python and full Word / Excel / PPT / PDF / data libraries are active.'
+    } else {
+      heroTitle = chinese ? '内置 Python 已就绪（未包含离线办公文档库）' : 'Built-in Python is ready (without offline office libraries)'
+      heroSummary = sourceLocked
+        ? (chinese
+          ? '当前由组织策略强制使用客户端内置 Python 运行脚本，不含离线 Word / Excel / PPT / PDF 处理库。'
+          : 'Your organisation policy requires the client\'s built-in Python without offline Word / Excel / PPT / PDF libraries.')
+        : (chinese
+          ? '当前正在使用客户端内置 Python 运行脚本，不含离线 Word / Excel / PPT / PDF 处理库；如需处理办公文档，可切回「自动」并在本机 Python 中安装对应库。'
+          : 'Using the client\'s built-in Python without offline Word / Excel / PPT / PDF libraries. Switch to Auto and install them in local Python if needed.')
+    }
   } else if (py.kind === 'local' && a.officeLibraries === 'ready') {
     heroTone = 'ok'
     heroTitle = chinese ? '本机 Python 与办公库均已就绪' : 'Local Python and office libraries are ready'
-    heroSummary = chinese
-      ? '当前正在使用本机 Python 运行脚本。如需与官方完全一致的离线环境，也可随时切换为「内置优先」。'
-      : 'Using your local Python environment. You can switch to Prefer built-in any time for an isolated offline environment.'
+    heroSummary = canOfferBuiltinForOffice
+      ? (chinese
+        ? '当前正在使用本机 Python 运行脚本。如需与官方完全一致的离线环境，也可随时切换为「内置优先」。'
+        : 'Using your local Python environment. You can switch to Prefer built-in any time for an isolated offline environment.')
+      : (chinese
+        ? '当前正在使用本机 Python 运行脚本与办公文档任务。'
+        : 'Using your local Python environment for scripts and office documents.')
   } else if (py.kind === 'local') {
     heroTone = 'warn'
     heroTitle = chinese ? '本机 Python 缺少办公文档处理库' : 'Local Python is missing office document libraries'
-    heroSummary = canUseBuiltinSource && !a.enterpriseActive
+    heroSummary = canOfferBuiltinForOffice && !a.enterpriseActive
       ? (chinese
         ? '本机已检测到 Python，但未安装 Word / Excel / PPT 处理库。点击下方按钮一键启用内置离线运行时，免装包、免配置。'
         : 'Local Python was found without office libraries. Switch to the built-in offline runtime in one click — no pip install needed.')
       : (chinese
         ? '当前本机 Python 未安装 openpyxl / python-docx / python-pptx，Agent 处理办公文档时可能会失败。'
         : 'openpyxl / python-docx / python-pptx are missing from your local Python.')
-    if (canUseBuiltinSource && !a.enterpriseActive) {
+    if (canOfferBuiltinForOffice && !a.enterpriseActive) {
       primaryCta = 'enable-builtin'
       primaryCtaLabel = chinese ? '一键启用内置运行时' : 'Enable Built-in Runtime'
     }

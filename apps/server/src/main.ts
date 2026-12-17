@@ -38,7 +38,13 @@ if (process.argv[2] === 'recover-admin') {
       console.warn('[server] Formal sign-in methods are already configured alongside DSMATRIX_DEV_LOGIN=1. Set DSMATRIX_DEV_LOGIN=0 and restart before production use.')
     }
   }
-  if (config.bootstrapToken !== undefined) console.warn('[server] DSMATRIX_BOOTSTRAP_TOKEN is set: remove it once an administrator can sign in through a formal sign-in method.')
+  if (config.bootstrapToken !== undefined) {
+    if (signIn.bootstrapOpen) {
+      console.warn('[server] DSMATRIX_BOOTSTRAP_TOKEN is set: remove it once an administrator can sign in through a formal sign-in method.')
+    } else {
+      console.log('[server] DSMATRIX_BOOTSTRAP_TOKEN is no longer active because an administrator has already signed in through a formal sign-in method; you can remove it from the environment.')
+    }
+  }
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => { void app.close().finally(() => process.exit(0)) })

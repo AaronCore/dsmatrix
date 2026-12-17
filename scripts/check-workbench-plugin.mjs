@@ -187,8 +187,51 @@ try {
     },
   }
   let statusListener
+  let navigateListener
+  let quotasCallCount = 0
+  let quotasResponse = { ok: true, timeZone: 'UTC', quotas: [] }
+  let pendingQuotasHandler = null
+  const titleObservers = []
+  let fakeDocTitle = '工作区 — DSH 本地构建'
+  let titleSetCount = 0
+  const fakeTitleEl = { tagName: 'TITLE' }
+  const fakeStyles = new Map()
+  const fakeDocument = {
+    documentElement: { lang: 'en-US' },
+    head: {
+      tagName: 'HEAD',
+      appendChild: (el) => { if (el.id) fakeStyles.set(el.id, el); return el },
+    },
+    getElementById: (id) => fakeStyles.get(id) ?? null,
+    createElement: (tag) => ({
+      tagName: tag.toUpperCase(),
+      id: '',
+      textContent: '',
+      remove() { if (this.id) fakeStyles.delete(this.id) },
+    }),
+    querySelector: (selector) => (selector === 'title' ? fakeTitleEl : null),
+    get title() { return fakeDocTitle },
+    set title(val) {
+      titleSetCount += 1
+      assert.ok(titleSetCount < 50, `title write recursion exceeded limit (${val})`)
+      fakeDocTitle = val
+      for (const obs of titleObservers) {
+        if (obs.target === fakeTitleEl) obs.cb()
+      }
+    },
+  }
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; this.target = null }
+    observe(target) { this.target = target; titleObservers.push(this) }
+    disconnect() {
+      const idx = titleObservers.indexOf(this)
+      if (idx >= 0) titleObservers.splice(idx, 1)
+    }
+  }
   const fakeWindow = {
     __ModuleLoader__: { load: (entry) => { loadedModule = entry } },
+    document: fakeDocument,
+    MutationObserver: FakeMutationObserver,
     desktop: {
       platform: 'win32',
       versions: { electron: '44', chrome: '130', node: '22' },
@@ -196,7 +239,11 @@ try {
         getStatus: async () => enterpriseStatus,
         enterpriseSkills: async () => ({ ok: true, skills: [] }),
         enterpriseMcps: async () => ({ ok: true, mcps: [] }),
-        enterpriseQuotas: async () => ({ ok: true, timeZone: 'UTC', quotas: [] }),
+        enterpriseQuotas: async () => {
+          quotasCallCount += 1
+          if (pendingQuotasHandler !== null) return pendingQuotasHandler()
+          return quotasResponse
+        },
         subscribe: (listener) => { statusListener = listener; return () => {} },
         setTrayIconEnabled: async (enabled) => ({ saved: true, trayIconEnabled: enabled }),
       },
@@ -216,11 +263,16 @@ try {
       },
       workbench: {
         notifyMounted: () => {},
-        onNavigate: () => () => {},
+        onNavigate: (listener) => { navigateListener = listener; return () => {} },
       },
     },
   }
-  vm.runInNewContext(clientBundle, { window: fakeWindow, globalThis: fakeWindow })
+  vm.runInNewContext(clientBundle, {
+    window: fakeWindow,
+    globalThis: fakeWindow,
+    document: fakeDocument,
+    MutationObserver: FakeMutationObserver,
+  })
   assert.ok(loadedModule !== undefined && typeof loadedModule.factory === 'function')
 
   const jsxStub = (type, props) => ({ type, props })
@@ -282,9 +334,112 @@ try {
   assert.equal(registrations.find(r => r.options.name === 'settings.section'), undefined, 'settings.section must never register in enterprise mode')
   assert.equal(sidebarReg.options.label(), 'Acme Space')
 
+  // Verify document.title guard handles suffix format, prefix format, and appName starting with DeepSeek Harness without recursion.
+  assert.equal(fakeDocTitle, '工作区 — Acme AI', 'initial suffix title is rewritten to active enterprise appName')
+  fakeDocument.title = 'DeepSeek Harness'
+  assert.equal(fakeDocTitle, 'Acme AI', 'upstream title is rewritten via MutationObserver')
+  statusListener?.({
+    ...enterpriseStatus,
+    enterprise: {
+      ...enterpriseStatus.enterprise,
+      branding: { appName: 'DeepSeek Harness Enterprise', workbenchTitle: 'Acme Space' },
+    },
+  })
+  fakeDocument.title = '会话 A — DeepSeek Harness'
+  assert.equal(fakeDocTitle, '会话 A — DeepSeek Harness Enterprise', 'appName starting with DeepSeek Harness does not recurse infinitely')
+  titleSetCount = 0
+  fakeDocument.title = 'DeepSeek Harness Enterprise · Chat'
+  assert.equal(fakeDocTitle, 'DeepSeek Harness Enterprise · Chat', 'brand prefix followed by middle-dot stays stable without recursion')
+  assert.equal(titleSetCount, 1)
+  titleSetCount = 0
+  fakeDocument.title = 'DeepSeek Harness Enterprise: Settings'
+  assert.equal(fakeDocTitle, 'DeepSeek Harness Enterprise: Settings', 'brand prefix followed by colon stays stable without recursion')
+  assert.equal(titleSetCount, 1)
+  statusListener?.({
+    ...enterpriseStatus,
+    enterprise: {
+      ...enterpriseStatus.enterprise,
+      branding: { appName: 'DSMatrix Pro', workbenchTitle: 'Acme Space' },
+    },
+  })
+  titleSetCount = 0
+  fakeDocument.title = 'DSMatrix: Settings'
+  assert.equal(fakeDocTitle, 'DSMatrix Pro: Settings', 'prefix brand rewrite with colon boundary updates once without recursion')
+  assert.equal(titleSetCount, 2)
+  statusListener?.(enterpriseStatus)
+
   const mainProps = mainReg.options.inject()
   assert.equal(typeof mainProps.onRepinToSidebar, 'function')
   assert.equal(mainProps.hooks.workbench.getSnapshot().sidebarPinned, true)
+  // Switching to quotas / overview tab and navigating back refreshes /v1/quotas and deduplicates concurrent calls.
+  const callsBeforeTab = quotasCallCount
+  quotasResponse = {
+    ok: true,
+    timeZone: 'Asia/Shanghai',
+    quotas: [{
+      id: 'q-min-1',
+      targetType: 'llm',
+      targetId: null,
+      scopeType: 'member_default',
+      period: 'minute',
+      metric: 'requests',
+      amount: 1,
+      used: 1,
+      resetAt: null,
+      spent: true,
+      action: 'block',
+      fallbackModel: null,
+    }],
+  }
+  mainProps.onSelectTab('quotas')
+  void mainProps.onLoadQuotas() // concurrent call must share in-flight promise
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  assert.equal(quotasCallCount, callsBeforeTab + 1, 'selecting quotas tab + concurrent call deduplicate to 1 fetch')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().quotas.length, 1)
+  assert.equal(mainProps.hooks.workbench.getSnapshot().quotas[0].spent, true)
+  mainProps.onSelectTab('overview')
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  assert.equal(quotasCallCount, callsBeforeTab + 2, 'switching back to overview tab refreshes quotas')
+  navigateListener?.({ target: 'workbench' })
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  assert.equal(quotasCallCount, callsBeforeTab + 3, 'navigating to workbench on overview tab refreshes quotas')
+
+  // Switching to personal mode while enterpriseQuotas is in flight must clear quotasInFlight so re-login still refreshes.
+  let releaseInFlightQuotas
+  pendingQuotasHandler = () => new Promise((resolve) => { releaseInFlightQuotas = resolve })
+  const callsBeforeSwitch = quotasCallCount
+  mainProps.onSelectTab('quotas')
+  assert.equal(quotasCallCount, callsBeforeSwitch + 1)
+  statusListener?.({ ...enterpriseStatus, mode: 'local', enterprise: { mode: 'personal', personalAllowed: true } })
+  releaseInFlightQuotas(quotasResponse)
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  pendingQuotasHandler = null
+  statusListener?.(enterpriseStatus)
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  const callsAfterReLogin = quotasCallCount
+  const freshQuotaId = 'q-after-relogin'
+  quotasResponse = {
+    ok: true,
+    timeZone: 'Asia/Shanghai',
+    quotas: [{
+      id: freshQuotaId,
+      targetType: 'llm',
+      targetId: null,
+      scopeType: 'member_default',
+      period: 'day',
+      metric: 'requests',
+      amount: 10,
+      used: 2,
+      resetAt: null,
+      spent: false,
+      action: 'block',
+      fallbackModel: null,
+    }],
+  }
+  mainProps.onSelectTab('quotas')
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  assert.equal(quotasCallCount, callsAfterReLogin + 1, 're-entering enterprise mode after in-flight cancellation must not stay stuck on stale quotasInFlight')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().quotas[0]?.id, freshQuotaId)
   assert.equal(mainProps.isChinese(), true)
   currentLocale = { active: 'en-US', revision: 2 }
   assert.equal(mainProps.isChinese(), false)
@@ -727,6 +882,99 @@ try {
     globalThis.document = prevDocument
   }
   assert.equal(modalFocusCount, 0) // useEffect ran synchronously during render before ref assignment, cleanup/listener verified above
+
+  // Verify real buildAgentRuntimeDiagnosticsView + buildDeviceAgentRuntimeReport + describeAgentRuntime consistency on Linux (bundled Python without offline office libs).
+  const agentRuntimeOut = join(tempDir, 'agent-runtime.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'pro', 'agent-runtime', 'index.ts')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: agentRuntimeOut,
+    logLevel: 'silent',
+  })
+  const agentRuntimeMod = await import(pathToFileURL(agentRuntimeOut).href)
+  const linuxBundledState = {
+    primaryRuntimeDir: '/opt/DSMatrix/runtime/primary-runtime',
+    effectivePrimaryRuntime: '/opt/DSMatrix/runtime/primary-runtime',
+    pythonExecutable: '/opt/DSMatrix/runtime/primary-runtime/dependencies/python/bin/python3',
+    bundledReady: true,
+    pythonVersion: '3.12.14',
+    mode: 'bundled',
+    packages: {},
+    legacyCleanup: { legacyDir: '/tmp/legacy', present: false },
+  }
+  const linuxReport = agentRuntimeMod.buildDeviceAgentRuntimeReport(linuxBundledState, undefined, undefined, 'linux', 'x64')
+  const linuxView = agentRuntimeMod.buildAgentRuntimeDiagnosticsView({
+    state: linuxBundledState,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'bundled',
+    autoImportDisabled: false,
+    platform: 'linux',
+    arch: 'x64',
+  })
+  assert.equal(linuxView.supportedPlatform, true)
+  assert.equal(linuxView.bundledHasOfficeLibraries, false)
+  assert.equal(linuxView.trust, undefined)
+  assert.equal(linuxReport.trust, undefined, 'device report and diagnostics view agree on omitting official-signed on Linux')
+  assert.equal(linuxReport.officeLibraries, linuxView.officeLibraries)
+  const linuxBundledModel = helpers.describeAgentRuntime(linuxView, true)
+  assert.equal(linuxBundledModel.sourceLocked, false, 'Linux bundled Python keeps source toggle unlocked')
+  assert.equal(linuxBundledModel.trustLabel, '', 'Linux bundled Python without signed pack omits official-signed badge')
+  assert.equal(linuxBundledModel.sourceNote.includes('暂不提供'), false, 'Linux bundled Python does not say platform unsupported')
+  assert.equal(linuxBundledModel.heroSummary.includes('完整 Word'), false, 'Linux bundled Python without office libs does not claim full office suite')
+
+  // Linux auto mode with local Python missing office libs must NOT offer a contradictory switch-to-builtin loop.
+  const linuxAutoLocalView = agentRuntimeMod.buildAgentRuntimeDiagnosticsView({
+    state: { ...linuxBundledState, mode: 'local-first' },
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    autoImportDisabled: false,
+    localPython: { kind: 'found', version: '3.12.3', path: '/usr/bin/python3' },
+    localOfficeReady: false,
+    platform: 'linux',
+    arch: 'x64',
+  })
+  const linuxAutoModel = helpers.describeAgentRuntime(linuxAutoLocalView, true)
+  assert.equal(linuxAutoModel.primaryCta, 'none', 'Linux without bundled office libs does not offer enable-builtin CTA')
+
+  // Enterprise-locked Linux bundled runtime must not suggest switching back to Auto.
+  const linuxEntView = agentRuntimeMod.buildAgentRuntimeDiagnosticsView({
+    state: linuxBundledState,
+    enterpriseActive: true,
+    enterpriseEnforced: true,
+    personalPythonSource: 'bundled',
+    autoImportDisabled: false,
+    platform: 'linux',
+    arch: 'x64',
+  })
+  const linuxEntModel = helpers.describeAgentRuntime(linuxEntView, true)
+  assert.equal(linuxEntModel.sourceLocked, true)
+  assert.equal(linuxEntModel.heroSummary.includes('切回「自动」'), false, 'enterprise-locked Linux bundled runtime does not suggest switching to Auto')
+
+  // Windows with bundledHasOfficeLibraries=true must mention offline office libraries in sourceNote even when running local Python without them.
+  const winBundledPreferredView = {
+    platform: 'win-x64',
+    supportedPlatform: true,
+    hasBuiltinPack: true,
+    bundledHasOfficeLibraries: true,
+    managedByUnifiedRuntime: true,
+    mode: 'local-first',
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'bundled',
+    autoImportDisabled: false,
+    python: { kind: 'local', version: '3.12.3', path: 'C:\\Python312\\python.exe' },
+    officeLibraries: 'unavailable',
+    bundledVersion: '3.12.14',
+    integrity: 'ok',
+    repairing: false,
+  }
+  const winBundledModel = helpers.describeAgentRuntime(winBundledPreferredView, true)
+  assert.equal(winBundledModel.sourceNote.includes('完整办公库'), true, 'Windows bundled source note mentions offline office libraries while restart is pending')
+  assert.equal(linuxBundledModel.sourceNote.includes('完整办公库'), false, 'Linux bundled source note omits offline office libraries')
 
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding & ConfirmModal)')
 } finally {

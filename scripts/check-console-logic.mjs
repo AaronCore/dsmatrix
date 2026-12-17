@@ -393,4 +393,23 @@ assert.equal(usageQuery({ ...usageCtx, query: new URLSearchParams('status=fallba
 assert.equal(usageQuery({ ...usageCtx, query: new URLSearchParams('status=not-a-status') }).params.get('status'), null)
 console.log('✓ usage detail status filters include success and are validated before server queries')
 
+// Console scripts and HTML must never emit inline styles (blocked by CSP style-src 'self').
+{
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const consoleDir = new URL('../apps/console/', import.meta.url)
+  const indexHtml = readFileSync(new URL('index.html', consoleDir), 'utf8')
+  assert.equal(/<style\b/i.test(indexHtml), false, 'apps/console/index.html must not contain <style> tags')
+  assert.equal(/\bstyle\s*=/i.test(indexHtml), false, 'apps/console/index.html must not contain inline style attributes')
+  for (const name of readdirSync(consoleDir)) {
+    if (!name.endsWith('.js') || name === 'i18n-en.js') continue
+    const text = readFileSync(new URL(name, consoleDir), 'utf8')
+    assert.equal(/(?:['"]style['"]|\bstyle)\s*:/u.test(text), false, `apps/console/${name} must not use inline style attribute object property`)
+    assert.equal(/\bstyle\s*=\s*['"`]/u.test(text), false, `apps/console/${name} must not embed HTML inline style attribute`)
+    assert.equal(/setAttribute\s*\(\s*['"`]style['"`]/u.test(text), false, `apps/console/${name} must not call setAttribute('style', ...)`)
+    assert.equal(/\.cssText\b/u.test(text), false, `apps/console/${name} must not write .cssText`)
+    assert.equal(/createElement\s*\(\s*['"`]style['"`]/u.test(text), false, `apps/console/${name} must not create <style> elements`)
+  }
+  console.log('✓ console HTML and scripts contain zero inline styles (CSP style-src safe)')
+}
+
 console.log('console-logic: PASS')

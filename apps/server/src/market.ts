@@ -1078,7 +1078,12 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return (await mcps()).find(item => item.id === id)
   }
 
-  async function saveMcp(id: string, input: Record<string, unknown>, actor: string): Promise<{ mcp: LibraryMcp; created: boolean; configChanged: boolean }> {
+  async function saveMcp(
+    id: string,
+    input: Record<string, unknown>,
+    actor: string,
+    options?: { createOnly?: boolean },
+  ): Promise<{ mcp: LibraryMcp; created: boolean; configChanged: boolean }> {
     const title = typeof input['title'] === 'string' && input['title'].trim() !== '' && input['title'].length <= 120 ? input['title'].trim() : undefined
     if (title === undefined) throw new HttpError(400, 'invalid_title')
     const distribution = input['distribution']
@@ -1094,8 +1099,12 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const now = Date.now()
     const serialised = JSON.stringify(serverConfig)
     const storedConfig = sealMcpConfig(serialised)
+    const createOnly = options?.createOnly === true
     const { created, configChanged } = await retryTransaction(db, async (tx) => {
       const current = await tx.get<McpRow>('SELECT * FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+      if (createOnly && current !== undefined) {
+        throw new HttpError(409, 'mcp_already_exists')
+      }
       const proxy = typeof input['proxy'] === 'boolean'
         ? input['proxy']
         : serverConfig.transport === 'stdio'
@@ -1123,8 +1132,18 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       const proxyChanged = current === undefined || (Number(current.proxy) === 1) !== proxy
       const identityHeadersChanged = current === undefined || JSON.stringify(existingIdentityHeaders) !== storedIdentityHeaders
       if (current === undefined) {
-        await tx.run('INSERT INTO market_mcps (tenant_id, id, title, description, distribution, config, proxy, identity_headers, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10)',
-          [tenantId, id, title, description, distribution as string, storedConfig, proxy ? 1 : 0, storedIdentityHeaders, actor, now])
+        if (createOnly) {
+          const inserted = await tx.run(
+            'INSERT INTO market_mcps (tenant_id, id, title, description, distribution, config, proxy, identity_headers, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10) ON CONFLICT (tenant_id, id) DO NOTHING',
+            [tenantId, id, title, description, distribution as string, storedConfig, proxy ? 1 : 0, storedIdentityHeaders, actor, now],
+          )
+          if (inserted === 0) throw new HttpError(409, 'mcp_already_exists')
+        } else {
+          await tx.run(
+            'INSERT INTO market_mcps (tenant_id, id, title, description, distribution, config, proxy, identity_headers, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10)',
+            [tenantId, id, title, description, distribution as string, storedConfig, proxy ? 1 : 0, storedIdentityHeaders, actor, now],
+          )
+        }
       } else {
         await tx.run('UPDATE market_mcps SET title = $1, description = $2, distribution = $3, config = $4, proxy = $5, identity_headers = $6, version = $7, updated_at = $8 WHERE tenant_id = $9 AND id = $10',
           [title, description, distribution as string, storedConfig, proxy ? 1 : 0, storedIdentityHeaders, current.version + (cfgChanged || proxyChanged || identityHeadersChanged ? 1 : 0), now, tenantId, id])

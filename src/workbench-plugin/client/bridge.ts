@@ -104,6 +104,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   let submissionsGeneration = 0
   let mcpsGeneration = 0
   let quotasGeneration = 0
+  let quotasInFlight: Promise<void> | null = null
   let accountGeneration = 0
 
   const refreshStatus = async (): Promise<ConnectionStatus | null> => {
@@ -159,23 +160,33 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const loadQuotas = async (): Promise<void> => {
+    const ent = store.getSnapshot().status?.enterprise
+    if (ent?.mode !== 'server' || ent.user === undefined) return
+    if (quotasInFlight !== null) return quotasInFlight
     const gen = ++quotasGeneration
     store.patch({ quotasLoading: true, quotasError: null })
-    try {
-      const res = await bridge.connection.enterpriseQuotas()
-      if (disposed || gen !== quotasGeneration) return
-      if (!res.ok) throw new Error(res.error ?? 'Failed to load quotas')
-      store.patch({
-        quotas: res.quotas ?? [],
-        quotasTimeZone: res.timeZone ?? 'UTC',
-        quotasLoading: false,
-        quotasLoaded: true,
-        quotasError: null,
-      })
-    } catch (error) {
-      if (disposed || gen !== quotasGeneration) return
-      store.patch({ quotasLoading: false, quotasError: error instanceof Error ? error.message : String(error) })
+    const run = async (): Promise<void> => {
+      try {
+        const res = await bridge.connection.enterpriseQuotas()
+        if (disposed || gen !== quotasGeneration) return
+        if (!res.ok) throw new Error(res.error ?? 'Failed to load quotas')
+        store.patch({
+          quotas: res.quotas ?? [],
+          quotasTimeZone: res.timeZone ?? 'UTC',
+          quotasLoading: false,
+          quotasLoaded: true,
+          quotasError: null,
+        })
+      } catch (error) {
+        if (disposed || gen !== quotasGeneration) return
+        store.patch({ quotasLoading: false, quotasError: error instanceof Error ? error.message : String(error) })
+      } finally {
+        if (quotasInFlight === task) quotasInFlight = null
+      }
     }
+    const task = run()
+    quotasInFlight = task
+    return task
   }
 
   const loadAccount = async (): Promise<void> => {
@@ -222,6 +233,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
 
   const setActiveTab = (tab: WorkbenchTabId): void => {
     store.patch({ activeTab: tab })
+    if (tab === 'quotas' || tab === 'overview') {
+      void loadQuotas()
+    }
   }
 
   const setSidebarPinned = (pinned: boolean): void => {
@@ -243,6 +257,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
         ++submissionsGeneration
         ++mcpsGeneration
         ++quotasGeneration
+        quotasInFlight = null
         ++accountGeneration
         store.patch({
           skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
@@ -292,6 +307,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     setSidebarPinned,
     dispose: (): void => {
       disposed = true
+      ++quotasGeneration
+      quotasInFlight = null
       unsubStatus?.()
       unsubUpdate?.()
     },

@@ -1085,3 +1085,10 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
   .member-hero-actions { margin-left: 0; }
   .state-grid, .scene-grid, .preset-picker-list .checks { grid-template-columns: minmax(0, 1fr); }
 }
+
+.input-w-sm, .field input.input-w-sm { width: 96px; }
+.input-w-md, .field input.input-w-md { width: 110px; }
+.mcp-identity-row { grid-template-columns: 1fr 1.4fr auto auto; align-items: center; margin-bottom: 8px; }
+.mcp-required-toggle { font-size: 13px; white-space: nowrap; cursor: pointer; }
+.mcp-identity-actions { margin-top: 6px; flex-wrap: wrap; }
+.mcp-var-chip { cursor: pointer; margin: 0; }

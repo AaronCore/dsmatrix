@@ -491,31 +491,59 @@ export function resolveEffectiveAgentRuntime(options: {
   }
 }
 
+function deriveAgentRuntimeFacts(
+  state: AgentRuntimeState,
+  platform: 'win-x64' | 'mac-arm64' | undefined,
+  localPython?: LocalPythonProbe,
+  localOfficeReady?: boolean,
+) {
+  const foundLocal = state.mode === 'local-first' && localPython?.kind === 'found' ? localPython : undefined
+  const ready = state.bundledReady
+  const bundledHasOfficeLibraries = ready && Object.hasOwn(state.packages, 'pdfplumber')
+  const hasSignedBuiltinPack = platform !== undefined && ready
+  const officeLibraries: 'ready' | 'unavailable' | 'unknown' = foundLocal !== undefined
+    ? (localOfficeReady === true ? 'ready' : (localOfficeReady === false ? 'unavailable' : 'unknown'))
+    : (ready ? (bundledHasOfficeLibraries ? 'ready' : 'unavailable') : 'unknown')
+  const installedVersion = ready ? (state.customVersion ?? state.pythonVersion) : undefined
+  const trust: 'official-signed' | 'org-pinned' | undefined = state.customVersion
+    ? 'org-pinned'
+    : (hasSignedBuiltinPack ? 'official-signed' : undefined)
+  return {
+    foundLocal,
+    ready,
+    bundledHasOfficeLibraries,
+    hasSignedBuiltinPack,
+    officeLibraries,
+    installedVersion,
+    trust,
+  }
+}
+
 export function buildDeviceAgentRuntimeReport(
   state: AgentRuntimeState,
   localPython?: LocalPythonProbe,
   localOfficeReady?: boolean,
+  platformOverride?: NodeJS.Platform,
+  archOverride?: string,
 ): DeviceAgentRuntimeReport {
-  const foundLocal = state.mode === 'local-first' && localPython?.kind === 'found' ? localPython : undefined
-  const pythonKind: DeviceAgentRuntimeReport['pythonKind'] = foundLocal !== undefined
+  const platform = currentRuntimePlatformKey(platformOverride, archOverride)
+  const facts = deriveAgentRuntimeFacts(state, platform, localPython, localOfficeReady)
+  const pythonKind: DeviceAgentRuntimeReport['pythonKind'] = facts.foundLocal !== undefined
     ? 'local'
-    : state.bundledReady
+    : facts.ready
       ? 'bundled'
       : localPython?.kind === 'placeholder'
         ? 'placeholder'
         : 'missing'
-  const officeLibraries: DeviceAgentRuntimeReport['officeLibraries'] = foundLocal !== undefined
-    ? (localOfficeReady === true ? 'ready' : localOfficeReady === false ? 'unavailable' : 'unknown')
-    : (state.bundledReady && Object.hasOwn(state.packages, 'pdfplumber') ? 'ready' : 'unavailable')
   return {
     pythonKind,
-    pythonVersion: foundLocal !== undefined ? foundLocal.version : state.pythonVersion,
-    installedVersion: state.customVersion ?? state.pythonVersion,
+    pythonVersion: facts.foundLocal !== undefined ? facts.foundLocal.version : state.pythonVersion,
+    ...(facts.installedVersion !== undefined ? { installedVersion: facts.installedVersion } : {}),
     bundledVersion: state.pythonVersion,
     mode: state.mode,
-    trust: state.customVersion ? 'org-pinned' : 'official-signed',
-    integrity: state.bundledReady ? 'ok' : 'none',
-    officeLibraries,
+    ...(facts.trust !== undefined ? { trust: facts.trust } : {}),
+    integrity: facts.ready ? 'ok' : 'none',
+    officeLibraries: facts.officeLibraries,
   }
 }
 
@@ -529,16 +557,14 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   localPython?: LocalPythonProbe
   localOfficeReady?: boolean
   restartRequired?: boolean
+  platform?: NodeJS.Platform
+  arch?: string
 }) {
   const { state } = options
-  const platform = currentRuntimePlatformKey()
-  const ready = state.bundledReady
-  const hasOfficeLibs = ready && Object.hasOwn(state.packages, 'pdfplumber')
+  const platform = currentRuntimePlatformKey(options.platform, options.arch)
+  const facts = deriveAgentRuntimeFacts(state, platform, options.localPython, options.localOfficeReady)
   const pinnedCustom = platform ? options.policy?.packages?.[platform] : undefined
   const version = state.customVersion ?? state.pythonVersion ?? '3.12'
-  const foundLocal = state.mode === 'local-first' && options.localPython?.kind === 'found'
-    ? options.localPython
-    : undefined
   const localOfficeReady = options.localOfficeReady === true
 
   let python:
@@ -546,9 +572,9 @@ export function buildAgentRuntimeDiagnosticsView(options: {
     | { kind: 'local'; version: string; path: string }
     | { kind: 'placeholder' }
     | { kind: 'missing'; enforced: boolean }
-  if (foundLocal !== undefined) {
-    python = { kind: 'local', version: foundLocal.version, path: foundLocal.path }
-  } else if (ready) {
+  if (facts.foundLocal !== undefined) {
+    python = { kind: 'local', version: facts.foundLocal.version, path: facts.foundLocal.path }
+  } else if (facts.ready) {
     python = { kind: 'bundled', version, dir: state.effectivePrimaryRuntime }
   } else if (options.localPython?.kind === 'placeholder') {
     python = { kind: 'placeholder' }
@@ -556,24 +582,21 @@ export function buildAgentRuntimeDiagnosticsView(options: {
     python = { kind: 'missing', enforced: options.enterpriseEnforced }
   }
 
-  const officeLibraries: 'ready' | 'unavailable' | 'unknown' = foundLocal !== undefined
-    ? (options.localOfficeReady === true ? 'ready' : (options.localOfficeReady === false ? 'unavailable' : 'unknown'))
-    : (ready ? (hasOfficeLibs ? 'ready' : 'unavailable') : 'unknown')
-
-  const capabilities = foundLocal !== undefined
+  const capabilities = facts.foundLocal !== undefined
     ? { word: localOfficeReady, excel: localOfficeReady, ppt: localOfficeReady, pdf: false, data: false }
     : {
-      word: ready && Object.hasOwn(state.packages, 'python-docx'),
-      excel: ready && Object.hasOwn(state.packages, 'openpyxl'),
-      ppt: ready && Object.hasOwn(state.packages, 'python-pptx'),
-      pdf: ready && Object.hasOwn(state.packages, 'pdfplumber'),
-      data: ready && Object.hasOwn(state.packages, 'pandas'),
+      word: facts.ready && Object.hasOwn(state.packages, 'python-docx'),
+      excel: facts.ready && Object.hasOwn(state.packages, 'openpyxl'),
+      ppt: facts.ready && Object.hasOwn(state.packages, 'python-pptx'),
+      pdf: facts.ready && Object.hasOwn(state.packages, 'pdfplumber'),
+      data: facts.ready && Object.hasOwn(state.packages, 'pandas'),
     }
 
   return {
     ...(platform !== undefined ? { platform } : {}),
-    supportedPlatform: platform !== undefined,
-    hasBuiltinPack: state.bundledReady,
+    supportedPlatform: platform !== undefined || facts.ready,
+    hasBuiltinPack: facts.ready,
+    bundledHasOfficeLibraries: facts.bundledHasOfficeLibraries,
     managedByUnifiedRuntime: true,
     mode: state.mode,
     enterpriseActive: options.enterpriseActive,
@@ -581,14 +604,14 @@ export function buildAgentRuntimeDiagnosticsView(options: {
     personalPythonSource: options.personalPythonSource,
     autoImportDisabled: options.autoImportDisabled,
     python,
-    officeLibraries,
+    officeLibraries: facts.officeLibraries,
     capabilities,
     ...(state.pythonVersion !== undefined ? { bundledVersion: state.pythonVersion } : {}),
-    ...(ready ? { installedVersion: state.customVersion ?? state.pythonVersion } : {}),
+    ...(facts.installedVersion !== undefined ? { installedVersion: facts.installedVersion } : {}),
     ...(state.pythonVersion !== undefined ? { installedPythonVersion: state.pythonVersion } : {}),
     ...(pinnedCustom?.sha256 ? { pinnedSha256: pinnedCustom.sha256 } : {}),
-    trust: state.customVersion ? 'org-pinned' as const : 'official-signed' as const,
-    integrity: ready ? 'ok' as const : 'none' as const,
+    ...(facts.trust !== undefined ? { trust: facts.trust } : {}),
+    integrity: facts.ready ? 'ok' as const : 'none' as const,
     repairing: false,
     currentDir: state.effectivePrimaryRuntime,
     ...(options.restartRequired === true ? { restartRequired: true } : {}),

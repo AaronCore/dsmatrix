@@ -11,7 +11,7 @@
         "apps/desktop/src/host-process.ts",
         "packages/subprocess/subprocess/src/index.ts"
       ],
-      "maxAddedLines": 23
+      "maxAddedLines": 56
     },
     {
       "file": "02-plugin-manager-and-recovery-enterprise-guard.patch",

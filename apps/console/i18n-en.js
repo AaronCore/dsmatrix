@@ -3388,5 +3388,7 @@ export const EN = {
   '已添加 MCP，可在场景包的「插件、Skill 与 MCP」页签中引用下发': 'MCP added; attach it under a profile\'s Plugins, skills & MCP tab',
   '以下 {n} 个 MCP 已在 MCP 库中设为「全员下发」：': '{n} MCP server(s) in the MCP library are already distributed to everyone: ',
   '前往 MCP 库调整': 'Adjust in MCP library',
+  'MCP ID 已存在，请换一个 ID 或在列表编辑': 'This MCP ID already exists; choose another ID or edit it in the list',
+  '已导入 {n} 个 MCP 服务，{skipped} 个因 ID 已存在被跳过：{names}': 'Imported {n} MCP server(s); skipped {skipped} already existing ID(s): {names}',
   'DS矩阵': 'DSMatrix',
 }

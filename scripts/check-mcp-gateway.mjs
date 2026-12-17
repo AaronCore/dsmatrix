@@ -174,6 +174,73 @@ try {
   assert.equal(searchMcp.body.proxy, true)
   assert.equal(searchMcp.body.config.headers.Authorization, '••••••')
 
+  // Non-object JSON body must return 400 invalid_json instead of 500.
+  const nullBodyRes = await fetch(base + '/admin/api/mcps/null-body-mcp', {
+    method: 'PUT',
+    headers: { cookie, 'content-type': 'application/json', origin: base },
+    body: 'null',
+  })
+  assert.equal(nullBodyRes.status, 400)
+  assert.equal((await nullBodyRes.json()).error, 'invalid_json')
+
+  // Creating with createOnly: true succeeds on fresh ID without leaking createOnly, rejects duplicate with 409 leaving existing untouched, and handles concurrent races atomically.
+  const freshCreate = await admin('PUT', '/admin/api/mcps/fresh-create-only', {
+    title: 'Fresh MCP',
+    distribution: 'profile',
+    createOnly: true,
+    config: { transport: 'streamable-http', url: upstreamMcpBase + '/fresh', enabled: true },
+  })
+  assert.equal(freshCreate.status, 200)
+  assert.equal(Object.hasOwn(freshCreate.body, 'createOnly'), false)
+  assert.equal((await admin('DELETE', '/admin/api/mcps/fresh-create-only')).status, 200)
+
+  const beforeDup = (await admin('GET', '/admin/api/mcps/web-search')).body
+  const duplicateCreate = await admin('PUT', '/admin/api/mcps/web-search', {
+    title: 'Duplicate Web Search',
+    distribution: 'profile',
+    createOnly: true,
+    config: { transport: 'streamable-http', url: upstreamMcpBase + '/dup', enabled: true },
+  })
+  assert.equal(duplicateCreate.status, 409)
+  assert.equal(duplicateCreate.body.error, 'mcp_already_exists')
+  const afterDup = (await admin('GET', '/admin/api/mcps/web-search')).body
+  assert.equal(afterDup.title, beforeDup.title)
+  assert.equal(afterDup.version, beforeDup.version)
+  assert.equal(afterDup.config.url, beforeDup.config.url)
+
+  const [raceA, raceB] = await Promise.all([
+    admin('PUT', '/admin/api/mcps/race-mcp', {
+      title: 'Race A',
+      distribution: 'profile',
+      createOnly: true,
+      config: { transport: 'streamable-http', url: upstreamMcpBase + '/race-a', enabled: true },
+    }),
+    admin('PUT', '/admin/api/mcps/race-mcp', {
+      title: 'Race B',
+      distribution: 'profile',
+      createOnly: true,
+      config: { transport: 'streamable-http', url: upstreamMcpBase + '/race-b', enabled: true },
+    }),
+  ])
+  assert.deepEqual([raceA.status, raceB.status].sort((a, b) => a - b), [200, 409], 'concurrent createOnly requests allow exactly one winner')
+  assert.equal((await admin('DELETE', '/admin/api/mcps/race-mcp')).status, 200)
+
+  const [upsertRaceA, upsertRaceB] = await Promise.all([
+    admin('PUT', '/admin/api/mcps/race-upsert-mcp', {
+      title: 'Upsert Race A',
+      distribution: 'profile',
+      config: { transport: 'streamable-http', url: upstreamMcpBase + '/upsert-a', enabled: true },
+    }),
+    admin('PUT', '/admin/api/mcps/race-upsert-mcp', {
+      title: 'Upsert Race B',
+      distribution: 'profile',
+      config: { transport: 'streamable-http', url: upstreamMcpBase + '/upsert-b', enabled: true },
+    }),
+  ])
+  assert.deepEqual([upsertRaceA.status, upsertRaceB.status], [200, 200], 'concurrent non-createOnly PUT requests both succeed')
+  assert.equal((await admin('GET', '/admin/api/mcps/race-upsert-mcp')).status, 200)
+  assert.equal((await admin('DELETE', '/admin/api/mcps/race-upsert-mcp')).status, 200)
+
   // Second proxied MCP (optional) + third non-proxied MCP (everyone).
   assert.equal((await admin('PUT', '/admin/api/mcps/docs-mcp', {
     title: 'Docs MCP', distribution: 'optional', proxy: true,

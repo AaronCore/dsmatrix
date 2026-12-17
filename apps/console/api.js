@@ -167,6 +167,7 @@ function describeError(code, status) {
     unknown_preset_skill: t('包含未知的预置 Skill，请刷新页面后重试'),
     invalid_mcp: t('MCP 配置有误，请检查后重试'),
     mcp_not_found: t('未找到该 MCP 服务'),
+    mcp_already_exists: t('MCP ID 已存在，请换一个 ID 或在列表编辑'),
     mcp_not_optional: t('该 MCP 为全员下发，无法单独取消'),
     mcp_proxy_requires_http: t('仅远程 Streamable HTTP 类型的 MCP 支持开启服务端代理'),
     mcp_proxy_requires_direct_gateway: t('仅内置托管模式（DSMATRIX_GATEWAY=direct）支持 MCP 服务端代理'),

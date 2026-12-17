@@ -687,6 +687,7 @@ try {
     assert.equal(bsBody.passwordLoginMode, 'admins_only')
     assert.equal(bsBody.signIn.find(m => m.id === 'password')?.scope, 'admins_only')
 
+    assert.equal((await bootApp1.signInSummary()).bootstrapOpen, true, 'signInSummary reports bootstrapOpen=true before formal admin login')
     // Client password login is rejected in admins_only mode
     const clientFlow = await bootApp1.auth.startFlow('client', { redirect: 'http://127.0.0.1:4321/callback', state: 'st1', challenge: 'x'.repeat(43) })
     await assert.rejects(
@@ -731,6 +732,7 @@ try {
     assert.equal((await changedRes.json()).status, 'ok')
     assert.ok(extractCookie(changedRes.headers, 'dsmatrix_console'))
     assert.equal(await bootApp1.auth.bootstrapOpen(), false, 'formal console password login closes bootstrap')
+    assert.equal((await bootApp1.signInSummary()).bootstrapOpen, false, 'signInSummary reports bootstrapOpen=false once initialized')
   } finally {
     await bootApp1.close()
   }

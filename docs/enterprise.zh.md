@@ -25,15 +25,16 @@ DSMatrix 是社区项目，不是 DeepSeek 官方产品。企业功能全部开�
 - 首次打开时：文件模式直接可用；服务端模式显示「登录 XX」，写明登录后会配好什么，在系统浏览器里完成公司 SSO 登录。
 - 默认模型已经选好，不会弹出要求填 API Key 的窗口。
 - 运行时固定用安装包内置的 DSH（IT 测过的版本），数据放在客户端自己的目录（`~/.dsmatrix/enterprise/dsh`），**不碰员工个人的 `~/.dsh` 或个人模式目录 `~/.dsmatrix/dsh`**。
-- 连接方式、运行时来源、数据环境不能修改，设置里会显示「由 XX 统一管理」。
+- 运行时环境与托管数据目录由组织统一管理，设置里会显示「由 XX 统一管理」。
 - 托盘菜单多出「导出诊断信息…」，员工可以把诊断文件发给 IT；里面只有名称和状态，不含任何密钥。服务端模式还有「退出企业账号…」。
 - 断网时继续用上次的配置，宽限期默认 7 天，可以配置。
 
 ### 能不能改用个人模式
 
-默认不能：公司电脑上的员工只能用企业账号登录，绕不开组织配置。
+- **服务端模式**：组织默认允许已接入设备切换个人模式（`allow_personal = 1`）。如需公司设备在登录后全程受企业策略管控，请在控制台「设备与接入 → 员工接入 → 个人模式策略」设为**禁止**；若同时希望在首次登录前隐藏登录页的个人模式入口，再通过 MDM 部署禁止个人模式的 `enrollment.json`（仅部署 MDM `enrollment.json` 而未在控制台设为禁止时，员工登录后拉取服务端策略会覆盖初始设置）。
+- **文件模式**：默认不允许切换个人模式；如需在员工自带电脑（BYOD）上允许，在 `managed.json` 中显式设置 `"allowPersonal": true`。
 
-员工自带电脑（BYOD）等场景，可以在控制台「注册与分发」里选「允许」再下载 `enrollment.json`（文件里会多一行 `"allowPersonal": true`）；文件模式在 `managed.json` 里写 `"allowPersonal": true`。这样：
+开启允许切换后：
 
 - 登录页、托盘菜单和桌面设置里会出现「改用个人模式」。
 - 个人模式和没装企业配置时一样：员工用自己的模型 Key，数据在独立的 `~/.dsmatrix/dsh`，不应用任何组织配置。
@@ -58,7 +59,7 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
 
 ### 没有 MDM：员工自己加入
 
-服务端模式也可以不分发任何文件。控制台「注册与分发」里有一个**加入地址**，形如 `https://dsmatrix.example.com/#key=7F3A-92C1-…`（也可点击 `dsmatrix://join` 链接），末尾是组织签名公钥的校验码。把它通过企业微信、邮件等渠道发给员工。员工装好客户端后，打开「桌面设置 → 组织」，粘贴加入地址，点「登录并加入」：
+服务端模式也可以不分发任何文件。控制台「设备与接入 → 员工接入」里有一个**加入地址**，形如 `https://dsmatrix.example.com/#key=7F3A-92C1-…`（也可点击 `dsmatrix://join` 链接），末尾是组织签名公钥的校验码。把它通过企业微信、邮件等渠道发给员工。员工装好客户端后，打开「桌面设置 → 企业组织」，粘贴加入地址，点「登录并加入」：
 
 1. 客户端弹出确认框，写明组织名称和服务端地址。
 2. 浏览器打开公司登录页，员工用公司账号登录。
@@ -66,7 +67,7 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
 
 **内网没有 HTTPS**：服务端可以用 HTTP，但员工必须用带校验码的加入地址，手打的 `http://` 地址会被拒绝。校验码保证员工拿到的是组织自己的公钥，同网段的人冒充不了。登录令牌和网关 Key 在内网里仍是明文传输，条件允许时请改用 HTTPS；用内网 CA 签发证书并装进员工电脑的系统信任库也可以。
 
-只有控制台里的成员能登录，所以只有组织成员能加入。自己加入的员工随时可以在设置或托盘里「离开组织」，回到个人使用；组织的对话记录留在这台电脑上。系统目录里有 IT 放的配置时，以 IT 的为准，设置里也不再显示加入入口。设计考虑见 [ADR-0009](adr/0009-join-from-settings.md)。
+只有控制台里的成员能登录，所以只有组织成员能加入。自己加入的员工随时可以在设置或托盘里「离开组织」，回到个人使用；组织的对话记录留在这台电脑上。系统目录里有 IT 放的配置时，以 IT 的为准，设置里也不再显示加入入口。Linux 客户端加入组织需要系统密钥环（GNOME Keyring / KWallet / `libsecret`）加密保存凭据，无可用密钥环时会拒绝加入并提示先启用密钥环服务。设计考虑见 [ADR-0009](adr/0009-join-from-settings.md)。
 
 ## 文件模式
 
@@ -132,7 +133,19 @@ docker compose up -d
 
 正式使用时请在前面加一层 HTTPS 反向代理。
 
-**数据库**：正式部署只支持 PostgreSQL。不想装 PostgreSQL 的话，单机试用、演示可以用内置的 SQLite，但 SQLite 不承诺升级路径和备份恢复：
+**数据库与无 Docker 源码启动**：正式部署只支持 PostgreSQL。若服务器不使用 Docker，可直接从源码运行管理服务端，前置要求为 **Node.js 24** 与 **`corepack pnpm`**（仓库声明的 pnpm 版本）：
+
+```bash
+corepack enable
+pnpm install --frozen-lockfile
+DATABASE_URL=postgres://user:pass@127.0.0.1:5432/dsmatrix \
+  DSMATRIX_PUBLIC_URL=https://dsmatrix.example.com \
+  DSMATRIX_SERVER_SECRET=$(openssl rand -base64 48) \
+  DSMATRIX_BOOTSTRAP_TOKEN=change-me \
+  pnpm run server
+```
+
+单机试用或演示可省略 `DATABASE_URL` 使用内置 SQLite（不承诺 SQLite 升级路径和备份恢复）：
 
 ```bash
 DSMATRIX_PUBLIC_URL=http://127.0.0.1:8080 DSMATRIX_SERVER_SECRET=$(openssl rand -base64 48) DSMATRIX_DEV_LOGIN=1 DSMATRIX_BOOTSTRAP_TOKEN=change-me pnpm run server
@@ -232,7 +245,7 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 - **审计**：登录、设备注册、配置下发、应用结果、员工端的工具拦截、所有管理员操作（包括改模型目录、改额度、导出用量）都有记录。下发和应用只在内容或结果变化时记录。日志只追加，并用哈希链串起来，「校验完整性」可以发现任何一条被删改。默认永久保留；设置 `DSMATRIX_AUDIT_RETENTION_DAYS` 后会清理旧事件，并留下检查点，校验仍然有效。
 - **模型目录、用量分析、额度**：见上面「模型网关」。
 - **插件市场、Skill 库**：见下面「插件市场与 Skill 库」。
-- **注册与分发**：下载 `enrollment.json`。这个文件里只有服务地址和组织公钥，不含密钥，可以放心分发。
+- **设备与接入 → 员工接入**：获取自助加入地址、配置个人模式策略并下载 `enrollment.json`（仅含服务地址和组织公钥，不含密钥，可以放心分发）。
 
 角色：**管理员**可以改所有配置；**审计员**只读。
 
@@ -242,7 +255,7 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover-admin <成员ID>
 ```
 
-源码部署可在仓库根目录用 `npm run server -- recover-admin <成员ID>`，沿用该服务的数据库及组织配置。命令仅在没有活跃管理员时允许提升角色，操作会写入审计日志。恢复后，接任管理员用组织账号正常登录。
+源码部署可在仓库根目录用 `pnpm run server -- recover-admin <成员ID>`，沿用该服务的数据库及组织配置。命令仅在没有活跃管理员时允许提升角色，操作会写入审计日志。恢复后，接任管理员用组织账号正常登录。
 
 ### 插件市场与 Skill 库
 
@@ -299,8 +312,8 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 | `tools.deny` / `message` | 禁用的工具，以及告诉模型的原因 |
 | `updates.feedUrl` / `autoCheck` | 内网更新源，或者关闭自动检查更新 |
 | `offline.graceDays` | 断网后继续使用缓存配置的天数 |
-| `allowPersonal` | 仅文件模式：允许员工改用个人模式（服务端模式在 `enrollment.json` 里设置） |
-| `agentRuntime.python` | 离线 Python 策略：`bundled`（默认，强制内置）或 `local-first`（优先本机 Python 3.10+） |
+| `allowPersonal` | 允许已接入设备改用个人模式：文件模式在 `managed.json` 中设置（默认 `false`）；服务端模式由控制台「设备与接入 → 员工接入 → 个人模式策略」统一控制并随期望状态实时下发（默认 `true`），MDM `enrollment.json` 中的该字段仅控制首次登录前入口 |
+| `agentRuntime.python` | 离线 Python 策略：`local-first`（默认，优先本机 Python 3.10+，缺少时回退内置运行时）或 `bundled`（强制使用内置运行时） |
 | `agentRuntime.packages` | 可选按平台（`win-x64` / `mac-arm64`）指定 `{ sha256, url? }` 覆盖客户端内置运行时包 |
 
 常见的工具名：`bash`、`pwsh`、`run_code`（代码执行）、`terminal_open` 等终端工具、`write` / `edit` / `apply_patch`（写文件）、`web_fetch` / `web_search`。
@@ -314,7 +327,7 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 
 ### Agent 离线运行时（Python + 办公库）
 
-- **默认行为**：Windows x64 与 macOS Apple Silicon (arm64) 的企业客户端默认强制使用内置离线 Python 3.12 及办公库（包含 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`，以及通过 `NODE_PATH` 暴露的 `docx`、`pptxgenjs`、`react`、`react-dom`、`react-icons`、`sharp`、`pdf-lib`），缺失时不回退到本机 Python，而是通过报错入口明确提示员工等待导入或联系 IT。
+- **默认行为**：企业客户端默认采用 `local-first`（优先本机 Python 3.10+，缺少时自动使用内置运行时）；在场景包中设为 `bundled` 时，Windows x64 与 macOS Apple Silicon (arm64) 客户端强制使用内置离线 Python 3.12 及办公库（包含 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`，以及通过 `NODE_PATH` 暴露的 `docx`、`pptxgenjs`、`react`、`react-dom`、`react-icons`、`sharp`、`pdf-lib`），缺失时不回退到本机 Python，而是通过报错入口明确提示员工等待导入或联系 IT。
 - **定位说明（软管控）**：强制内置用于保证团队 Python 与依赖版本一致；运行时解压在用户自己的数据目录下，与 ADR-0004 一致，属于软管控而非安全边界。
 - **自定义分发与离线覆盖（A / B 渠道）**：
   - **MDM 推送（A）**：把运行时 zip 放到系统托管目录的 `runtimes/` 子目录下（Windows：`%ProgramData%\DSMatrix\runtimes\`；macOS：`/Library/Application Support/DSMatrix/runtimes/`）。系统目录里的包必须带官方发布签名，或匹配期望状态里固定的 `sha256`。
@@ -334,7 +347,7 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 - 一人多部门时只取主部门。
 - 飞书、钉钉、企业微信的接入已经按官方文档的接口和返回格式做了自动检查，但只有真实企业的应用能确认平台现在仍是这样返回的；第一次接入请先在控制台「预览」。
 - 灰度发布功能仍在后续版本规划中。
-- **离线运行时已知限制**：未内置 LibreOffice（`soffice`）和 Poppler（`pdftoppm`），Excel 公式重算、PPT 缩略图与 Word 接受修订功能不可用；macOS Intel（x64）与 Linux 安装包不附带离线 Python 运行时，仍使用本机 Python；内置运行时期间 `PYTHONNOUSERSITE=1` 与 `PIP_NO_INDEX=1` 会随进程环境一并传给 `dsh` 启动的 stdio MCP 服务（依赖本机用户级 Python 包的 MCP 建议写绝对解释器路径）；智能模式复用用户已在终端启动的 `dsh` 或使用自定义远程地址时，内置运行时不生效（企业模式固定使用内置 `dsh`）。
+- **离线运行时已知限制**：未内置 LibreOffice（`soffice`）和 Poppler（`pdftoppm`），Excel 公式重算、PPT 缩略图与 Word 接受修订功能不可用；macOS Intel（x64）与 Linux 安装包不附带离线办公文档 Python 库包；内置运行时期间 `PYTHONNOUSERSITE=1` 与 `PIP_NO_INDEX=1` 会随进程环境一并传给 `dsh` 启动的 stdio MCP 服务（依赖本机用户级 Python 包的 MCP 建议写绝对解释器路径）。
 
 ## 存量部署升级（从旧版 DSH Desktop Pro 迁移至 DSMatrix）
 
@@ -364,5 +377,5 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 ## 排错
 
 - **服务端 `/healthz` 不通或启动后反复重启**：先执行 `docker compose logs server` 查看日志。服务端启动时会打印 `[db] connecting to database at <host>:<port>/<db>`（不含密码）；如果日志停在这里或报连接超时/拒绝连接，检查 PostgreSQL 容器是否已就绪、两者是否在同一 Docker Compose 网络下，以及 `DATABASE_URL` 中的主机名与端口是否可达。
-- **单机 SQLite 启动失败**：确认 Node.js 版本满足 `^22.19.0 || >=24.0.0`（SQLite 依赖内置 `node:sqlite`），且 `DATABASE_URL`（未设置时默认为 `sqlite:./data/dsmatrix-server.sqlite`）所在目录有写权限。
-- **客户端提示签名或公钥问题**：在控制台「注册与分发」重新核对加入地址校验码或 `enrollment.json` 是否与当前服务端公钥一致；确认 `DSMATRIX_PUBLIC_URL` 与员工实际访问地址一致。
+- **单机 SQLite 启动失败**：确认 Node.js 版本满足 `>=24.0.0`（服务端与内置 `node:sqlite` 要求 Node 24+），且 `DATABASE_URL`（未设置时默认为 `sqlite:./data/dsmatrix-server.sqlite`）所在目录有写权限。
+- **客户端提示签名或公钥问题**：在控制台「设备与接入 → 员工接入」重新核对加入地址校验码或 `enrollment.json` 是否与当前服务端公钥一致；确认 `DSMATRIX_PUBLIC_URL` 与员工实际访问地址一致。
