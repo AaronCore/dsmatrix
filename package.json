@@ -1,7 +1,7 @@
 {
   "name": "dsmatrix",
   "description": "DSMatrix（DS矩阵）桌面客户端：保留完整工作体验，支持系统托盘常驻、插件生态与企业组织管理 / DSMatrix desktop client with tray persistence, curated plugins, and enterprise governance",
-  "version": "0.14.0-rc.10",
+  "version": "0.14.0-rc.11",
   "private": true,
   "type": "module",
   "main": ".build/pro-extension.mjs",

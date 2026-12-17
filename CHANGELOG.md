@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.14.0-rc.11] - 2026-12-17
+
+- **场景包插件分发策略与企业工作台「公司插件」页（协议 v8）**：场景包插件支持 `exact`（锁定版本必装）、`min`（最低版本必装）、`seed`（首次预装）与 `manual`（工作台按需安装）四种策略；服务端新增 `GET /v1/plugins` 并支持元数据更新即时缓存失效与精确版本托管源匹配；客户端实现按单插件隔离的重试退避与 404 停止自动重试，工作台新增「公司插件」标签页支持安装、启用、卸载、重试及一键安装待装插件。
+- **管理控制台 Skill 文件夹批量导入与插件配置体验优化**：新增 `POST /admin/api/skills/batch` 与控制台本地文件夹批量扫描导入（自动过滤 `.git`、`node_modules` 等目录、解析多行 YAML frontmatter、同名冲突提示与分片上传）；场景包插件页支持分发策略切换、非托管私有源精确版本告警及 Git/Tarball 规范展示。
+- **内置插件市场升级与界面视觉对齐**：预置 `dsh-market-pro` 升级至 `1.28.3`，上游 `PluginManager` 补丁补齐内置副本识别与卸载处理；同步工作台与桌面设置页布局、滚动容器与设计 Token 样式，并更新 README 社区交流群二维码。
+
 ## [0.14.0-rc.10] - 2026-12-17
 
 - **品牌升级与独立数据空间（破坏性变更，不向后兼容旧版）**：产品更名为 **DSMatrix（DS矩阵）**（域名 `dsmatrix.app`，App ID `app.dsmatrix.desktop`，自定义协议 `dsmatrix://`，更新清单 `dsmatrix-latest.json`，预置社区插件索引 `https://dsh-market-pro.com/index.json`）。客户端收敛为单一数据空间 `~/.dsmatrix`（`DSMATRIX_HOME`）并移除共享/独立数据环境切换；首次安装欢迎页及「桌面设置 → 个人数据」提供显式确认与备份保护的「从旧版导入」能力，可从旧版 DSH Desktop Pro（`~/.bruc3van-dsh-desktop` / `~/.dsh`）迁移个人会话、技能、插件与设置。服务端与管理控制台同步升级至 `@dsmatrix/server`、`@dsmatrix/console` 与 `DSMATRIX_*` 环境变量体系，不与旧版客户端或 `DSH_*` 配置互通；存量部署升级前需执行离线迁移脚本（`apps/server/src/migrate-legacy.ts`），详见[企业部署指南](docs/enterprise.zh.md)。
