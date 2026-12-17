@@ -191,7 +191,7 @@ jobs:
           - name: macOS Apple Silicon
             id: macos-arm64
             target: mac-arm64
-            os: macos-26
+            os: macos-15
           - name: macOS Intel
             id: macos-x64
             target: mac-x64

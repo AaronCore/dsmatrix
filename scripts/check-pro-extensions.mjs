@@ -170,7 +170,7 @@ try {
   assert.equal(bundledLaunch.env.MPLBACKEND, 'Agg')
 
   if (process.platform !== 'win32') {
-    const resolvedPython = execFileSync('bash', ['-c', 'command -v python3'], {
+    const resolvedPython = execFileSync('/bin/sh', ['-c', 'command -v python3'], {
       env: bundledLaunch.env,
       encoding: 'utf8',
     }).trim()
@@ -243,7 +243,7 @@ try {
 
   if (process.platform !== 'win32') {
     const resolvedLocalPython = execFileSync(
-      'bash',
+      '/bin/sh',
       ['-c', 'command -v python3; command -v python || echo NO_PYTHON'],
       { env: localHitLaunch.env, encoding: 'utf8' },
     ).trim().split(/\r?\n/)

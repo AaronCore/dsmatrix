@@ -38,7 +38,7 @@ jobs:
         include:
           - os: ubuntu-latest
           - os: windows-latest
-          - os: macos-26
+          - os: macos-15
 
     steps:
       - name: 检出 / Checkout
@@ -244,7 +244,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
+          - os: macos-15
             arch: arm64
             target: mac-arm64
           - os: macos-26-intel
