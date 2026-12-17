@@ -188,8 +188,8 @@ Grab the installer for your OS from [GitHub Releases](https://github.com/bruc3va
 
 > [!NOTE]
 > **Upgrading from legacy DSH Desktop Pro (breaking change):** DSMatrix uses a separate app identity and data directory (`~/.dsmatrix`), installing side-by-side without overwriting legacy installs.
-> - **Personal users**: launch DSMatrix and click **Import from legacy** on the welcome screen or under **Desktop settings → Personal data** to migrate conversations, settings, skills, and plugins, then uninstall the legacy app.
-> - **Enterprise deployments**: follow the [Enterprise Deployment Guide](docs/enterprise.md#upgrading-from-legacy-dsh-desktop-pro) to rename environment variables, run `node src/migrate-legacy.ts`, and have employees sign in again on the new client.
+> - **Personal users**: launch DSMatrix and click **Sync legacy data** under **Desktop settings → Connection & Data → Personal Data** to migrate conversations, settings, skills, and plugins, then uninstall the legacy app.
+> - **Enterprise deployments**: follow the [Enterprise Deployment Guide](docs/enterprise.md#upgrading-from-legacy-dsh-desktop-pro) to rename environment variables, run `node src/migrate-legacy.ts`, and have employees sign in again on the new client. Employees can then sync legacy data under **Enterprise Workbench → Client Settings**.
 
 ### Personal Mode at a Glance
 

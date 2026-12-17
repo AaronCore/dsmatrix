@@ -465,6 +465,10 @@ export function EnterpriseClientSettingsTab({
         onRefreshStatus={onRefreshStatus}
       />
 
+      {(ent?.mode === 'file' || ent?.mode === 'server') && (
+        <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+      )}
+
       <div className="dsh_wb_group">
         <h3 className="dsh_wb_groupTitle">{t('set.update.title')}</h3>
         <div className="dsh_wb_groupCard">
@@ -570,11 +574,156 @@ export function EnterpriseClientSettingsTab({
   )
 }
 
-function formatLegacyBytes(bytes: number, chinese: boolean): string {
-  if (bytes <= 0) return chinese ? '仅配置' : 'Settings only'
+function formatLegacyBytes(bytes: number): string {
+  if (bytes <= 0) return '0 B'
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+type LegacyInfo = Awaited<ReturnType<NonNullable<DesktopBridge['connection']['getLegacyImportInfo']>>>
+
+function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
+  status: ConnectionStatus
+  t: TranslateFn
+  bridge: DesktopBridge
+  onRefreshStatus: () => Promise<void>
+}) {
+  const [info, setInfo] = useState<LegacyInfo | null>(null)
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [selected, setSelected] = useState<string | undefined>(undefined)
+  const enterprise = status.mode === 'enterprise'
+  useEffect(() => {
+    let cancelled = false
+    void bridge.connection.getLegacyImportInfo?.().then(result => {
+      if (!cancelled) setInfo(result)
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [bridge, enterprise])
+
+  const detection = info ? info.detection : status.legacyImport
+  const backups = info?.backupDirs ?? status.legacyBackupDirs ?? []
+  const removed = status.legacyImportRemovedPluginDetails ?? info?.removedPlugins
+    ?? status.legacyImportRemovedPlugins?.map(name => ({ name, reason: 'install_failed' as const })) ?? []
+  const pendingPlugins = status.legacyImportPendingPlugins ?? []
+  if (!detection && !backups.length && !removed.length && !pendingPlugins.length) return null
+
+  const request = async (): Promise<void> => {
+    if (busy || !bridge.connection.requestLegacyImport) return
+    setBusy(true)
+    try {
+      const result = await bridge.connection.requestLegacyImport({ sourceDataDir: selected })
+      if (!result.started) throw new Error(result.error ?? t('set.legacy.error'))
+    } catch (err) {
+      setBusy(false)
+      setOpen(false)
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+  const dismiss = async (): Promise<void> => {
+    await bridge.connection.dismissRemovedPlugins?.()
+    setInfo(prev => prev && { ...prev, removedPlugins: [] })
+    await onRefreshStatus()
+  }
+
+  const content = (
+    <>
+      {detection && (
+        <>
+          <div className="dsh_wb_flatRow">
+            <div className="dsh_wb_groupMain">
+              <div className="dsh_wb_groupLabel">{t('set.legacy.title')}</div>
+              <div className="dsh_wb_groupHint">{t(enterprise ? 'set.legacy.enterprise' : detection.settingsOnly ? 'set.legacy.settings' : 'set.legacy.desc')}</div>
+            </div>
+            <div className="dsh_wb_groupControl">
+              <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => {
+                setError('')
+                setSelected(detection.sourceDataDir ?? undefined)
+                setOpen(true)
+              }}>{t('set.legacy.btn')}</button>
+            </div>
+          </div>
+          {error && <p className="dsh_wb_caption is-err" role="alert">{error}</p>}
+          <ConfirmModal
+            open={open}
+            eyebrow={t('modal.legacy.eyebrow')}
+            title={t(enterprise ? 'modal.legacy.enterpriseTitle' : 'modal.legacy.title')}
+            detail={t(detection.settingsOnly ? 'modal.legacy.settings' : enterprise ? 'modal.legacy.enterprise' : 'modal.legacy.detail')}
+            confirmLabel={t('modal.legacy.confirm')}
+            cancelLabel={t('modal.cancel')}
+            busy={busy}
+            onCancel={() => setOpen(false)}
+            onConfirm={() => { void request() }}
+          >
+            {detection.settingsOnly && <div className="dsh_wb_mono">{detection.settingsPath}</div>}
+            {detection.candidates.length === 1 && (
+              <div>
+                <div className="dsh_wb_groupLabel">{t('modal.legacy.' + detection.sourceMode)} · {formatLegacyBytes(detection.estimatedBytes)}</div>
+                <div className="dsh_wb_mono">{detection.sourceDataDir}</div>
+              </div>
+            )}
+            {detection.candidates.length > 1 && (
+              <div className="dsh_wb_legacySources" role="radiogroup" aria-label={t('modal.legacy.choose')}>
+                <div className="dsh_wb_groupLabel">{t('modal.legacy.choose')}</div>
+                {detection.candidates.map(source => (
+                  <label key={source.sourceDataDir}>
+                    <input type="radio" name="legacySource" value={source.sourceDataDir} checked={selected === source.sourceDataDir}
+                      disabled={busy} onChange={() => setSelected(source.sourceDataDir)} />
+                    <span className="dsh_wb_groupLabel">
+                      {t('modal.legacy.' + source.kind)} · {formatLegacyBytes(source.estimatedBytes)}
+                      <span className="dsh_wb_mono">{source.sourceDataDir}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {busy && <p role="status" className="dsh_wb_caption">{t('set.legacy.restarting')}</p>}
+          </ConfirmModal>
+        </>
+      )}
+      {backups.length > 0 && (
+        <>
+          {detection && <div className="dsh_wb_sectionDivider" />}
+          <div className="dsh_wb_subhead">{t('set.legacy.backupsTitle')}</div>
+          {backups.map(dir => <div key={dir} className="dsh_wb_mono" style={{ marginTop: 6 }}>{dir}</div>)}
+        </>
+      )}
+      {removed.length > 0 && (
+        <>
+          {(detection || backups.length > 0) && <div className="dsh_wb_sectionDivider" />}
+          <div className="dsh_wb_flatRow">
+            <div className="dsh_wb_groupMain">
+              <div className="dsh_wb_groupLabel">{t('set.legacy.removedTitle')}</div>
+              {removed.map(entry => (
+                <div key={entry.name} className="dsh_wb_groupHint">{entry.name} · {t('set.legacy.' + entry.reason)}</div>
+              ))}
+            </div>
+            <button type="button" className="dsh_wb_btn" onClick={() => { void dismiss() }}>{t('set.legacy.dismissBtn')}</button>
+          </div>
+        </>
+      )}
+      {pendingPlugins.length > 0 && (
+        <>
+          {(detection || backups.length > 0 || removed.length > 0) && <div className="dsh_wb_sectionDivider" />}
+          <div className="dsh_wb_flatRow">
+            <div className="dsh_wb_groupMain">
+              <div className="dsh_wb_groupLabel">{t('set.legacy.pendingTitle')}</div>
+              <div className="dsh_wb_groupHint">{t('set.legacy.pendingHint')}</div>
+              <div className="dsh_wb_mono" style={{ marginTop: 6 }}>{pendingPlugins.join(', ')}</div>
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  )
+  if (!enterprise) return <><div className="dsh_wb_sectionDivider" />{content}</>
+  return (
+    <div className="dsh_wb_group">
+      <div className="dsh_wb_groupCard"><div className="dsh_wb_cardSection">{content}</div></div>
+    </div>
+  )
 }
 
 export function PersonalDesktopPage({
@@ -593,25 +742,6 @@ export function PersonalDesktopPage({
   const chinese = isChinese()
   const releaseNotes = update?.info?.notes ?? ''
   const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
-
-  const [legacyInfo, setLegacyInfo] = useState<{
-    detection: ConnectionStatus['legacyImport']
-    backupDirs: string[]
-    removedPlugins: string[]
-  } | null>(null)
-  const [legacyConfirmOpen, setLegacyConfirmOpen] = useState(false)
-  const [legacyBusy, setLegacyBusy] = useState(false)
-  const [legacyNote, setLegacyNote] = useState<{ text: string; isError: boolean } | null>(null)
-
-  useEffect(() => {
-    let cancelled = false
-    if (typeof bridge.connection.getLegacyImportInfo === 'function') {
-      void bridge.connection.getLegacyImportInfo().then((info) => {
-        if (!cancelled) setLegacyInfo(info)
-      }).catch(() => undefined)
-    }
-    return () => { cancelled = true }
-  }, [bridge])
 
   const [joinUrl, setJoinUrl] = useState('')
   const [joinBusy, setJoinBusy] = useState(false)
@@ -663,31 +793,6 @@ export function PersonalDesktopPage({
   }) + (status.installedDshVersion && status.installedDshVersion !== status.dshVersion
     ? t('set.update.installedDsh', { ver: status.installedDshVersion })
     : '')
-
-  const legacyDetection = legacyInfo !== null ? legacyInfo.detection : (status.legacyImport ?? null)
-  const legacyBackupDirs = legacyInfo !== null ? legacyInfo.backupDirs : (status.legacyBackupDirs ?? [])
-  const removedLegacyPlugins = legacyInfo !== null ? legacyInfo.removedPlugins : (status.legacyImportRemovedPlugins ?? [])
-
-  const handleRequestLegacyImport = async (): Promise<void> => {
-    if (legacyBusy || typeof bridge.connection.requestLegacyImport !== 'function') return
-    setLegacyBusy(true)
-    setLegacyNote({ text: t('set.legacy.restarting'), isError: false })
-    try {
-      const res = await bridge.connection.requestLegacyImport()
-      if (!res.started) throw new Error(res.error ?? 'Legacy import failed')
-    } catch (err) {
-      setLegacyNote({ text: err instanceof Error ? err.message : String(err), isError: true })
-      setLegacyBusy(false)
-      setLegacyConfirmOpen(false)
-    }
-  }
-
-  const handleDismissRemovedPlugins = async (): Promise<void> => {
-    if (typeof bridge.connection.dismissRemovedPlugins !== 'function') return
-    await bridge.connection.dismissRemovedPlugins()
-    setLegacyInfo((prev) => (prev ? { ...prev, removedPlugins: [] } : prev))
-    await onRefreshStatus()
-  }
 
   const handleToggleMarket = async (): Promise<void> => {
     setMarketBusy(true)
@@ -864,65 +969,7 @@ export function PersonalDesktopPage({
                       {dataDescription}
                     </p>
 
-                    {legacyDetection !== null && legacyDetection !== undefined && (
-                      <>
-                        <div className="dsh_wb_sectionDivider" />
-                        <div className="dsh_wb_flatRow">
-                          <div className="dsh_wb_groupMain">
-                            <div className="dsh_wb_groupLabel">{t('set.legacy.title')}</div>
-                            <div className="dsh_wb_groupHint">{t('set.legacy.desc')}</div>
-                          </div>
-                          <div className="dsh_wb_groupControl">
-                            <button
-                              type="button"
-                              className="dsh_wb_btn"
-                              disabled={legacyBusy}
-                              onClick={() => { setLegacyConfirmOpen(true) }}
-                            >
-                              {t('set.legacy.btn')}
-                            </button>
-                          </div>
-                        </div>
-                        {legacyNote !== null && (
-                          <p className={`dsh_wb_caption ${legacyNote.isError ? 'is-err' : ''}`} style={{ marginTop: 8 }} role="status">
-                            {legacyNote.text}
-                          </p>
-                        )}
-                      </>
-                    )}
-
-                    {legacyBackupDirs.length > 0 && (
-                      <>
-                        <div className="dsh_wb_sectionDivider" />
-                        <div className="dsh_wb_subhead">{t('set.legacy.backupsTitle')}</div>
-                        {legacyBackupDirs.map((dir) => (
-                          <div key={dir} className="dsh_wb_mono" style={{ marginTop: 6 }}>{dir}</div>
-                        ))}
-                      </>
-                    )}
-
-                    {removedLegacyPlugins.length > 0 && (
-                      <>
-                        <div className="dsh_wb_sectionDivider" />
-                        <div className="dsh_wb_flatRow">
-                          <div className="dsh_wb_groupMain">
-                            <div className="dsh_wb_groupLabel">{t('set.legacy.removedTitle')}</div>
-                            <div className="dsh_wb_mono" style={{ marginTop: 6 }}>
-                              {removedLegacyPlugins.join(', ')}
-                            </div>
-                          </div>
-                          <div className="dsh_wb_groupControl">
-                            <button
-                              type="button"
-                              className="dsh_wb_btn"
-                              onClick={() => { void handleDismissRemovedPlugins() }}
-                            >
-                              {t('set.legacy.dismissBtn')}
-                            </button>
-                          </div>
-                        </div>
-                      </>
-                    )}
+                    <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
 
                     <div className="dsh_wb_sectionDivider" />
 
@@ -1171,22 +1218,7 @@ export function PersonalDesktopPage({
         onConfirm={() => { void confirmLeaveFromPersonal() }}
       />
 
-      <ConfirmModal
-        open={legacyConfirmOpen}
-        eyebrow={t('modal.legacy.eyebrow')}
-        title={t('modal.legacy.title')}
-        detail={legacyDetection === null || legacyDetection === undefined
-          ? ''
-          : t('modal.legacy.detail', {
-            source: legacyDetection.sourceDataDir ?? legacyDetection.settingsPath,
-            size: formatLegacyBytes(legacyDetection.estimatedBytes, chinese),
-          })}
-        confirmLabel={t('modal.legacy.confirm')}
-        cancelLabel={t('modal.cancel')}
-        busy={legacyBusy}
-        onCancel={() => { if (!legacyBusy) setLegacyConfirmOpen(false) }}
-        onConfirm={() => { void handleRequestLegacyImport() }}
-      />
+
     </div>
   )
 }

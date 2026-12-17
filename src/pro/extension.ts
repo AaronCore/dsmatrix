@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
@@ -63,18 +63,18 @@ import { PRO_IPC } from './ipc-channels.ts'
 import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import {
   clearPendingLegacyImport,
-  clearPendingPluginReinstall,
   clearRemovedLegacyPlugins,
   detectLegacyInstall,
   hasPendingLegacyImport,
-  importLegacyData,
+  legacyTargetHome,
   listLegacyBackupDirs,
   readPendingPluginReinstall,
   readRemovedLegacyPlugins,
-  writePendingLegacyImport,
-  writeRemovedLegacyPlugins,
-  type LegacyInstallDetection,
+  requestLegacyImport,
+  runPendingLegacyImport,
+  type LegacyImportScope,
 } from './migration/legacy-import.ts'
+import { prepareLegacyPlugins, reinstallLegacyPlugins, restorePendingLegacyPlugins } from './migration/legacy-plugins.ts'
 import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
   applySessionProxy,
@@ -172,7 +172,6 @@ export function createProExtension(): ProExtensionHooks {
   let pendingUpdatePresentation: ((presentation: ReturnType<typeof toDesktopUpdatePresentation>) => void) | undefined
   const pendingDeepLinks: string[] = []
   let drainingDeepLinks = false
-  let cachedOnboardingLegacyImport: LegacyInstallDetection | null = null
   let fatalErrorShowing = false
   let enterpriseRetiring = false
   let signingOut = false
@@ -369,8 +368,9 @@ export function createProExtension(): ProExtensionHooks {
       })
       return { ok: true, output: `${stdout}${stderr}` }
     } catch (error) {
-      const err = error as { stdout?: string; stderr?: string; message?: string }
-      return { ok: false, output: `${err.stdout ?? ''}${err.stderr ?? ''}${err.message ?? ''}` }
+      const err = error as { stdout?: string; stderr?: string; message?: string; killed?: boolean }
+      const timeout = err.killed ? 'ETIMEDOUT ' : ''
+      return { ok: false, output: timeout + `${err.stdout ?? ''}${err.stderr ?? ''}${err.message ?? ''}` }
     }
   }
 
@@ -479,12 +479,17 @@ export function createProExtension(): ProExtensionHooks {
     },
   })
 
+  const legacyScope = (): LegacyImportScope => enterprise.active() ? 'enterprise' : 'personal'
+
   const computeEffectiveDshHome = (): string => {
     const envOverride = readDshEnvOverride()
     if (envOverride !== undefined) return envOverride
     if (enterprise.active()) return enterprise.dshHome()
     return join(clientHome, 'dsh')
   }
+
+  const matchesLegacyTarget = (scope: LegacyImportScope, runtimeHome: string): boolean =>
+    relative(join(legacyTargetHome(clientHome, scope), 'dsh'), runtimeHome) === ''
 
   const applyProxyToAllSessions = async (settings: ClientSettings): Promise<string | undefined> => {
     const mode = settings.networkProxyMode ?? 'system'
@@ -589,6 +594,8 @@ export function createProExtension(): ProExtensionHooks {
       profileName: 'desktop',
     })
     const entStatus = enterprise.status()
+    const legacyRoot = legacyTargetHome(clientHome, legacyScope())
+    const removedPlugins = readRemovedLegacyPlugins(legacyRoot)
     const lastError = hostState.lastError || activeShellError.message || undefined
 
     return {
@@ -616,9 +623,10 @@ export function createProExtension(): ProExtensionHooks {
       bundledMarketEnabled: settings.bundledMarketDisabled !== true,
       marketRestartAvailable: true,
       bundledMarketInstallation: marketInstall,
-      legacyImport: cachedOnboardingLegacyImport,
-      legacyBackupDirs: listLegacyBackupDirs(clientHome),
-      legacyImportRemovedPlugins: readRemovedLegacyPlugins(clientHome),
+      legacyBackupDirs: listLegacyBackupDirs(legacyRoot),
+      legacyImportRemovedPlugins: removedPlugins.map(entry => entry.name),
+      legacyImportRemovedPluginDetails: removedPlugins,
+      legacyImportPendingPlugins: readPendingPluginReinstall(legacyRoot),
       legacyAgentRuntimePresent: legacyCleanup.present,
       legacyAgentRuntimeDir: legacyCleanup.legacyDir,
       ...(diagnosticsView !== undefined ? { agentRuntime: diagnosticsView } : {}),
@@ -992,7 +1000,7 @@ export function createProExtension(): ProExtensionHooks {
   const renderShellRouteHtml = (route: string): string | undefined => {
     const dark = nativeTheme.shouldUseDarkColors
     const chinese = isChineseLocale()
-    if (route === 'onboarding') return renderOnboardingHtml({ chinese, dark, legacyImport: cachedOnboardingLegacyImport })
+    if (route === 'onboarding') return renderOnboardingHtml({ chinese, dark })
     if (route === 'error') {
       return renderErrorHtml({
         chinese,
@@ -1225,7 +1233,7 @@ export function createProExtension(): ProExtensionHooks {
       let win: BrowserWindow
       try {
         const width = route === 'onboarding' ? 820 : 560
-        const height = route === 'onboarding' ? (cachedOnboardingLegacyImport ? 650 : 560) : route === 'update' ? 500 : 460
+        const height = route === 'onboarding' ? 560 : route === 'update' ? 500 : 460
         win = new BrowserWindow({
           width,
           height,
@@ -1824,35 +1832,38 @@ export function createProExtension(): ProExtensionHooks {
     })
     ipcMain.handle(PRO_IPC.connectionGetLegacyImportInfo, async (event) => {
       assertProductSender(event)
-      cachedOnboardingLegacyImport = enterprise.active() ? null : await detectLegacyInstall(userHome)
+      const scope = legacyScope()
+      const root = legacyTargetHome(clientHome, scope)
       return {
-        detection: cachedOnboardingLegacyImport,
-        backupDirs: listLegacyBackupDirs(clientHome),
-        removedPlugins: readRemovedLegacyPlugins(clientHome),
+        detection: matchesLegacyTarget(scope, activeDshHome ?? computeEffectiveDshHome())
+          ? await detectLegacyInstall(userHome, scope)
+          : null,
+        backupDirs: listLegacyBackupDirs(root),
+        removedPlugins: readRemovedLegacyPlugins(root),
       }
     })
-    ipcMain.handle(PRO_IPC.connectionRequestLegacyImport, async (event) => {
+    ipcMain.handle(PRO_IPC.connectionRequestLegacyImport, async (event, options: unknown) => {
       assertProductSender(event)
-      if (enterprise.active()) {
+      const scope = legacyScope()
+      if (!matchesLegacyTarget(scope, activeDshHome ?? computeEffectiveDshHome())) {
         return {
           started: false,
-          error: isChineseLocale() ? '企业模式下不支持导入旧版个人数据' : 'Legacy import is unavailable in enterprise mode',
+          error: isChineseLocale()
+            ? '当前数据目录由 DSH_HOME 指定。请取消该环境变量并重启客户端后再同步。'
+            : 'DSH_HOME overrides the data directory. Unset it and restart the client before syncing.',
         }
       }
-      const detected = await detectLegacyInstall(userHome)
-      if (detected === null) {
-        return {
-          started: false,
-          error: isChineseLocale() ? '未检测到可导入的旧版数据' : 'No legacy installation detected',
-        }
+      try {
+        await requestLegacyImport(userHome, clientHome, scope, options, isChineseLocale())
+      } catch (error) {
+        return { started: false, error: error instanceof Error ? error.message : String(error) }
       }
-      writePendingLegacyImport(clientHome)
       setImmediate(() => { relaunchClient() })
       return { started: true }
     })
     ipcMain.handle(PRO_IPC.connectionDismissRemovedPlugins, (event) => {
       assertProductSender(event)
-      clearRemovedLegacyPlugins(clientHome)
+      clearRemovedLegacyPlugins(legacyTargetHome(clientHome, legacyScope()))
       broadcastStatus()
       return { ok: true }
     })
@@ -2311,10 +2322,15 @@ export function createProExtension(): ProExtensionHooks {
       activeBundledDshVersion = options.bundledDshVersion
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
 
-      const runPendingOrSelectedLegacyImport = async (): Promise<void> => {
+      const pendingImport = hasPendingLegacyImport(clientHome)
+      if (pendingImport && !matchesLegacyTarget(legacyScope(), computeEffectiveDshHome())) {
+        clearPendingLegacyImport(clientHome)
+        console.warn('[legacy-import] cancelled pending import because DSH_HOME overrides the destination')
+      } else if (pendingImport) {
         showBootSplash(isChineseLocale() ? '正在导入旧版数据…' : 'Importing legacy data…')
         try {
-          await importLegacyData({
+          await runPendingLegacyImport({
+            scope: legacyScope(),
             userHome,
             clientHome,
             chinese: isChineseLocale(),
@@ -2336,21 +2352,9 @@ export function createProExtension(): ProExtensionHooks {
         }
       }
 
-      if (hasPendingLegacyImport(clientHome)) {
-        if (enterprise.active()) {
-          clearPendingLegacyImport(clientHome)
-        } else {
-          await runPendingOrSelectedLegacyImport()
-        }
-      }
-
       const hasSettingsFile = settingsStore.hasSettingsFile()
       let settings = settingsStore.loadSettings()
       resolvedSystemProxy = await applyProxyToAllSessions(settings)
-
-      if (!enterprise.active()) {
-        cachedOnboardingLegacyImport = await detectLegacyInstall(userHome)
-      }
 
       if (shouldShowOnboarding({
         hasSettingsFile,
@@ -2367,12 +2371,6 @@ export function createProExtension(): ProExtensionHooks {
           settingsStore.patchSettings({ onboardingCompleted: true })
           enterprise.reloadManagedSource()
           settings = settingsStore.loadSettings()
-        } else if (choice === 'legacy-import') {
-          writePendingLegacyImport(clientHome)
-          await runPendingOrSelectedLegacyImport()
-          settings = settingsStore.loadSettings()
-          resolvedSystemProxy = await applyProxyToAllSessions(settings)
-          cachedOnboardingLegacyImport = await detectLegacyInstall(userHome)
         } else {
           closeBootSplash()
           releaseBootKeepAlive()
@@ -2468,8 +2466,61 @@ export function createProExtension(): ProExtensionHooks {
         mode: enterprise.active() ? 'enterprise' : 'personal-isolated',
       })
 
-      if (enterprise.active()) {
-        await enterprise.afterRuntimeReady().catch(() => undefined)
+      const scope = legacyScope()
+      const root = legacyTargetHome(clientHome, scope)
+      const pending = matchesLegacyTarget(scope, options.dshHome) && readPendingPluginReinstall(root).length > 0
+      let prepared = false
+      if (pending) {
+        try {
+          prepared = prepareLegacyPlugins(root)
+        } catch (error) {
+          console.warn('[legacy-import] failed to prepare legacy plugins; deferring reinstall:', error)
+        }
+      }
+      const managed = scope === 'enterprise'
+      const ready = !managed || await enterprise.afterRuntimeReady().then(
+        () => true,
+        () => {
+          console.warn('[legacy-import] enterprise runtime preparation failed; legacy plugin reinstall deferred until next launch')
+          return false
+        },
+      )
+      const state = managed ? enterprise.currentDesiredState() : null
+      if (prepared && ready && state !== undefined) {
+        showBootSplash(isChineseLocale() ? '正在重新安装插件…' : 'Reinstalling plugins…')
+        const profileDir = join(options.dshHome, 'profiles', 'desktop')
+        const overlay = buildPluginManagerOverlayConfig({
+          enterpriseActive: false,
+          chinese: isChineseLocale(),
+          registryMode: settings.pluginRegistryMode ?? 'auto',
+          registryUrl: settings.pluginRegistryUrl,
+          userNpmRegistry: readUserNpmRegistry(userHome, profileDir, process.env),
+        })
+        const fallback = overlay?.['fallbackRegistries']
+        const defaults = [overlay?.['registry'], ...(Array.isArray(fallback) ? fallback : [])]
+          .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+        try {
+          await reinstallLegacyPlugins(root, state, defaults, runDshPluginCommand)
+        } catch (error) {
+          console.warn('[legacy-import] legacy plugin reinstall failed; restoring declarations:', error)
+          try {
+            restorePendingLegacyPlugins(root)
+          } catch (restoreError) {
+            console.warn('[legacy-import] failed to restore pending legacy plugin declarations:', restoreError)
+          }
+        }
+        broadcastStatus()
+      } else if (prepared) {
+        try {
+          restorePendingLegacyPlugins(root)
+        } catch (error) {
+          console.warn('[legacy-import] failed to restore pending legacy plugin declarations:', error)
+        }
+        console.warn('[legacy-import] legacy plugin reinstall deferred until next launch; declarations restored')
+        broadcastStatus()
+      }
+
+      if (managed) {
         syncPolicySnapshot()
         enterprise.startPolling((readiness) => {
           void handleEnterpriseRetired(readiness)
@@ -2479,80 +2530,6 @@ export function createProExtension(): ProExtensionHooks {
           void checkAndEnforceMandatoryUpdate()
         }
         return
-      }
-
-      const pendingReinstall = readPendingPluginReinstall(clientHome)
-      if (pendingReinstall.length > 0) {
-        showBootSplash(isChineseLocale() ? '正在重新安装插件…' : 'Reinstalling plugins…')
-        const profileDir = join(options.dshHome, 'profiles', 'desktop')
-        const overlayCfg = buildPluginManagerOverlayConfig({
-          enterpriseActive: false,
-          chinese: isChineseLocale(),
-          registryMode: settings.pluginRegistryMode ?? 'auto',
-          registryUrl: settings.pluginRegistryUrl,
-          userNpmRegistry: readUserNpmRegistry(userHome, profileDir, process.env),
-        })
-        const configuredRegistry = typeof overlayCfg?.['registry'] === 'string' && overlayCfg['registry'].trim() !== ''
-          ? overlayCfg['registry'].trim()
-          : undefined
-        const registryEnv = configuredRegistry !== undefined ? { npm_config_registry: configuredRegistry } : undefined
-        const registryArgs = configuredRegistry !== undefined ? [`--registry=${configuredRegistry}`] : []
-        let keepPendingForRetry = false
-        try {
-          const batchResult = await runDshPluginCommand(
-            ['plugin', '--profile', 'desktop', 'install', ...registryArgs],
-            options.dshHome,
-            registryEnv,
-          )
-          let missing = pendingReinstall.filter((pkg) => !existsSync(join(profileDir, 'node_modules', ...pkg.split('/'))))
-          if (!batchResult.ok && missing.length > 0) {
-            const networkUnavailable = /\b(ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ERR_PNPM_FETCH|EAI_NONAME)\b/i.test(batchResult.output)
-            if (networkUnavailable && missing.length === pendingReinstall.length) {
-              keepPendingForRetry = true
-              console.warn('[pro] deferred legacy plugin reinstall while offline')
-            } else {
-              const confirmedMissing: string[] = []
-              for (const pkg of missing) {
-                const singleRes = await runDshPluginCommand(
-                  ['plugin', '--profile', 'desktop', 'install', pkg, ...registryArgs],
-                  options.dshHome,
-                  registryEnv,
-                )
-                if (!singleRes.ok || !existsSync(join(profileDir, 'node_modules', ...pkg.split('/')))) {
-                  confirmedMissing.push(pkg)
-                }
-              }
-              missing = confirmedMissing
-            }
-          }
-          if (!keepPendingForRetry && missing.length > 0) {
-            const pkgPath = join(profileDir, 'package.json')
-            if (existsSync(pkgPath)) {
-              const rawPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
-              const missingSet = new Set(missing)
-              if (rawPkg['dependencies'] && typeof rawPkg['dependencies'] === 'object') {
-                for (const name of missing) {
-                  Reflect.deleteProperty(rawPkg['dependencies'] as Record<string, unknown>, name)
-                }
-              }
-              if (rawPkg['optionalDependencies'] && typeof rawPkg['optionalDependencies'] === 'object') {
-                for (const name of missing) {
-                  Reflect.deleteProperty(rawPkg['optionalDependencies'] as Record<string, unknown>, name)
-                }
-              }
-              const dshMeta = rawPkg['dsh'] as { profile?: { bundles?: unknown } } | undefined
-              if (Array.isArray(dshMeta?.profile?.bundles)) {
-                dshMeta.profile.bundles = dshMeta.profile.bundles.filter((b) => typeof b !== 'string' || !missingSet.has(b))
-              }
-              writeAtomicFile(pkgPath, `${JSON.stringify(rawPkg, null, 2)}\n`)
-            }
-            writeRemovedLegacyPlugins(clientHome, missing)
-          }
-        } finally {
-          if (!keepPendingForRetry) {
-            clearPendingPluginReinstall(clientHome)
-          }
-        }
       }
 
       const { bundledMarketDir } = resolveResourceDirs()

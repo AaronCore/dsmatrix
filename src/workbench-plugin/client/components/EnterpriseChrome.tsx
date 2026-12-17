@@ -27,6 +27,7 @@ interface FloatingToastItem {
   actionLabel?: string
   actionTab?: WorkbenchTabId
   dismissible?: boolean
+  onOpen?: () => void
   onDismiss?: () => void
 }
 
@@ -193,16 +194,18 @@ export function EnterpriseStatusFooter({
     }
   }
 
-  const removedLegacyPlugins = status?.legacyImportRemovedPlugins ?? []
+  const removedDetails = status?.legacyImportRemovedPluginDetails
+  const removedLegacyPlugins = removedDetails?.map(entry => entry.name) ?? status?.legacyImportRemovedPlugins ?? []
   if (removedLegacyPlugins.length > 0) {
     items.push({
       key: `legacy-removed-plugins:${removedLegacyPlugins.join(',')}`,
       tone: 'warn',
       title: t('set.legacy.removedTitle'),
-      description: removedLegacyPlugins.join(', '),
-      actionLabel: t('wb.footer.open'),
+      description: removedDetails?.map(entry => entry.name + ' · ' + t('set.legacy.' + entry.reason)).join(', ') ?? removedLegacyPlugins.join(', '),
+      actionLabel: t('set.legacy.open'),
       actionTab: isEnterprise ? 'client' : 'connection',
       dismissible: true,
+      onOpen: () => dismissKey(`legacy-removed-plugins:${removedLegacyPlugins.join(',')}`),
       onDismiss: () => {
         dismissKey(`legacy-removed-plugins:${removedLegacyPlugins.join(',')}`)
         onDismissRemovedPlugins?.()
@@ -250,7 +253,8 @@ export function EnterpriseStatusFooter({
                   type="button"
                   className="dsh_wb_btn"
                   onClick={() => {
-                    item.onDismiss?.()
+                    const onOpen = item.onOpen ?? item.onDismiss
+                    onOpen?.()
                     onOpenWorkbench(item.actionTab)
                   }}
                 >

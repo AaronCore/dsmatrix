@@ -1,7 +1,11 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isValidPluginPackageName } from '@dsmatrix/protocol'
 import yaml from 'js-yaml'
+import type { LegacyImportDetection, LegacyImportScope, LegacySourceCandidate, LegacySourceKind, RemovedLegacyPluginEntry } from '../../shared/legacy-import.ts'
+import { migrateWebProfileToDesktop } from './web-to-desktop.ts'
+import { LOCKED_PATCH_IDS, POLICY_PLUGIN_ID, WORKBENCH_PLUGIN_ID } from '../enterprise/reconcile.ts'
 import { createClientSettingsStore, type ClientSettings } from '../client-settings.ts'
 
 class YamlTaggedJs {
@@ -49,10 +53,21 @@ const LEGACY_LEDGER_FILE = '.dsh-desktop-pro-managed.json'
 const LEGACY_SKILL_MARKER = '.dsh-desktop-pro-managed'
 const LEGACY_GATEWAY_CREDENTIAL = 'DSH_ORG_GATEWAY_KEY'
 const BUNDLED_MARKET_NAME = 'dsh-market-pro'
+const ENTERPRISE_BUILTINS = new Set([
+  'dsh-desktop-pro-policy', 'dsh-desktop-workbench', POLICY_PLUGIN_ID, WORKBENCH_PLUGIN_ID, BUNDLED_MARKET_NAME,
+])
+const ENTERPRISE_PATCH_IDS = new Set([...LOCKED_PATCH_IDS, ...ENTERPRISE_BUILTINS, 'mcp-manager'])
 const LEGACY_MANAGED_BLOCK_RE = /(?:^|\n)# --- dsh-desktop-pro managed [\s\S]*?# --- end dsh-desktop-pro managed ---\n?/g
 
 const TOP_LEVEL_SKIPS = new Set([
   'dsh-runtimes',
+  'node_modules',
+  '.pnpm-store',
+  'pnpm-lock.yaml',
+  'enrollment.json',
+  'state.json',
+  'session',
+  'enterprise-locked.patch.yml',
   'cache',
   'tmp',
   'logs',
@@ -65,6 +80,7 @@ const PROFILES_SKIPS = new Set([
   'node_modules',
   '.pnpm-store',
   'pnpm-lock.yaml',
+  '.plugin-manager',
   'lock',
   '.DS_Store',
 ])
@@ -81,11 +97,17 @@ const SETTINGS_WHITELIST = [
   'macFolderAccessHintDismissed',
 ] as const satisfies readonly (keyof ClientSettings)[]
 
-export interface LegacyInstallDetection {
-  readonly settingsPath: string
-  readonly sourceDataDir: string | null
-  readonly sourceMode: 'isolated' | 'shared' | 'settings-only'
-  readonly estimatedBytes: number
+export type { LegacyImportDetection, LegacyImportScope, LegacySourceCandidate, LegacySourceKind, RemovedLegacyPluginEntry }
+
+export interface PendingLegacyImport {
+  readonly scope: LegacyImportScope
+  readonly sourceDataDir?: string
+  readonly requestedAt: string
+  readonly settingsOnly?: boolean
+}
+
+export function legacyTargetHome(clientHome: string, scope: LegacyImportScope): string {
+  return scope === 'enterprise' ? join(clientHome, 'enterprise') : clientHome
 }
 
 export interface LegacyImportResult {
@@ -108,7 +130,7 @@ function isRuntimeLockDir(relParts: readonly string[]): boolean {
 }
 
 function shouldSkipRelative(relParts: readonly string[], name: string): boolean {
-  if (name.endsWith('.lock') && isRuntimeLockDir(relParts)) return true
+  if ((name === 'lock' || name.endsWith('.lock')) && isRuntimeLockDir(relParts)) return true
   if (relParts.length === 0) return TOP_LEVEL_SKIPS.has(name)
   if (relParts[0] === 'profiles' && (relParts.length === 1 || relParts.length === 2)) {
     return PROFILES_SKIPS.has(name)
@@ -142,62 +164,68 @@ async function estimateFilteredBytes(dir: string, relParts: readonly string[]): 
   return total
 }
 
-export async function detectLegacyInstall(userHome: string): Promise<LegacyInstallDetection | null> {
-  const legacyClientHome = join(userHome, LEGACY_CLIENT_DIR_NAME)
-  const settingsPath = join(legacyClientHome, 'settings.json')
+async function isDirectory(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => null))?.isDirectory() === true
+}
+
+export function legacyClientHome(userHome: string): string {
+  return resolve(userHome, LEGACY_CLIENT_DIR_NAME)
+}
+
+export async function detectLegacyInstall(userHome: string, scope: LegacyImportScope = 'personal'): Promise<LegacyImportDetection | null> {
+  const client = legacyClientHome(userHome)
+  if (!await isDirectory(client)) return null
+  const file = join(client, 'settings.json')
+  const settingsPath = (await lstat(file).catch(() => null))?.isFile() ? file : null
+  if (scope === 'personal' && !settingsPath) return null
+
+  const sources: [LegacySourceKind, string][] = [['legacy-isolated', join(client, 'dsh')]]
+  if (settingsPath) sources.push(['legacy-shared', resolve(userHome, LEGACY_SHARED_DSH_NAME)])
+  if (scope === 'enterprise' && await isDirectory(join(client, 'enterprise'))) {
+    sources.unshift(['legacy-enterprise', join(client, 'enterprise', 'dsh')])
+  }
+  if (scope === 'personal' && settingsPath) {
+    const settings = await readLegacySettings(settingsPath)
+    if (settings['dshDataMode'] !== 'isolated') sources.reverse()
+  }
+
+  const candidates: LegacySourceCandidate[] = []
+  for (const [kind, sourceDataDir] of sources) {
+    if (!await isDirectory(sourceDataDir)) continue
+    candidates.push({ kind, sourceDataDir, estimatedBytes: await estimateFilteredBytes(sourceDataDir, []) })
+  }
+  const first = candidates[0]
+  if (!first && scope === 'enterprise') return null
+  return {
+    scope, settingsPath, candidates,
+    sourceDataDir: first?.sourceDataDir ?? null,
+    sourceMode: first?.kind ?? 'settings-only',
+    settingsOnly: !first,
+    estimatedBytes: first?.estimatedBytes ?? 0,
+  }
+}
+
+async function readLegacySettings(path: string): Promise<Record<string, unknown>> {
   try {
-    const info = await lstat(settingsPath)
-    if (!info.isFile()) return null
+    const settings: unknown = JSON.parse(await readFile(path, 'utf8'))
+    return isRecord(settings) ? settings : {}
   } catch {
-    return null
+    return {}
   }
+}
 
-  let dshDataMode: unknown
-  try {
-    const parsed = JSON.parse(await readFile(settingsPath, 'utf8')) as unknown
-    if (isRecord(parsed)) dshDataMode = parsed['dshDataMode']
-  } catch {
-    // Corrupted legacy settings still allow data directory detection via shared fallback.
-  }
+function selectSource(detection: LegacyImportDetection, sourceDataDir: unknown, chinese: boolean): string | null {
+  if (sourceDataDir === undefined) return detection.sourceDataDir
+  if (typeof sourceDataDir === 'string' && detection.candidates.some(c => c.sourceDataDir === sourceDataDir)) return sourceDataDir
+  throw new Error(chinese ? '所选旧版数据目录无效，请重新打开设置。' : 'Invalid legacy directory. Reopen settings and select a source.')
+}
 
-  const isolatedDsh = join(legacyClientHome, 'dsh')
-  const sharedDsh = join(userHome, LEGACY_SHARED_DSH_NAME)
-  let sourceDataDir: string | null = null
-  let sourceMode: LegacyInstallDetection['sourceMode'] = 'settings-only'
-
-  if (dshDataMode === 'isolated') {
-    try {
-      if ((await stat(isolatedDsh)).isDirectory()) {
-        sourceDataDir = isolatedDsh
-        sourceMode = 'isolated'
-      }
-    } catch {
-      // Fall back to checking shared ~/.dsh when isolated data directory is absent.
-    }
-  }
-  if (sourceDataDir === null) {
-    try {
-      if ((await stat(sharedDsh)).isDirectory()) {
-        sourceDataDir = sharedDsh
-        sourceMode = 'shared'
-      }
-    } catch {
-      // Check isolated fallback below when ~/.dsh does not exist.
-    }
-  }
-  if (sourceDataDir === null && dshDataMode !== 'shared') {
-    try {
-      if ((await stat(isolatedDsh)).isDirectory()) {
-        sourceDataDir = isolatedDsh
-        sourceMode = 'isolated'
-      }
-    } catch {
-      // Settings-only when neither ~/.dsh nor isolated dsh directory exists.
-    }
-  }
-
-  const estimatedBytes = sourceDataDir === null ? 0 : await estimateFilteredBytes(sourceDataDir, [])
-  return { settingsPath, sourceDataDir, sourceMode, estimatedBytes }
+export async function requestLegacyImport(userHome: string, clientHome: string, scope: LegacyImportScope, options: unknown, chinese: boolean): Promise<void> {
+  if (options !== undefined && !isRecord(options)) throw new Error(chinese ? '导入参数无效' : 'Invalid import options')
+  const detection = await detectLegacyInstall(userHome, scope)
+  if (!detection) throw new Error(chinese ? '未检测到可导入的旧版数据' : 'No legacy installation detected')
+  const sourceDataDir = selectSource(detection, options?.['sourceDataDir'], chinese)
+  writePendingLegacyImport(clientHome, sourceDataDir === null ? { scope, settingsOnly: true } : { scope, sourceDataDir })
 }
 
 function isPidAlive(pid: number): boolean {
@@ -270,23 +298,26 @@ async function assertNoActiveLegacyLocks(sourceDataDir: string, chinese: boolean
   }
 }
 
+function matchesPathPrefix(path: string, source: string): boolean {
+  if (path.length < source.length) return false
+  const next = path[source.length]
+  if (next !== undefined && next !== '/' && next !== '\\') return false
+  const head = path.slice(0, source.length)
+  return process.platform === 'win32' ? head.toLowerCase() === source.toLowerCase() : head === source
+}
+
 function rewriteSinglePrefix(value: string, sourcePrefix: string, targetPrefix: string): string {
   const normSource = sourcePrefix.replaceAll('\\', '/').replace(/\/+$/, '')
   const normTarget = targetPrefix.replaceAll('\\', '/').replace(/\/+$/, '')
   const winSource = sourcePrefix.replaceAll('/', '\\').replace(/\\+$/, '')
   const winTarget = targetPrefix.replaceAll('/', '\\').replace(/\\+$/, '')
 
-  if (value.startsWith(`file:${normSource}/`) || value === `file:${normSource}`) {
-    return `file:${normTarget}${value.slice(`file:${normSource}`.length)}`
-  }
-  if (value.startsWith(`file:${winSource}\\`) || value === `file:${winSource}`) {
-    return `file:${winTarget}${value.slice(`file:${winSource}`.length)}`
-  }
-  if (value === normSource || value.startsWith(`${normSource}/`)) {
-    return `${normTarget}${value.slice(normSource.length)}`
-  }
-  if (value === winSource || value.startsWith(`${winSource}\\`)) {
-    return `${winTarget}${value.slice(winSource.length)}`
+  const prefix = value.startsWith('file:') ? 'file:' : ''
+  const path = value.slice(prefix.length)
+  for (const [source, target] of [[normSource, normTarget], [winSource, winTarget]] as const) {
+    if (matchesPathPrefix(path, source)) {
+      return prefix + target + path.slice(source.length)
+    }
   }
   return value
 }
@@ -315,13 +346,16 @@ function rewriteYamlPaths(node: unknown, sourcePrefixes: readonly string[], targ
   return node
 }
 
+type CopiedLinkKind = 'file' | 'junction'
+
 async function copyDirectoryFiltered(
   sourceDir: string,
   targetDir: string,
   relParts: readonly string[],
   sourceRoots: readonly string[],
-  targetRoot: string,
+  linkTargetRoot: string,
   log?: (message: string) => void,
+  linkKinds?: Map<string, CopiedLinkKind>,
 ): Promise<void> {
   await mkdir(targetDir, { recursive: true, mode: 0o700 })
   const entries = await readdir(sourceDir, { withFileTypes: true })
@@ -337,28 +371,52 @@ async function copyDirectoryFiltered(
     }
 
     if (info.isSymbolicLink()) {
-      let targetInfo
+      // Only a link whose real target stays inside the legacy source may be
+      // migrated. Links reaching the live home or any other outside location
+      // are skipped, so a copied link can never point sanitization at live data.
+      let realTarget: string
       try {
-        targetInfo = await stat(src)
+        realTarget = await realpath(src)
       } catch {
+        log?.(`[legacy-import] skipped dangling symlink: ${src}`)
+        continue
+      }
+      if (!sourceRoots.some(root => containsPath(root, realTarget))) {
+        log?.('[legacy-import] skipped symlink outside source directory: ' + src)
+        continue
+      }
+      const targetInfo = await stat(src).catch(() => null)
+      if (targetInfo === null) {
         log?.(`[legacy-import] skipped dangling symlink: ${src}`)
         continue
       }
       const rawTarget = await readlink(src)
       const resolvedTarget = resolve(dirname(src), rawTarget)
-      const nextTarget = rewritePathPrefixes(resolvedTarget, sourceRoots, targetRoot)
-      const linkTarget = nextTarget === resolvedTarget ? rawTarget : nextTarget
+      let nextTarget = rewritePathPrefixes(resolvedTarget, sourceRoots, linkTargetRoot)
+      if (nextTarget === resolvedTarget) {
+        const rewrittenReal = rewritePathPrefixes(realTarget, sourceRoots, linkTargetRoot)
+        if (rewrittenReal === realTarget) {
+          log?.('[legacy-import] skipped symlink outside source directory: ' + src)
+          continue
+        }
+        nextTarget = rewrittenReal
+      }
+      if (!containsPath(linkTargetRoot, nextTarget)) {
+        log?.('[legacy-import] skipped symlink outside source directory: ' + src)
+        continue
+      }
       const linkType = process.platform === 'win32'
         ? (targetInfo.isDirectory() ? 'junction' : 'file')
         : undefined
       try {
-        await symlink(linkTarget, dst, linkType)
+        await symlink(nextTarget, dst, linkType)
+        if (linkType !== undefined) linkKinds?.set(dst, linkType)
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
         if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
           log?.(`[legacy-import] symlink permission denied on Windows, copying target instead: ${src}`)
           if (targetInfo.isDirectory()) {
-            await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, targetRoot, log)
+            await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, linkTargetRoot, log, linkKinds)
           } else if (targetInfo.isFile()) {
             await copyFile(src, dst)
           }
@@ -370,7 +428,7 @@ async function copyDirectoryFiltered(
     }
 
     if (info.isDirectory()) {
-      await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, targetRoot, log)
+      await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, linkTargetRoot, log, linkKinds)
       continue
     }
 
@@ -380,72 +438,234 @@ async function copyDirectoryFiltered(
   }
 }
 
-async function sanitizeCredentialsFile(stagingDir: string, managedKeys: ReadonlySet<string>, log?: (message: string) => void): Promise<void> {
+/**
+ * Point migrated internal links at the final data home. The copy pass rewrites
+ * every internal target to its staging counterpart so sanitization only ever
+ * follows links inside the staging tree; this second pass replaces that staging
+ * prefix with the final target path just before the atomic directory swap.
+ */
+async function rewriteStagingSymlinks(
+  stagingDir: string,
+  targetDshHome: string,
+  linkKinds: ReadonlyMap<string, CopiedLinkKind>,
+): Promise<void> {
+  const visit = async (dir: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true })
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      const info = await lstat(path)
+      if (info.isSymbolicLink()) {
+        const rawTarget = await readlink(path)
+        const nextTarget = rewritePathPrefixes(rawTarget, [stagingDir], targetDshHome)
+        if (nextTarget === rawTarget) continue
+        let linkKind = linkKinds.get(path)
+        if (linkKind === undefined && process.platform === 'win32') {
+          const followed = await stat(path).catch(() => null)
+          linkKind = followed?.isDirectory() === true ? 'junction' : 'file'
+        }
+        await rm(path, { force: true })
+        try {
+          await symlink(nextTarget, path, linkKind)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          // A target removed by sanitization no longer reveals whether the
+          // Windows link was a directory junction; try the other link kind once.
+          if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+            await symlink(nextTarget, path, linkKind === 'junction' ? 'file' : 'junction')
+          } else {
+            throw error
+          }
+        }
+        continue
+      }
+      if (info.isDirectory()) await visit(path)
+    }
+  }
+  await visit(stagingDir)
+}
+
+/**
+ * Credential records that carry installation-bound access credentials and must
+ * not follow legacy data into a new enterprise home. DSH 0.2.2, the last
+ * runtime bundled by the legacy desktop client, stored the DeepSeek account
+ * grant and its device identity under `deepseek-account-platform/` and the
+ * Host browser-session signing secret under `client-connection/browser-session`.
+ * Later runtimes that can share the legacy `~/.dsh` source add the Remote
+ * browser-session secret and the `device-credentials-*` login journals. All
+ * other records (`llm-pi-ai/*`, `mcp-client/*`, plugin records, ...) are
+ * user-owned and preserved.
+ */
+const ENTERPRISE_STRIPPED_CREDENTIAL_RECORD_KEYS = new Set([
+  'client-connection/browser-session',
+  'client-remote-connection/browser-session',
+])
+const ENTERPRISE_STRIPPED_CREDENTIAL_RECORD_PREFIXES = [
+  'deepseek-account-platform/',
+  'client-remote-connection/device-credentials-',
+  'host-authentication-token/device-credentials-',
+] as const
+
+function isEnterpriseStrippedCredentialRecord(key: string): boolean {
+  return ENTERPRISE_STRIPPED_CREDENTIAL_RECORD_KEYS.has(key)
+    || ENTERPRISE_STRIPPED_CREDENTIAL_RECORD_PREFIXES.some(prefix => key.startsWith(prefix))
+}
+
+/** Admit one credential record the way the DSH credentials parser does, without echoing values. */
+function assertLegacyCredentialRecord(key: string, value: unknown): void {
+  if (!isRecord(value)) throw new Error(`credentials record ${key} must be a mapping`)
+  const kind = value['kind']
+  if (kind === 'api-key') {
+    const apiKey = value['key']
+    if (apiKey !== undefined && (typeof apiKey !== 'string' || apiKey.length === 0)) {
+      throw new Error(`credentials record ${key} has an invalid key`)
+    }
+    const env = value['env']
+    if (env !== undefined) {
+      if (!isRecord(env)) throw new Error(`credentials record ${key} has an invalid env mapping`)
+      for (const entry of Object.values(env)) {
+        if (typeof entry !== 'string' || entry.length === 0) throw new Error(`credentials record ${key} has an invalid env value`)
+      }
+    }
+    return
+  }
+  if (kind === 'grant') {
+    if (!Object.hasOwn(value, 'payload')) throw new Error(`credentials record ${key} has no payload`)
+    return
+  }
+  throw new Error(`credentials record ${key} has no supported kind`)
+}
+
+/**
+ * Validate the credential document's structure and return its two sections.
+ * An absent or null section is the empty mapping; a records-only document is
+ * valid. Anything the DSH credentials parser would refuse fails here so an
+ * enterprise import stops rather than carrying an unreadable file forward.
+ */
+function validateLegacyCredentialsDocument(parsed: Record<string, unknown>): {
+  refs: Record<string, unknown>
+  records: Record<string, unknown>
+} {
+  if (Object.hasOwn(parsed, 'version') && parsed['version'] !== 1) throw new Error('unsupported credentials document version')
+  const refsValue = parsed['refs']
+  const recordsValue = parsed['records']
+  if (refsValue !== undefined && refsValue !== null && !isRecord(refsValue)) throw new Error('credentials refs section must be a mapping')
+  if (recordsValue !== undefined && recordsValue !== null && !isRecord(recordsValue)) throw new Error('credentials records section must be a mapping')
+  const refs = isRecord(refsValue) ? refsValue : {}
+  const records = isRecord(recordsValue) ? recordsValue : {}
+  for (const [key, value] of Object.entries(refs)) {
+    if (typeof value !== 'string' || value.length === 0) throw new Error(`credentials reference ${key} must be a non-empty string`)
+  }
+  for (const [key, value] of Object.entries(records)) assertLegacyCredentialRecord(key, value)
+  return { refs, records }
+}
+
+async function sanitizeCredentialsFile(stagingDir: string, managedKeys: ReadonlySet<string>, scope: LegacyImportScope, log?: (message: string) => void): Promise<void> {
   const credPath = join(stagingDir, '.credentials.yaml')
   if (!existsSync(credPath)) return
   try {
     const raw = await readFile(credPath, 'utf8')
     const parsed = yaml.load(raw)
-    if (!isRecord(parsed) || !isRecord(parsed['refs'])) return
-    const refs = { ...parsed['refs'] }
+    if (parsed === null || parsed === undefined) return
+    if (!isRecord(parsed)) throw new Error('credentials document root is not a mapping')
+    const { refs: parsedRefs, records: parsedRecords } = validateLegacyCredentialsDocument(parsed)
+    const refs = { ...parsedRefs }
+    const records = { ...parsedRecords }
     let removedAny = false
     for (const key of managedKeys) {
       if (Object.hasOwn(refs, key)) {
         Reflect.deleteProperty(refs, key)
         removedAny = true
       }
+      if (Object.hasOwn(records, key)) {
+        Reflect.deleteProperty(records, key)
+        removedAny = true
+      }
+    }
+    if (scope === 'enterprise') {
+      for (const key of Object.keys(records)) {
+        if (!isEnterpriseStrippedCredentialRecord(key)) continue
+        Reflect.deleteProperty(records, key)
+        removedAny = true
+      }
     }
     if (!removedAny) return
-    if (Object.keys(refs).length === 0) {
+    const nextDoc: Record<string, unknown> = { ...parsed }
+    if (Object.keys(refs).length > 0) nextDoc['refs'] = refs
+    else Reflect.deleteProperty(nextDoc, 'refs')
+    if (Object.keys(records).length > 0) nextDoc['records'] = records
+    else Reflect.deleteProperty(nextDoc, 'records')
+    if (Object.keys(nextDoc).every(key => key === 'version')) {
+      const linkInfo = await lstat(credPath).catch(() => null)
+      if (linkInfo?.isSymbolicLink()) {
+        // Removing the link alone would leave the old records in its staging
+        // target; blank that internal file before dropping the link.
+        const linkedPath = await realpath(credPath).catch(() => null)
+        const linkedInfo = linkedPath === null ? null : await lstat(linkedPath).catch(() => null)
+        const realStagingDir = await realpath(stagingDir).catch(() => null)
+        const insideStaging = linkedPath !== null && (containsPath(stagingDir, linkedPath)
+          || (realStagingDir !== null && containsPath(realStagingDir, linkedPath)))
+        if (linkedPath !== null && linkedInfo?.isFile() === true && insideStaging) {
+          await writeFile(linkedPath, '', { mode: 0o600 })
+        }
+      }
       await rm(credPath, { force: true })
       return
     }
-    const nextDoc = { ...parsed, refs }
     await writeFile(credPath, yaml.dump(nextDoc, { lineWidth: -1, noRefs: true }), { mode: 0o600 })
   } catch (error) {
+    if (scope === 'enterprise') throw new Error('无法清洗旧版凭据文件 / Could not sanitize legacy credentials')
     log?.(`[legacy-import] preserved unreadable .credentials.yaml: ${error instanceof Error ? error.message : String(error)}`)
   }
+}
+
+function sanitizePatchRow(row: unknown, enterprise: boolean): boolean {
+  if (!isRecord(row)) return true
+  const identifiers = [row['id'], row['name'], row['plugin']]
+  if (enterprise && identifiers.some(value => typeof value === 'string' && ENTERPRISE_PATCH_IDS.has(value.replace(/^@deepseek-ai\/dsh-/, '')))) return false
+  const config = row['config']
+  if (identifiers.includes('plugin-market') || identifiers.includes('@deepseek-ai/dsh-plugin-market')) {
+    if (isRecord(config) && Array.isArray(config['indexes'])) {
+      config['indexes'] = config['indexes'].map(index => index === LEGACY_PRESET_URL ? NEW_PRESET_URL : index)
+    }
+  }
+  let hasOperation = false
+  for (const key of ['insert', 'update']) {
+    const value = row[key]
+    if (!Array.isArray(value) && !isRecord(value)) continue
+    hasOperation = true
+    if (Array.isArray(value)) {
+      const kept = value.filter(entry => sanitizePatchRow(entry, enterprise))
+      if (kept.length > 0) {
+        row[key] = kept
+        continue
+      }
+    } else if (sanitizePatchRow(value, enterprise)) continue
+    Reflect.deleteProperty(row, key)
+  }
+  return !hasOperation || row['insert'] !== undefined || row['update'] !== undefined
 }
 
 async function sanitizePatchFile(
   patchPath: string,
   sourceRoots: readonly string[],
   targetDshHome: string,
-  replacePresetIndex: boolean,
+  scope: LegacyImportScope,
+  stripEnterpriseRows: boolean,
   log?: (message: string) => void,
 ): Promise<void> {
   if (!existsSync(patchPath)) return
-  const original = await readFile(patchPath, 'utf8')
-  const normalized = original.replace(/\r\n/g, '\n')
+  const normalized = (await readFile(patchPath, 'utf8')).replace(/\r\n/g, '\n')
   const stripped = normalized.replace(LEGACY_MANAGED_BLOCK_RE, '\n')
   try {
     const parsed = yaml.load(stripped, { schema: MIGRATION_PATCH_SCHEMA })
     const rewritten = rewriteYamlPaths(parsed, sourceRoots, targetDshHome)
-    if (replacePresetIndex && Array.isArray(rewritten)) {
-      for (const op of rewritten) {
-        if (!isRecord(op)) continue
-        const candidates: unknown[] = []
-        if (op['id'] === 'plugin-market') candidates.push(op)
-        if (Array.isArray(op['insert'])) candidates.push(...op['insert'])
-        if (Array.isArray(op['update'])) candidates.push(...op['update'])
-        for (const row of candidates) {
-          if (!isRecord(row)) continue
-          if (row['id'] !== 'plugin-market' && row['name'] !== '@deepseek-ai/dsh-plugin-market') continue
-          const config = row['config']
-          if (!isRecord(config) || !Array.isArray(config['indexes'])) continue
-          config['indexes'] = config['indexes'].map((idx: unknown) =>
-            idx === LEGACY_PRESET_URL ? NEW_PRESET_URL : idx,
-          )
-        }
-      }
-    }
-    const dumped = rewritten == null ? '[]\n' : yaml.dump(rewritten, { lineWidth: 120, schema: MIGRATION_PATCH_SCHEMA })
-    await writeFile(patchPath, dumped, { mode: 0o600 })
-  } catch (error) {
-    log?.(`[legacy-import] failed to parse YAML ${patchPath}: ${error instanceof Error ? error.message : String(error)}`)
-    if (stripped !== normalized) {
-      await writeFile(patchPath, stripped, { mode: 0o600 })
-    }
+    const keep = (row: unknown): boolean => sanitizePatchRow(row, stripEnterpriseRows && scope === 'enterprise')
+    const cleaned = Array.isArray(rewritten) ? rewritten.filter(keep) : keep(rewritten) ? rewritten : []
+    await writeFile(patchPath, yaml.dump(cleaned ?? [], { lineWidth: 120, schema: MIGRATION_PATCH_SCHEMA }), { mode: 0o600 })
+  } catch {
+    if (scope === 'enterprise') throw new Error('无法清洗旧版配置 / Could not sanitize ' + patchPath)
+    log?.('[legacy-import] failed to parse YAML ' + patchPath)
+    if (stripped !== normalized) await writeFile(patchPath, stripped, { mode: 0o600 })
   }
 }
 
@@ -464,8 +684,13 @@ async function sanitizeStaging(
   stagingDir: string,
   sourceRoots: readonly string[],
   targetDshHome: string,
+  scope: LegacyImportScope,
   log?: (message: string) => void,
 ): Promise<string[]> {
+  const desktopDir = join(stagingDir, 'profiles', 'desktop')
+  if (!existsSync(join(desktopDir, LEGACY_WEB_MARKER))) {
+    migrateWebProfileToDesktop({ dshHome: stagingDir, mode: scope === 'enterprise' ? 'enterprise' : 'personal-isolated' })
+  }
   const managedCredentials = new Set<string>([LEGACY_GATEWAY_CREDENTIAL])
   const ledgerPath = join(stagingDir, LEGACY_LEDGER_FILE)
   if (existsSync(ledgerPath)) {
@@ -477,36 +702,33 @@ async function sanitizeStaging(
         }
       }
     } catch {
-      // Malformed legacy ledger still removes the ledger file and default gateway credential.
+      if (scope === 'enterprise') throw new Error('无法读取旧版托管凭据清单 / Invalid managed credential ledger')
     }
   }
 
-  await sanitizeCredentialsFile(stagingDir, managedCredentials, log)
+  await sanitizeCredentialsFile(stagingDir, managedCredentials, scope, log)
   await rm(ledgerPath, { force: true })
-  await sanitizePatchFile(join(stagingDir, 'cordis.patch.yml'), sourceRoots, targetDshHome, false, log)
+  await sanitizePatchFile(join(stagingDir, 'cordis.patch.yml'), sourceRoots, targetDshHome, scope, true, log)
 
   const skillsDir = join(stagingDir, 'skills')
-  try {
-    const skills = await readdir(skillsDir)
-    for (const skill of skills) {
-      const skillPath = join(skillsDir, skill)
+  if (existsSync(skillsDir)) {
+    for (const skill of await readdir(skillsDir, { withFileTypes: true })) {
+      if (!skill.isDirectory() && !skill.isSymbolicLink()) continue
+      const skillPath = join(skillsDir, skill.name)
+      if (skill.isSymbolicLink() && (await stat(skillPath).catch(() => null))?.isDirectory() !== true) continue
       if (existsSync(join(skillPath, LEGACY_SKILL_MARKER))) {
-        await rm(skillPath, { recursive: true, force: true })
+        // A link may point at a shared directory; remove only the skill link,
+        // never the target behind it. A real directory is removed recursively.
+        await rm(skillPath, skill.isSymbolicLink() ? { force: true } : { recursive: true, force: true })
       }
     }
-  } catch {
-    // No skills directory to clean.
   }
 
   const thirdPartyPackages = new Set<string>()
   let desktopHadBundledMarket = false
   const profilesDir = join(stagingDir, 'profiles')
-  let profiles: string[] = []
-  try {
-    profiles = await readdir(profilesDir)
-  } catch {
-    profiles = []
-  }
+  const profiles = existsSync(profilesDir) ? await readdir(profilesDir) : []
+  const excluded = scope === 'enterprise' ? ENTERPRISE_BUILTINS : new Set([BUNDLED_MARKET_NAME])
 
   for (const profile of profiles) {
     const profileDir = join(profilesDir, profile)
@@ -517,32 +739,31 @@ async function sanitizeStaging(
         if (profile === 'desktop' && manifestDeclaresBundledMarket(pkg)) {
           desktopHadBundledMarket = true
         }
-        if (isRecord(pkg['dependencies'])) {
-          const nextDeps: Record<string, string> = {}
-          for (const [dep, spec] of Object.entries(pkg['dependencies'])) {
-            if (typeof spec !== 'string') continue
-            if (profile === 'desktop' && dep === BUNDLED_MARKET_NAME) continue
-            nextDeps[dep] = rewritePathPrefixes(spec, sourceRoots, targetDshHome)
-            if (profile === 'desktop' && !dep.startsWith('@deepseek-ai/')) {
-              thirdPartyPackages.add(dep)
-            }
-          }
-          pkg['dependencies'] = nextDeps
+        if (scope === 'enterprise' && profile === 'desktop') {
+          for (const key of ['scripts', 'pnpm', 'packageManager', 'devDependencies', 'peerDependencies']) Reflect.deleteProperty(pkg, key)
         }
-        if (profile === 'desktop') {
-          for (const field of ['optionalDependencies', 'devDependencies', 'peerDependencies']) {
-            if (isRecord(pkg[field])) {
-              const nextSection = { ...pkg[field] }
-              Reflect.deleteProperty(nextSection, BUNDLED_MARKET_NAME)
-              pkg[field] = nextSection
+        for (const field of ['dependencies', 'optionalDependencies', 'devDependencies', 'peerDependencies']) {
+          const dependencies = pkg[field]
+          if (!isRecord(dependencies)) continue
+          for (const [name, spec] of Object.entries(dependencies)) {
+            if (typeof spec !== 'string' || !isValidPluginPackageName(name) || (profile === 'desktop' && excluded.has(name))) {
+              Reflect.deleteProperty(dependencies, name)
+              continue
             }
+            dependencies[name] = rewritePathPrefixes(spec, sourceRoots, targetDshHome)
+            if (profile !== 'desktop' || name.startsWith('@deepseek-ai/')) continue
+            if (field === 'dependencies' || (scope === 'enterprise' && field === 'optionalDependencies')) thirdPartyPackages.add(name)
           }
-          if (isRecord(pkg['dsh']) && isRecord(pkg['dsh']['profile']) && Array.isArray(pkg['dsh']['profile']['bundles'])) {
-            pkg['dsh']['profile']['bundles'] = pkg['dsh']['profile']['bundles'].filter((b) => b !== BUNDLED_MARKET_NAME)
+        }
+        if (profile === 'desktop' && isRecord(pkg['dsh']) && isRecord(pkg['dsh']['profile'])) {
+          const metadata = pkg['dsh']['profile']
+          if (Array.isArray(metadata['bundles'])) {
+            metadata['bundles'] = metadata['bundles'].filter(name => !excluded.has(name))
           }
         }
         await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, { mode: 0o600 })
       } catch (error) {
+        if (scope === 'enterprise') throw new Error('无法清洗旧版插件清单 / Invalid legacy manifest: ' + pkgPath)
         log?.(`[legacy-import] left unreadable package.json untouched (${pkgPath}): ${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -551,16 +772,24 @@ async function sanitizeStaging(
       join(profileDir, 'cordis.patch.yml'),
       sourceRoots,
       targetDshHome,
+      scope,
       profile === 'desktop',
       log,
     )
   }
 
-  const desktopDir = join(profilesDir, 'desktop')
   const legacyMarketPath = join(desktopDir, LEGACY_MARKET_MARKER)
   const newMarketPath = join(desktopDir, NEW_MARKET_MARKER)
+  if (scope === 'enterprise') {
+    await rm(newMarketPath, { force: true })
+    for (const dir of [stagingDir, profilesDir, desktopDir]) {
+      for (const name of ['.npmrc', '.pnpmfile.cjs', 'pnpm-workspace.yaml', 'yarn.lock', 'package-lock.json']) {
+        await rm(join(dir, name), { force: true })
+      }
+    }
+  }
   if (existsSync(legacyMarketPath)) {
-    if (desktopHadBundledMarket) {
+    if (scope === 'enterprise' || desktopHadBundledMarket) {
       // Remove legacy seeded marker so seatBundledMarketForDesktop reseats the bundled market cleanly.
       await rm(legacyMarketPath, { force: true })
     } else {
@@ -593,21 +822,51 @@ function formatBackupTimestamp(now: Date): string {
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
 }
 
-function writeAtomicJsonSync(filePath: string, data: unknown): void {
+export function writeAtomicJsonSync(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
   const tmp = `${filePath}.${String(process.pid)}.tmp`
   const payload = `${JSON.stringify(data, null, 2)}\n`
   writeFileSync(tmp, payload, { mode: 0o600 })
   try {
     renameSync(tmp, filePath)
-  } catch {
-    rmSync(filePath, { force: true })
-    renameSync(tmp, filePath)
+  } catch (error) {
+    rmSync(tmp, { force: true })
+    throw error
   }
 }
 
-export function writePendingLegacyImport(clientHome: string, requestedAt = new Date().toISOString()): void {
-  writeAtomicJsonSync(join(clientHome, PENDING_LEGACY_IMPORT_FILE), { requestedAt })
+export function writePendingLegacyImport(clientHome: string, task: Omit<PendingLegacyImport, 'requestedAt'> = { scope: 'personal' }): void {
+  writeAtomicJsonSync(join(clientHome, PENDING_LEGACY_IMPORT_FILE), { ...task, requestedAt: new Date().toISOString() })
+}
+
+export function readPendingLegacyImport(clientHome: string): PendingLegacyImport | null {
+  try {
+    const task: unknown = JSON.parse(readFileSync(join(clientHome, PENDING_LEGACY_IMPORT_FILE), 'utf8'))
+    if (!isRecord(task) || typeof task['requestedAt'] !== 'string') return null
+    const scope = task['scope'] === undefined ? 'personal' : task['scope']
+    const sourceDataDir = task['sourceDataDir']
+    if (scope !== 'personal' && scope !== 'enterprise') return null
+    if (sourceDataDir !== undefined && typeof sourceDataDir !== 'string') return null
+    if (task['settingsOnly'] === true && (scope !== 'personal' || sourceDataDir !== undefined)) return null
+    return { scope, sourceDataDir, requestedAt: task['requestedAt'], ...(task['settingsOnly'] === true && { settingsOnly: true }) }
+  } catch {
+    return null
+  }
+}
+
+export async function runPendingLegacyImport(options: {
+  userHome: string
+  clientHome: string
+  scope: LegacyImportScope
+  chinese: boolean
+  log?: (message: string) => void
+}): Promise<LegacyImportResult | null> {
+  const task = readPendingLegacyImport(options.clientHome)
+  if (!task || task.scope !== options.scope) {
+    clearPendingLegacyImport(options.clientHome)
+    return null
+  }
+  return importLegacyData({ ...options, selectedSourceDir: task.settingsOnly ? null : task.sourceDataDir })
 }
 
 export function hasPendingLegacyImport(clientHome: string): boolean {
@@ -629,7 +888,7 @@ export function readPendingPluginReinstall(clientHome: string): string[] {
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { packages?: unknown }
     return Array.isArray(parsed.packages)
-      ? parsed.packages.filter((p): p is string => typeof p === 'string' && p.length > 0)
+      ? parsed.packages.filter(isValidPluginPackageName)
       : []
   } catch {
     return []
@@ -640,19 +899,23 @@ export function clearPendingPluginReinstall(clientHome: string): void {
   rmSync(join(clientHome, PENDING_PLUGIN_REINSTALL_FILE), { force: true })
 }
 
-export function writeRemovedLegacyPlugins(clientHome: string, packages: readonly string[]): void {
-  if (packages.length === 0) return
-  writeAtomicJsonSync(join(clientHome, REMOVED_PLUGINS_FILE), { packages: [...packages] })
+export function writeRemovedLegacyPlugins(clientHome: string, packages: readonly RemovedLegacyPluginEntry[]): void {
+  if (packages.length === 0) return clearRemovedLegacyPlugins(clientHome)
+  writeAtomicJsonSync(join(clientHome, REMOVED_PLUGINS_FILE), { packages })
 }
 
-export function readRemovedLegacyPlugins(clientHome: string): string[] {
-  const filePath = join(clientHome, REMOVED_PLUGINS_FILE)
-  if (!existsSync(filePath)) return []
+export function readRemovedLegacyPlugins(clientHome: string): RemovedLegacyPluginEntry[] {
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { packages?: unknown }
-    return Array.isArray(parsed.packages)
-      ? parsed.packages.filter((p): p is string => typeof p === 'string' && p.length > 0)
-      : []
+    const parsed: unknown = JSON.parse(readFileSync(join(clientHome, REMOVED_PLUGINS_FILE), 'utf8'))
+    const entries = isRecord(parsed) ? parsed['packages'] : parsed
+    if (!Array.isArray(entries)) return []
+    const result: RemovedLegacyPluginEntry[] = []
+    for (const entry of entries) {
+      const name = isRecord(entry) ? entry['name'] : entry
+      const reason = isRecord(entry) ? entry['reason'] : 'install_failed'
+      if (isValidPluginPackageName(name) && (reason === 'install_failed' || reason === 'blocked')) result.push({ name, reason })
+    }
+    return result
   } catch {
     return []
   }
@@ -674,116 +937,133 @@ export function listLegacyBackupDirs(clientHome: string): string[] {
   }
 }
 
+function containsPath(parent: string, path: string): boolean {
+  const rel = relative(parent, path)
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
+}
+
+class LegacyRollbackError extends Error {}
+
+export async function replaceLegacyDirectory(
+  targetClientHome: string, now: Date, chinese: boolean, move: (from: string, to: string) => Promise<void> = rename,
+): Promise<string | null> {
+  const target = join(targetClientHome, 'dsh')
+  const staging = join(targetClientHome, 'dsh.import-staging')
+  let backup: string | null = null
+  try {
+    if (existsSync(target)) {
+      const base = join(targetClientHome, 'dsh.backup-' + formatBackupTimestamp(now))
+      let candidate = base
+      let suffix = 0
+      while (existsSync(candidate)) candidate = base + '-' + String(++suffix)
+      await move(target, candidate)
+      backup = candidate
+    }
+    await move(staging, target)
+    return backup
+  } catch (error) {
+    if (backup !== null && !existsSync(target)) {
+      try {
+        await move(backup, target)
+      } catch (rollbackError) {
+        const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+        throw new LegacyRollbackError(chinese
+          ? '无法自动恢复原数据，备份目录为 ' + backup + '（' + detail + '）'
+          : 'Could not restore original data. Backup retained at ' + backup + ' (' + detail + ')')
+      }
+    }
+    throw error
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
+}
+
 export async function importLegacyData(options: {
   readonly userHome: string
   readonly clientHome: string
+  readonly scope?: LegacyImportScope
+  readonly targetClientHome?: string
+  readonly selectedSourceDir?: string | null
   readonly chinese?: boolean
   readonly now?: Date
   readonly log?: (message: string) => void
   readonly renameFn?: (from: string, to: string) => Promise<void>
 }): Promise<LegacyImportResult> {
-  const { userHome, clientHome, log } = options
+  const { userHome, clientHome, log, scope = 'personal' } = options
+  const targetClientHome = legacyTargetHome(clientHome, scope)
+  if (options.targetClientHome !== undefined && options.targetClientHome !== targetClientHome) throw new Error('Invalid import target')
   const chinese = options.chinese !== false
-  const doRename = options.renameFn ?? rename
-  const targetDshHome = join(clientHome, 'dsh')
-  const stagingDir = join(clientHome, 'dsh.import-staging')
+  const targetDshHome = join(targetClientHome, 'dsh')
+  const stagingDir = join(targetClientHome, 'dsh.import-staging')
   let keepPendingFlag = false
 
   try {
-    const detected = await detectLegacyInstall(userHome)
+    const detected = await detectLegacyInstall(userHome, scope)
     if (detected === null) {
       throw new Error(chinese ? '未检测到旧版 DSH Desktop Pro 安装目录' : 'Legacy DSH Desktop Pro installation was not found')
     }
 
+    const sourceDataDir = scope === 'personal' && options.selectedSourceDir === null
+      ? null
+      : selectSource(detected, options.selectedSourceDir, chinese)
     let backupDir: string | null = null
     let pendingPluginReinstalls: string[] = []
 
-    if (detected.sourceDataDir !== null) {
-      await assertNoActiveLegacyLocks(detected.sourceDataDir, chinese)
-      await rm(stagingDir, { recursive: true, force: true })
-
-      const sourceRoots = [detected.sourceDataDir]
-      try {
-        const resolvedReal = await realpath(detected.sourceDataDir)
-        if (resolvedReal !== detected.sourceDataDir) sourceRoots.push(resolvedReal)
-      } catch {
-        // Keep original sourceDataDir when realpath is unavailable.
+    if (sourceDataDir !== null) {
+      const source = await realpath(sourceDataDir)
+      const destination = await realpath(targetClientHome).catch(() => resolve(targetClientHome))
+      if (containsPath(source, destination) || containsPath(join(destination, 'dsh'), source)) {
+        throw new Error(chinese ? '旧版目录与目标目录重叠，已停止同步。' : 'Legacy and destination directories overlap.')
       }
+      await assertNoActiveLegacyLocks(sourceDataDir, chinese)
+      await rm(stagingDir, { recursive: true, force: true })
+      const sourceRoots = source === sourceDataDir ? [source] : [sourceDataDir, source]
 
+      const linkKinds = new Map<string, CopiedLinkKind>()
       try {
         await copyDirectoryFiltered(
-          detected.sourceDataDir,
+          sourceDataDir,
           stagingDir,
           [],
           sourceRoots,
-          targetDshHome,
+          stagingDir,
           log,
+          linkKinds,
         )
-        pendingPluginReinstalls = await sanitizeStaging(stagingDir, sourceRoots, targetDshHome, log)
+        pendingPluginReinstalls = await sanitizeStaging(stagingDir, sourceRoots, targetDshHome, scope, log)
+        await rewriteStagingSymlinks(stagingDir, targetDshHome, linkKinds)
       } catch (error) {
         await rm(stagingDir, { recursive: true, force: true })
         throw error
       }
 
-      if (existsSync(targetDshHome)) {
-        const stamp = formatBackupTimestamp(options.now ?? new Date())
-        let candidate = join(clientHome, `dsh.backup-${stamp}`)
-        let suffix = 1
-        while (existsSync(candidate)) {
-          candidate = join(clientHome, `dsh.backup-${stamp}-${String(suffix)}`)
-          suffix += 1
-        }
-        await doRename(targetDshHome, candidate)
-        backupDir = candidate
-      }
-
       try {
-        await doRename(stagingDir, targetDshHome)
-      } catch (swapError) {
-        await rm(stagingDir, { recursive: true, force: true })
-        if (backupDir !== null && !existsSync(targetDshHome)) {
-          try {
-            await doRename(backupDir, targetDshHome)
-          } catch (rollbackError) {
-            keepPendingFlag = true
-            const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
-            throw new Error(
-              chinese
-                ? `替换目标目录失败且无法自动恢复原数据，原数据已保留在备份目录 ${backupDir}（${detail}）`
-                : `Failed to swap imported data and could not restore original directory; backup remains at ${backupDir} (${detail})`,
-            )
-          }
-        }
-        throw swapError
+        backupDir = await replaceLegacyDirectory(targetClientHome, options.now ?? new Date(), chinese, options.renameFn)
+      } catch (error) {
+        keepPendingFlag = error instanceof LegacyRollbackError
+        throw error
       }
 
-      clearRemovedLegacyPlugins(clientHome)
+      clearRemovedLegacyPlugins(targetClientHome)
       if (pendingPluginReinstalls.length > 0) {
-        writePendingPluginReinstall(clientHome, pendingPluginReinstalls)
+        writePendingPluginReinstall(targetClientHome, pendingPluginReinstalls)
       } else {
-        clearPendingPluginReinstall(clientHome)
+        clearPendingPluginReinstall(targetClientHome)
       }
     }
 
-    let rawLegacySettings: unknown = {}
-    try {
-      rawLegacySettings = JSON.parse(await readFile(detected.settingsPath, 'utf8')) as unknown
-    } catch {
-      rawLegacySettings = {}
-    }
-    const whitelisted: Partial<ClientSettings> = { onboardingCompleted: true }
-    if (isRecord(rawLegacySettings)) {
+    if (scope === 'personal' && detected.settingsPath) {
+      const settings = await readLegacySettings(detected.settingsPath)
+      const whitelisted: Partial<ClientSettings> = { onboardingCompleted: true }
       for (const key of SETTINGS_WHITELIST) {
-        if (rawLegacySettings[key] !== undefined) {
-          ;(whitelisted as Record<string, unknown>)[key] = rawLegacySettings[key]
-        }
+        if (settings[key] !== undefined) Object.assign(whitelisted, { [key]: settings[key] })
       }
+      createClientSettingsStore(clientHome).patchSettings(whitelisted)
     }
-    createClientSettingsStore(clientHome).patchSettings(whitelisted)
 
     return {
-      importedData: detected.sourceDataDir !== null,
-      sourceDataDir: detected.sourceDataDir,
+      importedData: sourceDataDir !== null,
+      sourceDataDir,
       targetDshHome,
       backupDir,
       pendingPluginReinstalls,

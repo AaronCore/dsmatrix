@@ -14,7 +14,7 @@
 
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { DesiredState, PluginInstallPolicy } from '@dsmatrix/protocol'
+import type { DesiredState, PluginInstallPolicy, RequiredPlugin } from '@dsmatrix/protocol'
 import { BUNDLED_PLUGIN_NAME } from '../bundled-market/index.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
 import {
@@ -230,6 +230,10 @@ export function isPluginPolicySatisfied(
   return policy === 'min' ? compareSemver(installed, exactVersion) >= 0 : installed === exactVersion
 }
 
+export function automaticallyInstalledPlugins(state: DesiredState): RequiredPlugin[] {
+  return (state.plugins?.required ?? []).filter(plugin => plugin.policy !== 'manual')
+}
+
 /** What has to change, judged from the profile on disk and the managed required-plugin ledger. */
 export function planPluginSync(state: DesiredState, dshHome: string): PluginPlan {
   const read = readProfileManifestState(dshHome)
@@ -240,9 +244,7 @@ export function planPluginSync(state: DesiredState, dshHome: string): PluginPlan
   const seeded = new Set(readManagedSeededPlugins(dshHome))
   const allRequiredNames = new Set((state.plugins?.required ?? []).map(plugin => plugin.name))
   const plan: PluginPlan = { install: [], remove: [] }
-  for (const plugin of state.plugins?.required ?? []) {
-    const policy = plugin.policy ?? 'exact'
-    if (policy === 'manual') continue
+  for (const plugin of automaticallyInstalledPlugins(state)) {
     const declared = dependencies[plugin.name]
     const installed = installedVersion(dshHome, plugin.name)
     const bundledSeat = hasBundledSeatDir(dshHome, plugin.name)
@@ -252,14 +254,14 @@ export function planPluginSync(state: DesiredState, dshHome: string): PluginPlan
       active: bundles.has(plugin.name),
       ...bundledSeat && { bundledSeat: true },
     })
-    if (policy === 'seed') {
+    if (plugin.policy === 'seed') {
       if (!seeded.has(plugin.name) && !satisfied) plan.install.push(plugin)
       continue
     }
     if (!satisfied) plan.install.push(plugin)
   }
   const removals = new Set<string>()
-  const blockedSet = new Set(state.plugins?.blocked ?? [])
+  const blockedSet = blockedPluginNameSet(state)
   for (const name of blockedSet) removals.add(name)
   for (const name of trackedRequired) {
     if (!allRequiredNames.has(name)) removals.add(name)
@@ -291,6 +293,10 @@ export interface PluginSyncCopy {
   skipInstallNames?: ReadonlySet<string>
   /** Skip removing these package names during background sync (per-plugin retry backoff). */
   skipRemoveNames?: ReadonlySet<string>
+}
+
+export function blockedPluginNameSet(state: DesiredState): ReadonlySet<string> {
+  return new Set(state.plugins?.blocked ?? [])
 }
 
 export function pluginRegistries(state: DesiredState): string[] {
@@ -560,7 +566,7 @@ export async function syncManagedPluginsDetailed(
     install: copy.skipInstallNames === undefined ? rawPlan.install : rawPlan.install.filter(item => !copy.skipInstallNames?.has(item.name)),
     remove: copy.skipRemoveNames === undefined ? rawPlan.remove : rawPlan.remove.filter(name => !copy.skipRemoveNames?.has(name)),
   }
-  const blocked = new Set(state.plugins?.blocked ?? [])
+  const blocked = blockedPluginNameSet(state)
   const outcome = await executePluginSync(plan, run, {
     ...copy,
     registries: copy.registries ?? pluginRegistries(state),

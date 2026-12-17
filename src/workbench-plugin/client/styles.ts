@@ -1351,6 +1351,8 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   background: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.24));
 }
 .dsh_wb_modalCard {
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
   width: min(400px, 100%);
   border-radius: var(--dsw-radius-panel, 28px);
   border: 0;
@@ -1405,6 +1407,30 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   color: var(--dsw-alias-label-secondary, #61666b);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.dsh_wb_legacySources {
+  display: grid;
+  gap: 8px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.dsh_wb_legacySources label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: var(--dsw-alias-settings-card-fill, #8881);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.dsh_wb_legacySources label:has(input:checked) {
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-border-selected, #4673da);
+}
+.dsh_wb_legacySources .dsh_wb_mono {
+  display: block;
+  margin-top: 4px;
+  white-space: normal;
 }
 .dsh_wb_modalActions {
   margin-top: 8px;

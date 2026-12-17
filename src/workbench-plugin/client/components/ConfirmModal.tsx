@@ -6,6 +6,7 @@ export interface ConfirmModalProps {
   title: string
   badge?: string
   detail: string
+  children?: React.ReactNode
   tone?: 'default' | 'warning' | 'danger'
   confirmLabel: string
   cancelLabel: string
@@ -25,6 +26,7 @@ export function ConfirmModal({
   title,
   badge,
   detail,
+  children,
   tone = 'default',
   confirmLabel,
   cancelLabel,
@@ -92,6 +94,7 @@ export function ConfirmModal({
           <div className="dsh_wb_modalBadge">{badge}</div>
         )}
         <p className="dsh_wb_modalDetail">{detail}</p>
+        {children}
         <div className="dsh_wb_modalActions">
           <button
             ref={cancelButtonRef}

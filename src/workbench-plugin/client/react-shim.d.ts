@@ -55,6 +55,7 @@ declare namespace React {
   }
   interface InputHTMLAttributes<T> extends HTMLAttributes<T> {
     type?: string
+    name?: string
     value?: string
     placeholder?: string
     disabled?: boolean

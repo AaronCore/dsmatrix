@@ -1,3 +1,4 @@
+import type { LegacyImportDetection, RemovedLegacyPluginEntry } from '../../shared/legacy-import.ts'
 import type { AgentRuntimeDiagnosticsView } from './shared/agent-runtime-copy.ts'
 
 export type { AgentRuntimeDiagnosticsView }
@@ -130,12 +131,9 @@ export interface ConnectionStatus {
   bundledMarketEnabled?: boolean
   marketRestartAvailable?: boolean
   bundledMarketInstallation?: MarketInstallation
-  legacyImport?: {
-    settingsPath: string
-    sourceDataDir: string | null
-    sourceMode: 'isolated' | 'shared' | 'settings-only'
-    estimatedBytes: number
-  } | null
+  legacyImport?: LegacyImportDetection | null
+  legacyImportRemovedPluginDetails?: RemovedLegacyPluginEntry[]
+  legacyImportPendingPlugins?: string[]
   legacyBackupDirs?: string[]
   legacyImportRemovedPlugins?: string[]
   legacyAgentRuntimePresent?: boolean
@@ -213,16 +211,11 @@ export interface DesktopBridge {
     setBundledMarketEnabled(enabled: boolean): Promise<{ enabled: boolean }>
     setTrayIconEnabled?(enabled: boolean): Promise<{ saved: boolean; trayIconEnabled: boolean; error?: string }>
     getLegacyImportInfo?(): Promise<{
-      detection: {
-        settingsPath: string
-        sourceDataDir: string | null
-        sourceMode: 'isolated' | 'shared' | 'settings-only'
-        estimatedBytes: number
-      } | null
+      detection: LegacyImportDetection | null
       backupDirs: string[]
-      removedPlugins: string[]
+      removedPlugins: RemovedLegacyPluginEntry[]
     }>
-    requestLegacyImport?(): Promise<{ started: boolean; error?: string }>
+    requestLegacyImport?(options?: { sourceDataDir?: string }): Promise<{ started: boolean; error?: string }>
     dismissRemovedPlugins?(): Promise<{ ok: boolean }>
     subscribe?(listener: (status: ConnectionStatus) => void): () => void
   }

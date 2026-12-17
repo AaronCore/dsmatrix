@@ -40,17 +40,18 @@ See the [development guide](development.md#source-setup) for source build and ru
 | Personal conversations, credentials, model settings, and plugins | `~/.dsmatrix/dsh` | Official dsh |
 | Enterprise conversations and managed data directory | `~/.dsmatrix/enterprise/dsh` | Enterprise policy |
 
-DSMatrix uses a single dedicated home `~/.dsmatrix` (overridable via `DSMATRIX_HOME`) and never reads or modifies `~/.dsh`. Personal and enterprise data remain completely isolated.
+DSMatrix uses a single dedicated home `~/.dsmatrix` (overridable via `DSMATRIX_HOME`) and keeps personal and enterprise data separate. The shared `~/.dsh` directory is read only for legacy detection and import.
 
 ### Import from legacy DSH Desktop Pro
 
-If settings or personal data from legacy **DSH Desktop Pro** (`~/.bruc3van-dsh-desktop` or `~/.dsh` used in legacy shared mode) exist on the machine:
+1. Quit the old client, running `dsh` CLI and Web processes, and plugin installers. Active locks stop the import.
+2. Enter the destination mode in DSMatrix and select **Sync legacy data**.
+   - **Personal** — Open **Desktop settings → Connection & Data → Personal Data**. The old `~/.bruc3van-dsh-desktop/settings.json` file is required. Choose the isolated or shared directory. The previous data mode determines the default. General settings such as proxy, plugin registry and Python source are merged. If only settings exist, conversations stay intact.
+   - **Enterprise** — Join your organisation and sign in first, then open **Enterprise Workbench → Client Settings**. Sources are listed in order of preference, starting with the old enterprise directory, followed by the isolated directory and the shared directory. The shared directory requires legacy settings. Current client settings stay intact.
+3. Check the source path and estimated size. Choose one source and select **Sync & Restart**. The client restarts, backs up the current directory and replaces its contents. The source stays intact. Backups are listed in settings under `~/.dsmatrix/dsh.backup-<timestamp>` for personal mode or `~/.dsmatrix/enterprise/dsh.backup-<timestamp>` for enterprise mode.
+4. Verify conversations, personal skills and plugins. The import removes old managed credentials, skills and policies. The organisation provisions its own resources again. Other permitted plugins are reinstalled using the configured registries. Offline installs retry at the next launch. A notification and the settings page list blocked plugins and failed installs.
 
-1. The first-launch welcome screen automatically shows **Import from legacy**; click it and confirm to copy settings, conversations, local skills, plugins, and index subscriptions. Once in personal mode, you can also trigger **Import from legacy** at any time under **Desktop settings → Personal data**.
-2. Quit the legacy DSH Desktop Pro client and any running `dsh` CLI / Web processes before importing (active lock files abort the import safely).
-3. If `~/.dsmatrix/dsh` already contains data, it is backed up to `~/.dsmatrix/dsh.backup-<timestamp>` before replacement; the original legacy directory stays untouched.
-4. Managed enterprise credentials and policy blocks are stripped automatically, local paths and preset index URLs (`https://dsh-market-pro.com/index.json`) are rewritten, and third-party plugins are queued to reinstall cleanly after the next startup initialization.
-5. After confirming the imported data works as expected, uninstall the legacy **DSH Desktop Pro** application and remove old directories or backups if no longer needed.
+An official `~/.dsh` installation alone does not enable import. Once you have verified the data, you can uninstall the old app and remove unneeded directories or backups.
 
 Security controls include:
 

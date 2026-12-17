@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
+import { checkLegacyWorkbench } from './check-legacy-workbench.mjs'
 import { build } from 'esbuild'
 import { logoToSafeImageUrl, validateSafeLogoSvg } from '@dsmatrix/protocol'
 
@@ -754,7 +755,10 @@ try {
     logLevel: 'silent',
   })
   const shellPages = await import(pathToFileURL(shellPagesOut).href)
-  assert.ok(shellPages.renderOnboardingHtml({ chinese: true, dark: false }).includes('DS矩阵'))
+  const onboarding = shellPages.renderOnboardingHtml({ chinese: true, dark: false })
+  assert.ok(onboarding.includes('DS矩阵'))
+  assert.doesNotMatch(onboarding, /legacy-|旧版导入|同步旧版/)
+  await checkLegacyWorkbench(APP_DIR, tempDir)
   const splashHtml = shellPages.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '0.13.1' })
   assert.ok(splashHtml.includes('正在启动，请稍候…'))
   assert.ok(splashHtml.includes('viewBox="0 0 50 50"'), 'boot splash SVG must use 50x50 viewBox')

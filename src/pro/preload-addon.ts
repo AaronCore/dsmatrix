@@ -44,7 +44,7 @@ export function installProPreload(): void {
       setBundledMarketEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetBundledMarket, enabled),
       setTrayIconEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetTrayIcon, enabled),
       getLegacyImportInfo: () => ipcRenderer.invoke(PRO_IPC.connectionGetLegacyImportInfo),
-      requestLegacyImport: () => ipcRenderer.invoke(PRO_IPC.connectionRequestLegacyImport),
+      requestLegacyImport: (options?: { sourceDataDir?: string }) => ipcRenderer.invoke(PRO_IPC.connectionRequestLegacyImport, options),
       dismissRemovedPlugins: () => ipcRenderer.invoke(PRO_IPC.connectionDismissRemovedPlugins),
       subscribe: (listener: (status: unknown) => void) => subscribeChannel(PRO_IPC.connectionStatusChanged, listener),
     },

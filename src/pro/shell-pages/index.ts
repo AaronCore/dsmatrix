@@ -13,14 +13,6 @@ export interface ShellErrorPayload extends ShellPageOptions {
   readonly detail?: string
 }
 
-export interface ShellOnboardingPayload extends ShellPageOptions {
-  readonly legacyImport?: {
-    readonly sourceDataDir: string | null
-    readonly settingsPath: string
-    readonly estimatedBytes: number
-  } | null
-}
-
 export interface ShellEnterpriseLoginPayload extends ShellPageOptions {
   readonly serverUrl?: string
   readonly orgName?: string
@@ -119,42 +111,11 @@ function baseStyle(): string {
   `
 }
 
-export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
+export function renderOnboardingHtml(opts: ShellPageOptions): string {
   const zh = opts.chinese
   const h = (cn: string, en: string): string => (zh ? cn : en)
   const item = (cn: string, en: string): string => `<li>${CHECK_SVG}<span>${escapeHtml(h(cn, en))}</span></li>`
   const title = h('欢迎使用 DS矩阵', 'Welcome to DSMatrix')
-  const legacy = opts.legacyImport ?? null
-  const formatBytes = (bytes: number): string => {
-    if (bytes <= 0) return zh ? '仅配置' : 'Settings only'
-    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
-    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-  }
-  const legacyBanner = legacy
-    ? `<div class="legacy-banner" id="legacy-banner">
-        <div class="legacy-info">
-          <strong>${escapeHtml(h('检测到旧版客户端数据', 'Legacy client installation detected'))}</strong>
-          <span>${escapeHtml(h('可导入原有会话、技能、插件与桌面设置（原目录保持不变）', 'Import existing conversations, skills, plugins, and settings (original directory stays intact)'))}</span>
-        </div>
-        <button id="legacy-open-btn" class="secondary legacy-btn" type="button">${escapeHtml(h('从旧版导入', 'Import from legacy'))}</button>
-      </div>
-      <div class="legacy-confirm" id="legacy-confirm" hidden>
-        <div class="legacy-confirm-head"><strong>${escapeHtml(h('确认从旧版导入', 'Confirm Legacy Import'))}</strong></div>
-        <p class="desc">${escapeHtml(h(
-          '导入前请先退出旧版客户端及正在运行的 dsh CLI / Web。若当前目录已有个人数据，将被备份后替换。',
-          'Quit the legacy client and any running dsh CLI / Web first. Any existing personal data in the new directory will be backed up before replacement.',
-        ))}</p>
-        <div class="legacy-meta">
-          <div><span>${escapeHtml(h('数据来源', 'Source'))}:</span> <code>${escapeHtml(legacy.sourceDataDir ?? legacy.settingsPath)}</code></div>
-          <div><span>${escapeHtml(h('预计占用空间', 'Estimated size'))}:</span> <code>${escapeHtml(formatBytes(legacy.estimatedBytes))}</code></div>
-        </div>
-        <div class="row">
-          <button id="legacy-back-btn" class="secondary" type="button" style="flex:1">${escapeHtml(h('返回', 'Back'))}</button>
-          <button id="legacy-confirm-btn" class="primary" type="button" style="flex:1">${escapeHtml(h('确认导入并继续', 'Import & Continue'))}</button>
-        </div>
-      </div>`
-    : ''
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${hostTokensCss()}
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--dsw-font-family); }
@@ -177,17 +138,6 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
     li { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); }
     li svg { flex: none; margin-top: 2px; color: var(--dsw-alias-state-success-primary); }
     .card-foot { margin-top: auto; }
-    .legacy-banner { margin-top: 14px; padding: 12px 16px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-    .legacy-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; line-height: 20px; }
-    .legacy-info strong { font-weight: 500; }
-    .legacy-info span { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
-    .legacy-btn { width: auto !important; flex: none; padding: 0 16px !important; }
-    .legacy-confirm { margin-top: 14px; padding: 16px 18px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-border-selected); display: flex; flex-direction: column; gap: 10px; }
-    .legacy-confirm[hidden] { display: none; }
-    .legacy-confirm-head { font-size: 14px; line-height: 22px; }
-    .legacy-confirm-head strong { font-weight: 500; }
-    .legacy-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 8px 10px; word-break: break-all; }
-    .legacy-meta code { font-family: var(--ds-font-family-code); color: var(--dsw-alias-label-primary); }
     .row { display: flex; gap: 10px; }
     button { font: inherit; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 22px; cursor: pointer; border-radius: var(--dsw-radius-md); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     button:disabled { opacity: .4; cursor: not-allowed; }
@@ -245,7 +195,6 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
         </div>
       </section>
     </div>
-    ${legacyBanner}
   </div></main>
   <footer>
     <button id="quit-btn" class="link" type="button">${escapeHtml(h('退出', 'Quit'))}</button>
@@ -256,19 +205,11 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
     const joinInput = document.getElementById('join-url');
     const joinStatus = document.getElementById('join-status');
     const quitBtn = document.getElementById('quit-btn');
-    const legacyBanner = document.getElementById('legacy-banner');
-    const legacyConfirm = document.getElementById('legacy-confirm');
-    const legacyOpenBtn = document.getElementById('legacy-open-btn');
-    const legacyBackBtn = document.getElementById('legacy-back-btn');
-    const legacyConfirmBtn = document.getElementById('legacy-confirm-btn');
     let busy = false;
     const setDisabled = (disabled) => {
       personalBtn.disabled = disabled;
       joinBtn.disabled = disabled;
       quitBtn.disabled = disabled;
-      if (legacyOpenBtn) legacyOpenBtn.disabled = disabled;
-      if (legacyBackBtn) legacyBackBtn.disabled = disabled;
-      if (legacyConfirmBtn) legacyConfirmBtn.disabled = disabled;
     };
     personalBtn.addEventListener('click', () => {
       if (busy) return;
@@ -280,26 +221,6 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
       if (busy) return;
       window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'quit');
     });
-    if (legacyOpenBtn && legacyConfirm && legacyBanner) {
-      legacyOpenBtn.addEventListener('click', () => {
-        legacyBanner.hidden = true;
-        legacyConfirm.hidden = false;
-      });
-    }
-    if (legacyBackBtn && legacyConfirm && legacyBanner) {
-      legacyBackBtn.addEventListener('click', () => {
-        legacyConfirm.hidden = true;
-        legacyBanner.hidden = false;
-      });
-    }
-    if (legacyConfirmBtn) {
-      legacyConfirmBtn.addEventListener('click', () => {
-        if (busy) return;
-        busy = true;
-        setDisabled(true);
-        window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'legacy-import');
-      });
-    }
     const submitJoin = async () => {
       if (busy) return;
       const address = joinInput.value.trim();
