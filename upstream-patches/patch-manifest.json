@@ -4,14 +4,15 @@
   "patches": [
     {
       "file": "01-desktop-host-pro-hooks.patch",
-      "purpose": "Pass --patch-file and subprocess environment overrides into upstream desktop-host without modifying upstream bundles.",
+      "purpose": "Pass --patch-file and subprocess environment overrides into upstream desktop-host without modifying upstream bundles, and redact streamed token query values in host diagnostics.",
       "cannotMoveToPluginReason": "CLI flag parsing and child process environment injection run before Cordis profile composition and plugins load.",
       "allowedTargets": [
         "apps/desktop-host/src/index.ts",
         "apps/desktop/src/host-process.ts",
-        "packages/subprocess/subprocess/src/index.ts"
+        "packages/subprocess/subprocess/src/index.ts",
+        "apps/desktop/tests/host-process.spec.ts"
       ],
-      "maxAddedLines": 56
+      "maxAddedLines": 159
     },
     {
       "file": "02-plugin-manager-and-recovery-enterprise-guard.patch",
