@@ -4,7 +4,11 @@
 
 ## [Unreleased]
 
+## [0.14.0-rc.10] - 2026-12-17
+
 - **品牌升级与独立数据空间（破坏性变更，不向后兼容旧版）**：产品更名为 **DSMatrix（DS矩阵）**（域名 `dsmatrix.app`，App ID `app.dsmatrix.desktop`，自定义协议 `dsmatrix://`，更新清单 `dsmatrix-latest.json`，预置社区插件索引 `https://dsh-market-pro.com/index.json`）。客户端收敛为单一数据空间 `~/.dsmatrix`（`DSMATRIX_HOME`）并移除共享/独立数据环境切换；首次安装欢迎页及「桌面设置 → 个人数据」提供显式确认与备份保护的「从旧版导入」能力，可从旧版 DSH Desktop Pro（`~/.bruc3van-dsh-desktop` / `~/.dsh`）迁移个人会话、技能、插件与设置。服务端与管理控制台同步升级至 `@dsmatrix/server`、`@dsmatrix/console` 与 `DSMATRIX_*` 环境变量体系，不与旧版客户端或 `DSH_*` 配置互通；存量部署升级前需执行离线迁移脚本（`apps/server/src/migrate-legacy.ts`），详见[企业部署指南](docs/enterprise.zh.md)。
+- **上游底座升级至 `dsh-v0.3.0-rc.3`**：同步 `upstream/deepseek-harness` 子模块至 `dsh-v0.3.0-rc.3`（`181d6850ad`），更新 `@deepseek-ai/dsh-cua-macos@0.3.0-rc.3` Helper 包校验与版本契约，兼容默认启用的 Computer Use、`computer-use` 内置 Skill、审批超时与 Chat 模式工具收敛，并保持企业模式 CUA 禁用管控。
+- **桌面端、服务端与控制台加固**：补齐 MCP `createOnly` 原子创建与并发防护、管理后台零内联样式约束、窗口标题品牌保护、工作台额度切页刷新、Linux 内置 Python 诊断与文案对齐，以及 Host 日志跨分块凭据脱敏。
 
 ## [0.14.0-rc.9] - 2026-12-16
 
