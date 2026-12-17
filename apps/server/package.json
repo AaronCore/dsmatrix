@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/server",
-  "version": "1.9.1",
+  "version": "2.0.0-rc.1",
   "description": "DSMatrix management server: organisation sign-in, desired-state distribution, devices and audit",
   "private": true,
   "type": "module",
