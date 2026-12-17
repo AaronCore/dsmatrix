@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
-import { EnterpriseBrandMark, PinIcon, WorkbenchNavIcon, type UseWorkbenchHook } from '../icons.tsx'
-import type { CompanyMcpItem, CompanySkillItem, DesktopBridge, TranslateFn } from '../types.ts'
+import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
+import type { CompanyMcpItem, CompanyPluginItemView, CompanySkillItem, DesktopBridge, TranslateFn } from '../types.ts'
 import { EnterpriseClientSettingsTab, PersonalDesktopPage } from './DesktopSettingsTab.tsx'
 import { McpsTab } from './McpsTab.tsx'
 import { OverviewTab } from './OverviewTab.tsx'
+import { isPluginActionRequired, PluginsTab } from './PluginsTab.tsx'
 import { QuotasTab } from './QuotasTab.tsx'
 import { SkillsTab } from './SkillsTab.tsx'
 
@@ -18,6 +19,7 @@ export interface WorkbenchPageProps {
   onRepinToSidebar: () => void
   onLoadSkills: () => Promise<void>
   onLoadMcps: () => Promise<void>
+  onLoadPlugins?: () => Promise<void>
   onLoadQuotas: () => Promise<void>
   onLoadAccount?: () => Promise<void>
   onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
@@ -25,6 +27,9 @@ export interface WorkbenchPageProps {
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
+  onInstallPlugin?: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
+  onRemovePlugin?: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
+  onInstallAllPlugins?: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
   onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<{ ok: boolean; error?: string }>
   bridge: DesktopBridge
 }
@@ -38,6 +43,7 @@ export function WorkbenchPage({
   onRepinToSidebar,
   onLoadSkills,
   onLoadMcps,
+  onLoadPlugins,
   onLoadQuotas,
   onLoadAccount,
   onRevokeDevice,
@@ -45,6 +51,9 @@ export function WorkbenchPage({
   onSubmitSkill,
   onToggleSkill,
   onToggleMcp,
+  onInstallPlugin,
+  onRemovePlugin,
+  onInstallAllPlugins,
   onEnterpriseAction,
   bridge,
 }: WorkbenchPageProps) {
@@ -70,8 +79,12 @@ export function WorkbenchPage({
   if (status === null) {
     return (
       <div className="dsh_wb_page">
-        <div className="dsh_wb_body">
-          <div className="dsh_wb_empty">{state.statusError ?? 'Loading…'}</div>
+        <div className="dsh_wb_scroll">
+          <div className="dsh_wb_container">
+            <div className="dsh_wb_content">
+              <div className="dsh_wb_empty">{state.statusError ?? 'Loading…'}</div>
+            </div>
+          </div>
         </div>
       </div>
     )
@@ -93,9 +106,10 @@ export function WorkbenchPage({
     )
   }
 
-  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'quotas' | 'client' =
+  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'plugins' | 'quotas' | 'client' =
     state.activeTab === 'skills'
       || state.activeTab === 'mcps'
+      || state.activeTab === 'plugins'
       || state.activeTab === 'client'
       || (state.activeTab === 'quotas' && ent.mode === 'server')
       ? state.activeTab
@@ -127,12 +141,16 @@ export function WorkbenchPage({
     try {
       const result = await onEnterpriseAction(action)
       if (!result.ok) {
+        if (action === 'sync') {
+          await onRefreshStatus()
+          await Promise.all([onLoadSkills(), onLoadMcps(), onLoadPlugins?.(), onLoadQuotas(), onLoadAccount?.()])
+        }
         setBanner({ text: result.error ?? 'Operation failed', isError: true })
         return
       }
       if (action === 'sync') {
         await onRefreshStatus()
-        await Promise.all([onLoadSkills(), onLoadMcps(), onLoadQuotas(), onLoadAccount?.()])
+        await Promise.all([onLoadSkills(), onLoadMcps(), onLoadPlugins?.(), onLoadQuotas(), onLoadAccount?.()])
         setBanner({ text: t('wb.syncDone'), isError: false })
       } else if (action === 'diagnostics') {
         setBanner({ text: t('wb.exportDone'), isError: false })
@@ -148,10 +166,13 @@ export function WorkbenchPage({
 
   const runtimeAttention = status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
+  const pluginsList = Array.isArray(state.plugins) ? state.plugins : []
+  const pluginsAttention = pluginsList.some(p => p.lastError !== undefined || isPluginActionRequired(p))
   const tabs: Array<{ id: WorkbenchTabId; label: string; count?: number; attention?: boolean }> = [
     { id: 'overview', label: t('wb.tab.overview') },
     { id: 'skills', label: t('wb.tab.skills'), count: state.skillsLoaded ? state.skills.length : undefined },
     { id: 'mcps', label: t('wb.tab.mcps'), count: state.mcpsLoaded ? state.mcps.length : undefined },
+    { id: 'plugins', label: t('wb.tab.plugins'), count: state.pluginsLoaded ? pluginsList.length : undefined, attention: pluginsAttention },
     ...(ent.mode === 'server'
       ? [{ id: 'quotas' as const, label: t('wb.tab.quotas'), count: state.quotasLoaded ? state.quotas.length : undefined }]
       : []),
@@ -160,150 +181,165 @@ export function WorkbenchPage({
 
   return (
     <div className="dsh_wb_page">
-      <header className="dsh_wb_header">
-        <div className="dsh_wb_titleWrap">
-          <div className="dsh_wb_logoBox">
-            {branding?.logoSvg !== undefined || branding?.appName !== undefined ? (
-              <EnterpriseBrandMark size={24} useWorkbench={useWorkbench} />
-            ) : (
-              <WorkbenchNavIcon size={22} />
+      <div className="dsh_wb_scroll">
+        <div className="dsh_wb_container">
+          <header className="dsh_wb_header" data-window-drag>
+            <div className="dsh_wb_heading">
+              <h1 className="dsh_wb_title">{headerTitle}</h1>
+              <div className="dsh_wb_meta">
+                <span className={`dsh_wb_pill ${pillClass}`}>
+                  <span className="dsh_wb_pillDot" aria-hidden="true" />
+                  {pillLabel}
+                </span>
+                {ent.revision !== undefined && <span>{t('wb.rev', { n: ent.revision })}</span>}
+                {ent.user !== undefined && (
+                  <>
+                    <span className="dsh_wb_metaSep" aria-hidden="true">·</span>
+                    <span>{ent.user}</span>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="dsh_wb_headerActions">
+              {!state.sidebarPinned && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  onClick={onRepinToSidebar}
+                >
+                  <PinIcon size={14} />
+                  <span>{t('wb.pinToSidebar')}</span>
+                </button>
+              )}
+              {ent.mode === 'server' && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn is-primary"
+                  disabled={actionBusy}
+                  onClick={() => { void handleAction('sync') }}
+                >
+                  {actionBusy ? t('wb.syncing') : t('wb.syncNow')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                disabled={actionBusy}
+                onClick={() => { void handleAction('diagnostics') }}
+              >
+                {t('wb.exportDiag')}
+              </button>
+            </div>
+          </header>
+
+          <div className="dsh_wb_tabsRow">
+            <div className="dsh_wb_tabs" role="tablist">
+              {tabs.map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeEnterpriseTab === tab.id ? 'true' : 'false'}
+                  className={`dsh_wb_tab ${activeEnterpriseTab === tab.id ? 'is-active' : ''}`}
+                  onClick={() => { onSelectTab(tab.id) }}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count !== undefined && <span className="dsh_wb_tabCount">{tab.count}</span>}
+                  {tab.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="dsh_wb_content">
+            {banner !== null && (
+              <div className={`dsh_wb_notice ${banner.isError ? 'is-err' : 'is-ok'}`} role={banner.isError ? 'alert' : 'status'}>
+                {banner.text}
+              </div>
+            )}
+            {activeEnterpriseTab === 'overview' && (
+              <OverviewTab
+                status={status}
+                skills={state.skills}
+                skillsLoaded={state.skillsLoaded}
+                mcps={state.mcps}
+                mcpsLoaded={state.mcpsLoaded}
+                plugins={pluginsList}
+                pluginsLoaded={state.pluginsLoaded}
+                quotas={state.quotas}
+                quotasLoaded={state.quotasLoaded}
+                quotasTimeZone={state.quotasTimeZone}
+                account={state.account}
+                accountLoading={state.accountLoading}
+                accountError={state.accountError}
+                chinese={chinese}
+                t={t}
+                onSelectTab={onSelectTab}
+                onRevokeDevice={onRevokeDevice}
+                onChangePassword={onChangePassword}
+              />
+            )}
+            {activeEnterpriseTab === 'skills' && (
+              <SkillsTab
+                mode={ent.mode}
+                skills={state.skills}
+                submissions={state.skillSubmissions}
+                loading={state.skillsLoading}
+                error={state.skillsError}
+                t={t}
+                onRefresh={onLoadSkills}
+                onToggleSkill={onToggleSkill}
+                onSubmitSkill={onSubmitSkill}
+              />
+            )}
+            {activeEnterpriseTab === 'mcps' && (
+              <McpsTab
+                mode={ent.mode}
+                mcps={state.mcps}
+                loading={state.mcpsLoading}
+                error={state.mcpsError}
+                t={t}
+                onRefresh={onLoadMcps}
+                onToggleMcp={onToggleMcp}
+              />
+            )}
+            {activeEnterpriseTab === 'plugins' && (
+              <PluginsTab
+                mode={ent.mode}
+                plugins={pluginsList}
+                loading={Boolean(state.pluginsLoading)}
+                error={state.pluginsError ?? null}
+                t={t}
+                onRefresh={onLoadPlugins ?? (async () => {})}
+                onInstallPlugin={onInstallPlugin ?? (async () => ({ installed: false, error: 'Unsupported' }))}
+                onRemovePlugin={onRemovePlugin ?? (async () => ({ removed: false, error: 'Unsupported' }))}
+                onInstallAllPending={onInstallAllPlugins ?? (async () => ({ attempted: 0, succeeded: 0, failed: 0, errors: [] }))}
+              />
+            )}
+            {activeEnterpriseTab === 'quotas' && ent.mode === 'server' && (
+              <QuotasTab
+                quotas={state.quotas}
+                timeZone={state.quotasTimeZone}
+                loading={state.quotasLoading}
+                error={state.quotasError}
+                chinese={chinese}
+                t={t}
+                onRefresh={onLoadQuotas}
+              />
+            )}
+            {activeEnterpriseTab === 'client' && (
+              <EnterpriseClientSettingsTab
+                useWorkbench={useWorkbench}
+                t={t}
+                isChinese={isChinese}
+                onAction={action => handleAction(action)}
+                onRefreshStatus={onRefreshStatus}
+                actionBusy={actionBusy}
+                bridge={bridge}
+              />
             )}
           </div>
-          <div>
-            <h1 className="dsh_wb_title">{headerTitle}</h1>
-            <div className="dsh_wb_meta">
-              <span className={`dsh_wb_pill ${pillClass}`}>
-                <span className="dsh_wb_pillDot" aria-hidden="true" />
-                {pillLabel}
-              </span>
-              {ent.revision !== undefined && <span>{t('wb.rev', { n: ent.revision })}</span>}
-              {ent.user !== undefined && <span>{ent.user}</span>}
-            </div>
-          </div>
         </div>
-        <div className="dsh_wb_headerActions">
-          {!state.sidebarPinned && (
-            <button
-              type="button"
-              className="dsh_wb_btn"
-              onClick={onRepinToSidebar}
-            >
-              <PinIcon size={14} />
-              <span>{t('wb.pinToSidebar')}</span>
-            </button>
-          )}
-          {ent.mode === 'server' && (
-            <button
-              type="button"
-              className="dsh_wb_btn is-primary"
-              disabled={actionBusy}
-              onClick={() => { void handleAction('sync') }}
-            >
-              {actionBusy ? t('wb.syncing') : t('wb.syncNow')}
-            </button>
-          )}
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            disabled={actionBusy}
-            onClick={() => { void handleAction('diagnostics') }}
-          >
-            {t('wb.exportDiag')}
-          </button>
-        </div>
-      </header>
-
-      <div className="dsh_wb_tabs" role="tablist">
-        {tabs.map(tab => (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={activeEnterpriseTab === tab.id ? 'true' : 'false'}
-            className={`dsh_wb_tab ${activeEnterpriseTab === tab.id ? 'is-active' : ''}`}
-            onClick={() => { onSelectTab(tab.id) }}
-          >
-            <span>{tab.label}</span>
-            {tab.count !== undefined && <span className="dsh_wb_tabCount">{tab.count}</span>}
-            {tab.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
-          </button>
-        ))}
-      </div>
-
-      <div className="dsh_wb_body">
-        {banner !== null && (
-          <div className="dsh_wb_inner" style={{ marginBottom: 14 }}>
-            <div className={`dsh_wb_notice ${banner.isError ? 'is-err' : 'is-ok'}`} role={banner.isError ? 'alert' : 'status'}>
-              {banner.text}
-            </div>
-          </div>
-        )}
-        {activeEnterpriseTab === 'overview' && (
-          <OverviewTab
-            status={status}
-            skills={state.skills}
-            skillsLoaded={state.skillsLoaded}
-            mcps={state.mcps}
-            mcpsLoaded={state.mcpsLoaded}
-            quotas={state.quotas}
-            quotasLoaded={state.quotasLoaded}
-            quotasTimeZone={state.quotasTimeZone}
-            account={state.account}
-            accountLoading={state.accountLoading}
-            accountError={state.accountError}
-            chinese={chinese}
-            t={t}
-            onSelectTab={onSelectTab}
-            onRevokeDevice={onRevokeDevice}
-            onChangePassword={onChangePassword}
-          />
-        )}
-        {activeEnterpriseTab === 'skills' && (
-          <SkillsTab
-            mode={ent.mode}
-            skills={state.skills}
-            submissions={state.skillSubmissions}
-            loading={state.skillsLoading}
-            error={state.skillsError}
-            t={t}
-            onRefresh={onLoadSkills}
-            onToggleSkill={onToggleSkill}
-            onSubmitSkill={onSubmitSkill}
-          />
-        )}
-        {activeEnterpriseTab === 'mcps' && (
-          <McpsTab
-            mode={ent.mode}
-            mcps={state.mcps}
-            loading={state.mcpsLoading}
-            error={state.mcpsError}
-            t={t}
-            onRefresh={onLoadMcps}
-            onToggleMcp={onToggleMcp}
-          />
-        )}
-        {activeEnterpriseTab === 'quotas' && ent.mode === 'server' && (
-          <QuotasTab
-            quotas={state.quotas}
-            timeZone={state.quotasTimeZone}
-            loading={state.quotasLoading}
-            error={state.quotasError}
-            chinese={chinese}
-            t={t}
-            onRefresh={onLoadQuotas}
-          />
-        )}
-        {activeEnterpriseTab === 'client' && (
-          <EnterpriseClientSettingsTab
-            useWorkbench={useWorkbench}
-            t={t}
-            isChinese={isChinese}
-            onAction={action => handleAction(action)}
-            onRefreshStatus={onRefreshStatus}
-            actionBusy={actionBusy}
-            bridge={bridge}
-          />
-        )}
       </div>
     </div>
   )

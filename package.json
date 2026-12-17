@@ -53,7 +53,7 @@
     "check:role-workflows": "node scripts/check-role-workflows.mjs",
     "check:security": "node scripts/check-security-controls.mjs",
     "check:console-tokens": "node scripts/check-console-tokens.mjs",
-    "check:console": "node scripts/check-console-logic.mjs && node scripts/check-console-select.mjs && node scripts/check-console-login.mjs"
+    "check:console": "node scripts/check-console-logic.mjs && node scripts/check-console-select.mjs && node scripts/check-console-login.mjs && node scripts/check-console-skills-batch.mjs"
   },
   "devDependencies": {
     "@dsmatrix/protocol": "workspace:*",

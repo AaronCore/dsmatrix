@@ -1256,13 +1256,22 @@ export function summarizeState(state, memberId = '') {
   const routes = Object.entries(state.models?.providers ?? {})
   const defaultModel = state.models?.default?.model
   const deniedTools = state.tools?.deny ?? []
-  const requiredPlugins = (state.plugins?.required ?? []).map(plugin => plugin.spec)
+  const requiredPlugins = (state.plugins?.required ?? []).map((plugin) => {
+    const label = plugin.policy === 'min'
+      ? t('最低版本必装')
+      : plugin.policy === 'seed'
+        ? t('首次预装')
+        : plugin.policy === 'manual'
+          ? t('按需安装')
+          : t('锁定版本')
+    return `${plugin.spec}（${label}）`
+  })
   const blockedPlugins = state.plugins?.blocked ?? []
   const skillNames = (state.skills ?? []).map(skill => skill.name)
   const mcpNames = (state.mcp ?? []).map(server => server.name)
 
   const extGroups = [
-    [t('必装插件'), requiredPlugins, false],
+    [t('分发插件'), requiredPlugins, false],
     [t('禁止的插件'), blockedPlugins, true],
     ['Skill', skillNames, false],
     ['MCP', mcpNames, false],

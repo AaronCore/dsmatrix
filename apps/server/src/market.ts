@@ -29,8 +29,35 @@ import { parsePluginTarball } from './tarball.ts'
 
 export const SKILL_DISTRIBUTIONS = ['everyone', 'optional', 'profile'] as const
 export type SkillDistribution = typeof SKILL_DISTRIBUTIONS[number]
+export const SKILL_CONFLICT_POLICIES = ['skip', 'overwrite'] as const
+export type SkillConflictPolicy = typeof SKILL_CONFLICT_POLICIES[number]
+export const MAX_BATCH_SKILLS = 100
 export const MCP_DISTRIBUTIONS = ['everyone', 'optional', 'profile'] as const
 export type McpDistribution = typeof MCP_DISTRIBUTIONS[number]
+
+export interface BatchSkillItemInput {
+  id: string
+  title: string
+  description?: string | null
+  distribution?: SkillDistribution
+  overwrite?: boolean
+  files: Record<string, string>
+}
+
+export interface ValidatedBatchSkillItem {
+  id: string
+  title: string
+  description: string | null
+  distribution: SkillDistribution
+  overwrite: boolean
+  files: Record<string, string>
+}
+
+export interface BatchSkillImportResult {
+  created: string[]
+  updated: string[]
+  skipped: string[]
+}
 
 /** Literal text, or translations keyed by language with an English fallback (the official LocalizedText). */
 export type LocalizedText = string | Record<string, string>
@@ -186,6 +213,23 @@ function icon(value: unknown, indexUrl: string): string | undefined {
   return absoluteUrl(value, ['https:'], indexUrl)
 }
 
+function comparePrerelease(a: string, b: string): number {
+  const leftParts = a.split('.')
+  const rightParts = b.split('.')
+  const limit = Math.min(leftParts.length, rightParts.length)
+  for (let index = 0; index < limit; index += 1) {
+    const leftPart = leftParts[index] ?? ''
+    const rightPart = rightParts[index] ?? ''
+    if (leftPart === rightPart) continue
+    const leftNum = /^\d+$/.test(leftPart)
+    const rightNum = /^\d+$/.test(rightPart)
+    if (leftNum && rightNum) return Number(leftPart) - Number(rightPart)
+    if (leftNum !== rightNum) return leftNum ? -1 : 1
+    return leftPart < rightPart ? -1 : 1
+  }
+  return leftParts.length - rightParts.length
+}
+
 export function compareSemver(a: string, b: string): number {
   const left = SEMVER.exec(a)
   const right = SEMVER.exec(b)
@@ -195,7 +239,7 @@ export function compareSemver(a: string, b: string): number {
     if (difference !== 0) return difference
   }
   if (left[4] === undefined || right[4] === undefined) return left[4] === undefined ? (right[4] === undefined ? 0 : 1) : -1
-  return left[4].localeCompare(right[4], 'en', { numeric: true })
+  return comparePrerelease(left[4], right[4])
 }
 
 function marketSource(value: unknown): MarketSource | undefined {
@@ -480,6 +524,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     })
     const saved = await plugin(name)
     if (saved === undefined) throw new Error('plugin vanished after saving')
+    invalidateCatalogCaches()
     return saved
   }
 
@@ -543,6 +588,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       return count
     })
     if (removed === 0) throw new HttpError(404, 'plugin_not_found')
+    invalidateCatalogCaches()
   }
 
   /** Inspect and store an uploaded `.tgz` plugin package, then publish it in the organisation market. */
@@ -624,6 +670,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
 
     const saved = await plugin(parsedPkg.name)
     if (saved === undefined) throw new Error('plugin vanished after uploading')
+    invalidateCatalogCaches()
     return {
       plugin: saved,
       package: {
@@ -847,28 +894,125 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return inserted > 0
   }
 
+  async function saveSkillInTx(
+    tx: Db,
+    id: string,
+    values: { title: string; distribution: SkillDistribution; files: Record<string, string>; description: string | null },
+    actor: string,
+    now: number,
+  ): Promise<{ created: boolean; filesChanged: boolean }> {
+    const serialised = JSON.stringify(values.files)
+    const current = await tx.get<SkillRow>('SELECT * FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    const changed = current === undefined || current.files !== serialised
+    if (current === undefined) {
+      await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8)',
+        [tenantId, id, values.title, values.description, values.distribution, serialised, actor, now])
+    } else {
+      await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, version = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
+        [values.title, values.description, values.distribution, serialised, current.version + (changed ? 1 : 0), now, tenantId, id])
+      if (!(current.distribution === 'optional' && values.distribution === 'optional')) {
+        await tx.run('DELETE FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, id])
+      }
+    }
+    return { created: current === undefined, filesChanged: changed }
+  }
+
   async function saveSkill(id: string, input: Record<string, unknown>, actor: string): Promise<{ skill: LibrarySkill; created: boolean; filesChanged: boolean }> {
     const values = skillValues(id, input)
     const now = Date.now()
-    const serialised = JSON.stringify(values.files)
-    const { created, filesChanged } = await retryTransaction(db, async (tx) => {
-      const current = await tx.get<SkillRow>('SELECT * FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id])
-      const changed = current === undefined || current.files !== serialised
-      if (current === undefined) {
-        await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8)',
-          [tenantId, id, values.title, values.description, values.distribution, serialised, actor, now])
-      } else {
-        await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, version = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
-          [values.title, values.description, values.distribution, serialised, current.version + (changed ? 1 : 0), now, tenantId, id])
-        if (!(current.distribution === 'optional' && values.distribution === 'optional')) {
-          await tx.run('DELETE FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, id])
-        }
-      }
-      return { created: current === undefined, filesChanged: changed }
-    })
+    const { created, filesChanged } = await retryTransaction(db, tx => saveSkillInTx(tx, id, values, actor, now))
     const saved = await skill(id)
     if (saved === undefined) throw new Error('skill vanished after saving')
     return { skill: saved, created, filesChanged }
+  }
+
+  function validateSkillBatch(input: Record<string, unknown>): {
+    defaultDistribution?: SkillDistribution
+    onConflict: SkillConflictPolicy
+    items: ValidatedBatchSkillItem[]
+  } {
+    const rawSkills = input['skills']
+    if (!Array.isArray(rawSkills) || rawSkills.length === 0 || rawSkills.length > MAX_BATCH_SKILLS) {
+      throw new HttpError(400, 'invalid_skill_batch', 'skills must be a non-empty array of at most ' + String(MAX_BATCH_SKILLS) + ' items')
+    }
+    const rawConflict = input['onConflict']
+    const onConflict: SkillConflictPolicy = rawConflict === undefined
+      ? 'skip'
+      : (SKILL_CONFLICT_POLICIES as readonly unknown[]).includes(rawConflict)
+        ? rawConflict as SkillConflictPolicy
+        : (() => { throw new HttpError(400, 'invalid_conflict_policy', 'onConflict must be skip or overwrite') })()
+    let defaultDistribution: SkillDistribution | undefined
+    if (input['distribution'] !== undefined) {
+      if (!(SKILL_DISTRIBUTIONS as readonly unknown[]).includes(input['distribution'])) {
+        throw new HttpError(400, 'invalid_distribution')
+      }
+      defaultDistribution = input['distribution'] as SkillDistribution
+    }
+    const seenIds = new Set<string>()
+    const items: ValidatedBatchSkillItem[] = []
+    for (let index = 0; index < rawSkills.length; index += 1) {
+      const rawItem = rawSkills[index]
+      if (rawItem === null || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        throw new HttpError(400, 'invalid_skill_batch', 'skills[' + String(index) + '] must be an object')
+      }
+      const entry = rawItem as Record<string, unknown>
+      const id = typeof entry['id'] === 'string' ? entry['id'].trim() : ''
+      if (id === '') {
+        throw new HttpError(400, 'invalid_skill', 'skills[' + String(index) + '].id must be a non-empty string')
+      }
+      if (seenIds.has(id)) {
+        throw new HttpError(400, 'duplicate_skill_id', 'duplicate skill id: ' + id)
+      }
+      seenIds.add(id)
+      const rawOverwrite = entry['overwrite']
+      if (rawOverwrite !== undefined && typeof rawOverwrite !== 'boolean') {
+        throw new HttpError(400, 'invalid_conflict_policy', 'skills[' + String(index) + '].overwrite must be a boolean')
+      }
+      const overwrite = rawOverwrite === undefined ? onConflict === 'overwrite' : rawOverwrite
+      const distribution = entry['distribution'] ?? defaultDistribution
+      try {
+        const values = skillValues(id, {
+          title: entry['title'],
+          description: entry['description'],
+          distribution,
+          files: entry['files'],
+        })
+        items.push({ id, ...values, overwrite })
+      } catch (error) {
+        if (error instanceof HttpError) {
+          throw new HttpError(error.status, error.code, 'skills[' + String(index) + '] (' + id + '): ' + error.message, error.detail)
+        }
+        throw error
+      }
+    }
+    return {
+      ...defaultDistribution !== undefined && { defaultDistribution },
+      onConflict,
+      items,
+    }
+  }
+
+  async function importSkillBatchInTx(tx: Db, items: readonly ValidatedBatchSkillItem[], actor: string): Promise<BatchSkillImportResult> {
+    const now = Date.now()
+    const created: string[] = []
+    const updated: string[] = []
+    const skipped: string[] = []
+    for (const item of items) {
+      const existing = await tx.get<{ id: string }>('SELECT id FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, item.id])
+      if (existing !== undefined && !item.overwrite) {
+        skipped.push(item.id)
+        continue
+      }
+      const saved = await saveSkillInTx(tx, item.id, {
+        title: item.title,
+        description: item.description,
+        distribution: item.distribution,
+        files: item.files,
+      }, actor, now)
+      if (saved.created) created.push(item.id)
+      else updated.push(item.id)
+    }
+    return { created, updated, skipped }
   }
 
   async function deleteSkill(id: string): Promise<void> {
@@ -1215,12 +1359,59 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return (await db.all<{ user_id: string }>('SELECT user_id FROM mcp_subscriptions WHERE tenant_id = $1 AND mcp_id = $2 ORDER BY created_at', [tenantId, id])).map(row => row.user_id)
   }
 
-  type LibrarySnapshot = { all: CompanyPlugin[]; allSkills: LibrarySkill[]; mcpLibrary: LibraryMcp[] }
+  type LibrarySnapshot = { all: CompanyPlugin[]; allSkills: LibrarySkill[]; mcpLibrary: LibraryMcp[]; hostedVersions: Map<string, Set<string>> }
+  type PluginCatalogSnapshot = { all: CompanyPlugin[]; hostedVersions: Map<string, Set<string>> }
   let libraryCache: { key: string; snapshot: Promise<LibrarySnapshot> } | undefined
+  let pluginCatalogCache: { key: string; snapshot: Promise<PluginCatalogSnapshot> } | undefined
+
+  function invalidateCatalogCaches(): void {
+    libraryCache = undefined
+    pluginCatalogCache = undefined
+  }
+
+  async function hostedPackageVersions(): Promise<Map<string, Set<string>>> {
+    const rows = await db.all<{ name: string; version: string }>(
+      'SELECT name, version FROM market_packages WHERE tenant_id = $1',
+      [tenantId],
+    )
+    const map = new Map<string, Set<string>>()
+    for (const row of rows) {
+      let set = map.get(row.name)
+      if (set === undefined) {
+        set = new Set<string>()
+        map.set(row.name, set)
+      }
+      set.add(row.version)
+    }
+    return map
+  }
+
+  async function hostedVersions(): Promise<Record<string, string[]>> {
+    const map = await hostedPackageVersions()
+    const out: Record<string, string[]> = {}
+    for (const [name, versions] of map) {
+      out[name] = [...versions].sort((a, b) => compareSemver(b, a))
+    }
+    return out
+  }
+
+  async function pluginCatalog(cacheKey?: string): Promise<PluginCatalogSnapshot> {
+    if (cacheKey !== undefined && pluginCatalogCache?.key === cacheKey) return pluginCatalogCache.snapshot
+    const snapshot = Promise.all([plugins(), hostedPackageVersions()])
+      .then(([all, hostedVersions]) => ({ all, hostedVersions }))
+    if (cacheKey !== undefined) {
+      pluginCatalogCache = { key: cacheKey, snapshot }
+      snapshot.catch(() => {
+        if (pluginCatalogCache?.key === cacheKey && pluginCatalogCache.snapshot === snapshot) pluginCatalogCache = undefined
+      })
+    }
+    return snapshot
+  }
 
   async function librarySnapshot(cacheKey: string | undefined): Promise<LibrarySnapshot> {
     if (cacheKey !== undefined && libraryCache?.key === cacheKey) return libraryCache.snapshot
-    const snapshot = Promise.all([plugins(), skills(), mcps()]).then(([all, allSkills, mcpLibrary]) => ({ all, allSkills, mcpLibrary }))
+    const snapshot = Promise.all([plugins(), skills(), mcps(), hostedPackageVersions()])
+      .then(([all, allSkills, mcpLibrary, hostedVersions]) => ({ all, allSkills, mcpLibrary, hostedVersions }))
     if (cacheKey !== undefined) {
       libraryCache = { key: cacheKey, snapshot }
       snapshot.catch(() => {
@@ -1233,7 +1424,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   /** The market's part of one person's desired state. */
   async function forPerson(person: User, cacheKey?: string) {
     const [snapshot, mine, mineMcp] = await Promise.all([librarySnapshot(cacheKey), subscribed(person.id), subscribedMcps(person.id)])
-    const { all, allSkills, mcpLibrary } = snapshot
+    const { all, allSkills, mcpLibrary, hostedVersions } = snapshot
     const library = allSkills.filter(item => item.distribution === 'everyone' || (item.distribution === 'optional' && mine.has(item.id)))
     const hostedNames = new Set<string>()
     const approvedRegistries = new Map<string, string>()
@@ -1250,6 +1441,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       ...all.some(item => item.status === 'approved') && { indexUrl: indexUrl(person.id) },
       ...hostedNames.size > 0 && { registryUrl: registryUrl(person.id) },
       hostedNames,
+      hostedVersions,
       approvedRegistries,
       blocked: all.filter(item => item.status === 'blocked').map(item => item.name),
       skills: library.map(item => ({ name: item.id, files: item.files })),
@@ -1262,9 +1454,9 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
 
   return {
     sources, addSource, refreshSource, deleteSource, browse,
-    plugins, plugin, approve, update, block, remove, uploadPackage, packument, tarballMeta, tarballBlob,
+    plugins, plugin, pluginCatalog, hostedVersions, approve, update, block, remove, uploadPackage, packument, tarballMeta, tarballBlob,
     tokenBucket, tokenUser, indexUrl, registryUrl, index,
-    skills, skill, createSkill, saveSkill, deleteSkill, skillsForClient, subscribe, subscribers,
+    skills, skill, createSkill, saveSkill, validateSkillBatch, importSkillBatchInTx, deleteSkill, skillsForClient, subscribe, subscribers,
     submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, approveSkillSubmission, rejectSkillSubmission,
     mcps, mcp, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
     forPerson,

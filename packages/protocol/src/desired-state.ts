@@ -63,11 +63,15 @@ export interface ModelRoute {
   models: ModelEntry[]
 }
 
+export const PLUGIN_INSTALL_POLICIES = ['exact', 'min', 'seed', 'manual'] as const
+export type PluginInstallPolicy = typeof PLUGIN_INSTALL_POLICIES[number]
+
 export interface RequiredPlugin {
   /** Package name as the profile lists it. */
   name: string
   /** Exact install target: `name@1.2.3`, or a Git/tarball URL pinned to one revision. */
   spec: string
+  policy?: PluginInstallPolicy
 }
 
 export interface ManagedSkill {
@@ -232,6 +236,29 @@ function pluginSpec(name: string, value: unknown, path: string): string {
     if (/\.(?:tgz|tar\.gz)$/i.test(parsed.pathname)) return spec
   }
   fail(path, 'must be name@exact-version, git+https://…#<40-hex commit>, or an http(s) .tgz/.tar.gz')
+}
+
+export function isValidPluginPackageName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 214 && PACKAGE_NAME.test(value)
+}
+
+export function isValidPluginSpec(name: string, value: unknown): value is string {
+  if (!isValidPluginPackageName(name)) return false
+  try {
+    pluginSpec(name, value, '$.spec')
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function isValidPluginRegistryUrl(value: unknown): value is string {
+  try {
+    const url = new URL(httpUrl(value, '$.registry'))
+    return url.username === '' && url.password === ''
+  } catch {
+    return false
+  }
 }
 
 export function parseModelInput(value: unknown, path: string): ModelInputModality[] {
@@ -463,12 +490,24 @@ function parse(value: unknown): DesiredState {
       state.plugins.required = array(plugins['required'], '$.plugins.required', 200).map((item, index) => {
         const at = '$.plugins.required[' + String(index) + ']'
         const plugin = record(item, at)
-        onlyKeys(plugin, at, ['name', 'spec'])
+        onlyKeys(plugin, at, ['name', 'spec', 'policy'])
         const name = string(plugin['name'], at + '.name', { pattern: PACKAGE_NAME, max: 214 })
         if (names.has(name)) fail(at + '.name', 'is a duplicate')
         if (state.plugins?.blocked?.includes(name) === true) fail(at + '.name', 'is also blocked')
+        let policy: PluginInstallPolicy | undefined
+        if (plugin['policy'] !== undefined) {
+          const rawPolicy = string(plugin['policy'], at + '.policy')
+          if (!(PLUGIN_INSTALL_POLICIES as readonly string[]).includes(rawPolicy)) {
+            fail(at + '.policy', 'must be one of ' + PLUGIN_INSTALL_POLICIES.join(', '))
+          }
+          policy = rawPolicy as PluginInstallPolicy
+        }
         names.add(name)
-        return { name, spec: pluginSpec(name, plugin['spec'], at + '.spec') }
+        return {
+          name,
+          spec: pluginSpec(name, plugin['spec'], at + '.spec'),
+          ...policy !== undefined && { policy },
+        }
       })
     }
   }

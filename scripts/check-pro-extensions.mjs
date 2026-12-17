@@ -615,6 +615,125 @@ try {
   const afterWithdraw = JSON.parse(readFileSync(join(desktopProfile, 'package.json'), 'utf8'))
   assert.ok(afterWithdraw.dsh.profile.bundles.includes('dsh-market-pro'), 'withdrawBundledPlugin must not disable user-installed market')
 
+  // Verify upstream PluginManager lists seated dsh-market-pro as installed/removable and uninstalls without pnpm remove.
+  const pmHome = join(scratch, 'pm-bundled-home')
+  const pmProfileDir = join(pmHome, 'profiles', 'desktop')
+  const pmInstallAnchor = join(pmHome, 'installation-package.json')
+  mkdirSync(pmProfileDir, { recursive: true })
+  writeFileSync(pmInstallAnchor, JSON.stringify({ name: 'installation', dependencies: {} }), 'utf8')
+  const pmSeatSrc = join(scratch, 'dsh-market-pro-pm-src')
+  mkdirSync(pmSeatSrc, { recursive: true })
+  writeFileSync(
+    join(pmSeatSrc, 'package.json'),
+    JSON.stringify({
+      name: 'dsh-market-pro',
+      version: '1.28.3',
+      description: 'Market Pro',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+      peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' },
+    }),
+    'utf8',
+  )
+  writeFileSync(join(pmSeatSrc, 'cordis.patch.yml'), '- id: market-pro-tab\n  name: ./plugin.mjs\n', 'utf8')
+  writeFileSync(join(pmSeatSrc, 'plugin.mjs'), 'export function apply() {}\n', 'utf8')
+  const pmCoreDir = join(pmProfileDir, 'node_modules', 'core')
+  mkdirSync(pmCoreDir, { recursive: true })
+  writeFileSync(join(pmCoreDir, 'package.json'), JSON.stringify({ name: 'core', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } }), 'utf8')
+  writeFileSync(join(pmCoreDir, 'cordis.patch.yml'), '[]\n', 'utf8')
+  writeFileSync(
+    join(pmProfileDir, 'package.json'),
+    JSON.stringify({ name: '@deepseek-ai/dsh-desktop-runtime', version: '0.0.0', dsh: { profile: { bundles: ['core'] } } }),
+    'utf8',
+  )
+  writeFileSync(join(pmProfileDir, 'cordis.yml'), '[]\n', 'utf8')
+  const pmSeatOutcome = marketMod.seatBundledMarketForDesktop({
+    dshHome: pmHome,
+    profileName: 'desktop',
+    pluginDir: pmSeatSrc,
+    runtimeAnchor,
+  })
+  assert.equal(pmSeatOutcome.seated, true, pmSeatOutcome.error ?? 'pm seat failed')
+  const [appBootMod, pmMod] = await Promise.all([
+    import(pathToFileURL(join(ROOT_DIR, 'upstream', 'deepseek-harness', 'packages', 'boot', 'app-boot', 'lib', 'index.js')).href),
+    import(pathToFileURL(join(ROOT_DIR, 'upstream', 'deepseek-harness', 'packages', 'boot', 'plugin-manager', 'lib', 'index.js')).href),
+  ])
+  const pmProfileCtx = {
+    name: 'desktop',
+    startedBundles: ['core'],
+    dir: pmProfileDir,
+    patchPath: join(pmProfileDir, 'cordis.patch.yml'),
+    installAnchor: pmInstallAnchor,
+    cwd: pmHome,
+    home: pmHome,
+    overlayPaths: [],
+    telemetryDisabledEnv: undefined,
+  }
+  const pmCtx = await appBootMod.boot('desktop', join(pmProfileDir, 'cordis.yml'), appBootMod.readProfilePatches('desktop', pmProfileCtx), (ctx) => {
+    ctx.provide('appReady', { onReady: (listener) => { listener(); return () => {} } })
+    ctx.provide('profileContext', pmProfileCtx)
+    ctx.loader.builtins.manager = pmMod.default
+  })
+  try {
+    await pmCtx.plugin(pmMod.default, { pnpmCommand: 'nonexistent-pnpm-command' })
+    const pmInstance = pmCtx.get('pluginManager')
+    assert.ok(pmInstance, 'pluginManager service is registered')
+    const listedSeated = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
+    assert.equal(listedSeated.length, 1)
+    assert.equal(listedSeated[0].installed, true, 'bundled-seat dsh-market-pro must report installed=true')
+    assert.equal(listedSeated[0].enabled, true)
+    assert.equal(listedSeated[0].official, false)
+    assert.equal(listedSeated[0].availability, 'profile')
+    assert.equal(listedSeated[0].source, undefined)
+    assert.equal(listedSeated[0].removable, true)
+    assert.equal(listedSeated[0].update, undefined)
+
+    await pmInstance.setBundleEnabled('dsh-market-pro', false)
+    const disabledInspect = marketMod.inspectBundledMarketInstallation({ dshHome: pmHome, profileName: 'desktop' })
+    assert.equal(disabledInspect.state, 'unregistered')
+    assert.equal(disabledInspect.disabledInProfile, true, 'disabled bundled-seat reports disabledInProfile=true')
+    assert.equal(disabledInspect.uninstalled, false, 'disabled bundled-seat must not report uninstalled=true')
+
+    // Upgrading bundled-market version refreshes disabled seat copy without re-enabling it.
+    writeFileSync(
+      join(pmSeatSrc, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-market-pro',
+        version: '1.28.4',
+        description: 'Market Pro',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+        peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' },
+      }),
+      'utf8',
+    )
+    const upgradeDisabledOutcome = marketMod.seatBundledMarketForDesktop({
+      dshHome: pmHome,
+      profileName: 'desktop',
+      pluginDir: pmSeatSrc,
+      runtimeAnchor,
+    })
+    assert.equal(upgradeDisabledOutcome.seated, false)
+    assert.equal(marketMod.inspectBundledMarketInstallation({ dshHome: pmHome, profileName: 'desktop' }).version, '1.28.4')
+
+    const inspectDisabledRes = await pmInstance.inspect('dsh-market-pro@1.28.3')
+    assert.deepEqual(inspectDisabledRes, { status: 'refused', problem: 'already-installed', reason: 'dsh-market-pro is already installed' })
+    const installDisabledRes = await pmInstance.installBundle('dsh-market-pro@1.28.3')
+    assert.equal(installDisabledRes.error?.code, 'already-installed')
+
+    const listedDisabled = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
+    assert.equal(listedDisabled.length, 1)
+    assert.equal(listedDisabled[0].installed, true, 'disabled bundled-seat dsh-market-pro stays visible in Installed list')
+    assert.equal(listedDisabled[0].enabled, false)
+
+    const removedRes = await pmInstance.removeBundle('dsh-market-pro')
+    assert.equal(removedRes.changed, true, 'removing disabled bundled-seat reports changed=true')
+    const listedRemoved = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
+    assert.deepEqual(listedRemoved, [], 'removeBundle removes bundled-seat directory without invoking pnpm remove')
+    assert.equal(existsSync(join(pmProfileDir, 'node_modules', 'dsh-market-pro')), false)
+    assert.equal(existsSync(join(pmProfileDir, '.dsmatrix-market.json')), true, 'seed record remains so restart does not force-reinstall')
+  } finally {
+    await pmCtx.fiber.dispose()
+  }
+
   const onboardingHtml = shellMod.renderOnboardingHtml({ chinese: true, dark: false })
   const errorHtml = shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' })
   const enterpriseHtml = shellMod.renderEnterpriseLoginHtml({ chinese: true, dark: false })

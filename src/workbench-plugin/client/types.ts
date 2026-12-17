@@ -66,6 +66,26 @@ export interface CompanyMcpItem {
   installed: boolean
 }
 
+export interface CompanyPluginItemView {
+  name: string
+  title: string
+  description?: string
+  version: string
+  spec: string
+  distribution: 'exact' | 'min' | 'seed' | 'manual' | 'optional'
+  sourceProfiles?: string[]
+  sourceType: 'hosted' | 'npm' | 'git'
+  featured?: boolean
+  installed: boolean
+  active?: boolean
+  installedVersion?: string
+  satisfied: boolean
+  actionRequired?: boolean
+  canUninstall: boolean
+  lastError?: string
+  retryable?: boolean
+}
+
 export interface CompanyQuotaItem {
   id: string
   targetType: 'llm' | 'mcp'
@@ -162,7 +182,7 @@ export interface UpdateState {
 
 export interface WorkbenchNavigatePayload {
   target: 'workbench' | 'settings'
-  tab?: 'overview' | 'skills' | 'mcps' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
+  tab?: 'overview' | 'skills' | 'mcps' | 'plugins' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
 }
 
 export interface DesktopBridge {
@@ -178,6 +198,10 @@ export interface DesktopBridge {
     setEnterpriseSkill(skill: { id: string; installed: boolean }): Promise<{ saved: boolean; skills?: CompanySkillItem[]; synced?: boolean; error?: string }>
     enterpriseMcps(): Promise<{ ok: boolean; mcps?: CompanyMcpItem[]; error?: string }>
     setEnterpriseMcp(mcp: { id: string; installed: boolean }): Promise<{ saved: boolean; mcps?: CompanyMcpItem[]; synced?: boolean; error?: string }>
+    enterprisePlugins?(): Promise<{ ok: boolean; plugins?: CompanyPluginItemView[]; error?: string }>
+    installEnterprisePlugin?(payload: { name: string }): Promise<{ plugins?: CompanyPluginItemView[]; installed: boolean; error?: string }>
+    removeEnterprisePlugin?(payload: { name: string }): Promise<{ plugins?: CompanyPluginItemView[]; removed: boolean; error?: string }>
+    installAllEnterprisePlugins?(): Promise<{ ok?: boolean; plugins?: CompanyPluginItemView[]; attempted: number; succeeded: number; failed: number; errors: string[] }>
     enterpriseQuotas(): Promise<{ ok: boolean; timeZone?: string; quotas?: CompanyQuotaItem[]; error?: string }>
     enterpriseAccount?(): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>
     revokeEnterpriseDevice?(id: string): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>

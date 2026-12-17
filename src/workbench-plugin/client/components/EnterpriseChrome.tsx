@@ -4,6 +4,10 @@ import type { WorkbenchTabId } from '../bridge.ts'
 import type { UseWorkbenchHook } from '../icons.tsx'
 import type { TranslateFn } from '../types.ts'
 
+export function stableProblemToastKey(message: string): string {
+  return message.replace(/operation-[A-Za-z0-9_-]+/g, 'operation-<id>')
+}
+
 export interface EnterpriseStatusFooterProps {
   useWorkbench: UseWorkbenchHook
   t: TranslateFn
@@ -116,13 +120,14 @@ export function EnterpriseStatusFooter({
     const exhaustedQuota = quotas.some(q => q.spent && q.action === 'block')
     const firstProblem = (ent.problems ?? [])[0]
     if (firstProblem !== undefined) {
+      const pluginRelated = /插件|plugin/i.test(firstProblem)
       items.push({
-        key: `ent-problem:${firstProblem}`,
+        key: `ent-problem:${stableProblemToastKey(firstProblem)}`,
         tone: 'err',
         title: t('wb.footer.problemTitle'),
         description: t('wb.footer.problem', { msg: firstProblem }),
         actionLabel: t('wb.footer.open'),
-        actionTab: 'overview',
+        actionTab: pluginRelated ? 'plugins' : 'overview',
         dismissible: true,
       })
     } else if (exhaustedQuota) {

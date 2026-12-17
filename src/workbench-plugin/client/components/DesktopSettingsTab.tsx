@@ -3,7 +3,7 @@ import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import { formatMarketInstallationStatus } from '../shared/market-status-copy.ts'
 import { renderReleaseNotes } from '../shared/release-notes.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
-import { DesktopMonitorIcon, PinIcon, type UseWorkbenchHook } from '../icons.tsx'
+import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { ConnectionStatus, DesktopBridge, TranslateFn, UpdateState } from '../types.ts'
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
 import { ConfirmModal } from './ConfirmModal.tsx'
@@ -55,11 +55,13 @@ function TrayIconRow({
   t,
   bridge,
   onRefreshStatus,
+  spaced = false,
 }: {
   status: ConnectionStatus
   t: TranslateFn
   bridge: DesktopBridge
   onRefreshStatus: () => Promise<void>
+  spaced?: boolean
 }) {
   const [busy, setBusy] = useState(false)
   if (typeof bridge.connection.setTrayIconEnabled !== 'function') return null
@@ -77,7 +79,7 @@ function TrayIconRow({
   }
 
   return (
-    <div className="dsh_wb_flatRow" style={{ marginTop: 12 }}>
+    <div className="dsh_wb_flatRow" style={spaced ? { marginTop: 12 } : undefined}>
       <div className="dsh_wb_groupMain">
         <div id="dsh_wb_tray_label" className="dsh_wb_groupLabel">{t('set.tray.label')}</div>
         <div className="dsh_wb_groupHint">{t('set.tray.hint')}</div>
@@ -467,7 +469,7 @@ export function EnterpriseClientSettingsTab({
         <h3 className="dsh_wb_groupTitle">{t('set.update.title')}</h3>
         <div className="dsh_wb_groupCard">
           <div className="dsh_wb_groupRow is-col">
-            <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
+            <div className="dsh_wb_groupRowInner">
               <div className="dsh_wb_groupMain">
                 <div className="dsh_wb_groupLabel">{t('set.update.current', { ver: update?.currentVersion ?? status.desktopVersion })}</div>
                 {ent?.updates?.feedManaged === true && (
@@ -632,7 +634,13 @@ export function PersonalDesktopPage({
   if (status === null) {
     return (
       <div className="dsh_wb_page">
-        <div className="dsh_wb_body"><div className="dsh_wb_empty">Loading…</div></div>
+        <div className="dsh_wb_scroll">
+          <div className="dsh_wb_container">
+            <div className="dsh_wb_content">
+              <div className="dsh_wb_empty">Loading…</div>
+            </div>
+          </div>
+        </div>
       </div>
     )
   }
@@ -776,71 +784,71 @@ export function PersonalDesktopPage({
 
   return (
     <div className="dsh_wb_page">
-      <header className="dsh_wb_header">
-        <div className="dsh_wb_titleWrap">
-          <div className="dsh_wb_logoBox">
-            <DesktopMonitorIcon size={20} />
-          </div>
-          <div>
-            <h1 className="dsh_wb_title">{t('nav.settings')}</h1>
-            <div className="dsh_wb_meta">
-              <span>{t('set.page.subtitle')}</span>
-              <span>v{status.desktopVersion}</span>
+      <div className="dsh_wb_scroll">
+        <div className="dsh_wb_container">
+          <header className="dsh_wb_header" data-window-drag>
+            <div className="dsh_wb_heading">
+              <h1 className="dsh_wb_title">{t('nav.settings')}</h1>
+              <div className="dsh_wb_meta">
+                <span>{t('set.page.subtitle')}</span>
+                <span className="dsh_wb_metaSep" aria-hidden="true">·</span>
+                <span>v{status.desktopVersion}</span>
+              </div>
+            </div>
+            <div className="dsh_wb_headerActions">
+              {!sidebarPinned && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  onClick={onRepinToSidebar}
+                >
+                  <PinIcon size={14} />
+                  <span>{t('wb.pinToSidebar')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                onClick={() => { void bridge.connection.restart() }}
+              >
+                {t('set.page.restart')}
+              </button>
+            </div>
+          </header>
+
+          <div className="dsh_wb_tabsRow">
+            <div className="dsh_wb_tabs" role="tablist">
+              {tabs.map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={currentTab === tab.id ? 'true' : 'false'}
+                  className={`dsh_wb_tab ${currentTab === tab.id ? 'is-active' : ''}`}
+                  onClick={() => { onSelectTab(tab.id) }}
+                >
+                  <span>{tab.label}</span>
+                  {tab.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
+                </button>
+              ))}
             </div>
           </div>
-        </div>
-        <div className="dsh_wb_headerActions">
-          {!sidebarPinned && (
-            <button
-              type="button"
-              className="dsh_wb_btn"
-              onClick={onRepinToSidebar}
-            >
-              <PinIcon size={14} />
-              <span>{t('wb.pinToSidebar')}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            onClick={() => { void bridge.connection.restart() }}
-          >
-            {t('set.page.restart')}
-          </button>
-        </div>
-      </header>
 
-      <div className="dsh_wb_tabs" role="tablist">
-        {tabs.map(tab => (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={currentTab === tab.id ? 'true' : 'false'}
-            className={`dsh_wb_tab ${currentTab === tab.id ? 'is-active' : ''}`}
-            onClick={() => { onSelectTab(tab.id) }}
-          >
-            <span>{tab.label}</span>
-            {tab.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
-          </button>
-        ))}
-      </div>
-
-      <div className="dsh_wb_body">
-        <div className="dsh_wb_settingsInner">
-          {currentTab === 'connection' && (
-            <>
-              <div className="dsh_wb_group">
-                <h2 className="dsh_wb_groupTitle">{t('set.conn.title')}</h2>
-                <div className="dsh_wb_groupCard">
-                  <div className="dsh_wb_cardSection">
-                    <p className="dsh_wb_connStatus" role="status" aria-live="polite">
-                      {formatConnectionStatusLine(status, chinese)}
-                    </p>
-                    <TrayIconRow status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          <div className="dsh_wb_content">
+            <div className="dsh_wb_settingsInner">
+              {currentTab === 'connection' && (
+                <>
+                  <div className="dsh_wb_group">
+                    <h2 className="dsh_wb_groupTitle">{t('set.conn.title')}</h2>
+                    <div className="dsh_wb_groupCard">
+                      <div className="dsh_wb_cardSection">
+                        <p className="dsh_wb_connStatus" role="status" aria-live="polite">
+                          {formatConnectionStatusLine(status, chinese)}
+                        </p>
+                        <TrayIconRow status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} spaced />
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
 
               <div className="dsh_wb_group">
                 <h2 className="dsh_wb_groupTitle">
@@ -981,7 +989,7 @@ export function PersonalDesktopPage({
               <div className="dsh_wb_groupCard">
                 {offerOrg ? (
                   <div className="dsh_wb_groupRow is-col">
-                    <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
+                    <div className="dsh_wb_groupRowInner">
                       <div className="dsh_wb_groupMain">
                         <div className="dsh_wb_groupLabel">{t('set.org.returnTitle', { org: ent.available ?? '' })}</div>
                         <div className="dsh_wb_groupHint">{t('set.org.joinDesc')}</div>
@@ -1053,7 +1061,7 @@ export function PersonalDesktopPage({
                 <h2 className="dsh_wb_groupTitle">{t('set.update.title')}</h2>
                 <div className="dsh_wb_groupCard">
                   <div className="dsh_wb_groupRow is-col">
-                    <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
+                    <div className="dsh_wb_groupRowInner">
                       <div className="dsh_wb_groupMain">
                         <div className="dsh_wb_groupLabel">{chinese ? 'DS矩阵' : 'DSMatrix'}</div>
                         <div className="dsh_wb_groupHint">{versionLine}</div>
@@ -1117,6 +1125,8 @@ export function PersonalDesktopPage({
               <AboutProSection t={t} chinese={chinese} />
             </>
           )}
+            </div>
+          </div>
         </div>
       </div>
 

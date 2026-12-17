@@ -70,6 +70,14 @@ export function duration(ms) {
   return n >= 1000 ? (n / 1000).toFixed(n >= 10_000 ? 0 : 1) + ' s' : Math.round(n) + ' ms'
 }
 
+export function bytes(value) {
+  const n = finite(value)
+  if (n === null || n < 0) return '—'
+  if (n < 1024) return Math.round(n) + ' B'
+  if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB'
+  return (n / (1024 * 1024)).toFixed(1) + ' MB'
+}
+
 /** A thin horizontal bar; widths go through the CSSOM because inline style attributes are blocked by the CSP. */
 export function shareBar(part, whole, label) {
   const fill = h('span', { class: 'share-fill' })

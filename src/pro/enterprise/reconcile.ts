@@ -84,6 +84,7 @@ interface Ledger {
   bundles: string[]
   mcps: string[]
   requiredPlugins: string[]
+  seededPlugins: string[]
 }
 
 function profileDir(dshHome: string): string {
@@ -101,12 +102,13 @@ function readLedgerState(dshHome: string): { ledger: Ledger; hasMcpsLedger: bool
         bundles: list(parsed?.bundles),
         mcps: list(parsed?.mcps),
         requiredPlugins: list(parsed?.requiredPlugins),
+        seededPlugins: list(parsed?.seededPlugins),
       },
       hasMcpsLedger: Array.isArray(parsed?.mcps),
     }
   } catch {
     return {
-      ledger: { credentials: [], skills: [], bundles: [], mcps: [], requiredPlugins: [] },
+      ledger: { credentials: [], skills: [], bundles: [], mcps: [], requiredPlugins: [], seededPlugins: [] },
       hasMcpsLedger: false,
     }
   }
@@ -122,7 +124,24 @@ export function writeManagedRequiredPlugins(dshHome: string, names: readonly str
   const next = [...new Set(names)]
   if (JSON.stringify(ledger.requiredPlugins) === JSON.stringify(next)) return
   ledger.requiredPlugins = next
-  if (ledger.credentials.length + ledger.skills.length + ledger.bundles.length + ledger.mcps.length + ledger.requiredPlugins.length === 0) {
+  if (ledger.credentials.length + ledger.skills.length + ledger.bundles.length + ledger.mcps.length + ledger.requiredPlugins.length + ledger.seededPlugins.length === 0) {
+    rmSync(join(dshHome, LEDGER_FILE), { force: true })
+  } else {
+    writeLedger(dshHome, ledger)
+  }
+}
+
+export function readManagedSeededPlugins(dshHome: string): string[] {
+  return readLedgerState(dshHome).ledger.seededPlugins
+}
+
+export function writeManagedSeededPlugins(dshHome: string, names: readonly string[]): void {
+  if (!existsSync(dshHome)) return
+  const { ledger } = readLedgerState(dshHome)
+  const next = [...new Set(names)]
+  if (JSON.stringify(ledger.seededPlugins) === JSON.stringify(next)) return
+  ledger.seededPlugins = next
+  if (ledger.credentials.length + ledger.skills.length + ledger.bundles.length + ledger.mcps.length + ledger.requiredPlugins.length + ledger.seededPlugins.length === 0) {
     rmSync(join(dshHome, LEDGER_FILE), { force: true })
   } else {
     writeLedger(dshHome, ledger)
@@ -749,7 +768,8 @@ function reconcile(state: DesiredState | undefined, options: ReconcileOptions): 
         'Some organisation settings were not applied. The client will retry; if this keeps happening, contact your administrator/IT. (' + label + ': ' + errorDetail(error) + ')'))
     }
   }
-  if (state === undefined && ledger.credentials.length + ledger.skills.length + ledger.bundles.length + ledger.mcps.length + ledger.requiredPlugins.length === 0) {
+  if (state === undefined) ledger.seededPlugins = []
+  if (state === undefined && ledger.credentials.length + ledger.skills.length + ledger.bundles.length + ledger.mcps.length + ledger.requiredPlugins.length + ledger.seededPlugins.length === 0) {
     rmSync(join(options.dshHome, LEDGER_FILE), { force: true })
   } else {
     try {

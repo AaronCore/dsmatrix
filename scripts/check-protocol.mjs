@@ -207,8 +207,8 @@ assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
 assert.equal(validateProfileSpec(arMerged).ok, true)
 console.log('✓ agentRuntime policy validation and profile merge rules verified')
 
-// Mandatory client update policy validation & protocol v7
-assert.equal(PROTOCOL_VERSION, 7)
+// Mandatory client update policy validation & protocol v8
+assert.equal(PROTOCOL_VERSION, 8)
 const mandatoryDoc = validateDesiredState({
   ...base,
   updates: { feedUrl: 'https://intranet.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },
@@ -247,3 +247,33 @@ const cuaMerged = mergeProfiles([{ cua: { disabled: true } }, { cua: { disabled:
 assert.equal(cuaMerged.cua?.disabled, true)
 assert.equal(validateProfileSpec(cuaMerged).ok, true)
 console.log('✓ CUA policy validation and restrictive merge verified')
+
+// Plugin install policies (exact / min / seed / manual) validation & profile merge
+const pluginPoliciesDoc = validateDesiredState({
+  ...base,
+  plugins: {
+    required: [
+      { name: 'pkg-exact', spec: 'pkg-exact@1.0.0' },
+      { name: 'pkg-min', spec: 'pkg-min@1.2.0', policy: 'min' },
+      { name: 'pkg-seed', spec: 'pkg-seed@1.0.6', policy: 'seed' },
+      { name: 'pkg-manual', spec: 'pkg-manual@2.0.0', policy: 'manual' },
+    ],
+  },
+})
+assert.equal(pluginPoliciesDoc.ok, true)
+assert.deepEqual(pluginPoliciesDoc.value.plugins?.required?.map(p => p.policy), [undefined, 'min', 'seed', 'manual'])
+for (const [label, badPlugin] of [
+  ['invalid policy value', { name: 'pkg', spec: 'pkg@1.0.0', policy: 'always' }],
+  ['non-string policy', { name: 'pkg', spec: 'pkg@1.0.0', policy: 1 }],
+]) {
+  const res = validateDesiredState({ ...base, plugins: { required: [badPlugin] } })
+  assert.equal(res.ok, false, label)
+  assert.equal(res.path, '$.plugins.required[0].policy', label)
+}
+const mergedPlugins = mergeProfiles([
+  { plugins: { required: [{ name: 'pkg-a', spec: 'pkg-a@1.0.0', policy: 'seed' }, { name: 'pkg-b', spec: 'pkg-b@1.0.0', policy: 'exact' }] } },
+  { plugins: { required: [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }], blocked: ['pkg-b'] } },
+])
+assert.deepEqual(mergedPlugins.plugins?.required, [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }])
+assert.equal(validateProfileSpec(mergedPlugins).ok, true)
+console.log('✓ plugin install policies (exact/min/seed/manual) validation and profile merge verified')

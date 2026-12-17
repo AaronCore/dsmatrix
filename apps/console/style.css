@@ -1092,3 +1092,16 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .mcp-required-toggle { font-size: 13px; white-space: nowrap; cursor: pointer; }
 .mcp-identity-actions { margin-top: 6px; flex-wrap: wrap; }
 .mcp-var-chip { cursor: pointer; margin: 0; }
+
+.visually-hidden { position: fixed; left: -9999px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.skill-batch-summary { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 13px; line-height: 20px; }
+.skill-batch-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 6px; }
+.skill-batch-item { flex-direction: column; align-items: stretch; gap: 6px; cursor: default; }
+.skill-batch-item.disabled { opacity: 0.72; }
+.skill-batch-item-head { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; min-width: 0; }
+.skill-batch-item.disabled .skill-batch-item-head { cursor: default; }
+.skill-batch-error { color: var(--dsw-alias-state-error-primary); }
+.skill-batch-files { padding-left: 26px; font-size: 12px; line-height: 18px; color: var(--console-ink-secondary); }
+.skill-batch-files summary { cursor: pointer; user-select: none; }
+.skill-batch-file-list { margin: 6px 0 0; padding-left: 16px; max-height: 140px; overflow-y: auto; display: grid; gap: 2px; }
+

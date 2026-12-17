@@ -124,7 +124,7 @@ export function SkillsTab({
   return (
     <div className="dsh_wb_inner">
       {mode === 'file' && (
-        <div className="dsh_wb_notice" style={{ marginBottom: 12 }}>{t('wb.skills.fileModeNote')}</div>
+        <div className="dsh_wb_notice">{t('wb.skills.fileModeNote')}</div>
       )}
 
       <div className="dsh_wb_toolbar">
@@ -149,7 +149,7 @@ export function SkillsTab({
             <button
               key={key}
               type="button"
-              className={`dsh_wb_tab ${filter === key ? 'is-active' : ''}`}
+              className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
               onClick={() => { setFilter(key) }}
             >
               {t(labelKey)}
@@ -183,14 +183,14 @@ export function SkillsTab({
       )}
 
       {!readOnly && submitOpen && onSubmitSkill !== undefined && (
-        <section className="dsh_wb_card" style={{ marginBottom: 14 }}>
+        <section className="dsh_wb_card">
           <div className="dsh_wb_cardHead">
             <h3 className="dsh_wb_cardTitle">{t('wb.skills.submitTitle')}</h3>
           </div>
-          <p className="dsh_wb_cardDesc" style={{ marginBottom: 10 }}>{t('wb.skills.submitDesc')}</p>
-          <form onSubmit={(event) => { void handleSubmit(event) }} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <p className="dsh_wb_cardDesc">{t('wb.skills.submitDesc')}</p>
+          <form onSubmit={(event) => { void handleSubmit(event) }} className="dsh_wb_formStack">
             <div className="dsh_wb_splitGrid">
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <label className="dsh_wb_fieldCol">
                 <span>{t('wb.skills.submitId')}</span>
                 <input
                   type="text"
@@ -201,7 +201,7 @@ export function SkillsTab({
                   required
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <label className="dsh_wb_fieldCol">
                 <span>{t('wb.skills.submitName')}</span>
                 <input
                   type="text"
@@ -213,7 +213,7 @@ export function SkillsTab({
                 />
               </label>
             </div>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+            <label className="dsh_wb_fieldCol">
               <span>{t('wb.skills.submitSummary')}</span>
               <input
                 type="text"
@@ -223,18 +223,17 @@ export function SkillsTab({
                 onChange={(event) => { setDescription(event.target.value) }}
               />
             </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+            <label className="dsh_wb_fieldCol">
               <span>{t('wb.skills.submitContent')}</span>
               <textarea
-                className="dsh_wb_input dsh_wb_mono"
+                className="dsh_wb_input dsh_wb_textarea"
                 rows={7}
                 value={content}
                 onChange={(event) => { setContent(event.target.value) }}
-                style={{ minHeight: 130, padding: '8px 10px', resize: 'vertical' }}
                 required
               />
             </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+            <label className="dsh_wb_fieldCol">
               <span>{t('wb.skills.submitNote')}</span>
               <input
                 type="text"
@@ -274,7 +273,7 @@ export function SkillsTab({
                   <p className="dsh_wb_cardDesc">{skill.description}</p>
                 )}
                 {skill.sourceProfiles !== undefined && skill.sourceProfiles.length > 0 && (
-                  <p className="dsh_wb_cardDesc" style={{ marginTop: 4 }}>
+                  <p className="dsh_wb_cardDesc">
                     {t('wb.skills.fromProfile', { names: skill.sourceProfiles.join(' / ') })}
                   </p>
                 )}
@@ -308,12 +307,12 @@ export function SkillsTab({
       )}
 
       {!readOnly && submissions.length > 0 && (
-        <section className="dsh_wb_card" style={{ marginTop: 16 }}>
+        <section className="dsh_wb_card">
           <div className="dsh_wb_cardHead">
             <h3 className="dsh_wb_cardTitle">{t('wb.skills.mySubmissions')}</h3>
             <span className="dsh_wb_badge">{submissions.length}</span>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+          <div className="dsh_wb_subList">
             {submissions.map((sub) => {
               const badgeCls = sub.status === 'approved' ? 'is-ok' : sub.status === 'rejected' ? 'is-err' : ''
               const badgeLabel = sub.status === 'approved'
@@ -322,21 +321,11 @@ export function SkillsTab({
                   ? t('wb.skills.subRejected')
                   : t('wb.skills.subPending')
               return (
-                <div
-                  key={sub.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.16))',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: 13, fontWeight: 500 }}>
-                      {sub.title} <span className="dsh_wb_mono" style={{ fontSize: 11.5, opacity: 0.75 }}>({sub.skillId})</span>
+                <div key={sub.id} className="dsh_wb_subRow">
+                  <div className="dsh_wb_subRowMain">
+                    <div className="dsh_wb_subRowTitle">
+                      <span>{sub.title}</span>
+                      <span className="dsh_wb_mono">({sub.skillId})</span>
                     </div>
                     {sub.reviewNote !== undefined && sub.reviewNote !== '' && (
                       <div className="dsh_wb_cardDesc">{t('wb.skills.reviewNote', { note: sub.reviewNote })}</div>

@@ -10,10 +10,10 @@
  */
 
 import { createHash, sign, verify, type KeyObject } from 'node:crypto'
-import type { EnterpriseBranding } from './desired-state.ts'
+import type { EnterpriseBranding, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). */
-export const PROTOCOL_VERSION = 7
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. */
+export const PROTOCOL_VERSION = 8
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -42,6 +42,8 @@ export const API = {
   skillSubmissions: '/v1/skills/submissions',
   /** The organisation's MCP library; `/v1/mcp/<id>/subscription` installs or removes an optional one. */
   mcp: '/v1/mcp',
+  /** The organisation's managed and approved plugins for the workbench view. */
+  plugins: '/v1/plugins',
   /** The limits currently applying to the signed-in person, with usage and reset time. */
   quotas: '/v1/quotas',
 } as const
@@ -203,6 +205,23 @@ export interface CompanyMcpServer {
 
 export interface McpListResponse {
   mcps: CompanyMcpServer[]
+}
+
+export interface CompanyPluginItem {
+  name: string
+  title: string
+  description?: string
+  version: string
+  spec: string
+  distribution: PluginInstallPolicy | 'optional'
+  sourceProfiles?: string[]
+  sourceType: 'hosted' | 'npm' | 'git'
+  registry?: string
+  featured?: boolean
+}
+
+export interface PluginListResponse {
+  plugins: CompanyPluginItem[]
 }
 
 export interface ClientQuotaItem {

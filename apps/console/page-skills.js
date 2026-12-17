@@ -1,9 +1,12 @@
 // Skill library: the organisation's skills, installed for everyone or chosen by each person in the client.
 import { lang, t, tf } from './i18n.js'
 import { api } from './api.js'
-import { full } from './format.js'
+import { bytes as formatBytes, full } from './format.js'
 import { presetDescription, presetSourceLabel, presetTitle } from './page-scene-packs.js'
 import { SCENE_CATEGORIES } from './scene-packs.js'
+import {
+  MAX_SKILL_FILE_BYTES, SKILL_ID_RE, chunkSkillBatch, discoverSkillFolders, isIgnoredSkillPath, isValidSkillRelativePath, parseSkillFrontmatter,
+} from './skill-import.js'
 import {
   badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, setFieldError, timeCell, toast,
 } from './ui.js'
@@ -14,7 +17,7 @@ export const DISTRIBUTION = {
   optional: { label: t('员工自选'), help: t('员工可在客户端「企业工作台 → 公司 Skill」中按需安装') },
 }
 
-const SKILL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const SKILL_ID = SKILL_ID_RE
 
 function starter(id, title) {
   return lang === 'en'
@@ -130,11 +133,15 @@ export async function renderList(ctx) {
         })),
   })
 
+  const existingSkillIds = new Set(skills.map(skill => skill.id))
+  const startBatchImport = () => pickBatchFolder(ctx, existingSkillIds)
+
   ctx.render([{ label: t('Skill 库') }], [
     pageHead({
       title: t('Skill 库'),
       actions: writable && skills.length > 0
         ? [
+            button(t('批量导入文件夹'), { iconName: 'folder', onclick: startBatchImport }),
             hasPresetLibrary && button(t('从预置库导入'), { iconName: 'layers', onclick: () => presetCatalogDialog(ctx, presetCatalog) }),
             button(t('新建 Skill'), { kind: 'primary', iconName: 'plus', onclick: () => { location.hash = '#/skills/new' } }),
           ].filter(Boolean)
@@ -165,11 +172,341 @@ export async function renderList(ctx) {
           text: t('将团队规范与工作流写成 SKILL.md，或从开源预置库一键导入，按全员、场景包或员工自选方式分发'),
           action: writable && h('div', { class: 'title-line' },
             hasPresetLibrary && button(t('从预置库导入'), { kind: 'primary', iconName: 'layers', onclick: () => presetCatalogDialog(ctx, presetCatalog) }),
+            button(t('批量导入文件夹'), { iconName: 'folder', onclick: startBatchImport }),
             button(t('新建 Skill'), { kind: hasPresetLibrary ? '' : 'primary', iconName: 'plus', onclick: () => { location.hash = '#/skills/new' } })),
         }),
       }),
     }),
   ].filter(Boolean))
+}
+
+function scanSelectedSkillFolder(fileList, existingIds) {
+  const entries = [...(fileList ?? [])].map(file => ({
+    relativePath: file.webkitRelativePath || file.name,
+    size: file.size,
+    readText: () => file.text(),
+  }))
+  return discoverSkillFolders(entries, existingIds)
+}
+
+function selectDirectoryFiles(onPicked) {
+  const input = h('input', {
+    type: 'file',
+    multiple: true,
+    webkitdirectory: true,
+    oncancel: () => { input.remove() },
+    onchange: () => {
+      const files = [...(input.files ?? [])]
+      input.remove()
+      if (files.length > 0) {
+        Promise.resolve(onPicked(files)).catch((error) => {
+          toast(error instanceof Error ? error.message : String(error), 'bad')
+        })
+      }
+    },
+  })
+  input.className = 'visually-hidden'
+  document.body.append(input)
+  input.click()
+}
+
+function pickBatchFolder(ctx, existingIds) {
+  selectDirectoryFiles(async (files) => {
+    const scan = await scanSelectedSkillFolder(files, existingIds)
+    if (scan.skills.length === 0) {
+      const hint = scan.nonSkillDirs.length > 0
+        ? tf('未在所选文件夹中识别到包含 SKILL.md 的 Skill（未包含 SKILL.md 的目录：{dirs}）', {
+          dirs: scan.nonSkillDirs.slice(0, 4).join('、') + (scan.nonSkillDirs.length > 4 ? '…' : ''),
+        })
+        : t('未在所选文件夹中识别到包含 SKILL.md 的 Skill')
+      toast(hint, 'warn')
+      return
+    }
+    await batchImportSkillsDialog(ctx, scan, existingIds)
+  })
+}
+
+function batchSkillErrorText(errorCode) {
+  if (errorCode === 'missing_skill_md') return t('缺少有效的 SKILL.md（可能超过 512 KB 或为二进制文件）')
+  if (errorCode === 'invalid_id') return t('目录名与 SKILL.md frontmatter name 均无法生成合法的 Skill ID（须为小写字母、数字和 . _ -）')
+  if (errorCode === 'skill_too_large') return t('Skill 内文本总长度超过协议上限（2,000,000 字符）')
+  if (errorCode === 'duplicate_id') return t('当前所选目录中存在相同 Skill ID，请保留其中一份后重试')
+  return t('Skill 目录校验未通过')
+}
+
+function skippedFileReasonLabel(reason) {
+  if (reason === 'invalid_path') return t('路径仅支持 ASCII 字母、数字和 . _ - /')
+  if (reason === 'file_too_large') return t('超过 512 KB')
+  if (reason === 'binary_file') return t('二进制文件')
+  if (reason === 'read_failed') return t('读取失败')
+  return t('已跳过')
+}
+
+async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
+  let scan = initialScan
+  let distribution = 'profile'
+  let needsRefresh = false
+  const selected = new Set()
+  const resetDefaultSelection = () => {
+    selected.clear()
+    for (const item of scan.skills) {
+      if (item.status === 'new') selected.add(item.key)
+    }
+  }
+  resetDefaultSelection()
+
+  const result = await openDialog({
+    title: t('批量导入 Skill 文件夹'),
+    wide: true,
+    isDirty: () => selected.size > 0,
+    build: (close) => {
+      const summaryHost = h('div', { class: 'skill-batch-summary' })
+      const noticeHost = h('div')
+      const toolbarHost = h('div', { class: 'skill-batch-toolbar' })
+      const listHost = h('div', { class: 'import-list' })
+      const distHost = h('div')
+
+      const uploadBtn = button('', {
+        kind: 'primary',
+        iconName: 'upload',
+        onclick: async () => {
+          const picked = scan.skills.filter(item => selected.has(item.key) && (item.status === 'new' || item.status === 'conflict'))
+          if (picked.length === 0) return
+          try {
+            await busy(uploadBtn, async () => {
+              const payloadItems = picked.map(item => ({
+                id: item.id,
+                title: item.title || item.id,
+                ...item.description !== '' && { description: item.description },
+                overwrite: item.status === 'conflict',
+                files: item.files,
+              }))
+              const chunks = chunkSkillBatch(payloadItems)
+              const created = []
+              const updated = []
+              const skipped = []
+              try {
+                for (const chunk of chunks) {
+                  const res = await api('POST', '/admin/api/skills/batch', {
+                    distribution,
+                    onConflict: 'skip',
+                    skills: chunk,
+                  })
+                  const chunkCreated = res.created ?? []
+                  const chunkUpdated = res.updated ?? []
+                  created.push(...chunkCreated)
+                  updated.push(...chunkUpdated)
+                  skipped.push(...(res.skipped ?? []))
+                  for (const id of chunkCreated) existingIds.add(id)
+                  for (const id of chunkUpdated) existingIds.add(id)
+                }
+              } catch (error) {
+                const doneIds = new Set([...created, ...updated])
+                if (doneIds.size > 0) {
+                  needsRefresh = true
+                  for (const item of scan.skills) {
+                    if ((item.status === 'new' || item.status === 'conflict') && doneIds.has(item.id)) {
+                      item.status = 'conflict'
+                      selected.delete(item.key)
+                    }
+                  }
+                  drawAll()
+                  throw new Error(tf('已上传 {done} 个 Skill，后续分片失败：{error}', {
+                    done: doneIds.size,
+                    error: error instanceof Error ? error.message : String(error),
+                  }))
+                }
+                throw error
+              }
+              const doneCount = created.length + updated.length
+              if (doneCount === 0) {
+                toast(t('所选 Skill 均已存在且未覆盖'), 'warn')
+              } else if (skipped.length > 0) {
+                toast(tf('已批量上传 {total} 个 Skill（新增 {created}，更新 {updated}），{skipped} 个已跳过', {
+                  total: doneCount, created: created.length, updated: updated.length, skipped: skipped.length,
+                }))
+              } else if (updated.length > 0 && created.length > 0) {
+                toast(tf('已批量上传 {total} 个 Skill（新增 {created}，更新 {updated}）', {
+                  total: doneCount, created: created.length, updated: updated.length,
+                }))
+              } else if (updated.length > 0) {
+                toast(tf('已更新 {n} 个已有 Skill', { n: updated.length }))
+              } else {
+                toast(tf('已批量上传 {n} 个 Skill 到公司 Skill 库', { n: created.length }))
+              }
+              needsRefresh = true
+              close(true)
+            })
+          } finally {
+            updateUploadBtn()
+          }
+        },
+      })
+
+      const updateUploadBtn = () => {
+        const count = scan.skills.filter(item => selected.has(item.key) && (item.status === 'new' || item.status === 'conflict')).length
+        uploadBtn.disabled = count === 0
+        uploadBtn.replaceChildren(icon('upload'), count === 0 ? t('请选择要上传的 Skill') : tf('上传 {n} 个 Skill', { n: count }))
+      }
+
+      const drawSummaryAndNotices = () => {
+        const newCount = scan.skills.filter(item => item.status === 'new').length
+        const conflictCount = scan.skills.filter(item => item.status === 'conflict').length
+        const invalidCount = scan.skills.filter(item => item.status === 'invalid' || item.status === 'duplicate').length
+        const ignoredPart = scan.ignoredCount > 0
+          ? tf('已自动排除 {n} 个无关文件（{dirs}）', {
+            n: scan.ignoredCount,
+            dirs: scan.ignoredDirs.slice(0, 4).join('、') + (scan.ignoredDirs.length > 4 ? '…' : ''),
+          })
+          : null
+
+        summaryHost.replaceChildren(
+          h('div', { class: 'title-line' },
+            h('span', { class: 'mono' }, scan.rootName || t('已选文件夹')),
+            badge(tf('共识别 {n} 个', { n: scan.skills.length }), 'plain'),
+            newCount > 0 && badge(tf('新增 {n}', { n: newCount }), 'ok'),
+            conflictCount > 0 && badge(tf('同名 {n}', { n: conflictCount }), 'warn'),
+            invalidCount > 0 && badge(tf('异常 {n}', { n: invalidCount }), 'bad')),
+          ignoredPart && h('div', { class: 'muted' }, ignoredPart),
+          scan.nonSkillDirs.length > 0 && h('div', { class: 'muted' }, tf('以下子目录不含 SKILL.md，已略过：{dirs}', {
+            dirs: scan.nonSkillDirs.slice(0, 5).join('、') + (scan.nonSkillDirs.length > 5 ? '…' : ''),
+          })),
+        )
+
+        const notices = []
+        if (conflictCount > 0) {
+          notices.push(callout('warn', tf('{n} 个 Skill ID 在库中已存在，默认未勾选；勾选后将覆盖现有文件内容并按所选方式下发', { n: conflictCount })))
+        }
+        if (invalidCount > 0) {
+          notices.push(callout('bad', tf('{n} 个目录未通过校验或存在重名，无法勾选上传；展开条目可查看具体原因', { n: invalidCount })))
+        }
+        noticeHost.replaceChildren(...notices)
+
+        toolbarHost.replaceChildren(
+          newCount > 0 && button(t('全选新增'), {
+            kind: 'small',
+            onclick: () => {
+              for (const item of scan.skills) {
+                if (item.status === 'new') selected.add(item.key)
+              }
+              drawList()
+              updateUploadBtn()
+            },
+          }),
+          conflictCount > 0 && button(t('勾选全部同名覆盖'), {
+            kind: 'small',
+            onclick: () => {
+              for (const item of scan.skills) {
+                if (item.status === 'conflict') selected.add(item.key)
+              }
+              drawList()
+              updateUploadBtn()
+            },
+          }),
+          button(t('清空选择'), {
+            kind: 'small ghost',
+            onclick: () => {
+              selected.clear()
+              drawList()
+              updateUploadBtn()
+            },
+          }),
+          h('span', { class: 'spacer' }),
+          button(t('重新选择文件夹'), {
+            kind: 'small',
+            iconName: 'folder',
+            onclick: () => selectDirectoryFiles(async (files) => {
+              const nextScan = await scanSelectedSkillFolder(files, existingIds)
+              if (nextScan.skills.length === 0) {
+                toast(t('未在所选文件夹中识别到包含 SKILL.md 的 Skill'), 'warn')
+                return
+              }
+              scan = nextScan
+              resetDefaultSelection()
+              drawAll()
+            }),
+          }),
+        )
+      }
+
+      const drawList = () => {
+        listHost.replaceChildren(...scan.skills.map((item) => {
+          const selectable = item.status === 'new' || item.status === 'conflict'
+          const checked = selectable && selected.has(item.key)
+          const statusBadge = item.status === 'new'
+            ? badge(t('新增'), 'ok')
+            : item.status === 'conflict'
+              ? badge(t('已存在 · 覆盖'), 'warn')
+              : item.status === 'duplicate'
+                ? badge(t('批次重名'), 'bad')
+                : badge(t('无法导入'), 'bad')
+          const fileMeta = item.scriptCount > 0
+            ? tf('{n} 个文件（含 {scripts} 个脚本）', { n: item.filePaths.length, scripts: item.scriptCount })
+            : tf('{n} 个文件', { n: item.filePaths.length })
+
+          return h('div', { class: 'import-item skill-batch-item' + (checked ? ' on' : '') + (!selectable ? ' disabled' : '') },
+            h('label', { class: 'skill-batch-item-head' },
+              h('input', {
+                type: 'checkbox',
+                checked,
+                disabled: !selectable,
+                onchange: (event) => {
+                  if (event.target.checked) selected.add(item.key); else selected.delete(item.key)
+                  event.target.closest('.skill-batch-item').classList.toggle('on', event.target.checked)
+                  updateUploadBtn()
+                },
+              }),
+              h('div', { class: 'import-item-main' },
+                h('div', { class: 'title-line' },
+                  h('span', { class: 'cell-title' }, item.title || item.folderName),
+                  item.id ? h('span', { class: 'mono muted' }, item.id) : h('span', { class: 'mono muted' }, item.sourcePath),
+                  statusBadge),
+                item.error
+                  ? h('div', { class: 'cell-sub skill-batch-error' }, batchSkillErrorText(item.error))
+                  : item.description && h('div', { class: 'cell-sub' }, item.description),
+                item.sourcePath !== item.id && h('div', { class: 'cell-sub mono muted' }, tf('目录：{path}', { path: item.sourcePath }))),
+              h('div', { class: 'import-item-meta' },
+                h('div', {}, fileMeta),
+                h('div', { class: 'faint' }, formatBytes(item.totalBytes)))),
+            h('details', { class: 'skill-batch-files' },
+              h('summary', {},
+                item.skippedFiles.length > 0
+                  ? tf('查看文件清单（{n} 个待上传，{skipped} 个已跳过）', { n: item.filePaths.length, skipped: item.skippedFiles.length })
+                  : tf('查看文件清单（{n} 个文件）', { n: item.filePaths.length })),
+              h('ul', { class: 'skill-batch-file-list' },
+                item.filePaths.map(filePath => h('li', { class: 'mono' }, filePath)),
+                item.skippedFiles.map(skipped => h('li', { class: 'mono muted' }, `${skipped.path} (${skippedFileReasonLabel(skipped.reason)})`)))))
+        }))
+      }
+
+      const drawDist = () => {
+        distHost.replaceChildren(h('div', { class: 'checks three' }, Object.entries(DISTRIBUTION).map(([value, info]) => h('label', { class: 'check' + (distribution === value ? ' on' : '') },
+          h('input', { type: 'radio', name: 'batch-skill-dist', checked: distribution === value, onchange: () => { distribution = value; drawDist() } }),
+          h('div', {}, h('div', { class: 'check-title' }, info.label), h('div', { class: 'check-desc' }, info.help))))))
+      }
+
+      const drawAll = () => {
+        drawSummaryAndNotices()
+        drawList()
+        drawDist()
+        updateUploadBtn()
+      }
+
+      drawAll()
+      return {
+        body: [
+          summaryHost,
+          noticeHost,
+          toolbarHost,
+          listHost,
+          field(t('导入后的下发方式'), distHost),
+        ],
+        actions: [button(t('取消'), { onclick: () => close() }), uploadBtn],
+      }
+    },
+  })
+  if (result || needsRefresh) ctx.refresh()
+  return result
 }
 
 function reviewSubmissionDialog(ctx, item, writable) {
@@ -500,37 +837,27 @@ export async function renderDetail(ctx, rawId) {
     draw()
   }
 
-  /** name/description from the SKILL.md frontmatter, and the first heading for a title. */
-  const frontmatter = (content) => {
-    const out = {}
-    const block = content.match(/^---\r?\n([\s\S]*?)\r?\n---/)
-    if (block !== null) {
-      for (const line of block[1].split('\n')) {
-        const pair = line.match(/^(\w[\w-]*):\s*(.*)$/)
-        if (pair) out[pair[1]] = pair[2].trim()
-      }
-    }
-    const heading = content.match(/^#\s+(.+)$/m)
-    if (heading !== null) out.heading = heading[1].trim()
-    return out
-  }
-
   const importFiles = async (list, asSkillMd = false) => {
     const files = [...list]
     if (files.length === 0) return
     let added = 0
+    let ignored = 0
     let importedSkillMd = false
     const skipped = []
     for (const file of files) {
       // Folder picks carry "root/sub/file"; the skill root is that first segment's child.
       const relative = asSkillMd ? 'SKILL.md' : file.webkitRelativePath ? file.webkitRelativePath.split('/').slice(1).join('/') : file.name
+      if (!asSkillMd && isIgnoredSkillPath(relative)) {
+        ignored += 1
+        continue
+      }
       // ASCII-only is the protocol's rule for skill paths (the server refuses
       // anything else), so a Chinese folder name can only be skipped — say so.
-      if (relative === '' || !/^[\w./ -]{1,200}$/.test(relative) || relative.split('/').some(part => part === '' || part === '.' || part === '..')) {
+      if (!isValidSkillRelativePath(relative)) {
         skipped.push((relative === '' ? file.name : relative) + ' ' + t('（路径只能包含字母、数字和 . _ - /，跳过）'))
         continue
       }
-      if (file.size > 512 * 1024) { skipped.push(relative + ' ' + t('（超过 512 KB，跳过）')); continue }
+      if (file.size > MAX_SKILL_FILE_BYTES) { skipped.push(relative + ' ' + t('（超过 512 KB，跳过）')); continue }
       const text = await file.text()
       if (text.includes('\0')) { skipped.push(relative + ' ' + t('（二进制文件，跳过）')); continue }
       // Never drop edits silently: a path already in the editor stays as it is.
@@ -552,7 +879,7 @@ export async function renderDetail(ctx, rawId) {
       touchedStarter = true
       current = 'SKILL.md'
       // Frontmatter carries the skill's identity: offer it for the fields still empty.
-      const meta = frontmatter(draft.files['SKILL.md'])
+      const meta = parseSkillFrontmatter(draft.files['SKILL.md'])
       if (creating && typeof meta['name'] === 'string' && SKILL_ID.test(meta['name']) && (draft.id.trim() === '' || !SKILL_ID.test(draft.id))) draft.id = meta['name']
       if (draft.title.trim() === '') draft.title = meta['heading'] ?? meta['name'] ?? draft.title
       if (draft.description.trim() === '' && typeof meta['description'] === 'string') draft.description = meta['description'].slice(0, 500)
@@ -561,13 +888,25 @@ export async function renderDetail(ctx, rawId) {
     }
     changed()
     draw()
-    toast(skipped.length === 0 ? tf('已导入 {n} 个文件', { n: added }) : tf('已导入 {n} 个文件，跳过 {m} 个：', { n: added, m: skipped.length }) + skipped.slice(0, 3).join('、') + (skipped.length > 3 ? '…' : ''))
+    const summaryParts = [tf('已导入 {n} 个文件', { n: added })]
+    if (ignored > 0) summaryParts.push(tf('已自动排除 {n} 个无关文件', { n: ignored }))
+    if (skipped.length > 0) summaryParts.push(tf('跳过 {m} 个：', { m: skipped.length }) + skipped.slice(0, 3).join('、') + (skipped.length > 3 ? '…' : ''))
+    toast(summaryParts.join('，'))
   }
 
   const pickImport = (directory) => {
-    const input = directory
-      ? h('input', { type: 'file', multiple: true, webkitdirectory: true, onchange: () => { void importFiles([...input.files ?? []]) } })
-      : h('input', { type: 'file', accept: '.md,text/markdown', onchange: () => { void importFiles([...input.files ?? []], true) } })
+    if (directory) {
+      selectDirectoryFiles(files => importFiles(files, false))
+      return
+    }
+    const input = h('input', {
+      type: 'file',
+      accept: '.md,text/markdown',
+      oncancel: () => { input.remove() },
+      onchange: () => { input.remove(); void importFiles([...input.files ?? []], true) },
+    })
+    input.className = 'visually-hidden'
+    document.body.append(input)
     input.click()
   }
 

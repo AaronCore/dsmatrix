@@ -638,6 +638,46 @@ try {
   assert.ok(entQuotaToastJson.includes('wb.footer.quotaExhaustedTitle') && entQuotaToastJson.includes('dsh_wb_toastClose'), 'quota-exhausted toast must offer a close button')
   footerProps.hooks.workbench.patch({ quotas: [] })
 
+  // Verify PluginsTab renders disabled status & Enable CTA for installed-but-disabled plugins, and update-needed for active older versions.
+  mainProps.hooks.workbench.patch({
+    activeTab: 'plugins',
+    pluginsLoaded: true,
+    plugins: [
+      {
+        name: 'disabled-plugin',
+        title: 'Disabled Plugin',
+        version: '1.0.0',
+        spec: 'disabled-plugin@1.0.0',
+        distribution: 'seed',
+        sourceType: 'npm',
+        installed: true,
+        active: false,
+        installedVersion: '1.0.0',
+        satisfied: false,
+        actionRequired: true,
+        canUninstall: true,
+      },
+      {
+        name: 'outdated-plugin',
+        title: 'Outdated Plugin',
+        version: '2.0.0',
+        spec: 'outdated-plugin@2.0.0',
+        distribution: 'min',
+        sourceType: 'npm',
+        installed: true,
+        active: true,
+        installedVersion: '1.0.0',
+        satisfied: false,
+        actionRequired: true,
+        canUninstall: false,
+      },
+    ],
+  })
+  const pluginsTabJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k, params) => k + (params ? JSON.stringify(params) : '') })))
+  assert.ok(pluginsTabJson.includes('wb.plugins.statusDisabled') && pluginsTabJson.includes('wb.plugins.enableBtn'), 'disabled plugin renders statusDisabled and enableBtn')
+  assert.ok(pluginsTabJson.includes('wb.plugins.statusNeedsUpdate'), 'active outdated plugin renders statusNeedsUpdate')
+  mainProps.hooks.workbench.patch({ activeTab: 'overview', plugins: [], pluginsLoaded: false })
+
   // Verify pure Agent runtime copy helpers formatAgentRuntimeError & describeAgentRuntime.
   const copyOut = join(tempDir, 'agent-runtime-copy.mjs')
   await build({
@@ -975,6 +1015,201 @@ try {
   const winBundledModel = helpers.describeAgentRuntime(winBundledPreferredView, true)
   assert.equal(winBundledModel.sourceNote.includes('完整办公库'), true, 'Windows bundled source note mentions offline office libraries while restart is pending')
   assert.equal(linuxBundledModel.sourceNote.includes('完整办公库'), false, 'Linux bundled source note omits offline office libraries')
+
+  // Verify stableProblemToastKey normalizes random operation-* log directories and PluginsTab renders/triggers callbacks.
+  const chromeOut = join(tempDir, 'enterprise-chrome.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'EnterpriseChrome.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react-chrome',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react-chrome' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-chrome' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : 'export const useEffect = () => {}; export const useRef = (v) => ({ current: v }); export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: chromeOut,
+    logLevel: 'silent',
+  })
+  const chromeMod = await import(pathToFileURL(chromeOut).href)
+  const k1 = chromeMod.stableProblemToastKey('在配置的镜像源中未找到组织要求的插件（dsh-compact-manager@1.0.6）。（diagnostics: C:\\logs\\operation-3YAjlU\\pnpm.log）')
+  const k2 = chromeMod.stableProblemToastKey('在配置的镜像源中未找到组织要求的插件（dsh-compact-manager@1.0.6）。（diagnostics: C:\\logs\\operation-9xKqP2\\pnpm.log）')
+  assert.equal(k1, k2, 'stableProblemToastKey deduplicates random operation-* log directories')
+
+  const pluginsTabOut = join(tempDir, 'plugins-tab.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'PluginsTab.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react-pt',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react-pt' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-pt' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : 'export const useEffect = () => {}; export const useRef = (v) => ({ current: v }); export const useMemo = (fn) => fn(); export const useState = (v) => [typeof v === "function" ? v() : v, (next) => { if (Array.isArray(globalThis.__ptSetStateCalls)) globalThis.__ptSetStateCalls.push(next) }];',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: pluginsTabOut,
+    logLevel: 'silent',
+  })
+  const pluginsTabMod = await import(pathToFileURL(pluginsTabOut).href)
+  const installedCalls = []
+  let installAllCalls = 0
+  const ptTree = pluginsTabMod.PluginsTab({
+    mode: 'server',
+    plugins: [
+      {
+        name: 'dsh-compact-manager',
+        title: 'Compact Manager',
+        version: '1.0.6',
+        spec: 'dsh-compact-manager@1.0.6',
+        distribution: 'seed',
+        sourceType: 'npm',
+        installed: false,
+        satisfied: false,
+        canUninstall: true,
+        lastError: '404 Not Found',
+        retryable: false,
+      },
+    ],
+    loading: false,
+    error: null,
+    t: (k) => k,
+    onRefresh: async () => {},
+    onInstallPlugin: async (p) => { installedCalls.push(p.name); return { installed: true } },
+    onRemovePlugin: async () => ({ removed: true }),
+    onInstallAllPending: async () => { installAllCalls += 1; return { attempted: 1, succeeded: 1, failed: 0, errors: [] } },
+  })
+  const ptButtons = []
+  const collectPtButtons = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const c of node) collectPtButtons(c); return }
+    if (node.type === 'button') ptButtons.push(node)
+    if (node.props?.children !== undefined) collectPtButtons(node.props.children)
+  }
+  collectPtButtons(ptTree)
+  const installAllBtn = ptButtons.find(b => String(b.props?.children) === 'wb.plugins.installAllBtn')
+  const retryBtn = ptButtons.find(b => String(b.props?.children) === 'wb.plugins.retryBtn')
+  assert.ok(installAllBtn && retryBtn, 'PluginsTab renders batch install and retry buttons')
+  await installAllBtn.props.onClick()
+  await retryBtn.props.onClick()
+  assert.equal(installAllCalls, 1)
+  assert.deepEqual(installedCalls, ['dsh-compact-manager'])
+
+  const passiveTree = pluginsTabMod.PluginsTab({
+    mode: 'server',
+    plugins: [
+      {
+        name: 'dsh-manual-only',
+        title: 'Manual Only',
+        version: '1.0.0',
+        spec: 'dsh-manual-only@1.0.0',
+        distribution: 'manual',
+        sourceType: 'npm',
+        installed: false,
+        satisfied: false,
+        actionRequired: false,
+        canUninstall: true,
+      },
+      {
+        name: 'dsh-seed-uninstalled',
+        title: 'Seed Uninstalled',
+        version: '1.0.0',
+        spec: 'dsh-seed-uninstalled@1.0.0',
+        distribution: 'seed',
+        sourceType: 'npm',
+        installed: false,
+        satisfied: false,
+        actionRequired: false,
+        canUninstall: true,
+      },
+    ],
+    loading: false,
+    error: null,
+    t: (k) => k,
+    onRefresh: async () => {},
+    onInstallPlugin: async () => ({ installed: true }),
+    onRemovePlugin: async () => ({ removed: true }),
+    onInstallAllPending: async () => ({ attempted: 0, succeeded: 0, failed: 0, errors: [] }),
+  })
+  const passiveButtons = []
+  const collectPassiveButtons = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const c of node) collectPassiveButtons(c); return }
+    if (node.type === 'button') passiveButtons.push(node)
+    if (node.props?.children !== undefined) collectPassiveButtons(node.props.children)
+  }
+  collectPassiveButtons(passiveTree)
+  assert.equal(
+    passiveButtons.some(b => String(b.props?.children) === 'wb.plugins.installAllBtn'),
+    false,
+    'PluginsTab hides batch install button when only manual or uninstalled seed plugins remain',
+  )
+
+  // Verify handleInstallAll shows error feedback when ok === false and failed === 0.
+  globalThis.__ptSetStateCalls = []
+  try {
+    const errStubReact = pluginsTabMod.PluginsTab({
+      mode: 'server',
+      plugins: [
+        {
+          name: 'dsh-compact-manager',
+          title: 'Compact Manager',
+          version: '1.0.6',
+          spec: 'dsh-compact-manager@1.0.6',
+          distribution: 'seed',
+          sourceType: 'npm',
+          installed: false,
+          satisfied: false,
+          actionRequired: true,
+          canUninstall: true,
+        },
+      ],
+      loading: false,
+      error: null,
+      t: (k) => k,
+      onRefresh: async () => {},
+      onInstallPlugin: async () => ({ installed: true }),
+      onRemovePlugin: async () => ({ removed: true }),
+      onInstallAllPending: async () => ({ ok: false, attempted: 0, succeeded: 0, failed: 0, errors: ['boom-precheck'] }),
+    })
+    const errButtons = []
+    const collectErrButtons = (node) => {
+      if (!node || typeof node !== 'object') return
+      if (Array.isArray(node)) { for (const c of node) collectErrButtons(c); return }
+      if (node.type === 'button') errButtons.push(node)
+      if (node.props?.children !== undefined) collectErrButtons(node.props.children)
+    }
+    collectErrButtons(errStubReact)
+    const errInstallAllBtn = errButtons.find(b => String(b.props?.children) === 'wb.plugins.installAllBtn')
+    assert.ok(errInstallAllBtn)
+    globalThis.__ptSetStateCalls.length = 0
+    await errInstallAllBtn.props.onClick()
+    assert.ok(globalThis.__ptSetStateCalls.some(v => v && v.text === 'boom-precheck' && v.isError === true))
+  } finally {
+    delete globalThis.__ptSetStateCalls
+  }
+
+  const zhPluginKeys = Object.keys(localeDictionaries.zh).filter(k => k.startsWith('wb.plugins.') || k.startsWith('wb.kpi.plugins') || k === 'wb.tab.plugins' || k === 'wb.filter.pending').sort()
+  const enPluginKeys = Object.keys(localeDictionaries.en).filter(k => k.startsWith('wb.plugins.') || k.startsWith('wb.kpi.plugins') || k === 'wb.tab.plugins' || k === 'wb.filter.pending').sort()
+  assert.ok(zhPluginKeys.length >= 20)
+  assert.deepEqual(zhPluginKeys, enPluginKeys, 'plugin workbench zh and en dictionary keys match')
 
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding & ConfirmModal)')
 } finally {

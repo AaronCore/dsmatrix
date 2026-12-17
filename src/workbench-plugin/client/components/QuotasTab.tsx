@@ -31,8 +31,8 @@ export function QuotasTab({
   const renderGroup = (label: string, items: CompanyQuotaItem[]) => {
     if (items.length === 0) return null
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <h3 style={{ margin: 0, fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' }}>{label}</h3>
+      <div className="dsh_wb_group">
+        <h3 className="dsh_wb_groupTitle">{label}</h3>
         <div className="dsh_wb_grid">
           {items.map((q) => {
             const pct = quotaRatio(q)
@@ -41,7 +41,7 @@ export function QuotasTab({
             return (
               <section key={q.id} className="dsh_wb_card">
                 <div className="dsh_wb_cardHead">
-                  <h4 className="dsh_wb_cardTitle" style={{ margin: 0 }}>{line.title}</h4>
+                  <h4 className="dsh_wb_cardTitle">{line.title}</h4>
                   {q.spent && <span className="dsh_wb_badge is-err">{t('wb.quotas.exhausted')}</span>}
                 </div>
                 <div className="dsh_wb_progressTrack">

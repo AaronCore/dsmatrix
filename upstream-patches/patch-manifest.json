@@ -15,13 +15,13 @@
     },
     {
       "file": "02-plugin-manager-and-recovery-enterprise-guard.patch",
-      "purpose": "Enforce HMAC-verified enterprise plugin/bundle lockouts in PluginManager and preserve managed bundles during recovery.",
+      "purpose": "Enforce HMAC-verified enterprise plugin/bundle lockouts in PluginManager, preserve managed bundles during recovery, and recognize DSMatrix bundled-seat bundles.",
       "cannotMoveToPluginReason": "PluginManager runs inside boot/management before Cordis user plugins and requires pre-unload protection on recovery.",
       "allowedTargets": [
         "apps/desktop/src/project-manager.ts",
         "packages/boot/plugin-manager/src/index.ts"
       ],
-      "maxAddedLines": 142
+      "maxAddedLines": 187
     },
     {
       "file": "03-main-and-preload-pro-hooks.patch",

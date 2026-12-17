@@ -348,6 +348,10 @@ try {
   assert.equal(auditorSubs.status, 200)
   assert.equal(auditorSubs.body.length, 2)
   assert.equal((await req('POST', `/admin/api/skill-submissions/${submit1.id}/approve`, { distribution: 'optional' }, bobCookie)).status, 403)
+  assert.equal((await req('POST', '/admin/api/skills/batch', {
+    distribution: 'optional',
+    skills: [{ id: 'auditor-blocked', title: 'Blocked', files: { 'SKILL.md': '# Blocked\n' } }],
+  }, bobCookie)).status, 403)
   assert.equal((await req('POST', `/admin/api/skill-submissions/${submit2.id}/reject`, { reviewNote: 'no' }, bobCookie)).status, 403)
 
   // Admin approves submit1 & rejects submit2

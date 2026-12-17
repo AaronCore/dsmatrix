@@ -19,7 +19,7 @@ const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageS
 const {
   addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
 } = await import('../apps/console/presets.js')
-const { installSpec, companyModelRoute } = await import('../apps/console/page-profiles.js')
+const { installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning } = await import('../apps/console/page-profiles.js')
 const {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, keywordMatches, matchDepartments, pickDefaultModel, shouldAutoSelectPack,
 } = await import('../apps/console/scene-packs.js')
@@ -33,6 +33,9 @@ const {
 } = await import('../apps/console/page-branding.js')
 const { isAllowedOidcIssuer } = await import('../apps/console/page-identity.js')
 const { actionTone, deviceState } = await import('../apps/console/api.js')
+const {
+  chunkSkillBatch, deriveSkillId, discoverSkillFolders, isIgnoredSkillPath, normalizeSkillId, parseSkillFrontmatter,
+} = await import('../apps/console/skill-import.js')
 
 // Smart paste: curl, dotenv/OpenAI-style variables, OpenCode JSON and labelled plain text.
 const curl = parsePastedConfig('curl https://api.deepseek.com/chat/completions -H "Authorization: Bearer sk-test123456789" -d \'{"model":"deepseek-chat"}\'')
@@ -392,6 +395,332 @@ assert.equal(usageQuery(usageCtx).params.get('status'), 'ok')
 assert.equal(usageQuery({ ...usageCtx, query: new URLSearchParams('status=fallback') }).params.get('status'), 'fallback')
 assert.equal(usageQuery({ ...usageCtx, query: new URLSearchParams('status=not-a-status') }).params.get('status'), null)
 console.log('✓ usage detail status filters include success and are validated before server queries')
+
+// Skill folder discovery, ignore filters (.git/node_modules/__pycache__/etc.), nested scripts, conflict & chunking checks.
+{
+  const { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join, relative, sep } = await import('node:path')
+
+  assert.equal(isIgnoredSkillPath('root/.git/config'), true)
+  assert.equal(isIgnoredSkillPath('root/a/node_modules/pkg/SKILL.md'), true)
+  assert.equal(isIgnoredSkillPath('root/a/scripts/__pycache__/run.cpython-312.pyc'), true)
+  assert.equal(isIgnoredSkillPath('root/a/.DS_Store'), true)
+  assert.equal(isIgnoredSkillPath('root/a/scripts/run.py'), false)
+
+  const parsedFm = parseSkillFrontmatter('---\n# Frontmatter comment\nname: "sql-helper"\ndescription: \'Query helper\'\n---\n\n# SQL Helper\n')
+  assert.equal(parsedFm.name, 'sql-helper')
+  assert.equal(parsedFm.description, 'Query helper')
+  assert.equal(parsedFm.heading, 'SQL Helper')
+  assert.equal(normalizeSkillId('My Skill_01!'), 'my-skill_01')
+  assert.equal(deriveSkillId(undefined, '中文目录'), '')
+
+  const skillTmp = mkdtempSync(join(tmpdir(), 'dsmatrix-skill-import-'))
+  try {
+    const rootDir = join(skillTmp, 'team-skills')
+    const write = (rel, content) => {
+      const target = join(rootDir, rel)
+      mkdirSync(join(target, '..'), { recursive: true })
+      writeFileSync(target, content)
+    }
+
+    // Valid multi-file skill with nested scripts and references
+    write('alpha-report/SKILL.md', '---\nname: alpha-report\ndescription: Generate alpha reports\n---\n\n# Alpha Report\n')
+    write('alpha-report/scripts/build.py', 'print("alpha")\n')
+    write('alpha-report/scripts/__pycache__/build.cpython-312.pyc', Buffer.from([0, 1, 2, 3]))
+    write('alpha-report/.git/HEAD', 'ref: refs/heads/main\n')
+    write('alpha-report/references/guide.md', '# Guide\n')
+    write('alpha-report/bin/tool.exe', Buffer.from([0x4d, 0x5a, 0x00, 0x00]))
+    write('alpha-report/中文说明.md', 'ignored non-ascii path\n')
+
+    // Nested category folder with quoted frontmatter and shell script; outer skill owns inner example SKILL.md
+    write('ops/deploy-helper/SKILL.md', '---\nname: "deploy-helper"\ndescription: Deploy safely\n---\n\n# Deploy Helper\n')
+    write('ops/deploy-helper/scripts/deploy.sh', '#!/usr/bin/env bash\necho ok\n')
+    write('ops/deploy-helper/examples/nested/SKILL.md', '# Example nested skill\n')
+
+    // Existing conflict skill
+    write('existing-one/SKILL.md', '# Existing One\n')
+    write('existing-one/run.js', 'console.log(1)\n')
+
+    // Invalid Chinese-only folder without frontmatter name
+    write('中文技能/SKILL.md', '# 中文技能\n')
+
+    // Non-skill folder and root-level .git / node_modules with fake SKILL.md
+    write('docs/README.md', 'not a skill\n')
+    write('.git/config', '[core]\n')
+    write('node_modules/fake-pkg/SKILL.md', '# Should be ignored\n')
+    write('.DS_Store', 'junk')
+
+    const collectEntries = (dir, topName) => {
+      const out = []
+      const walk = (curr) => {
+        for (const item of readdirSync(curr, { withFileTypes: true })) {
+          const full = join(curr, item.name)
+          if (item.isDirectory()) walk(full)
+          else if (item.isFile()) {
+            const rel = [topName, ...relative(dir, full).split(sep)].join('/')
+            const size = statSync(full).size
+            out.push({
+              relativePath: rel,
+              size,
+              readText: async () => readFileSync(full).toString('utf8'),
+            })
+          }
+        }
+      }
+      walk(dir)
+      return out
+    }
+
+    const scan = await discoverSkillFolders(collectEntries(rootDir, 'team-skills'), new Set(['existing-one']))
+    assert.equal(scan.rootName, 'team-skills')
+    assert.ok(scan.ignoredCount >= 5)
+    assert.ok(scan.ignoredDirs.includes('.git'))
+    assert.ok(scan.ignoredDirs.includes('node_modules'))
+    assert.ok(scan.ignoredDirs.includes('__pycache__'))
+    assert.deepEqual(scan.nonSkillDirs, ['docs'])
+    assert.equal(scan.skills.length, 4)
+
+    const alpha = scan.skills.find(s => s.id === 'alpha-report')
+    assert.ok(alpha)
+    assert.equal(alpha.status, 'new')
+    assert.equal(alpha.scriptCount, 1)
+    assert.equal(alpha.files['scripts/build.py'], 'print("alpha")\n')
+    assert.equal(alpha.files['references/guide.md'], '# Guide\n')
+    assert.equal(Object.hasOwn(alpha.files, '.git/HEAD'), false)
+    assert.equal(Object.hasOwn(alpha.files, 'bin/tool.exe'), false)
+    assert.equal(alpha.skippedFiles.some(f => f.path === 'bin/tool.exe' && f.reason === 'binary_file'), true)
+    assert.equal(alpha.skippedFiles.some(f => f.path === '中文说明.md' && f.reason === 'invalid_path'), true)
+
+    const deploy = scan.skills.find(s => s.id === 'deploy-helper')
+    assert.ok(deploy)
+    assert.equal(deploy.status, 'new')
+    assert.equal(deploy.files['scripts/deploy.sh'], '#!/usr/bin/env bash\necho ok\n')
+    assert.equal(deploy.files['examples/nested/SKILL.md'], '# Example nested skill\n')
+
+    const existing = scan.skills.find(s => s.id === 'existing-one')
+    assert.equal(existing?.status, 'conflict')
+
+    const badZh = scan.skills.find(s => s.folderName === '中文技能')
+    assert.equal(badZh?.status, 'invalid')
+    assert.equal(badZh?.error, 'invalid_id')
+
+    // Duplicate ID & oversized skill & oversized single file
+    const dupEntries = [
+      { relativePath: 'parent/one/SKILL.md', size: 12, readText: async () => '---\nname: same-id\n---\n' },
+      { relativePath: 'parent/two/SKILL.md', size: 12, readText: async () => '---\nname: same-id\n---\n' },
+      { relativePath: 'parent/huge-file/SKILL.md', size: 600_000, readText: async () => '# Huge' },
+      { relativePath: 'parent/huge-total/SKILL.md', size: 100, readText: async () => '# Huge Total' },
+      { relativePath: 'parent/huge-total/a.txt', size: 500_000, readText: async () => 'a'.repeat(500_000) },
+      { relativePath: 'parent/huge-total/b.txt', size: 500_000, readText: async () => 'b'.repeat(500_000) },
+      { relativePath: 'parent/huge-total/c.txt', size: 500_000, readText: async () => 'c'.repeat(500_000) },
+      { relativePath: 'parent/huge-total/d.txt', size: 500_000, readText: async () => 'd'.repeat(500_000) },
+      { relativePath: 'parent/huge-total/e.txt', size: 100, readText: async () => 'e'.repeat(100) },
+    ]
+    const dupScan = await discoverSkillFolders(dupEntries)
+    assert.equal(dupScan.skills.filter(s => s.id === 'same-id' && s.status === 'new').length, 1)
+    assert.equal(dupScan.skills.filter(s => s.id === 'same-id' && s.status === 'duplicate').length, 1)
+    assert.equal(dupScan.skills.find(s => s.folderName === 'huge-file')?.error, 'missing_skill_md')
+    assert.equal(dupScan.skills.find(s => s.folderName === 'huge-total')?.error, 'skill_too_large')
+
+    // Single skill folder selection directly at root
+    const singleScan = await discoverSkillFolders([
+      { relativePath: 'my-skill/SKILL.md', size: 20, readText: async () => '# My Skill\n' },
+      { relativePath: 'my-skill/scripts/go.py', size: 10, readText: async () => 'print(1)\n' },
+      { relativePath: 'my-skill/.git/HEAD', size: 10, readText: async () => 'ref: main\n' },
+    ])
+    assert.equal(singleScan.skills.length, 1)
+    assert.equal(singleScan.skills[0].id, 'my-skill')
+    assert.equal(singleScan.ignoredCount, 1)
+
+    // Batch chunking respects maxItems and maxPayloadBytes (UTF-8 byte length)
+    const chunks = chunkSkillBatch([
+      { id: 'a', files: { 'SKILL.md': 'x'.repeat(100) } },
+      { id: 'b', files: { 'SKILL.md': 'y'.repeat(100) } },
+      { id: 'c', files: { 'SKILL.md': 'z'.repeat(100) } },
+    ], { maxItems: 2, maxPayloadBytes: 220 })
+    assert.deepEqual(chunks.map(c => c.map(i => i.id)), [['a'], ['b'], ['c']])
+
+    const utf8Chunks = chunkSkillBatch([
+      { id: 'cn-a', files: { 'SKILL.md': '中'.repeat(40) } },
+      { id: 'cn-b', files: { 'SKILL.md': '文'.repeat(40) } },
+    ], { maxItems: 10, maxPayloadBytes: 260 })
+    assert.deepEqual(utf8Chunks.map(c => c.map(i => i.id)), [['cn-a'], ['cn-b']])
+
+    // YAML block scalar frontmatter parsing (| and >)
+    const blockParsed = parseSkillFrontmatter([
+      '---',
+      'name: block-skill',
+      'description: >',
+      '  First wrapped line',
+      '  second line.',
+      'notes: |',
+      '  Line A',
+      '  Line B',
+      '---',
+      '# Block Skill',
+    ].join('\n'))
+    assert.equal(blockParsed.description, 'First wrapped line second line.')
+    assert.equal(blockParsed.notes, 'Line A\nLine B')
+
+    // Root-level regular files must not appear in nonSkillDirs, and picking a root named .cache must still work.
+    const rootReadmeScan = await discoverSkillFolders([
+      { relativePath: 'team-pack/README.md', size: 20, readText: async () => '# Readme\n' },
+      { relativePath: 'team-pack/skill-one/SKILL.md', size: 20, readText: async () => '# Skill One\n' },
+    ])
+    assert.deepEqual(rootReadmeScan.nonSkillDirs, [])
+    const dotCacheRootScan = await discoverSkillFolders([
+      { relativePath: '.cache/skill-two/SKILL.md', size: 20, readText: async () => '# Skill Two\n' },
+      { relativePath: '.cache/skill-two/.git/HEAD', size: 10, readText: async () => 'ref: main\n' },
+    ])
+    assert.deepEqual(dotCacheRootScan.skills.map(s => s.id), ['skill-two'])
+    assert.equal(dotCacheRootScan.ignoredCount, 1)
+  } finally {
+    rmSync(skillTmp, { recursive: true, force: true })
+  }
+
+  for (const key of [
+    '批量上传了 Skill',
+    '批量导入数据无效（单批最多 100 个 Skill，且须包含有效内容）',
+    '批量导入中包含重复的 Skill ID',
+    '批量导入冲突策略无效',
+    '新增 {c} 个，更新 {u} 个',
+    '批量导入文件夹',
+    '未在所选文件夹中识别到包含 SKILL.md 的 Skill',
+    '未在所选文件夹中识别到包含 SKILL.md 的 Skill（未包含 SKILL.md 的目录：{dirs}）',
+    '缺少有效的 SKILL.md（可能超过 512 KB 或为二进制文件）',
+    '目录名与 SKILL.md frontmatter name 均无法生成合法的 Skill ID（须为小写字母、数字和 . _ -）',
+    'Skill 内文本总长度超过协议上限（2,000,000 字符）',
+    '当前所选目录中存在相同 Skill ID，请保留其中一份后重试',
+    'Skill 目录校验未通过',
+    '路径仅支持 ASCII 字母、数字和 . _ - /',
+    '超过 512 KB',
+    '二进制文件',
+    '已跳过',
+    '批量导入 Skill 文件夹',
+    '所选 Skill 均已存在且未覆盖',
+    '已批量上传 {total} 个 Skill（新增 {created}，更新 {updated}），{skipped} 个已跳过',
+    '已批量上传 {total} 个 Skill（新增 {created}，更新 {updated}）',
+    '已更新 {n} 个已有 Skill',
+    '已批量上传 {n} 个 Skill 到公司 Skill 库',
+    '请选择要上传的 Skill',
+    '上传 {n} 个 Skill',
+    '已自动排除 {n} 个无关文件（{dirs}）',
+    '已选文件夹',
+    '共识别 {n} 个',
+    '新增 {n}',
+    '同名 {n}',
+    '异常 {n}',
+    '以下子目录不含 SKILL.md，已略过：{dirs}',
+    '{n} 个 Skill ID 在库中已存在，默认未勾选；勾选后将覆盖现有文件内容并按所选方式下发',
+    '{n} 个目录未通过校验或存在重名，无法勾选上传；展开条目可查看具体原因',
+    '全选新增',
+    '勾选全部同名覆盖',
+    '清空选择',
+    '重新选择文件夹',
+    '新增',
+    '已存在 · 覆盖',
+    '批次重名',
+    '无法导入',
+    '{n} 个文件（含 {scripts} 个脚本）',
+    '目录：{path}',
+    '查看文件清单（{n} 个待上传，{skipped} 个已跳过）',
+    '查看文件清单（{n} 个文件）',
+    '已自动排除 {n} 个无关文件',
+    '跳过 {m} 个：',
+    '已上传 {done} 个 Skill，后续分片失败：{error}',
+    '读取失败',
+  ]) {
+    assert.ok(Object.hasOwn(EN, key), 'missing EN translation for skill batch upload key: ' + key)
+  }
+  console.log('✓ skill folder discovery, ignore filters, conflict/validation rules, chunking and EN translations verified')
+}
+
+// Private registry mismatch warning & plugin policy EN translations.
+{
+  const privateMarket = {
+    settings: { registry: 'http://10.188.199.26:8181/repository/T100/', fallbackRegistries: [] },
+    hostedVersions: {
+      'hosted-plugin': ['1.0.0', '0.9.0'],
+    },
+    plugins: [
+      { name: 'hosted-plugin', status: 'approved', version: { version: '1.0.0', source: { type: 'hosted' } } },
+      { name: 'npm-plugin', status: 'approved', version: { version: '1.0.6', source: { type: 'npm' } } },
+      { name: 'custom-npm-plugin', status: 'approved', version: { version: '1.0.0', source: { type: 'npm', registry: 'https://custom.npm.example/' } } },
+    ],
+  }
+  assert.deepEqual(
+    pluginRegistryMismatchWarning({
+      plugins: {
+        required: [
+          { name: 'hosted-plugin', spec: 'hosted-plugin@0.9.0', policy: 'seed' },
+          { name: 'hosted-plugin-mismatch', spec: 'hosted-plugin@2.0.0', policy: 'seed' },
+          { name: 'custom-npm-plugin', spec: 'custom-npm-plugin@1.0.0', policy: 'seed' },
+          { name: 'dsh-compact-manager', spec: 'dsh-compact-manager@1.0.6', policy: 'seed' },
+          { name: 'git-plugin', spec: 'git+https://git.example.com/repo.git#' + 'a'.repeat(40) },
+          { name: 'tgz-plugin', spec: 'https://cdn.example.com/tgz-plugin-1.0.0.tgz' },
+        ],
+      },
+    }, privateMarket),
+    ['hosted-plugin-mismatch', 'dsh-compact-manager'],
+  )
+  assert.equal(formatPluginSpecVersion({ name: 'pkg', spec: 'pkg@1.2.3' }), '1.2.3')
+  assert.equal(formatPluginSpecVersion({ name: 'git-p', spec: 'git+https://git.example.com/repo.git#' + 'abcdef1'.padEnd(40, '0') }), 'git#abcdef1')
+  assert.equal(formatPluginSpecVersion({ name: 'tgz-p', spec: 'https://cdn.example.com/a.tgz' }), 'https://cdn.example.com/a.tgz')
+  assert.deepEqual(
+    pluginRegistryMismatchWarning({
+      plugins: {
+        fallbackRegistries: ['https://registry.npmmirror.com/'],
+        required: [{ name: 'dsh-compact-manager', spec: 'dsh-compact-manager@1.0.6' }],
+      },
+    }, privateMarket),
+    [],
+    'allowing fallback registry suppresses private-registry mismatch warning',
+  )
+  for (const key of [
+    '最低版本必装（允许升级）',
+    '首次预装（仅装一次，允许升级与卸载）',
+    '工作台按需安装（不自动拉取）',
+    '强制锁定版本',
+    '场景包插件分发',
+    '当前配置了私有 npm 源且禁止回退公网；请确认私服已镜像以下非托管插件：{names}，否则客户端将报 404。建议在「插件市场」上传 .tgz 由服务端内置源托管。',
+    '分发策略',
+    '暂未配置场景包插件',
+    '新添加插件的默认策略',
+    '从插件市场选择插件',
+    '新勾选的插件将按下方所选分发策略下发给对应成员；已有条目保留原策略，可在表格中单独调整',
+    '确定应用',
+    '最低版本必装',
+    '首次预装',
+    '按需安装',
+    '锁定版本',
+    '分发插件',
+  ]) {
+    assert.ok(Object.hasOwn(EN, key), 'missing EN translation for plugin policy key: ' + key)
+  }
+  assert.deepEqual(
+    mergeMarketPluginSelection(
+      [
+        { name: 'hosted-plugin', spec: 'hosted-plugin@0.9.0' },
+        { name: 'npm-plugin', spec: 'npm-plugin@1.0.0', policy: 'min' },
+      ],
+      [
+        { name: 'hosted-plugin', status: 'approved', version: { version: '1.0.0', source: { type: 'hosted' } } },
+        { name: 'npm-plugin', status: 'approved', version: { version: '1.0.6', source: { type: 'npm' } } },
+        { name: 'new-plugin', status: 'approved', version: { version: '2.0.0', source: { type: 'npm' } } },
+      ],
+      new Set(['hosted-plugin', 'npm-plugin', 'new-plugin']),
+      'seed',
+    ),
+    [
+      { name: 'hosted-plugin', spec: 'hosted-plugin@1.0.0' },
+      { name: 'npm-plugin', spec: 'npm-plugin@1.0.6', policy: 'min' },
+      { name: 'new-plugin', spec: 'new-plugin@2.0.0', policy: 'seed' },
+    ],
+    'existing exact (policy undefined) and min policies are preserved when adding new plugins with seed default',
+  )
+  console.log('✓ private registry mismatch warning and plugin policy EN translations verified')
+}
 
 // Console scripts and HTML must never emit inline styles (blocked by CSP style-src 'self').
 {

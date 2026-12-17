@@ -225,7 +225,7 @@ docker pull ghcr.io/bruc3van/dsmatrix-server:latest
 
 <img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix 微信交流群" width="240" />
 
-> 微信群二维码 7 天内有效（12 月 16 日前）；如已过期，欢迎提交 Issue 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
+> 微信群二维码 7 天内有效（12 月 24 日前）；如已过期，欢迎提交 Issue 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
 
 ### 相关项目与许可证
 

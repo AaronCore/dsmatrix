@@ -14,11 +14,15 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
 import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsmatrix/protocol'
-import { applyDesiredState, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
+import { applyDesiredState, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, readManagedRequiredPlugins, readManagedSeededPlugins, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
-import { PLAIN_CODEC } from '../src/pro/enterprise/server-session.ts'
+import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 import { loadManagedSource } from '../src/pro/enterprise/managed-source.ts'
-import { planPluginSync, pluginRegistries, removeManagedPlugins, runPluginSync, syncManagedPlugins } from '../src/pro/enterprise/plugin-sync.ts'
+import {
+  compareSemver, installSinglePlugin, isPluginPolicySatisfied, planPluginSync, pluginRegistries,
+  readLocalInstalledPlugins, removeManagedPlugins, removeSinglePlugin, runPluginSync, syncManagedPlugins,
+  syncManagedPluginsDetailed,
+} from '../src/pro/enterprise/plugin-sync.ts'
 import { assertManagedMcpEdit, createGuard, DEFAULT_MESSAGE, installConfigEditorGuard, installCredentialsGuard, installManagedMcpGuard, installSettingsDocumentGuard, maskableNames } from '../src/pro/enterprise/policy-plugin.ts'
 import { createPluginPolicyReader, serializeDesktopPluginPolicy } from '../src/pro/enterprise/plugin-policy-cache.ts'
 
@@ -1571,6 +1575,546 @@ try {
       previewCtrl.stop()
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
+    }
+  }
+  {
+    // Plugin policies (seed / min / exact / manual) + policy cache filtering + controller retry budget & workbench plugin actions.
+    const installPluginPkg = (dir, name, version) => {
+      const pkgPath = join(dir, 'profiles', 'desktop', 'package.json')
+      const manifest = JSON.parse(readFileSync(pkgPath, 'utf8'))
+      manifest.dependencies = { ...(manifest.dependencies ?? {}), [name]: version }
+      manifest.dsh = { ...(manifest.dsh ?? {}), profile: { ...(manifest.dsh?.profile ?? {}), bundles: [...new Set([...(manifest.dsh?.profile?.bundles ?? []), name])] } }
+      writeFileSync(pkgPath, JSON.stringify(manifest, null, 2))
+      const modDir = join(dir, 'profiles', 'desktop', 'node_modules', ...name.split('/'))
+      mkdirSync(modDir, { recursive: true })
+      writeFileSync(join(modDir, 'package.json'), JSON.stringify({ name, version }))
+    }
+    const uninstallPluginPkg = (dir, name) => {
+      const pkgPath = join(dir, 'profiles', 'desktop', 'package.json')
+      const manifest = JSON.parse(readFileSync(pkgPath, 'utf8'))
+      delete manifest.dependencies?.[name]
+      if (Array.isArray(manifest.dsh?.profile?.bundles)) {
+        manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(b => b !== name)
+      }
+      writeFileSync(pkgPath, JSON.stringify(manifest, null, 2))
+      rmSync(join(dir, 'profiles', 'desktop', 'node_modules', ...name.split('/')), { recursive: true, force: true })
+    }
+
+    const dir = home()
+    const policyState = {
+      ...base,
+      revision: 1,
+      plugins: {
+        required: [
+          { name: 'seed-pkg', spec: 'seed-pkg@1.0.6', policy: 'seed' },
+          { name: 'min-pkg', spec: 'min-pkg@1.0.0', policy: 'min' },
+          { name: 'exact-pkg', spec: 'exact-pkg@1.0.0', policy: 'exact' },
+          { name: 'manual-pkg', spec: 'manual-pkg@1.0.0', policy: 'manual' },
+        ],
+      },
+    }
+    const serializedPolicy = serializeDesktopPluginPolicy(policyState)
+    assert.deepEqual(serializedPolicy.required, ['min-pkg', 'exact-pkg'], 'only exact/min plugins enter desktop removal protection')
+    const policyFile = join(work, 'plugin-policy-dist.json')
+    writeFileSync(policyFile, JSON.stringify({ state: policyState }))
+    const reader = createPluginPolicyReader(policyFile)
+    assert.deepEqual([...reader().required], ['min-pkg', 'exact-pkg'])
+
+    const commands = []
+    const makeSimRunner = (targetDir) => async (args) => {
+      commands.push(args.join(' '))
+      if (args[3] === 'add') {
+        const spec = args[4]
+        const at = spec.lastIndexOf('@')
+        installPluginPkg(targetDir, spec.slice(0, at), spec.slice(at + 1))
+        return { ok: true, output: 'added ' + spec }
+      }
+      if (args[3] === 'remove') {
+        uninstallPluginPkg(targetDir, args[4])
+        return { ok: true, output: 'removed ' + args[4] }
+      }
+      return { ok: true, output: '' }
+    }
+    const simRunner = makeSimRunner(dir)
+
+    const initialReport = await syncManagedPluginsDetailed(policyState, dir, simRunner)
+    assert.deepEqual(initialReport.problems, [])
+    assert.equal(commands.some(c => c.includes('manual-pkg')), false, 'manual policy skips auto install')
+    assert.deepEqual(readManagedSeededPlugins(dir), ['seed-pkg'])
+
+    // Employee upgrades seed-pkg and min-pkg to newer versions: neither is downgraded; exact-pkg upgrade still converges back.
+    installPluginPkg(dir, 'seed-pkg', '1.2.0')
+    installPluginPkg(dir, 'min-pkg', '1.5.0')
+    assert.deepEqual(planPluginSync(policyState, dir), { install: [], remove: [] })
+    // Employee uninstalls seed-pkg: seeded ledger prevents auto-reinstall.
+    uninstallPluginPkg(dir, 'seed-pkg')
+    assert.deepEqual(planPluginSync(policyState, dir), { install: [], remove: [] })
+    // Employee downgrades/uninstalls min-pkg: min-pkg is reinstalled.
+    installPluginPkg(dir, 'min-pkg', '0.9.0')
+    assert.deepEqual(planPluginSync(policyState, dir).install.map(p => p.name), ['min-pkg'])
+
+    // Withdrawing seed-pkg from required does not uninstall it; blocking seed-pkg force-removes it and clears seeded ledger.
+    installPluginPkg(dir, 'seed-pkg', '1.2.0')
+    const withdrawnSeedState = { ...base, revision: 2, plugins: { required: [] } }
+    await syncManagedPluginsDetailed(withdrawnSeedState, dir, simRunner)
+    assert.equal(readLocalInstalledPlugins(dir).has('seed-pkg'), true, 'withdrawing seed policy keeps employee plugin')
+    assert.equal(readLocalInstalledPlugins(dir).has('min-pkg'), false, 'withdrawing min policy removes managed plugin')
+    const blockedSeedState = { ...base, revision: 3, plugins: { blocked: ['seed-pkg'] } }
+    await syncManagedPluginsDetailed(blockedSeedState, dir, simRunner)
+    assert.equal(readLocalInstalledPlugins(dir).has('seed-pkg'), false, 'blocking plugin force-removes even a seeded plugin')
+    assert.deepEqual(readManagedSeededPlugins(dir), [])
+
+    // Manual install & remove helpers for Workbench (including bundled-seat cleanup and non-auto-retry failure copy).
+    const manualRes = await installSinglePlugin({ name: 'manual-pkg', spec: 'manual-pkg@1.0.0' }, dir, simRunner)
+    assert.equal(manualRes.ok, true)
+    assert.equal(readLocalInstalledPlugins(dir).get('manual-pkg')?.version, '1.0.0')
+    const removeManualRes = await removeSinglePlugin('manual-pkg', dir, simRunner)
+    assert.equal(removeManualRes.ok, true)
+    assert.equal(readLocalInstalledPlugins(dir).has('manual-pkg'), false)
+
+    const manualFailRes = await installSinglePlugin(
+      { name: 'missing-manual', spec: 'missing-manual@1.0.0' },
+      dir,
+      async () => ({ ok: false, output: 'ERR_PNPM_FETCH_404 Not Found' }),
+      { chinese: () => true },
+    )
+    assert.equal(manualFailRes.ok, false)
+    assert.equal(/组织要求|自动重试/.test(manualFailRes.failure?.message ?? ''), false, 'manual install 404 uses direct copy without auto-retry wording')
+
+    installPluginPkg(dir, 'manual-pkg-fail', '1.0.0')
+    const manualRemoveFailRes = await removeSinglePlugin(
+      'manual-pkg-fail',
+      dir,
+      async () => ({ ok: false, output: 'EPERM locked' }),
+      { chinese: () => true },
+    )
+    assert.equal(manualRemoveFailRes.ok, false)
+    assert.equal(/组织已取消|稍后重试/.test(manualRemoveFailRes.failure?.message ?? ''), false, 'manual remove uses direct copy')
+    uninstallPluginPkg(dir, 'manual-pkg-fail')
+
+    // Bundled-seat plugin satisfies exact/min/seed when active & version matches, and removeSinglePlugin deletes the seat directory.
+    const seatCompatDir = home()
+    const seatCompatPkgDir = join(seatCompatDir, 'profiles', 'desktop', 'node_modules', 'dsh-market-pro')
+    mkdirSync(seatCompatPkgDir, { recursive: true })
+    writeFileSync(join(seatCompatPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.28.3' }))
+    writeFileSync(join(seatCompatPkgDir, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.28.3' }))
+    const seatCompatManifestPath = join(seatCompatDir, 'profiles', 'desktop', 'package.json')
+    const seatCompatManifest = JSON.parse(readFileSync(seatCompatManifestPath, 'utf8'))
+    seatCompatManifest.dsh = { profile: { bundles: ['dsh-market-pro'] } }
+    writeFileSync(seatCompatManifestPath, JSON.stringify(seatCompatManifest, null, 2))
+    const seatLocalState = readLocalInstalledPlugins(seatCompatDir).get('dsh-market-pro')
+    assert.equal(seatLocalState?.bundledSeat, true)
+    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.28.3', policy: 'exact' }, seatLocalState), true)
+    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.28.0', policy: 'min' }, seatLocalState), true)
+    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.28.3', policy: 'seed' }, seatLocalState), true)
+    assert.deepEqual(
+      planPluginSync({ ...base, revision: 1, plugins: { required: [{ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.28.3', policy: 'exact' }] } }, seatCompatDir),
+      { install: [], remove: [] },
+    )
+    const seatRemoveRes = await removeSinglePlugin('dsh-market-pro', seatCompatDir, simRunner)
+    assert.equal(seatRemoveRes.ok, true)
+    assert.equal(existsSync(seatCompatPkgDir), false, 'removeSinglePlugin deletes unlinked bundled-seat directory')
+
+    // SemVer 2.0.0 prerelease comparison and seed active-bundle requirement
+    assert.ok(compareSemver('1.0.0-1', '1.0.0-alpha') < 0)
+    assert.ok(compareSemver('1.0.0-alpha.2', '1.0.0-alpha.10') < 0)
+    assert.ok(compareSemver('1.0.0-alpha', '1.0.0-alpha.1') < 0)
+    assert.equal(isPluginPolicySatisfied({ name: 'seed-pkg', spec: 'seed-pkg@1.0.0', policy: 'seed' }, { declared: '1.0.0', version: '1.0.0', active: false }), false)
+    assert.equal(isPluginPolicySatisfied({ name: 'seed-pkg', spec: 'seed-pkg@1.0.0', policy: 'seed' }, { declared: '1.0.0', version: '1.0.0', active: true }), true)
+
+    // Relaxing exact/min policy to seed or manual keeps installed package and clears requiredPlugins tracking without removal.
+    const relaxDir = home()
+    const relaxRunner = makeSimRunner(relaxDir)
+    await syncManagedPluginsDetailed({ ...base, revision: 1, plugins: { required: [{ name: 'relax-pkg', spec: 'relax-pkg@1.0.0', policy: 'exact' }] } }, relaxDir, relaxRunner)
+    assert.deepEqual(readManagedRequiredPlugins(relaxDir), ['relax-pkg'])
+    await syncManagedPluginsDetailed({ ...base, revision: 2, plugins: { required: [{ name: 'relax-pkg', spec: 'relax-pkg@1.0.0', policy: 'seed' }] } }, relaxDir, relaxRunner)
+    assert.equal(readLocalInstalledPlugins(relaxDir).has('relax-pkg'), true, 'relaxing exact to seed keeps installed package')
+    assert.deepEqual(readManagedRequiredPlugins(relaxDir), [], 'relaxing exact to seed drops enforced ledger entry')
+
+    // Inactive/partial seed failure is never recorded into seededPlugins.
+    const failSeedDir = home()
+    installPluginPkg(failSeedDir, 'half-seed', '1.0.0')
+    const halfPkgPath = join(failSeedDir, 'profiles', 'desktop', 'package.json')
+    const halfPkg = JSON.parse(readFileSync(halfPkgPath, 'utf8'))
+    halfPkg.dsh.profile.bundles = []
+    writeFileSync(halfPkgPath, JSON.stringify(halfPkg, null, 2))
+    await syncManagedPluginsDetailed(
+      { ...base, revision: 1, plugins: { required: [{ name: 'half-seed', spec: 'half-seed@1.0.0', policy: 'seed' }] } },
+      failSeedDir,
+      async () => ({ ok: false, output: 'ERR_PNPM_FETCH ETIMEDOUT' }),
+    )
+    assert.deepEqual(readManagedSeededPlugins(failSeedDir), [], 'failed inactive seed install must not mark seededPlugins')
+
+    // Primary registry network timeout + fallback 404 keeps retryable: true, and blocking removes bundled-seat directory.
+    const multiRegReport = await syncManagedPluginsDetailed(
+      {
+        ...base,
+        revision: 1,
+        plugins: {
+          registry: 'https://private.example/npm/',
+          fallbackRegistries: ['https://registry.npmjs.org/'],
+          required: [{ name: 'priv-pkg', spec: 'priv-pkg@1.0.0', policy: 'exact' }],
+        },
+      },
+      home(),
+      async (args) => {
+        if (args.includes('--registry=https://private.example/npm/')) return { ok: false, output: 'ETIMEDOUT private' }
+        return { ok: false, output: 'ERR_PNPM_FETCH_404 Not Found' }
+      },
+    )
+    assert.equal(multiRegReport.failures[0]?.retryable, true, 'fallback 404 must not mask primary network timeout retryability')
+
+    const blockedSeatDir = home()
+    const seatPkgDir = join(blockedSeatDir, 'profiles', 'desktop', 'node_modules', 'dsh-market-pro')
+    mkdirSync(seatPkgDir, { recursive: true })
+    writeFileSync(join(seatPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.28.3' }))
+    writeFileSync(join(seatPkgDir, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.28.3' }))
+    await syncManagedPluginsDetailed({ ...base, revision: 1, plugins: { blocked: ['dsh-market-pro'] } }, blockedSeatDir, simRunner)
+    assert.equal(existsSync(seatPkgDir), false, 'blocking plugin removes bundled-seat directory even without dependencies entry')
+
+    // removeManagedPlugins clears seededPlugins and removeManagedConfiguration drops LEDGER_FILE when empty
+    const wipeSeedDir = home()
+    const wipeSeedState = {
+      ...base,
+      revision: 1,
+      plugins: { required: [{ name: 'seed-only', spec: 'seed-only@1.0.0', policy: 'seed' }] },
+    }
+    await syncManagedPluginsDetailed(wipeSeedState, wipeSeedDir, async (args) => {
+      if (args[3] === 'add') installPluginPkg(wipeSeedDir, 'seed-only', '1.0.0')
+      return { ok: true, output: 'ok' }
+    })
+    assert.deepEqual(readManagedSeededPlugins(wipeSeedDir), ['seed-only'])
+    await removeManagedPlugins(wipeSeedDir, async () => ({ ok: true, output: 'ok' }))
+    removeManagedConfiguration({ dshHome: wipeSeedDir })
+    assert.deepEqual(readManagedSeededPlugins(wipeSeedDir), [])
+    assert.equal(existsSync(join(wipeSeedDir, LEDGER_FILE)), false)
+
+    // Controller integration: 404 stops periodic retries, network stops after maxAutoPluginRetries, beforeLaunch snapshot avoids duplicate startup run,
+    // and companyPlugins/installCompanyPlugin/removeCompanyPlugin/installAllPendingPlugins work against a real HTTP server.
+    const org = generateOrganizationKey()
+    let revision = 1
+    let pluginSpecForServer = 'dsh-compact-manager@1.0.6'
+    let failMode = '404'
+    let pluginRunCalls = 0
+    let pluginsEndpointMode = 'list'
+    const registryArgsSeen = []
+    const statusReports = []
+    const serverPluginsMode = {
+      plugins: [
+        {
+          name: 'dsh-compact-manager',
+          title: 'Compact Manager',
+          version: '1.0.6',
+          spec: 'dsh-compact-manager@1.0.6',
+          distribution: 'seed',
+          sourceProfiles: ['Default'],
+          sourceType: 'hosted',
+          registry: 'http://127.0.0.1:9999/v1/market/secret-token/registry/',
+        },
+        {
+          name: 'dsh-manual-tool',
+          title: 'Manual Tool',
+          version: '1.0.0',
+          spec: 'dsh-manual-tool@1.0.0',
+          distribution: 'manual',
+          sourceType: 'npm',
+        },
+        {
+          name: 'dsh-opt-tool',
+          title: 'Optional Tool',
+          version: '1.0.0',
+          spec: 'dsh-opt-tool@1.0.0',
+          distribution: 'optional',
+          sourceType: 'npm',
+        },
+      ],
+    }
+    const clientRoot = join(work, 'plugin-ctrl-client')
+    const emptyManaged = join(work, 'plugin-ctrl-managed')
+    mkdirSync(join(clientRoot, 'enterprise'), { recursive: true })
+    mkdirSync(emptyManaged, { recursive: true })
+    const mockSrv = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (path === '/v1/auth/token') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ access_token: 'at1', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt2', user: { id: 'u1', name: 'U' } }))
+        return
+      }
+      if (path === API.desiredState) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(signDocument({
+          ...base,
+          revision,
+          plugins: {
+            indexes: ['https://example.com/index.json'],
+            registry: 'http://10.188.199.26:8181/repository/T100/',
+            fallbackRegistries: [],
+            required: [
+              { name: 'dsh-compact-manager', spec: pluginSpecForServer, policy: 'seed' },
+              { name: 'dsh-req-locked', spec: 'dsh-req-locked@1.0.0', policy: 'exact' },
+            ],
+          },
+        }, org.privateKeyPem)))
+        return
+      }
+      if (path === API.watch) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ revision, changed: false }))
+        return
+      }
+      if (path === API.plugins) {
+        if (pluginsEndpointMode === '404') {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'not_found' }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(pluginsEndpointMode === 'empty' ? { plugins: [] } : serverPluginsMode))
+        return
+      }
+      if (path === API.status) {
+        let raw = ''
+        req.on('data', chunk => { raw += chunk })
+        req.on('end', () => {
+          try { statusReports.push(JSON.parse(raw)) } catch { /* ignore */ }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end('{}')
+        })
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise(resolve => mockSrv.listen(0, '127.0.0.1', resolve))
+    const srvUrl = 'http://127.0.0.1:' + String(mockSrv.address().port)
+    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({
+      schema: 'dsmatrix/enrollment',
+      version: 1,
+      server: srvUrl,
+      organization: { id: 'acme', name: 'Acme' },
+      keys: [org.record],
+    }))
+    const { generateKeyPairSync: genKp } = await import('node:crypto')
+    const devKp = genKp('ed25519')
+    writeFileSync(join(clientRoot, 'enterprise', 'device.json'), JSON.stringify({
+      server: srvUrl,
+      deviceId: 'dev-p1',
+      publicKey: devKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: PLAIN_CODEC.seal(devKp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
+    }))
+    writeFileSync(join(clientRoot, 'enterprise', 'session.json'), JSON.stringify({
+      server: srvUrl,
+      user: { id: 'u1', email: 'u@example.com', name: 'U' },
+      sealed: PLAIN_CODEC.seal('rt1'),
+    }))
+    const ctrlDshHome = join(clientRoot, 'enterprise', 'dsh')
+    mkdirSync(join(ctrlDshHome, 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(ctrlDshHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
+    writeFileSync(join(ctrlDshHome, 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
+
+    const ctrl = createEnterpriseController({
+      clientHome: clientRoot,
+      managedDir: emptyManaged,
+      clientVersion: '1.0.0',
+      chinese: () => true,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      pollIntervalMs: 40,
+      pluginRetryBaseMs: 5,
+      maxAutoPluginRetries: 3,
+      runPluginCommand: async (args) => {
+        pluginRunCalls += 1
+        if (args[3] === 'add') {
+          const spec = args[4]
+          const at = spec.lastIndexOf('@')
+          const pkgName = spec.slice(0, at)
+          const pkgVer = spec.slice(at + 1)
+          const regArg = args.find(a => a.startsWith('--registry='))
+          if (regArg !== undefined) registryArgsSeen.push({ pkgName, regArg })
+          if (failMode === '404' && pkgName === 'dsh-compact-manager') {
+            return { ok: false, output: 'ERR_PNPM_FETCH_404 GET http://10.188.199.26:8181/repository/T100/dsh-compact-manager: Not Found - 404\ndsh: plugin command failed; diagnostics: C:\\logs\\operation-XYZ123\\pnpm.log' }
+          }
+          if (failMode === 'network' && pkgName === 'dsh-compact-manager') {
+            return { ok: false, output: 'ERR_PNPM_FETCH ECONNREFUSED' }
+          }
+          if (failMode === 'opt-fail' && pkgName === 'dsh-opt-tool') {
+            return { ok: false, output: 'ERR_PNPM_FETCH_404 Not Found' }
+          }
+          installPluginPkg(ctrlDshHome, pkgName, pkgVer)
+          return { ok: true, output: 'installed ' + spec }
+        }
+        if (args[3] === 'remove') {
+          uninstallPluginPkg(ctrlDshHome, args[4])
+          return { ok: true, output: 'removed ' + args[4] }
+        }
+        return { ok: true, output: '' }
+      },
+      dshVersion: () => '0.3.0',
+      log: () => {},
+    })
+    try {
+      await ctrl.prepare(false)
+      await ctrl.beforeLaunch(() => {})
+      assert.equal(pluginRunCalls, 2, 'beforeLaunch runs add for the two pending plugins')
+      await ctrl.afterRuntimeReady()
+      assert.equal(pluginRunCalls, 2, 'afterRuntimeReady reuses beforeLaunch snapshot instead of running twice on startup')
+      assert.match(ctrl.status().problems[0] ?? '', /已暂停自动重试/)
+      assert.ok(statusReports.length > 0, 'status report endpoint captured startup partial report')
+
+      ctrl.startPolling(() => {})
+      await new Promise(resolve => setTimeout(resolve, 140))
+      assert.equal(pluginRunCalls, 2, '404 deterministic failure stops periodic background retries')
+
+      // Network failure retries up to maxAutoPluginRetries (3) and then pauses until manual sync.
+      failMode = 'network'
+      revision = 2
+      await ctrl.checkNow()
+      const callsAtRevision2Start = pluginRunCalls
+      assert.equal(callsAtRevision2Start, 3, 'new revision resets retry state and runs once')
+      await new Promise(resolve => setTimeout(resolve, 220))
+      assert.equal(pluginRunCalls, 5, 'network failure retries up to maxAutoPluginRetries (1 + 2 more = 3 total) and stops')
+
+      // Workbench plugin API: registry is redacted from view, manual/uninstalled-seed stay actionRequired=false,
+      // optional failures stay isolated from global problems/status reports, and 200 [] vs 404 fallback work properly.
+      failMode = 'ok'
+      const listBefore = await ctrl.companyPlugins()
+      assert.equal(listBefore.every(p => !('registry' in p)), true, 'companyPlugins strips secret registry URL from renderer view')
+      assert.equal(listBefore.find(p => p.name === 'dsh-compact-manager')?.satisfied, false)
+      assert.equal(listBefore.find(p => p.name === 'dsh-compact-manager')?.actionRequired, true)
+      assert.equal(listBefore.find(p => p.name === 'dsh-manual-tool')?.actionRequired, false, 'manual plugin never marks actionRequired')
+      const batchRes = await ctrl.installAllPendingPlugins()
+      assert.deepEqual([batchRes.attempted, batchRes.succeeded, batchRes.failed], [1, 1, 0])
+      assert.equal(batchRes.plugins.every(p => !('registry' in p)), true)
+      assert.equal(
+        registryArgsSeen.some(r => r.pkgName === 'dsh-compact-manager' && r.regArg === '--registry=http://127.0.0.1:9999/v1/market/secret-token/registry/'),
+        true,
+        'batch install still passes server-supplied registry to plugin runner',
+      )
+      assert.equal(ctrl.status().problems.length, 0, 'successful workbench install clears plugin problem')
+
+      failMode = 'opt-fail'
+      const reportsBeforeOptFail = statusReports.length
+      const optFailRes = await ctrl.installCompanyPlugin('dsh-opt-tool')
+      assert.equal(optFailRes.installed, false)
+      assert.equal(ctrl.status().problems.length, 0, 'optional plugin install failure does not pollute global problems')
+      assert.equal(statusReports.length, reportsBeforeOptFail, 'optional plugin install failure does not trigger partial status report')
+      assert.ok(optFailRes.plugins.find(p => p.name === 'dsh-opt-tool')?.lastError, 'optional plugin error is surfaced on the plugin item itself')
+
+      failMode = 'ok'
+      const optRes = await ctrl.installCompanyPlugin('dsh-opt-tool')
+      assert.equal(optRes.installed, true)
+      assert.equal(optRes.plugins.every(p => !('registry' in p)), true)
+      assert.equal(optRes.plugins.find(p => p.name === 'dsh-opt-tool')?.installed, true)
+      assert.equal(optRes.plugins.find(p => p.name === 'dsh-opt-tool')?.lastError, undefined)
+      const rmSeed = await ctrl.removeCompanyPlugin('dsh-compact-manager')
+      assert.equal(rmSeed.removed, true, 'seed plugin can be uninstalled from workbench')
+      assert.equal(rmSeed.plugins.find(p => p.name === 'dsh-compact-manager')?.actionRequired, false, 'uninstalled seed plugin stays non-actionRequired')
+      const batchAfterSeedRemove = await ctrl.installAllPendingPlugins()
+      assert.equal(batchAfterSeedRemove.attempted, 0, 'installAllPendingPlugins ignores manual and already-seeded uninstalled plugins')
+
+      pluginsEndpointMode = 'empty'
+      assert.deepEqual(await ctrl.companyPlugins(), [], 'HTTP 200 empty plugin list does not fall back to cached desired-state')
+      pluginsEndpointMode = '404'
+      assert.ok((await ctrl.companyPlugins()).length > 0, 'HTTP 404 falls back to cached desired-state')
+      pluginsEndpointMode = 'list'
+
+      // Per-plugin retry budget: when plugin A stops on 404, deleting plugin B still triggers drift repair for B without re-running A.
+      failMode = '404'
+      revision = 3
+      uninstallPluginPkg(ctrlDshHome, 'dsh-compact-manager')
+      await ctrl.checkNow()
+      const callsAfterRev3Fail = pluginRunCalls
+      uninstallPluginPkg(ctrlDshHome, 'dsh-req-locked')
+      await new Promise(resolve => setTimeout(resolve, 140))
+      assert.equal(readLocalInstalledPlugins(ctrlDshHome).get('dsh-req-locked')?.version, '1.0.0', 'per-plugin retry isolation still repairs drifted plugin B even when plugin A hit 404')
+      assert.equal(pluginRunCalls, callsAfterRev3Fail + 1, 'drifted plugin B heals in 1 call without re-running 404 plugin A')
+
+      // Protected market bundle with indexes configured reports canUninstall: false in companyPlugins.
+      serverPluginsMode.plugins.push({
+        name: '@deepseek-ai/dsh-experimental-plugin-market-bundle',
+        title: 'Market Bundle',
+        version: '1.0.0',
+        spec: '@deepseek-ai/dsh-experimental-plugin-market-bundle@1.0.0',
+        distribution: 'seed',
+        sourceType: 'npm',
+      })
+      const indexProtectedView = (await ctrl.companyPlugins()).find(p => p.name === '@deepseek-ai/dsh-experimental-plugin-market-bundle')
+      assert.equal(indexProtectedView?.canUninstall, false, 'market bundle protected by plugins.indexes reports canUninstall: false')
+      serverPluginsMode.plugins.pop()
+
+      // Fallback plugin formatting omits full URLs for git/tarball specs.
+      pluginsEndpointMode = '404'
+      mkdirSync(join(work, 'fallback-fmt-managed'), { recursive: true })
+      mkdirSync(join(work, 'fallback-fmt-client'), { recursive: true })
+      writeFileSync(join(work, 'fallback-fmt-managed', 'managed.json'), JSON.stringify({
+        ...base,
+        revision: 1,
+        plugins: {
+          required: [
+            { name: 'git-p', spec: 'git+https://git.example.com/repo.git#' + 'a1b2c3d'.padEnd(40, '0'), policy: 'exact' },
+            { name: 'tgz-p', spec: 'https://cdn.example.com/tgz-p-1.0.0.tgz', policy: 'manual' },
+          ],
+        },
+      }))
+      const fallbackOnlyCtrl = createEnterpriseController({
+        clientHome: join(work, 'fallback-fmt-client'),
+        managedDir: join(work, 'fallback-fmt-managed'),
+        clientVersion: '1.0.0',
+        chinese: () => true,
+        policyPluginAvailable: () => true,
+        secrets: () => PLAIN_CODEC,
+        openBrowser: async () => {},
+        runPluginCommand: async () => ({ ok: true, output: '' }),
+        dshVersion: () => '0.3.0',
+        log: () => {},
+      })
+      await fallbackOnlyCtrl.prepare(false)
+      const fallbackView = await fallbackOnlyCtrl.companyPlugins()
+      fallbackOnlyCtrl.stop()
+      assert.equal(fallbackView.find(p => p.name === 'git-p')?.version, 'a1b2c3d')
+      assert.equal(fallbackView.find(p => p.name === 'tgz-p')?.version, '')
+      pluginsEndpointMode = 'list'
+
+      const rmLocked = await ctrl.removeCompanyPlugin('dsh-req-locked')
+      assert.equal(rmLocked.removed, false, 'exact required plugin refuses uninstall')
+      assert.match(rmLocked.error ?? '', /必装/)
+      const rmUnknown = await ctrl.removeCompanyPlugin('unrelated-pkg')
+      assert.equal(rmUnknown.removed, false, 'non-listed package is refused by removeCompanyPlugin')
+
+      // ServerSession.listPlugins rejects malformed specs and credentialed registry URLs from unsigned /v1/plugins.
+      const maliciousRes = new Response(JSON.stringify({
+        plugins: [
+          { name: 'bad-flag', title: 'Bad', spec: '--frozen-lockfile', version: '1.0.0', distribution: 'optional', sourceType: 'npm' },
+          { name: 'good-pkg', title: 'Good', spec: 'good-pkg@1.0.0', version: '1.0.0', distribution: 'optional', sourceType: 'npm', registry: 'https://user:pass@evil.example/' },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+      const probeSession = new ServerSession({
+        enrollment: { schema: 'dsmatrix/enrollment', version: 1, server: srvUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] },
+        home: join(clientRoot, 'enterprise'),
+        secrets: PLAIN_CODEC,
+        openBrowser: async () => {},
+        clientVersion: '1.0.0',
+        fetchImpl: async (url) => {
+          if (String(url).endsWith('/v1/auth/token')) {
+            return new Response(JSON.stringify({ access_token: 'at1', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt2', user: { id: 'u1', name: 'U' } }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          return maliciousRes
+        },
+      })
+      const filteredPlugins = await probeSession.listPlugins()
+      assert.equal(filteredPlugins?.length, 1)
+      assert.equal(filteredPlugins?.[0]?.name, 'good-pkg')
+      assert.equal(filteredPlugins?.[0]?.registry, undefined, 'registry URL with embedded credentials is stripped')
+
+      console.log('✓ plugin policies (seed/min/exact/manual), 404 stop-retry, bounded network retry, startup dedupe, and workbench plugin APIs verified')
+    } finally {
+      ctrl.stop()
+      mockSrv.closeAllConnections()
+      await new Promise(resolve => mockSrv.close(resolve))
     }
   }
 } finally {

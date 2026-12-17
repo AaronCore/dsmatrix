@@ -290,7 +290,7 @@ export function AgentRuntimeSection({
   return (
     <>
       {(restartReason !== null || policyRestartNotice) && (
-        <div className="dsh_wb_notice is-warn" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div className="dsh_wb_notice is-warn dsh_wb_restartNotice" role="status">
           <span>
             {t(
               policyRestartNotice

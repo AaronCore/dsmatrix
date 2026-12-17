@@ -64,7 +64,9 @@ export function serializeDesktopPluginPolicy(state: DesiredState | undefined): S
   if ((state.mcp?.length ?? 0) > 0 && !lockedIds.includes('mcp-manager')) {
     lockedIds.push('mcp-manager')
   }
-  const required = (state.plugins?.required ?? []).map(plugin => plugin.name)
+  const required = (state.plugins?.required ?? [])
+    .filter(plugin => plugin.policy === undefined || plugin.policy === 'exact' || plugin.policy === 'min')
+    .map(plugin => plugin.name)
   if ((state.plugins?.indexes?.length ?? 0) > 0 && !required.includes(PLUGIN_MARKET_BUNDLE)) {
     required.push(PLUGIN_MARKET_BUNDLE)
   }
@@ -112,7 +114,11 @@ export function createPluginPolicyReader(statePath: string): () => PluginPolicyS
       const cached = JSON.parse(readFileSync(statePath, 'utf8')) as { state?: unknown } | null
       const state = validateDesiredState(cached?.state)
       if (state.ok) {
-        const required = new Set(state.value.plugins?.required?.map(plugin => plugin.name))
+        const required = new Set(
+          (state.value.plugins?.required ?? [])
+            .filter(plugin => plugin.policy === undefined || plugin.policy === 'exact' || plugin.policy === 'min')
+            .map(plugin => plugin.name),
+        )
         if ((state.value.plugins?.indexes?.length ?? 0) > 0) {
           required.add(PLUGIN_MARKET_BUNDLE)
         }

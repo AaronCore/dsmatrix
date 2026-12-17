@@ -270,6 +270,103 @@ try {
   assert.equal(state.skills.some(s => s.name === 'team-guide'), false, 'FIX-014: deleting library skill removes it from profile-bound devices')
   await admin('DELETE', '/admin/api/bindings/' + libBinding.id)
 
+  // ---- batch skill folder upload API ----
+  const revBeforeBatch = (await session.fetchDesiredState()).revision
+  const batchCreated = await admin('POST', '/admin/api/skills/batch', {
+    distribution: 'everyone',
+    onConflict: 'skip',
+    skills: [
+      {
+        id: 'batch-alpha',
+        title: 'Batch Alpha',
+        description: 'First batch skill',
+        files: {
+          'SKILL.md': '---\nname: batch-alpha\ndescription: First batch skill\n---\n\n# Alpha\n',
+          'scripts/run.py': 'print("hello alpha")\n',
+          'references/guide.md': '# Guide\n',
+        },
+      },
+      {
+        id: 'batch-beta',
+        title: 'Batch Beta',
+        distribution: 'optional',
+        files: {
+          'SKILL.md': '# Beta\n',
+          'scripts/deploy.sh': 'echo beta\n',
+        },
+      },
+    ],
+  })
+  assert.equal(batchCreated.status, 200)
+  assert.deepEqual(batchCreated.body, { created: ['batch-alpha', 'batch-beta'], updated: [], skipped: [] })
+  state = await session.fetchDesiredState()
+  assert.equal(state.revision, revBeforeBatch + 1, 'batch import bumps revision once for the whole batch')
+  assert.equal(state.skills.find(s => s.name === 'batch-alpha')?.files['scripts/run.py'], 'print("hello alpha")\n')
+  assert.equal(state.skills.find(s => s.name === 'batch-alpha')?.files['references/guide.md'], '# Guide\n')
+
+  // Subscribe alice to optional batch-beta, then test skip vs overwrite + subscription clearing
+  await session.setSkill('batch-beta', true)
+  assert.equal((await admin('GET', '/admin/api/skills/batch-beta')).body.subscribers, 1)
+
+  const batchMixed = await admin('POST', '/admin/api/skills/batch', {
+    distribution: 'everyone',
+    onConflict: 'skip',
+    skills: [
+      {
+        id: 'batch-alpha',
+        title: 'Batch Alpha Unchanged Skip',
+        files: { 'SKILL.md': '# Should be skipped\n' },
+      },
+      {
+        id: 'batch-beta',
+        title: 'Batch Beta Overwritten',
+        overwrite: true,
+        files: {
+          'SKILL.md': '# Beta v2\n',
+          'scripts/deploy.sh': 'echo beta-v2\n',
+        },
+      },
+    ],
+  })
+  assert.equal(batchMixed.status, 200)
+  assert.deepEqual(batchMixed.body, { created: [], updated: ['batch-beta'], skipped: ['batch-alpha'] })
+  assert.equal((await admin('GET', '/admin/api/skills/batch-alpha')).body.title, 'Batch Alpha', 'skipped conflict keeps existing content')
+  const updatedBeta = (await admin('GET', '/admin/api/skills/batch-beta')).body
+  assert.equal(updatedBeta.version, 2)
+  assert.equal(updatedBeta.distribution, 'everyone')
+  assert.equal(updatedBeta.subscribers, 0, 'leaving optional via batch overwrite clears stale subscriptions')
+
+  // Validation errors abort the entire batch atomically without partial writes
+  assert.equal((await admin('POST', '/admin/api/skills/batch', { skills: [] })).body.error, 'invalid_skill_batch')
+  assert.equal((await admin('POST', '/admin/api/skills/batch', {
+    distribution: 'everyone',
+    onConflict: 'bogus',
+    skills: [{ id: 'batch-gamma', title: 'Gamma', files: { 'SKILL.md': '# Gamma\n' } }],
+  })).body.error, 'invalid_conflict_policy')
+  assert.equal((await admin('POST', '/admin/api/skills/batch', {
+    distribution: 'everyone',
+    skills: [
+      { id: 'batch-gamma', title: 'Gamma 1', files: { 'SKILL.md': '# G1\n' } },
+      { id: 'batch-gamma', title: 'Gamma 2', files: { 'SKILL.md': '# G2\n' } },
+    ],
+  })).body.error, 'duplicate_skill_id')
+  assert.equal((await admin('POST', '/admin/api/skills/batch', {
+    distribution: 'everyone',
+    skills: [
+      { id: 'batch-gamma', title: 'Gamma', files: { 'SKILL.md': '# Gamma\n' } },
+      { id: 'batch-delta', title: 'Delta Missing SKILL', files: { 'README.md': 'no skill.md' } },
+    ],
+  })).body.error, 'invalid_skill')
+  assert.equal((await admin('GET', '/admin/api/skills/batch-gamma')).status, 404, 'failed batch validation must not write earlier items')
+
+  // Audit log records batch import
+  const auditRes = await admin('GET', '/admin/api/audit?action=skill.batch_imported')
+  assert.equal(auditRes.status, 200)
+  assert.ok(auditRes.body.some(e => e.action === 'skill.batch_imported' && Array.isArray(e.detail?.created) && e.detail.created.includes('batch-alpha')))
+
+  await admin('DELETE', '/admin/api/skills/batch-alpha')
+  await admin('DELETE', '/admin/api/skills/batch-beta')
+
   console.log('✓ the skill library delivers skills for everyone, and optional ones each person installs')
 
   // ---- hosted .tgz package uploads, built-in read-only npm registry & org mirror settings ----
@@ -410,6 +507,14 @@ try {
   assert.ok(hostedEntry, 'uploaded package appears in format-1 index')
   assert.equal(hostedEntry.versions[0].source.type, 'npm')
   assert.match(hostedEntry.versions[0].source.registry, new RegExp('^' + base.replace(/[.]/g, '\\.') + '/v1/market/[^/]+/registry/$'))
+
+  // Updating plugin featured/note invalidates /v1/plugins cache immediately without requiring a desired-state bump,
+  // and GET /admin/api/market exposes all uploaded hostedVersions.
+  const patchFeatured = await admin('PATCH', '/admin/api/market/plugins/@acme%2Fhelper', { featured: false, note: 'Unfeatured' })
+  assert.equal(patchFeatured.status, 200)
+  assert.equal(patchFeatured.body.featured, false)
+  const marketPayload = (await admin('GET', '/admin/api/market')).body
+  assert.deepEqual(marketPayload.hostedVersions?.['@acme/helper'], ['1.4.3', '1.4.2'], 'GET /admin/api/market lists all uploaded hosted versions')
 
   // Built-in npm registry serves packuments (both %2F and unencoded @scope/name) and tarballs with ETag/304/HEAD.
   const regBase = hostedEntry.versions[0].source.registry

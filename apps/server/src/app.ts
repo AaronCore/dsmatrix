@@ -11,7 +11,7 @@ import { createPublicKey } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
   API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
-  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
+  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
 import { appendAuditInTransaction, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
@@ -32,7 +32,7 @@ import {
   bearer, cookies, createRouter, HttpError, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
-import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, type LibrarySkill, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
+import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, type LibrarySkill, type LocalizedText, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
 import { MCP_SECRET_MASK, redactMcpConfig, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { createMetering, localDay, type Metering } from './metering.ts'
 import { OFFICE_SKILLS_CATALOG_VERSION, OFFICE_SKILLS_SOURCE, OFFICE_STARTER_SKILLS, officeCatalogEntries } from './office-catalog.ts'
@@ -422,9 +422,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     return Number.isInteger(version) && version >= 1 && version <= 99 ? version : fallback
   }
 
-  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7. Older clients reject unknown keys. */
-  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean } {
-    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7 }
+  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8. Older clients reject unknown keys. */
+  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean } {
+    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8 }
   }
 
   router.get(API.discovery, async ({ req, res }) => {
@@ -2786,6 +2786,57 @@ export async function createApp(options: AppOptions): Promise<App> {
     return out
   }
 
+  function pickLocalizedText(value: LocalizedText | undefined): string | undefined {
+    if (value === undefined) return undefined
+    if (typeof value === 'string') return value
+    if (typeof value['zh'] === 'string' && value['zh'] !== '') return value['zh']
+    if (typeof value['en'] === 'string' && value['en'] !== '') return value['en']
+    for (const item of Object.values(value)) {
+      if (typeof item === 'string' && item !== '') return item
+    }
+    return undefined
+  }
+
+  function marketPluginInstallSpec(name: string, version: NonNullable<Awaited<ReturnType<Market['plugins']>>[number]['version']>): string {
+    if (version.source.type === 'git') {
+      const repo = version.source.url.replace(/\/+$/, '').replace(/\.git$/i, '')
+      return 'git+' + repo + '.git#' + version.source.commit + (version.source.path !== undefined ? '&path:/' + version.source.path : '')
+    }
+    return name + '@' + version.version
+  }
+
+  async function profilePluginsForPerson(person: User): Promise<{
+    assigned: Array<{ name: string; spec: string; policy: PluginInstallPolicy; sourceProfiles: string[] }>
+    blocked: Set<string>
+  }> {
+    const [layers, allProfiles] = await Promise.all([store.profilesFor(person), store.profiles({ includeArchived: true })])
+    const profileNames = new Map(allProfiles.map(item => [item.id, item.name]))
+    const byName = new Map<string, { name: string; spec: string; policy: PluginInstallPolicy; sourceProfiles: string[] }>()
+    const blocked = new Set<string>()
+    for (const layer of layers) {
+      const profileName = profileNames.get(layer.id) ?? layer.id
+      for (const name of layer.spec.plugins?.blocked ?? []) blocked.add(name)
+      for (const plugin of layer.spec.plugins?.required ?? []) {
+        const existing = byName.get(plugin.name)
+        const sourceProfiles = existing === undefined
+          ? [profileName]
+          : existing.sourceProfiles.includes(profileName)
+            ? existing.sourceProfiles
+            : [...existing.sourceProfiles, profileName]
+        byName.set(plugin.name, {
+          name: plugin.name,
+          spec: plugin.spec,
+          policy: plugin.policy ?? 'exact',
+          sourceProfiles,
+        })
+      }
+    }
+    return {
+      assigned: [...byName.values()].filter(item => !blocked.has(item.name)),
+      blocked,
+    }
+  }
+
   function clientSkillSubmission(item: SkillSubmissionRecord): ClientSkillSubmission {
     return {
       id: item.id,
@@ -2850,6 +2901,92 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { mcps: await market.mcpsForClient(person.id, await profileMcpsForPerson(person)) } satisfies McpListResponse)
   })
 
+  router.get(API.plugins, async (ctx) => {
+    const { person } = await device(ctx, { touchActivity: true })
+    const tenant = await store.tenant()
+    const [{ all: allMarketPlugins, hostedVersions }, profilePlugins] = await Promise.all([
+      market.pluginCatalog(String(tenant.config_revision)),
+      profilePluginsForPerson(person),
+    ])
+    const marketBlocked = allMarketPlugins.filter(item => item.status === 'blocked').map(item => item.name)
+    const hasAnyHosted = allMarketPlugins.some(item => item.status === 'approved' && item.version?.source.type === 'hosted')
+    const hostedRegistryUrl = hasAnyHosted ? market.registryUrl(person.id) : undefined
+    const blocked = new Set<string>([...marketBlocked, ...profilePlugins.blocked])
+    const marketByName = new Map(allMarketPlugins.map(item => [item.name, item]))
+    const seen = new Set<string>()
+    const assignedItems: CompanyPluginItem[] = []
+    for (const entry of profilePlugins.assigned) {
+      if (blocked.has(entry.name)) continue
+      seen.add(entry.name)
+      const meta = marketByName.get(entry.name)
+      const approvedMeta = meta?.status === 'approved' ? meta : undefined
+      const exactSpecVersion = entry.spec.startsWith(entry.name + '@') ? entry.spec.slice(entry.name.length + 1) : undefined
+      const isGit = /^git\+/i.test(entry.spec)
+      const isTarball = /^https?:\/\//i.test(entry.spec)
+      const hostedAvailable = !isGit
+        && !isTarball
+        && exactSpecVersion !== undefined
+        && approvedMeta?.version?.source.type === 'hosted'
+        && hostedVersions.get(entry.name)?.has(exactSpecVersion) === true
+      const sourceType: CompanyPluginItem['sourceType'] = isGit
+        ? 'git'
+        : hostedAvailable
+          ? 'hosted'
+          : 'npm'
+      const registry = sourceType === 'hosted'
+        ? hostedRegistryUrl
+        : sourceType === 'npm' && !isTarball && approvedMeta?.version?.source.type === 'npm'
+          ? approvedMeta.version.source.registry
+          : undefined
+      const version = exactSpecVersion ?? (
+        isGit
+          ? (entry.spec.split('#')[1]?.split('&')[0]?.slice(0, 7) ?? '')
+          : isTarball
+            ? ''
+            : (approvedMeta?.version?.version ?? '')
+      )
+      const title = pickLocalizedText(approvedMeta?.title) ?? entry.name
+      const description = pickLocalizedText(approvedMeta?.description)
+      assignedItems.push({
+        name: entry.name,
+        title,
+        ...description !== undefined && { description },
+        version,
+        spec: entry.spec,
+        distribution: entry.policy,
+        sourceProfiles: entry.sourceProfiles,
+        sourceType,
+        ...registry !== undefined && { registry },
+        ...approvedMeta?.featured === true && { featured: true },
+      })
+    }
+    const optionalItems: CompanyPluginItem[] = []
+    for (const meta of allMarketPlugins) {
+      if (meta.status !== 'approved' || meta.version === undefined || blocked.has(meta.name) || seen.has(meta.name)) continue
+      const sourceType: CompanyPluginItem['sourceType'] = meta.version.source.type
+      const registry = sourceType === 'hosted'
+        ? hostedRegistryUrl
+        : meta.version.source.type === 'npm'
+          ? meta.version.source.registry
+          : undefined
+      const title = pickLocalizedText(meta.title) ?? meta.name
+      const description = pickLocalizedText(meta.description)
+      optionalItems.push({
+        name: meta.name,
+        title,
+        ...description !== undefined && { description },
+        version: meta.version.version,
+        spec: marketPluginInstallSpec(meta.name, meta.version),
+        distribution: 'optional',
+        sourceType,
+        ...registry !== undefined && { registry },
+        ...meta.featured && { featured: true },
+      })
+    }
+    optionalItems.sort((a, b) => Number(b.featured === true) - Number(a.featured === true) || a.name.localeCompare(b.name))
+    sendJson(ctx.res, 200, { plugins: [...assignedItems, ...optionalItems] } satisfies PluginListResponse)
+  })
+
   router.get(API.quotas, async (ctx) => {
     const { person } = await device(ctx, { touchActivity: true })
     if (config.gateway.kind !== 'direct') {
@@ -2878,10 +3015,17 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/market', async (ctx) => {
     await admin(ctx, false)
+    const [plugins, sources, tenant, hostedVersions] = await Promise.all([
+      market.plugins(),
+      market.sources(),
+      store.tenant(),
+      market.hostedVersions(),
+    ])
     sendJson(ctx.res, 200, {
-      plugins: await market.plugins(),
-      sources: await market.sources(),
-      settings: tenantPluginRegistry(await store.tenant()),
+      plugins,
+      sources,
+      settings: tenantPluginRegistry(tenant),
+      hostedVersions,
       maxPackageBytes: config.marketPackageMaxBytes,
     })
   })
@@ -3531,6 +3675,31 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get('/admin/api/skills', async (ctx) => {
     await admin(ctx, false)
     sendJson(ctx.res, 200, (await cachedSkills()).map(({ files, ...item }) => ({ ...item, files: Object.keys(files) })))
+  })
+  router.post('/admin/api/skills/batch', async (ctx) => {
+    const me = await admin(ctx)
+    const input = await readJsonObject(ctx.req, 25_000_000)
+    const batch = market.validateSkillBatch(input)
+    const result = await retryTransaction(db, async (transaction) => {
+      const outcome = await market.importSkillBatchInTx(transaction, batch.items, me.id)
+      if (outcome.created.length > 0 || outcome.updated.length > 0) {
+        await store.bumpRevision(transaction)
+        await appendAuditInTransaction(transaction, store.tenantId, {
+          actorType: 'admin',
+          actorId: me.id,
+          action: 'skill.batch_imported',
+          detail: {
+            created: outcome.created,
+            updated: outcome.updated,
+            skipped: outcome.skipped,
+            onConflict: batch.onConflict,
+            ...batch.defaultDistribution !== undefined && { distribution: batch.defaultDistribution },
+          },
+        })
+      }
+      return outcome
+    })
+    sendJson(ctx.res, 200, result)
   })
   router.get('/admin/api/skills/:id', async (ctx) => {
     await admin(ctx, false)

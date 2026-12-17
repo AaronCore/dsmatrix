@@ -1075,6 +1075,187 @@ try {
   assert.equal(httpProto7.updates?.force, true, 'HTTP x-dsmatrix-protocol: 7 delivers force')
   assert.equal(httpProto7.updates?.minVersion, '0.11.0')
 
+  // Verify plugin install policies (min/seed/manual) capability gating (protocol 7 vs 8) and GET /v1/plugins.
+  const policyProfilesRes = await admin('GET', '/admin/api/profiles', undefined, adaCookie)
+  const orgDefaultProfile = policyProfilesRes.body.find(p => p.name === 'Acme Default' || p.id === 'default') ?? policyProfilesRes.body[0]
+  assert.ok(orgDefaultProfile, 'org profile exists for plugin policy integration test')
+  const prevSpec = structuredClone(orgDefaultProfile.spec)
+  const marketAddRes = await admin('POST', '/admin/api/market/plugins', {
+    name: 'dsh-optional-helper',
+    version: '2.0.0',
+    title: '可选助手',
+    description: '市场可选插件',
+    source: { type: 'npm', registry: 'https://registry.npmmirror.com/' },
+    featured: true,
+  }, adaCookie)
+  assert.equal(marketAddRes.status, 200)
+  const nextSpec = {
+    ...prevSpec,
+    plugins: {
+      ...prevSpec.plugins,
+      required: [
+        { name: 'dsh-seed-plugin', spec: 'dsh-seed-plugin@1.0.6', policy: 'seed' },
+        { name: 'dsh-min-plugin', spec: 'dsh-min-plugin@1.2.0', policy: 'min' },
+        { name: 'dsh-manual-plugin', spec: 'dsh-manual-plugin@3.0.0', policy: 'manual' },
+      ],
+    },
+  }
+  assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, { spec: nextSpec }, adaCookie)).status, 200)
+  const proto7PluginsDoc = await fetchDesiredWithProto(7)
+  assert.deepEqual(proto7PluginsDoc.plugins?.required, [
+    { name: 'dsh-seed-plugin', spec: 'dsh-seed-plugin@1.0.6' },
+    { name: 'dsh-min-plugin', spec: 'dsh-min-plugin@1.2.0' },
+  ], 'protocol-7 clients strip policy keys and omit manual-only plugins')
+  const proto8PluginsDoc = await fetchDesiredWithProto(8)
+  assert.deepEqual(proto8PluginsDoc.plugins?.required, [
+    { name: 'dsh-seed-plugin', spec: 'dsh-seed-plugin@1.0.6', policy: 'seed' },
+    { name: 'dsh-min-plugin', spec: 'dsh-min-plugin@1.2.0', policy: 'min' },
+    { name: 'dsh-manual-plugin', spec: 'dsh-manual-plugin@3.0.0', policy: 'manual' },
+  ], 'protocol-8 clients receive full plugin install policies including manual')
+  const pluginsProof = createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), '')
+  const pluginsListRes = await fetch(base + API.plugins, {
+    headers: {
+      authorization: 'Bearer ' + protoAccess,
+      'x-dsmatrix-device-id': protoSession.deviceId(),
+      'x-dsmatrix-device-proof': pluginsProof,
+      'x-dsmatrix-protocol': '8',
+    },
+  })
+  assert.equal(pluginsListRes.status, 200)
+  const pluginsBody = await pluginsListRes.json()
+  assert.equal(pluginsBody.plugins.find(p => p.name === 'dsh-seed-plugin')?.distribution, 'seed')
+  assert.equal(pluginsBody.plugins.find(p => p.name === 'dsh-min-plugin')?.distribution, 'min')
+  assert.equal(pluginsBody.plugins.find(p => p.name === 'dsh-manual-plugin')?.distribution, 'manual')
+  const optEntry = pluginsBody.plugins.find(p => p.name === 'dsh-optional-helper')
+  assert.equal(optEntry?.distribution, 'optional')
+  assert.equal(optEntry?.title, '可选助手')
+  assert.equal(optEntry?.featured, true)
+
+  // Verify manual-only hosted plugins do not rewrite protocol-7 registry or leave empty plugins: {}, and /v1/plugins checks hosted tgz versions.
+  const proto7ManualSpec = {
+    ...prevSpec,
+    plugins: {
+      required: [{ name: 'dsh-manual-plugin', spec: 'dsh-manual-plugin@3.0.0', policy: 'manual' }],
+    },
+  }
+  assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, { spec: proto7ManualSpec }, adaCookie)).status, 200)
+  const proto7ManualDoc = await fetchDesiredWithProto(7)
+  assert.equal(proto7ManualDoc.plugins?.required, undefined, 'protocol-7 strips manual-only required entries')
+  assert.equal(proto7ManualDoc.plugins?.registry, undefined, 'protocol-7 does not rewrite registry for stripped manual-only hosted plugins')
+
+  const { gzipSync } = await import('node:zlib')
+  const makeMiniTgz = (pkgJson) => {
+    const content = Buffer.from(JSON.stringify(pkgJson), 'utf8')
+    const header = Buffer.alloc(512)
+    Buffer.from('package/package.json').copy(header, 0)
+    Buffer.from('0000644\0').copy(header, 100)
+    Buffer.from('0000000\0').copy(header, 108)
+    Buffer.from('0000000\0').copy(header, 116)
+    Buffer.from(content.length.toString(8).padStart(11, '0') + '\0').copy(header, 124)
+    Buffer.from('00000000000\0').copy(header, 136)
+    Buffer.from('        ').copy(header, 148)
+    header[156] = 0x30
+    Buffer.from('ustar\0').copy(header, 257)
+    Buffer.from('00').copy(header, 263)
+    const sum = header.reduce((a, b) => a + b, 0)
+    Buffer.from(sum.toString(8).padStart(6, '0') + '\0 ').copy(header, 148)
+    const padded = Buffer.alloc(Math.ceil(content.length / 512) * 512)
+    content.copy(padded)
+    return gzipSync(Buffer.concat([header, padded, Buffer.alloc(1024)]))
+  }
+  const hostedPkgRes = await fetch(base + '/admin/api/market/packages', {
+    method: 'POST',
+    headers: { cookie: adaCookie, 'content-type': 'application/gzip' },
+    body: makeMiniTgz({ name: 'dsh-hosted-ver', version: '1.0.0', dsh: { bundle: {} } }),
+  })
+  assert.equal(hostedPkgRes.status, 200)
+  const checkHostedPlugins = async (specStr) => {
+    const specWithHosted = {
+      ...prevSpec,
+      plugins: { required: [{ name: 'dsh-hosted-ver', spec: specStr, policy: 'exact' }] },
+    }
+    assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, { spec: specWithHosted }, adaCookie)).status, 200)
+    const res = await fetch(base + API.plugins, {
+      headers: {
+        authorization: 'Bearer ' + protoAccess,
+        'x-dsmatrix-device-id': protoSession.deviceId(),
+        'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), ''),
+        'x-dsmatrix-protocol': '8',
+      },
+    })
+    assert.equal(res.status, 200)
+    return (await res.json()).plugins.find(p => p.name === 'dsh-hosted-ver')
+  }
+  const hostedMatch = await checkHostedPlugins('dsh-hosted-ver@1.0.0')
+  assert.equal(hostedMatch?.sourceType, 'hosted')
+  assert.ok(hostedMatch?.registry?.includes('/v1/market/'))
+  const hostedMismatch = await checkHostedPlugins('dsh-hosted-ver@2.0.0')
+  assert.equal(hostedMismatch?.sourceType, 'npm')
+  assert.equal(hostedMismatch?.registry, undefined)
+
+  // Verify PATCH /admin/api/market/plugins/:name invalidates /v1/plugins cache without bumpRevision,
+  // and compose promotes hosted registry only when the required plugin version is actually hosted.
+  assert.equal((await admin('PATCH', '/admin/api/market/plugins/dsh-optional-helper', { featured: false }, adaCookie)).status, 200)
+  const afterPatchPluginsRes = await fetch(base + API.plugins, {
+    headers: {
+      authorization: 'Bearer ' + protoAccess,
+      'x-dsmatrix-device-id': protoSession.deviceId(),
+      'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), ''),
+      'x-dsmatrix-protocol': '8',
+    },
+  })
+  assert.equal(afterPatchPluginsRes.status, 200)
+  const afterPatchPluginsBody = await afterPatchPluginsRes.json()
+  assert.equal(afterPatchPluginsBody.plugins.find(p => p.name === 'dsh-optional-helper')?.featured, undefined)
+
+  assert.equal((await admin('PATCH', '/admin/api/market/settings', { registry: 'https://private-mirror.example/npm/' }, adaCookie)).status, 200)
+  assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, {
+    spec: { ...prevSpec, plugins: { required: [{ name: 'dsh-hosted-ver', spec: 'dsh-hosted-ver@2.0.0', policy: 'exact' }] } },
+  }, adaCookie)).status, 200)
+  const composeMismatchDoc = await fetchDesiredWithProto(8)
+  assert.equal(composeMismatchDoc.plugins?.registry, 'https://private-mirror.example/npm/', 'compose must not promote hosted registry for an unhosted version')
+  assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, {
+    spec: { ...prevSpec, plugins: { required: [{ name: 'dsh-hosted-ver', spec: 'dsh-hosted-ver@1.0.0', policy: 'exact' }] } },
+  }, adaCookie)).status, 200)
+  const composeMatchDoc = await fetchDesiredWithProto(8)
+  assert.ok(composeMatchDoc.plugins?.registry?.includes('/v1/market/'), 'compose promotes hosted registry when required version is hosted')
+  assert.equal((await admin('PATCH', '/admin/api/market/settings', { registry: null }, adaCookie)).status, 200)
+
+  // Verify blocked/pending market entries never leak in /v1/plugins.
+  const pendingSpec = {
+    ...prevSpec,
+    plugins: {
+      ...prevSpec.plugins,
+      required: [{ name: 'dsh-pending-hosted', spec: 'dsh-pending-hosted@1.0.0', policy: 'exact' }],
+    },
+  }
+  const tgzUpload = await admin('POST', '/admin/api/market/plugins', {
+    name: 'dsh-pending-hosted',
+    version: '1.0.0',
+    title: '未审核托管插件',
+    source: { type: 'npm' },
+  }, adaCookie)
+  assert.equal(tgzUpload.status, 200)
+  assert.equal((await admin('POST', '/admin/api/market/blocked', { name: 'dsh-pending-hosted' }, adaCookie)).status, 200)
+  assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, { spec: pendingSpec }, adaCookie)).status, 200)
+  const blockedCheckProof = createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), '')
+  const blockedCheckRes = await fetch(base + API.plugins, {
+    headers: {
+      authorization: 'Bearer ' + protoAccess,
+      'x-dsmatrix-device-id': protoSession.deviceId(),
+      'x-dsmatrix-device-proof': blockedCheckProof,
+      'x-dsmatrix-protocol': '8',
+    },
+  })
+  assert.equal(blockedCheckRes.status, 200)
+  const blockedCheckBody = await blockedCheckRes.json()
+  assert.equal(blockedCheckBody.plugins.some(p => p.name === 'dsh-pending-hosted'), false)
+
+  assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, { spec: prevSpec }, adaCookie)).status, 200)
+  assert.equal((await admin('DELETE', '/admin/api/market/plugins/dsh-optional-helper', undefined, adaCookie)).status, 200)
+  assert.equal((await admin('DELETE', '/admin/api/market/plugins/dsh-pending-hosted', undefined, adaCookie)).status, 200)
+  assert.equal((await admin('DELETE', '/admin/api/market/plugins/dsh-hosted-ver', undefined, adaCookie)).status, 200)
+
   // Upload a second platform asset to published 0.11.0, delete one platform cleanly, then verify deleting the last remaining published asset is refused (409).
   const macBytes11 = Buffer.from('DMG-fake-mac-installer-0.11.0')
   const up11MacRes = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets?platform=mac-arm64&filename=dsmatrix-0.11.0-mac-arm64.dmg', {

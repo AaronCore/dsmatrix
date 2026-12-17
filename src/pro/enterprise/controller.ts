@@ -18,13 +18,27 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
-import { planPluginSync, pluginRegistries, redactMarketTokens, removeManagedPlugins, syncManagedPlugins, type PluginCommandRunner } from './plugin-sync.ts'
+import {
+  installSinglePlugin,
+  isPluginPolicySatisfied,
+  planPluginSync,
+  pluginRegistries,
+  readLocalInstalledPlugins,
+  redactMarketTokens,
+  removeManagedPlugins,
+  removeSinglePlugin,
+  syncManagedPluginsDetailed,
+  type PluginCommandRunner,
+  type PluginSyncFailure,
+  type PluginSyncReport,
+} from './plugin-sync.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
-import { applyDesiredState, DENIAL_LOG_FILE, LOCKED_OVERLAY_FILENAME, removeManagedConfiguration } from './reconcile.ts'
+import { applyDesiredState, DENIAL_LOG_FILE, LOCKED_OVERLAY_FILENAME, readManagedSeededPlugins, removeManagedConfiguration } from './reconcile.ts'
 import { discoverServer, LOCAL_SESSION_FILE, ServerSession, SessionError, type SecretCodec } from './server-session.ts'
 
 export { MANAGED_STATE_VARIABLE }
@@ -35,6 +49,8 @@ export const POLL_INTERVAL_MS = 5 * 60 * 1000
 export const OFFLINE_RETRY_BASE_MS = 10_000
 /** Maximum delay between synchronisation retries while offline (< 2 min recovery). */
 export const OFFLINE_RETRY_MAX_MS = 30_000
+/** Maximum automatic retries for transient plugin installation failures per policy revision. */
+export const MAX_AUTO_PLUGIN_RETRIES = 3
 
 export type Readiness =
   | { kind: 'ready' }
@@ -67,6 +83,7 @@ export interface EnterpriseOptions {
   offlineRetryBaseMs?: number
   offlineRetryMaxMs?: number
   pluginRetryBaseMs?: number
+  maxAutoPluginRetries?: number
   /** Query OS user-idle duration (seconds) for session idle-timeout heartbeats. */
   systemIdleSeconds?: () => number
   /** Query whether the OS session is currently locked. */
@@ -124,6 +141,37 @@ export interface CompanyMcpUpdate {
   mcps: CompanyMcpServer[]
   /** True only when the document carrying this change was applied locally without problems. */
   synced: boolean
+}
+
+export interface CompanyPluginView extends Omit<CompanyPluginItem, 'registry'> {
+  installed: boolean
+  active: boolean
+  installedVersion?: string
+  satisfied: boolean
+  actionRequired: boolean
+  canUninstall: boolean
+  lastError?: string
+  retryable?: boolean
+}
+
+export interface CompanyPluginInstallResult {
+  plugins: CompanyPluginView[]
+  installed: boolean
+  error?: string
+}
+
+export interface CompanyPluginRemoveResult {
+  plugins: CompanyPluginView[]
+  removed: boolean
+  error?: string
+}
+
+export interface CompanyPluginBatchInstallResult {
+  plugins: CompanyPluginView[]
+  attempted: number
+  succeeded: number
+  failed: number
+  errors: string[]
 }
 
 /** A join address, as the console shows it: `<server>/#key=<check code>`. */
@@ -272,15 +320,114 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   let session: ServerSession | undefined
   let localProblems: string[] = []
   let pluginProblems: string[] = []
+  let lastPluginFailures: PluginSyncFailure[] = []
+  let manualPluginErrors = new Map<string, { message: string; retryable: boolean }>()
   let problems: string[] = []
   const syncProblems = (): void => {
     problems = [...localProblems, ...pluginProblems]
   }
+  interface PluginRetryEntry {
+    key: string
+    spec: string
+    operation: 'install' | 'remove'
+    attempts: number
+    exhausted: boolean
+    nextRetryAt: number
+    failure: PluginSyncFailure
+  }
+
   /** The newest revision whose local application finished, and whether it finished cleanly. */
   let lastApplication: { revision: number; applied: boolean } | undefined
-  let pluginSyncFailures = 0
-  let nextPluginRetryAt = 0
+  const pluginRetryStates = new Map<string, PluginRetryEntry>()
+  let lastPluginPolicyFingerprint = ''
+  let beforeLaunchPluginSnapshot: { fingerprint: string; report: PluginSyncReport } | undefined
   const zh = (chinese: string, english: string): string => (options.chinese() ? chinese : english)
+
+  function pluginPolicyFingerprint(state: DesiredState): string {
+    return JSON.stringify({
+      revision: state.revision,
+      required: state.plugins?.required ?? [],
+      blocked: state.plugins?.blocked ?? [],
+      registries: pluginRegistries(state),
+    })
+  }
+
+  function resetPluginRetryBudget(): void {
+    pluginRetryStates.clear()
+  }
+
+  function pluginRetryKey(operation: 'install' | 'remove', name: string, stableKey?: string): string {
+    return name !== '' ? operation + ':' + name : (stableKey ?? operation + ':')
+  }
+
+  function pruneStalePluginRetries(plan: ReturnType<typeof planPluginSync>, includeGlobal = false): void {
+    const installSpecs = new Map(plan.install.map(item => [item.name, item.spec]))
+    const removeSet = new Set(plan.remove)
+    for (const [key, entry] of pluginRetryStates) {
+      if (entry.failure.name === '') {
+        if (includeGlobal) pluginRetryStates.delete(key)
+        continue
+      }
+      if (entry.operation === 'install') {
+        if (installSpecs.get(entry.failure.name) !== entry.spec) pluginRetryStates.delete(key)
+      } else if (!removeSet.has(entry.failure.name)) {
+        pluginRetryStates.delete(key)
+      }
+    }
+  }
+
+  function isRetryBlocked(operation: 'install' | 'remove', name: string, spec: string, now: number): boolean {
+    const entry = pluginRetryStates.get(pluginRetryKey(operation, name))
+    if (entry === undefined || entry.spec !== spec) return false
+    return entry.exhausted || now < entry.nextRetryAt
+  }
+
+  function hasDuePluginRetry(now: number): boolean {
+    for (const entry of pluginRetryStates.values()) {
+      if (!entry.exhausted && now >= entry.nextRetryAt) return true
+    }
+    return false
+  }
+
+  function recordPluginSyncOutcome(
+    attempted: { install: Array<{ name: string; spec: string }>; remove: string[] },
+    failures: readonly PluginSyncFailure[],
+    now: number,
+  ): PluginSyncFailure[] {
+    const maxRetries = options.maxAutoPluginRetries ?? MAX_AUTO_PLUGIN_RETRIES
+    const base = options.pluginRetryBaseMs ?? 5 * 60_000
+    const failedKeys = new Set<string>()
+    for (const failure of failures) {
+      const key = pluginRetryKey(failure.operation, failure.name, failure.stableKey)
+      failedKeys.add(key)
+      const prev = pluginRetryStates.get(key)
+      const attempts = prev !== undefined && prev.spec === failure.spec ? prev.attempts + 1 : 1
+      const exhausted = !failure.retryable || attempts >= maxRetries
+      const nextRetryAt = exhausted
+        ? Number.POSITIVE_INFINITY
+        : now + Math.min(30 * 60_000, base * 2 ** (attempts - 1))
+      pluginRetryStates.set(key, {
+        key,
+        spec: failure.spec,
+        operation: failure.operation,
+        attempts,
+        exhausted,
+        nextRetryAt,
+        failure,
+      })
+    }
+    for (const item of attempted.install) {
+      const key = pluginRetryKey('install', item.name)
+      if (!failedKeys.has(key)) pluginRetryStates.delete(key)
+    }
+    for (const name of attempted.remove) {
+      const key = pluginRetryKey('remove', name)
+      if (!failedKeys.has(key)) pluginRetryStates.delete(key)
+    }
+    const merged: PluginSyncFailure[] = []
+    for (const entry of pluginRetryStates.values()) merged.push(entry.failure)
+    return merged
+  }
 
   function errorDetail(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
@@ -405,7 +552,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       offlineRetryTimer = undefined
     }
     if (wasOffline) {
-      nextPluginRetryAt = 0
+      resetPluginRetryBudget()
       options.onStatusChanged?.()
     }
   }
@@ -528,6 +675,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
       if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
       else clearRetiredNotice()
+      lastPluginFailures = []
+      manualPluginErrors.clear()
       const current = serverSession()
       if (current !== undefined) {
         await current.signOut()
@@ -540,6 +689,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function prepare(interactive: boolean, signal?: AbortSignal): Promise<Readiness> {
     localProblems = []
     pluginProblems = []
+    lastPluginFailures = []
+    manualPluginErrors.clear()
     syncProblems()
     backOnline()
     if (source.kind === 'personal' || !active()) return { kind: 'ready' }
@@ -691,21 +842,60 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function applyLiveUnlocked(state: DesiredState): Promise<'applied' | 'partial' | 'unavailable'> {
     if (stopped) return 'unavailable'
     const result = applyLocalFiles(state)
-    const nextPluginProblems = await syncManagedPlugins(state, dshHome(), options.runPluginCommand, {
-      chinese: options.chinese,
-      registries: pluginRegistries(state),
-    })
+    const currentFingerprint = pluginPolicyFingerprint(state)
+    if (currentFingerprint !== lastPluginPolicyFingerprint) {
+      resetPluginRetryBudget()
+      lastPluginPolicyFingerprint = currentFingerprint
+    }
+    const consumedLaunchSnapshot = beforeLaunchPluginSnapshot?.fingerprint === currentFingerprint
+      ? beforeLaunchPluginSnapshot.report
+      : undefined
+    beforeLaunchPluginSnapshot = undefined
+    const now = Date.now()
+    const plan = planPluginSync(state, dshHome())
+    let combinedFailures: PluginSyncFailure[]
+    if (consumedLaunchSnapshot !== undefined) {
+      combinedFailures = recordPluginSyncOutcome(plan, consumedLaunchSnapshot.failures, now)
+    } else {
+      pruneStalePluginRetries(plan, true)
+      const skipInstallNames = new Set(
+        plan.install.filter(item => isRetryBlocked('install', item.name, item.spec, now)).map(item => item.name),
+      )
+      const skipRemoveNames = new Set(
+        plan.remove.filter(name => isRetryBlocked('remove', name, name, now)).map(name => name),
+      )
+      const reportResult = await syncManagedPluginsDetailed(state, dshHome(), options.runPluginCommand, {
+        chinese: options.chinese,
+        registries: pluginRegistries(state),
+        skipInstallNames,
+        skipRemoveNames,
+      })
+      if (stopped) return 'unavailable'
+      const attempted = {
+        install: plan.install.filter(item => !skipInstallNames.has(item.name)),
+        remove: plan.remove.filter(name => !skipRemoveNames.has(name)),
+      }
+      combinedFailures = recordPluginSyncOutcome(attempted, reportResult.failures, Date.now())
+    }
     if (stopped) return 'unavailable'
-    if (nextPluginProblems.length > 0 && result.problems.length === 0) {
-      pluginSyncFailures += 1
-      const base = options.pluginRetryBaseMs ?? 5 * 60_000
-      nextPluginRetryAt = Date.now() + Math.min(30 * 60_000, base * 2 ** (pluginSyncFailures - 1))
-    } else if (nextPluginProblems.length === 0) {
-      pluginSyncFailures = 0
-      nextPluginRetryAt = 0
+    const failedNames = new Set(combinedFailures.map(f => f.name).filter(Boolean))
+    const installedAfterSync = readLocalInstalledPlugins(dshHome())
+    const requiredPolicies = new Map((state.plugins?.required ?? []).map(p => [p.name, p]))
+    for (const errName of [...manualPluginErrors.keys()]) {
+      if (failedNames.has(errName)) {
+        manualPluginErrors.delete(errName)
+        continue
+      }
+      const req = requiredPolicies.get(errName)
+      const local = installedAfterSync.get(errName)
+      const isSatisfied = req !== undefined
+        ? isPluginPolicySatisfied(req, local)
+        : (local?.version !== undefined && local.active)
+      if (isSatisfied) manualPluginErrors.delete(errName)
     }
     localProblems = [...result.problems]
-    pluginProblems = [...nextPluginProblems]
+    lastPluginFailures = [...combinedFailures]
+    pluginProblems = combinedFailures.map(f => f.message)
     syncProblems()
     lastApplication = { revision: state.revision, applied: problems.length === 0 }
     for (const problem of problems) options.log('[enterprise] ' + problem)
@@ -724,23 +914,31 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function repairLocalDrift(state: DesiredState, forcePluginSync: boolean): Promise<'applied' | 'partial' | 'unchanged' | 'unavailable'> {
     return runSerialized(async () => {
       if (stopped) return 'unavailable'
-      const pluginWindowOpen = forcePluginSync || Date.now() >= nextPluginRetryAt
-      if (pluginWindowOpen && existsSync(join(dshHome(), 'profiles', DESKTOP_PROFILE, 'package.json'))) {
+      if (forcePluginSync) resetPluginRetryBudget()
+      const now = Date.now()
+      const hasManifest = existsSync(join(dshHome(), 'profiles', DESKTOP_PROFILE, 'package.json'))
+      if (hasManifest) {
         const plan = planPluginSync(state, dshHome())
-        if (plan.install.length > 0 || plan.remove.length > 0) {
+        pruneStalePluginRetries(plan, forcePluginSync)
+        const hasRunnablePluginWork = plan.install.some(item => !isRetryBlocked('install', item.name, item.spec, now))
+          || plan.remove.some(name => !isRetryBlocked('remove', name, name, now))
+        if (hasRunnablePluginWork) {
           return await applyLiveUnlocked(state)
         }
+        if (plan.install.length === 0 && plan.remove.length === 0) {
+          resetPluginRetryBudget()
+        }
+      } else if (forcePluginSync) {
+        resetPluginRetryBudget()
       }
       const result = applyLocalFiles(state)
       const localChanged = JSON.stringify(localProblems) !== JSON.stringify(result.problems)
-      let hadPluginProblems = false
-      if (pluginWindowOpen) {
-        hadPluginProblems = pluginProblems.length > 0
-        pluginProblems = []
-        pluginSyncFailures = 0
-        nextPluginRetryAt = 0
-      }
-      if (!result.changed && !localChanged && !hadPluginProblems) {
+      const nextFailures = [...pluginRetryStates.values()].map(entry => entry.failure)
+      const nextPluginProblems = nextFailures.map(f => f.message)
+      const pluginChanged = JSON.stringify(pluginProblems) !== JSON.stringify(nextPluginProblems)
+      lastPluginFailures = nextFailures
+      pluginProblems = nextPluginProblems
+      if (!result.changed && !localChanged && !pluginChanged) {
         return 'unchanged'
       }
       localProblems = [...result.problems]
@@ -806,11 +1004,15 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     onProgress(plan.install.length > 0
       ? zh('正在安装组织要求的插件…', 'Installing plugins your organisation requires…')
       : zh('正在同步组织插件…', 'Syncing plugins for your organisation…'))
-    const pluginProblems = await syncManagedPlugins(cached.state, dshHome(), options.runPluginCommand, {
+    const reportResult = await syncManagedPluginsDetailed(cached.state, dshHome(), options.runPluginCommand, {
       chinese: options.chinese,
       registries: pluginRegistries(cached.state),
     })
-    for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
+    beforeLaunchPluginSnapshot = {
+      fingerprint: pluginPolicyFingerprint(cached.state),
+      report: reportResult,
+    }
+    for (const problem of reportResult.problems) options.log('[enterprise] ' + problem)
   }
 
   /** The runtime is serving: finish what the launcher cannot do, and report. */
@@ -858,7 +1060,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const runTick = async (forceReconcile = false): Promise<SyncOutcome> => {
       const current = serverSession()
       if (stopped || current === undefined || !current.isSignedIn() || retired) return 'unavailable'
-      if (forceReconcile) nextPluginRetryAt = 0
+      if (forceReconcile) {
+        beforeLaunchPluginSnapshot = undefined
+        resetPluginRetryBudget()
+      }
       try {
         const state = await current.fetchDesiredState()
         if (stopped || retired) return 'unavailable'
@@ -876,14 +1081,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         if (outcome === 'ignored') return 'unchanged'
         const changed = outcome === 'accepted'
         if (changed || (lastApplication !== undefined && lastApplication.revision < state.revision)) {
-          pluginSyncFailures = 0
-          nextPluginRetryAt = 0
+          resetPluginRetryBudget()
         }
         // A partial application is retried even when the revision is unchanged:
         // otherwise one unavailable registry or locked file would wait for the next organisational edit.
         // An older revision is a replay or a rollback and is not applied; `changed`
         // still covers a same-revision rewrite.
-        if (changed || lastApplication === undefined || lastApplication.revision < state.revision || (!lastApplication.applied && Date.now() >= nextPluginRetryAt)) {
+        if (changed || lastApplication === undefined || lastApplication.revision < state.revision || (!lastApplication.applied && (localProblems.length > 0 || hasDuePluginRetry(Date.now())))) {
           return await applyLive(state)
         }
         if (forceReconcile) {
@@ -1026,6 +1230,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function checkNow(): Promise<SyncOutcome> {
     if (stopped) return 'unavailable'
     if (source.kind === 'file' && active()) {
+      beforeLaunchPluginSnapshot = undefined
+      resetPluginRetryBudget()
       const refreshed = loadManagedSource(options.managedDir, root)
       source = refreshed
       if (refreshed.kind === 'invalid') {
@@ -1051,7 +1257,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       return 'unavailable'
     }
     if (pollTick === undefined) {
-      nextPluginRetryAt = 0
+      beforeLaunchPluginSnapshot = undefined
+      resetPluginRetryBudget()
       return 'unavailable'
     }
     return pollTick(true)
@@ -1237,6 +1444,272 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const reflected = cached !== undefined && ((cached.state.mcp ?? []).some(server => server.name === id) === installed)
     const syncedNow = outcome === 'applied' || outcome === 'unchanged'
     return { mcps, synced: reflected && syncedNow }
+  }
+
+  function fallbackPluginItems(state: DesiredState | undefined): CompanyPluginItem[] {
+    if (state === undefined) return []
+    const blocked = new Set(state.plugins?.blocked ?? [])
+    return (state.plugins?.required ?? [])
+      .filter(entry => !blocked.has(entry.name))
+      .map((entry) => {
+        const exactVersion = entry.spec.startsWith(entry.name + '@') ? entry.spec.slice(entry.name.length + 1) : undefined
+        const isGit = /^git\+/i.test(entry.spec)
+        const version = exactVersion ?? (isGit ? (entry.spec.split('#')[1]?.split('&')[0]?.slice(0, 7) ?? '') : '')
+        return {
+          name: entry.name,
+          title: entry.name,
+          version,
+          spec: entry.spec,
+          distribution: entry.policy ?? 'exact',
+          sourceType: isGit ? 'git' : 'npm',
+        }
+      })
+  }
+
+  function isEnforcedPluginItem(item: CompanyPluginItem, seededSet: ReadonlySet<string>): boolean {
+    if (item.distribution === 'exact' || item.distribution === 'min') return true
+    if (item.distribution === 'seed') return !seededSet.has(item.name)
+    return false
+  }
+
+  function decorateCompanyPlugins(items: readonly CompanyPluginItem[]): CompanyPluginView[] {
+    const installedMap = readLocalInstalledPlugins(dshHome())
+    const seededSet = new Set(readManagedSeededPlugins(dshHome()))
+    const state = readCache()?.state
+    const failureByName = new Map(lastPluginFailures.filter(f => f.name !== '').map(f => [f.name, f]))
+    return items.map((item) => {
+      const local = installedMap.get(item.name)
+      const installed = local?.version !== undefined
+      const failure = failureByName.get(item.name) ?? manualPluginErrors.get(item.name)
+      const satisfied = item.distribution === 'optional'
+        ? (local?.version !== undefined && local.active)
+        : isPluginPolicySatisfied({ name: item.name, spec: item.spec, policy: item.distribution }, local)
+      const actionRequired = isEnforcedPluginItem(item, seededSet) && !satisfied
+      const canUninstall = isProtectedFromRemoval(item.name, item, state) === undefined
+      const { registry: _omittedRegistry, ...publicItem } = item
+      return {
+        ...publicItem,
+        installed,
+        active: local?.active === true,
+        ...local?.version !== undefined && { installedVersion: local.version },
+        satisfied,
+        actionRequired,
+        canUninstall,
+        ...failure !== undefined && { lastError: failure.message, retryable: failure.retryable },
+      }
+    })
+  }
+
+  async function resolveCompanyPluginItems(): Promise<CompanyPluginItem[]> {
+    const currentSource = source
+    if (currentSource.kind === 'file' && active()) {
+      return fallbackPluginItems(readCache()?.state ?? currentSource.state)
+    }
+    const current = serverSession()
+    if (!active() || current?.isSignedIn() !== true) {
+      throw new Error(zh('登录企业账号后才能查看公司插件', 'Sign in to your organisation to see company plugins'))
+    }
+    try {
+      const remote = await current.listPlugins()
+      if (remote !== undefined) return remote
+      const cached = readCache()
+      return cached !== undefined && usableOffline(cached.state, cached.receivedAt, Date.now())
+        ? fallbackPluginItems(cached.state)
+        : []
+    } catch (error) {
+      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        throw error
+      }
+      const cached = readCache()
+      if (cached !== undefined && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+        return fallbackPluginItems(cached.state)
+      }
+      throw error
+    }
+  }
+
+  async function companyPlugins(): Promise<CompanyPluginView[]> {
+    return decorateCompanyPlugins(await resolveCompanyPluginItems())
+  }
+
+  function allowedRegistriesForItem(item: CompanyPluginItem, state: DesiredState | undefined): string[] {
+    const out: string[] = []
+    if (typeof item.registry === 'string' && item.registry !== '') out.push(item.registry)
+    if (state !== undefined) {
+      for (const url of pluginRegistries(state)) {
+        if (!out.includes(url)) out.push(url)
+      }
+    }
+    return out
+  }
+
+  async function syncGlobalPluginProblems(state: DesiredState | undefined): Promise<void> {
+    pluginProblems = lastPluginFailures.map(f => f.message)
+    syncProblems()
+    if (state !== undefined) {
+      lastApplication = { revision: state.revision, applied: problems.length === 0 }
+      await report(state, problems.length === 0 ? 'applied' : 'partial')
+    }
+    options.onStatusChanged?.()
+  }
+
+  async function installSingleCompanyPluginUnlocked(item: CompanyPluginItem, state: DesiredState | undefined): Promise<{ ok: boolean; error?: string }> {
+    if (stopped || !active()) {
+      return { ok: false, error: zh('企业配置已停用，无法安装插件', 'Organisation configuration is no longer active') }
+    }
+    const blocked = new Set(state?.plugins?.blocked ?? [])
+    if (blocked.has(item.name)) {
+      return { ok: false, error: zh('该插件已被企业禁用，无法安装', 'This plugin is blocked by your organisation') }
+    }
+    const signedReq = item.distribution === 'optional'
+      ? undefined
+      : state?.plugins?.required?.find(req => req.name === item.name)
+    const effectiveSpec = signedReq?.spec ?? item.spec
+    const enforced = isEnforcedPluginItem(item, new Set(readManagedSeededPlugins(dshHome())))
+    const res = await installSinglePlugin(
+      {
+        name: item.name,
+        spec: effectiveSpec,
+        markSeeded: item.distribution === 'seed',
+        trackRequired: item.distribution === 'exact' || item.distribution === 'min',
+      },
+      dshHome(),
+      options.runPluginCommand,
+      {
+        chinese: options.chinese,
+        registries: allowedRegistriesForItem(item, state),
+      },
+    )
+    if (res.ok) {
+      manualPluginErrors.delete(item.name)
+      pluginRetryStates.delete(pluginRetryKey('install', item.name))
+      const hadGlobalFailure = lastPluginFailures.some(f => f.name === item.name)
+      if (hadGlobalFailure) {
+        lastPluginFailures = lastPluginFailures.filter(f => f.name !== item.name)
+        await syncGlobalPluginProblems(state)
+      }
+    } else if (res.failure !== undefined) {
+      const hadGlobalFailure = lastPluginFailures.some(f => f.name === item.name)
+      if (enforced || hadGlobalFailure) {
+        lastPluginFailures = [...lastPluginFailures.filter(f => f.name !== item.name), res.failure]
+        manualPluginErrors.delete(item.name)
+        await syncGlobalPluginProblems(state)
+      } else {
+        manualPluginErrors.set(item.name, { message: res.failure.message, retryable: res.failure.retryable })
+      }
+    }
+    return res.ok ? { ok: true } : { ok: false, error: res.failure?.message }
+  }
+
+  async function installCompanyPlugin(name: string): Promise<CompanyPluginInstallResult> {
+    const items = await resolveCompanyPluginItems()
+    const target = items.find(item => item.name === name)
+    if (target === undefined) {
+      return {
+        plugins: decorateCompanyPlugins(items),
+        installed: false,
+        error: zh('未在当前企业配置或插件市场中找到该插件', 'Plugin is not listed in your organisation policy or market'),
+      }
+    }
+    const outcome = await runSerialized(() => installSingleCompanyPluginUnlocked(target, readCache()?.state))
+    return {
+      plugins: decorateCompanyPlugins(items),
+      installed: outcome.ok,
+      ...outcome.error !== undefined && { error: outcome.error },
+    }
+  }
+
+  function isProtectedFromRemoval(name: string, target: CompanyPluginItem | undefined, state: DesiredState | undefined): string | undefined {
+    const cachedReq = state?.plugins?.required?.find(item => item.name === name)
+    const cachedEnforced = cachedReq !== undefined && (cachedReq.policy === undefined || cachedReq.policy === 'exact' || cachedReq.policy === 'min')
+    if (cachedEnforced || target?.distribution === 'exact' || target?.distribution === 'min') {
+      return zh('该插件为企业必装插件，无法卸载', 'This plugin is required by your organisation and cannot be removed')
+    }
+    if ((state?.plugins?.indexes?.length ?? 0) > 0 && name === PLUGIN_MARKET_BUNDLE) {
+      return zh('该组件由企业插件市场策略锁定，无法卸载', 'This bundle is protected by your organisation plugin index policy')
+    }
+    return undefined
+  }
+
+  async function removeCompanyPlugin(name: string): Promise<CompanyPluginRemoveResult> {
+    const items = await resolveCompanyPluginItems()
+    const target = items.find(item => item.name === name)
+    const preCheckError = isProtectedFromRemoval(name, target, readCache()?.state)
+    if (preCheckError !== undefined) {
+      return {
+        plugins: decorateCompanyPlugins(items),
+        removed: false,
+        error: preCheckError,
+      }
+    }
+    if (target === undefined) {
+      return {
+        plugins: decorateCompanyPlugins(items),
+        removed: false,
+        error: zh('未在当前企业配置或插件市场中找到该插件', 'Plugin is not listed in your organisation policy or market'),
+      }
+    }
+    const outcome = await runSerialized(async () => {
+      if (stopped || !active()) {
+        return { ok: false, error: zh('企业配置已停用，无法卸载插件', 'Organisation configuration is no longer active') }
+      }
+      const state = readCache()?.state
+      const lockedError = isProtectedFromRemoval(name, target, state)
+      if (lockedError !== undefined) {
+        return { ok: false, error: lockedError }
+      }
+      const res = await removeSinglePlugin(name, dshHome(), options.runPluginCommand, {
+        chinese: options.chinese,
+        registries: state === undefined ? [] : pluginRegistries(state),
+      })
+      if (res.ok) {
+        manualPluginErrors.delete(name)
+        pluginRetryStates.delete(pluginRetryKey('remove', name))
+        if (lastPluginFailures.some(f => f.name === name)) {
+          lastPluginFailures = lastPluginFailures.filter(f => f.name !== name)
+          await syncGlobalPluginProblems(state)
+        }
+        return { ok: true }
+      }
+      if (res.failure !== undefined) {
+        manualPluginErrors.set(name, { message: res.failure.message, retryable: res.failure.retryable })
+      }
+      return { ok: false, error: res.failure?.message }
+    })
+    return {
+      plugins: decorateCompanyPlugins(items),
+      removed: outcome.ok,
+      ...outcome.error !== undefined && { error: outcome.error },
+    }
+  }
+
+  async function installAllPendingPlugins(): Promise<CompanyPluginBatchInstallResult> {
+    const items = await resolveCompanyPluginItems()
+    const pendingNames = new Set(decorateCompanyPlugins(items).filter(item => item.actionRequired).map(item => item.name))
+    const pending = items.filter(item => pendingNames.has(item.name))
+    let succeeded = 0
+    const errors: string[] = []
+    if (pending.length > 0) {
+      await runSerialized(async () => {
+        const state = readCache()?.state
+        for (const item of pending) {
+          if (stopped || !active()) {
+            errors.push(zh('企业配置已停用，已中止批量安装', 'Organisation configuration is no longer active'))
+            break
+          }
+          const outcome = await installSingleCompanyPluginUnlocked(item, state)
+          if (outcome.ok) succeeded += 1
+          else if (outcome.error !== undefined) errors.push(outcome.error)
+        }
+      })
+    }
+    return {
+      plugins: decorateCompanyPlugins(items),
+      attempted: pending.length,
+      succeeded,
+      failed: pending.length - succeeded,
+      errors,
+    }
   }
 
   /**
@@ -1468,7 +1941,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     get source() { return source },
     reloadManagedSource, active, dshHome, lockedOverlayPath: () => lockedOverlayFile, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
-    overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyQuotas,
+    overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
     managedUpdates, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,

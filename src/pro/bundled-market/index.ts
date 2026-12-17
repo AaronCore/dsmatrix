@@ -88,11 +88,18 @@ export function inspectBundledMarketInstallation(options: {
   const inBundles = bundles.includes(BUNDLED_PLUGIN_NAME)
   const hasDependency = manifest !== undefined && declaresMarketDependency(manifest)
   const registered = inBundles
-  const disabledInProfile = !inBundles && hasDependency
   const seatDir = join(dir, 'node_modules', BUNDLED_PLUGIN_NAME)
   const seatExists = existsSync(seatDir)
-  const owned = seatExists && readSeatMarker(seatDir) !== undefined
-  const uninstalled = hasSeededRecord(dir) && !inBundles && !hasDependency
+  let owned = false
+  if (seatExists) {
+    try {
+      owned = !lstatSync(seatDir).isSymbolicLink() && readSeatMarker(seatDir) !== undefined
+    } catch {
+      owned = false
+    }
+  }
+  const disabledInProfile = !inBundles && (hasDependency || owned)
+  const uninstalled = hasSeededRecord(dir) && !inBundles && !hasDependency && !seatExists
   if (!seatExists) {
     return { state: 'missing', owned: false, uninstalled, disabledInProfile }
   }
@@ -412,7 +419,10 @@ export function seatBundledMarketForDesktop(options: {
   }
 
   if (hasSeededRecord(dir) && !bundles.includes(BUNDLED_PLUGIN_NAME) && !declaresMarketDependency(manifest)) {
-    return { seated: false, added: false, owned: false }
+    if (ownedSeat && readSeatMarker(seatDir)?.version !== market.version) {
+      copyMarketSeat(options.pluginDir, seatDir, market.version)
+    }
+    return { seated: false, added: false, owned: ownedSeat }
   }
 
   const marker = ownedSeat ? readSeatMarker(seatDir) : undefined

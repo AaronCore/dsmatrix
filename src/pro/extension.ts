@@ -20,6 +20,7 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron'
 import { dump } from 'js-yaml'
+import { isValidPluginPackageName } from '@dsmatrix/protocol'
 import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
   buildAgentRuntimeDiagnosticsView,
@@ -2118,6 +2119,42 @@ export function createProExtension(): ProExtensionHooks {
         return { saved: true, mcps: res.mcps, synced: res.synced }
       } catch (error) {
         return { saved: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterprisePlugins, async (event) => {
+      assertProductSender(event)
+      try {
+        return { ok: true, plugins: await enterprise.companyPlugins() }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseInstallPlugin, async (event, payload: unknown) => {
+      assertProductSender(event)
+      const p = (payload && typeof payload === 'object' ? payload : {}) as { name?: unknown }
+      if (!isValidPluginPackageName(p.name)) return { installed: false, error: 'Invalid plugin name' }
+      try {
+        return await enterprise.installCompanyPlugin(p.name)
+      } catch (error) {
+        return { installed: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseRemovePlugin, async (event, payload: unknown) => {
+      assertProductSender(event)
+      const p = (payload && typeof payload === 'object' ? payload : {}) as { name?: unknown }
+      if (!isValidPluginPackageName(p.name)) return { removed: false, error: 'Invalid plugin name' }
+      try {
+        return await enterprise.removeCompanyPlugin(p.name)
+      } catch (error) {
+        return { removed: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseInstallAllPlugins, async (event) => {
+      assertProductSender(event)
+      try {
+        return { ok: true, ...(await enterprise.installAllPendingPlugins()) }
+      } catch (error) {
+        return { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: [error instanceof Error ? error.message : String(error)] }
       }
     })
     ipcMain.handle(PRO_IPC.enterpriseQuotas, async (event) => {

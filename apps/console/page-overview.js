@@ -103,6 +103,12 @@ export function eventTargetText(event, lookup) {
   if (event.action.startsWith('catalog.upstream.')) return lookup.upstreams?.get(target) ?? detail?.name ?? target
   if (event.action.startsWith('user.') || event.action.startsWith('directory.user.')) return lookup.users?.get(target) ?? detail?.name ?? target
   if (event.action.startsWith('department.') || event.action.startsWith('directory.department.')) return lookup.departments?.get(target) ?? detail?.name ?? target
+  if (event.action === 'skill.batch_imported' && detail !== null) {
+    return tf('新增 {c} 个，更新 {u} 个', {
+      c: Array.isArray(detail.created) ? detail.created.length : 0,
+      u: Array.isArray(detail.updated) ? detail.updated.length : 0,
+    })
+  }
   if (event.action.startsWith('skill.')) return lookup.skills?.get(target) ?? detail?.title ?? target
   if (event.action.startsWith('mcp.')) return lookup.mcps?.get(target) ?? detail?.title ?? target
   if (event.action.startsWith('market.source.')) return lookup.sources?.get(target) ?? detail?.name ?? detail?.url ?? target

@@ -541,11 +541,12 @@ export async function renderDetail(ctx, id, tab = 'config') {
   if (normalizedTab === 'assign') body = assignTab(ctx, profile, mine, departments, users, devices, reach)
   else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable)
   else if (normalizedTab === 'extensions') {
-    const [librarySkills, libraryMcps] = await Promise.all([
+    const [librarySkills, libraryMcps, marketData] = await Promise.all([
       api('GET', '/admin/api/skills').catch(() => []),
       api('GET', '/admin/api/mcps').catch(() => []),
+      api('GET', '/admin/api/market').catch(() => null),
     ])
-    body = extensionsTab(draft, changed, editable, librarySkills, libraryMcps)
+    body = extensionsTab(draft, changed, editable, librarySkills, libraryMcps, marketData)
   }
   else if (normalizedTab === 'advanced') body = advancedTab(ctx, profile, users, draft, changed, editable, tab === 'json')
   else {
@@ -842,16 +843,94 @@ async function promoteInlineSkill(skill, spec, libraryRef, redraw) {
     : tf('已将「{name}」转入 Skill 库并建立引用，请保存场景包生效', { name: id }))
 }
 
-function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps = []) {
+export function formatPluginSpecVersion(plugin) {
+  const name = typeof plugin?.name === 'string' ? plugin.name : ''
+  const spec = typeof plugin?.spec === 'string' ? plugin.spec : ''
+  if (name !== '' && spec.startsWith(name + '@')) {
+    return spec.slice(name.length + 1)
+  }
+  if (/^git\+/i.test(spec)) {
+    const hash = spec.split('#')[1]?.split('&')[0] ?? ''
+    if (hash !== '') return 'git#' + hash.slice(0, 7)
+  }
+  return spec
+}
+
+export function pluginRegistryMismatchWarning(spec, marketData) {
+  const effectiveRegistry = (spec?.plugins?.registry || marketData?.settings?.registry || '').trim()
+  if (effectiveRegistry === '') return []
+  const effectiveFallbacks = Array.isArray(spec?.plugins?.fallbackRegistries)
+    ? spec.plugins.fallbackRegistries
+    : marketData?.settings?.fallbackRegistries
+  if (!Array.isArray(effectiveFallbacks) || effectiveFallbacks.length > 0) return []
+  const hostedVersionsByName = new Map()
+  const addHostedVersion = (name, version) => {
+    if (typeof name !== 'string' || typeof version !== 'string' || version === '') return
+    let set = hostedVersionsByName.get(name)
+    if (set === undefined) {
+      set = new Set()
+      hostedVersionsByName.set(name, set)
+    }
+    set.add(version)
+  }
+  for (const [name, versions] of Object.entries(marketData?.hostedVersions ?? {})) {
+    if (!Array.isArray(versions)) continue
+    for (const version of versions) addHostedVersion(name, version)
+  }
+  const customRegistryNames = new Set()
+  for (const item of marketData?.plugins ?? []) {
+    if (item?.status !== 'approved') continue
+    if (item.version?.source?.type === 'hosted' && typeof item.version.version === 'string') {
+      addHostedVersion(item.name, item.version.version)
+    } else if (item.version?.source?.type === 'npm' && typeof item.version.source.registry === 'string' && item.version.source.registry.trim() !== '') {
+      customRegistryNames.add(item.name)
+    }
+  }
+  return (spec?.plugins?.required ?? [])
+    .filter((plugin) => {
+      if (/^git\+/i.test(plugin.spec) || /^https?:\/\//i.test(plugin.spec)) return false
+      if (customRegistryNames.has(plugin.name)) return false
+      const hostedSet = hostedVersionsByName.get(plugin.name)
+      if (hostedSet !== undefined && hostedSet.size > 0) {
+        const prefix = plugin.name + '@'
+        const specVersion = plugin.spec.startsWith(prefix) ? plugin.spec.slice(prefix.length) : undefined
+        return specVersion === undefined || !hostedSet.has(specVersion)
+      }
+      return true
+    })
+    .map(plugin => plugin.name)
+}
+
+function pluginPolicyLabel(policy) {
+  if (policy === 'min') return t('最低版本必装（允许升级）')
+  if (policy === 'seed') return t('首次预装（仅装一次，允许升级与卸载）')
+  if (policy === 'manual') return t('工作台按需安装（不自动拉取）')
+  return t('强制锁定版本')
+}
+
+function pluginPolicySelect(value, onChange, writable, label = t('分发策略')) {
+  const el = select([
+    ['exact', pluginPolicyLabel('exact')],
+    ['min', pluginPolicyLabel('min')],
+    ['seed', pluginPolicyLabel('seed')],
+    ['manual', pluginPolicyLabel('manual')],
+  ], value ?? 'exact', onChange, label)
+  el.disabled = !writable
+  return el
+}
+
+function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps = [], marketData = null) {
   const spec = draft.spec
   const libraryRef = { items: librarySkills }
   const mcpLibraryRef = { items: libraryMcps }
+  let defaultPolicy = 'seed'
   const host = h('div')
   const redraw = () => { changed(); host.replaceChildren(...sections()) }
   const sections = () => {
     const skillById = new Map(libraryRef.items.map(item => [item.id, item]))
     const globalSkills = libraryRef.items.filter(item => item.distribution === 'everyone')
     const globalMcps = mcpLibraryRef.items.filter(item => item.distribution === 'everyone' && item.config?.enabled !== false)
+    const unhostedWarnings = pluginRegistryMismatchWarning(spec, marketData)
     return [
     // plugins
     panel({
@@ -862,17 +941,25 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
         chips(spec.plugins?.indexes ?? [], (url) => { spec.plugins.indexes = spec.plugins.indexes.filter(item => item !== url); redraw() }, writable),
         addRow('https://example.com/index.json', (url) => { spec.plugins ??= {}; spec.plugins.indexes = [...new Set([...(spec.plugins.indexes ?? []), url])]; redraw() }, writable,
           value => (/^https?:\/\/[^\s#]+$/.test(value) ? undefined : t('请填写以 http:// 或 https:// 开头的完整地址'))),
-        h('div', { class: 'section-title split' }, t('必装插件'), writable && button(t('从插件市场选择'), { kind: 'small', iconName: 'store', onclick: () => pickFromMarket(spec, redraw) })),
-        h('p', { class: 'section-desc' }, t('需指定精确版本（如 dsh-im@1.2.3），将自动安装到员工电脑')),
+        h('div', { class: 'section-title split' }, t('场景包插件分发'), writable && button(t('从插件市场选择'), { kind: 'small', iconName: 'store', onclick: () => pickFromMarket(spec, redraw, defaultPolicy) })),
+        h('p', { class: 'section-desc' }, t('支持按插件设置分发策略：强制锁定版本、最低版本必装（允许员工升级）、首次预装（仅装一次，允许员工升级与卸载）或工作台按需安装')),
+        unhostedWarnings.length > 0 && callout('warn', tf('当前配置了私有 npm 源且禁止回退公网；请确认私服已镜像以下非托管插件：{names}，否则客户端将报 404。建议在「插件市场」上传 .tgz 由服务端内置源托管。', { names: unhostedWarnings.join('、') })),
         table([
           { label: t('插件'), cell: plugin => h('span', { class: 'mono' }, plugin.name) },
-          { label: t('版本'), cell: plugin => h('span', { class: 'mono' }, plugin.spec.slice(plugin.name.length + 1) || plugin.spec) },
+          { label: t('版本'), cell: plugin => h('span', { class: 'mono' }, formatPluginSpecVersion(plugin)) },
+          { label: t('分发策略'), cell: plugin => pluginPolicySelect(plugin.policy, (nextPolicy) => {
+            if (nextPolicy === 'exact') delete plugin.policy
+            else plugin.policy = nextPolicy
+            redraw()
+          }, writable) },
           { label: '', className: 'right', cell: plugin => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: plugin.name }), onclick: () => { spec.plugins.required = spec.plugins.required.filter(item => item !== plugin); redraw() } }) },
-        ], spec.plugins?.required ?? [], { emptyState: h('p', { class: 'faint' }, t('暂无必装插件')) }),
+        ], spec.plugins?.required ?? [], { emptyState: h('p', { class: 'faint' }, t('暂未配置场景包插件')) }),
+        writable && field(t('新添加插件的默认策略'), pluginPolicySelect(defaultPolicy, (next) => { defaultPolicy = next }, writable, t('新添加插件的默认策略'))),
         addRow(t('例如：dsh-im@1.2.3'), (value) => {
           const at = value.lastIndexOf('@')
           spec.plugins ??= {}
-          spec.plugins.required = [...(spec.plugins.required ?? []).filter(item => item.name !== value.slice(0, at)), { name: value.slice(0, at), spec: value }]
+          const entry = { name: value.slice(0, at), spec: value, ...(defaultPolicy !== 'exact' && { policy: defaultPolicy }) }
+          spec.plugins.required = [...(spec.plugins.required ?? []).filter(item => item.name !== value.slice(0, at)), entry]
           redraw()
         }, writable, value => (/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+@\d+\.\d+\.\d+(-[\w.-]+)?$/i.test(value) ? undefined : t('请按「插件名@完整版本号」格式填写，例如 dsh-im@1.2.3（Git 仓库请在 JSON 中配置）'))),
         h('div', { class: 'section-title' }, t('禁止的插件')),
@@ -1407,20 +1494,43 @@ function sameMembers(a, b) {
   return a.size === b.size && [...a].every(value => b.has(value))
 }
 
-async function pickFromMarket(spec, redraw) {
+export function mergeMarketPluginSelection(existingRequired, approved, chosen, selectedPolicy = 'exact') {
+  const fromMarket = new Set(approved.map(plugin => plugin.name))
+  const existingByName = new Map((existingRequired ?? []).map(plugin => [plugin.name, plugin]))
+  // Required plugins that are not in the market stay as they are.
+  const kept = (existingRequired ?? []).filter(plugin => !fromMarket.has(plugin.name) || chosen.has(plugin.name))
+  const byName = new Map(kept.map(plugin => [plugin.name, plugin]))
+  for (const plugin of approved) {
+    if (!chosen.has(plugin.name)) continue
+    const nextPolicy = existingByName.has(plugin.name)
+      ? existingByName.get(plugin.name).policy
+      : (selectedPolicy === 'exact' ? undefined : selectedPolicy)
+    byName.set(plugin.name, {
+      name: plugin.name,
+      spec: installSpec(plugin),
+      ...(nextPolicy !== undefined && { policy: nextPolicy }),
+    })
+  }
+  return [...byName.values()]
+}
+
+async function pickFromMarket(spec, redraw, defaultPolicy = 'exact') {
   const market = await api('GET', '/admin/api/market')
   const approved = market.plugins.filter(plugin => plugin.status === 'approved' && plugin.version)
-  const chosen = new Set((spec.plugins?.required ?? []).map(plugin => plugin.name))
+  const existingByName = new Map((spec.plugins?.required ?? []).map(plugin => [plugin.name, plugin]))
+  const chosen = new Set(existingByName.keys())
   const initial = new Set(chosen)
+  let selectedPolicy = defaultPolicy
   const picked = await openDialog({
-    title: t('从插件市场选择必装插件'),
+    title: t('从插件市场选择插件'),
     wide: true,
     isDirty: () => !sameMembers(chosen, initial),
     build: (close) => ({
       body: approved.length === 0
         ? empty({ iconName: 'store', title: t('插件市场暂无上架插件'), text: t('请先在插件市场审核并上架插件'), action: h('a', { class: 'btn', href: '#/market', onclick: () => close() }, t('前往插件市场')) })
         : [
-          h('p', { class: 'muted' }, t('勾选的插件将按市场审核版本自动安装到对应成员的电脑上')),
+          h('p', { class: 'muted' }, t('新勾选的插件将按下方所选分发策略下发给对应成员；已有条目保留原策略，可在表格中单独调整')),
+          field(t('新添加插件的默认策略'), pluginPolicySelect(selectedPolicy, (next) => { selectedPolicy = next }, true, t('新添加插件的默认策略'))),
           h('div', { class: 'checks' }, approved.map(plugin => h('label', { class: 'check' + (chosen.has(plugin.name) ? ' on' : '') },
             h('input', { type: 'checkbox', checked: chosen.has(plugin.name), onchange: (event) => {
               if (event.target.checked) chosen.add(plugin.name); else chosen.delete(plugin.name)
@@ -1428,17 +1538,12 @@ async function pickFromMarket(spec, redraw) {
             } }),
             h('div', {}, h('div', { class: 'check-title' }, loc(plugin.title) || plugin.name), h('div', { class: 'check-desc mono' }, plugin.name + ' ' + plugin.version.version))))),
         ],
-      actions: approved.length === 0 ? [] : [button(t('取消'), { onclick: () => close() }), button(t('设为必装'), { kind: 'primary', onclick: () => close(true) })],
+      actions: approved.length === 0 ? [] : [button(t('取消'), { onclick: () => close() }), button(t('确定应用'), { kind: 'primary', onclick: () => close(true) })],
     }),
   })
   if (!picked) return
-  const fromMarket = new Set(approved.map(plugin => plugin.name))
-  // Required plugins that are not in the market stay as they are.
-  const kept = (spec.plugins?.required ?? []).filter(plugin => !fromMarket.has(plugin.name) || chosen.has(plugin.name))
-  const byName = new Map(kept.map(plugin => [plugin.name, plugin]))
-  for (const plugin of approved) if (chosen.has(plugin.name)) byName.set(plugin.name, { name: plugin.name, spec: installSpec(plugin) })
   spec.plugins ??= {}
-  spec.plugins.required = [...byName.values()]
+  spec.plugins.required = mergeMarketPluginSelection(spec.plugins.required, approved, chosen, selectedPolicy)
   if (spec.plugins.required.length === 0) delete spec.plugins.required
   if (Object.keys(spec.plugins).length === 0) delete spec.plugins
   redraw()

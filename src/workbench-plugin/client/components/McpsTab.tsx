@@ -68,7 +68,7 @@ export function McpsTab({
   return (
     <div className="dsh_wb_inner">
       {mode === 'file' && (
-        <div className="dsh_wb_notice" style={{ marginBottom: 12 }}>{t('wb.mcps.fileModeNote')}</div>
+        <div className="dsh_wb_notice">{t('wb.mcps.fileModeNote')}</div>
       )}
       <div className="dsh_wb_toolbar">
         <div className="dsh_wb_searchWrap">
@@ -92,7 +92,7 @@ export function McpsTab({
             <button
               key={key}
               type="button"
-              className={`dsh_wb_tab ${filter === key ? 'is-active' : ''}`}
+              className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
               onClick={() => { setFilter(key) }}
             >
               {t(labelKey)}
@@ -139,7 +139,7 @@ export function McpsTab({
                   <p className="dsh_wb_cardDesc">{mcp.description}</p>
                 )}
                 {mcp.sourceProfiles !== undefined && mcp.sourceProfiles.length > 0 && (
-                  <p className="dsh_wb_cardDesc" style={{ marginTop: 4 }}>
+                  <p className="dsh_wb_cardDesc">
                     {t('wb.mcps.fromProfile', { names: mcp.sourceProfiles.join(' / ') })}
                   </p>
                 )}

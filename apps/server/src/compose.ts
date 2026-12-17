@@ -104,7 +104,7 @@ function credentialiseMcpSecrets(state: DesiredState): void {
 }
 
 /** Optional sections a client can parse. Older clients reject unknown keys wholesale, so newer sections are capability-gated. */
-export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean }
+export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean }
 
 export interface CatalogSnapshot {
   models: CatalogModel[]
@@ -148,7 +148,7 @@ export function createComposer(
   let cacheScope = ''
 
   /** The person's configuration without credentials. Pure: nothing is issued or written. */
-  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean): Promise<Content> {
+  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean): Promise<Content> {
     const tenant = await store.tenant()
     const marketBucket = market === undefined ? 0 : market.tokenBucket()
     const scope = String(tenant.config_revision) + '|' + String(marketBucket)
@@ -156,7 +156,7 @@ export function createComposer(
       cache.clear()
       cacheScope = scope
     }
-    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-')
+    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-') + (includePluginPolicies ? 'p' : '-')
     const cached = cache.get(cacheKey)
     if (cached !== undefined && cached.revision === tenant.config_revision && cached.marketBucket === marketBucket) return cached.content
     const layers = await store.profilesFor(person)
@@ -221,10 +221,23 @@ export function createComposer(
       for (const entry of inlineSkills ?? []) skills.push(entry)
       return { ...spec, ...mcp.length > 0 && { mcp }, ...skills.length > 0 && { skills } }
     })])
+    if (!includePluginPolicies && merged.plugins?.required !== undefined) {
+      const legacyRequired = merged.plugins.required
+        .filter(plugin => plugin.policy !== 'manual')
+        .map(({ name, spec }) => ({ name, spec }))
+      if (legacyRequired.length > 0) merged.plugins.required = legacyRequired
+      else delete merged.plugins.required
+      if (Object.keys(merged.plugins).length === 0) delete merged.plugins
+    }
     if (fromMarket !== undefined) {
       const hostedUrl = fromMarket.registryUrl
       const required = merged.plugins?.required ?? []
-      const needsHostedForRequired = hostedUrl !== undefined && required.some(req => fromMarket.hostedNames.has(req.name))
+      const needsHostedForRequired = hostedUrl !== undefined && required.some((req) => {
+        const prefix = req.name + '@'
+        if (!req.spec.startsWith(prefix)) return false
+        const version = req.spec.slice(prefix.length)
+        return fromMarket.hostedNames.has(req.name) && fromMarket.hostedVersions.get(req.name)?.has(version) === true
+      })
       const requiredCustomRegistries = dedupeStrings(required.map(req => fromMarket.approvedRegistries.get(req.name)))
       if (needsHostedForRequired && hostedUrl !== undefined) {
         merged.plugins ??= {}
@@ -443,6 +456,7 @@ export function createComposer(
       capabilities.modelCapabilities !== false,
       capabilities.agentRuntime !== false,
       capabilities.forceUpdates !== false,
+      capabilities.pluginPolicies !== false,
     )
     // A fresh object each time: the cached one must not pick up a device's key.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
@@ -468,11 +482,12 @@ export function createComposer(
       const includeModelCapabilities = capabilities?.modelCapabilities !== false
       const includeAgentRuntime = capabilities?.agentRuntime !== false
       const includeForceUpdates = capabilities?.forceUpdates !== false
-      const state = await compose(person, deviceId, { mcp: includeMcp, branding: includeBranding, modelCapabilities: includeModelCapabilities, agentRuntime: includeAgentRuntime, forceUpdates: includeForceUpdates })
+      const includePluginPolicies = capabilities?.pluginPolicies !== false
+      const state = await compose(person, deviceId, { mcp: includeMcp, branding: includeBranding, modelCapabilities: includeModelCapabilities, agentRuntime: includeAgentRuntime, forceUpdates: includeForceUpdates, pluginPolicies: includePluginPolicies })
       const key = await store.signingKey()
       return {
         signed: signDocument(state, key.privateKeyPem),
-        fingerprint: deviceFingerprint(await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates), await keyRow(deviceId)),
+        fingerprint: deviceFingerprint(await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies), await keyRow(deviceId)),
       }
     },
     async expected(devices) {
@@ -497,7 +512,8 @@ export function createComposer(
           const includeModelCapabilities = proto >= 5
           const includeAgentRuntime = proto >= 6
           const includeForceUpdates = proto >= 7
-          out.set(device.id, deviceFingerprint(await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates), keyOf.get(device.id)))
+          const includePluginPolicies = proto >= 8
+          out.set(device.id, deviceFingerprint(await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies), keyOf.get(device.id)))
         }
       }
       return out

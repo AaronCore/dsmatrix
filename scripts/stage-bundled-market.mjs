@@ -11,8 +11,8 @@ const DEFAULT_DEST_DIR = join(ROOT_DIR, '.build', 'bundled-plugins', 'dsh-market
 
 const BUNDLED_MARKET_SPEC = {
   name: 'dsh-market-pro',
-  version: '1.26.0',
-  integrity: 'sha512-Wy7243tA6+pV4zdGKvc1ZbtRGntCdLctRR6NgYR5qbixyimVLtLP8T13/V0Qgv2e9I44+6OHgGyg7Mo3mxV5SA==',
+  version: '1.28.3',
+  integrity: 'sha512-4+yOXsw4tRN4jg2LaRRFH5fNmcX/D6UVKl1Gi3BShPsTABjahokukgqFXLAO0TR3ZdrNQWY0DI1qGwS6xxq/xQ==',
 }
 
 function registryBaseUrl() {
@@ -70,7 +70,8 @@ function findPnpmPackageDir(pkgName, range) {
         const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
         if (pkg.name !== pkgName || typeof pkg.version !== 'string') continue
         if (typeof range === 'string' && range.trim() !== '' && semver.validRange(range) !== null) {
-          if (!semver.satisfies(pkg.version, range, { includePrerelease: true })) continue
+          const allowPrerelease = /-/.test(range)
+          if (!semver.satisfies(pkg.version, range, allowPrerelease ? { includePrerelease: true } : undefined)) continue
         }
         matches.push({ candidate, version: pkg.version })
       } catch {

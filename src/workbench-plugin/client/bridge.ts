@@ -1,5 +1,6 @@
 import type {
   CompanyMcpItem,
+  CompanyPluginItemView,
   CompanyQuotaItem,
   CompanySkillItem,
   CompanySkillSubmissionItem,
@@ -10,7 +11,7 @@ import type {
   UpdateState,
 } from './types.ts'
 
-export type WorkbenchTabId = 'overview' | 'skills' | 'mcps' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
+export type WorkbenchTabId = 'overview' | 'skills' | 'mcps' | 'plugins' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
 
 export interface WorkbenchStoreState {
   status: ConnectionStatus | null
@@ -28,6 +29,10 @@ export interface WorkbenchStoreState {
   mcpsLoading: boolean
   mcpsLoaded: boolean
   mcpsError: string | null
+  plugins: CompanyPluginItemView[]
+  pluginsLoading: boolean
+  pluginsLoaded: boolean
+  pluginsError: string | null
   quotas: CompanyQuotaItem[]
   quotasTimeZone: string
   quotasLoading: boolean
@@ -87,6 +92,10 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     mcpsLoading: false,
     mcpsLoaded: false,
     mcpsError: null,
+    plugins: [],
+    pluginsLoading: false,
+    pluginsLoaded: false,
+    pluginsError: null,
     quotas: [],
     quotasTimeZone: 'UTC',
     quotasLoading: false,
@@ -103,6 +112,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   let skillsGeneration = 0
   let submissionsGeneration = 0
   let mcpsGeneration = 0
+  let pluginsGeneration = 0
   let quotasGeneration = 0
   let quotasInFlight: Promise<void> | null = null
   let accountGeneration = 0
@@ -157,6 +167,29 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       if (disposed || gen !== mcpsGeneration) return
       store.patch({ mcpsLoading: false, mcpsError: error instanceof Error ? error.message : String(error) })
     }
+  }
+
+  const loadPlugins = async (): Promise<void> => {
+    if (typeof bridge.connection.enterprisePlugins !== 'function') {
+      store.patch({ plugins: [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
+      return
+    }
+    const gen = ++pluginsGeneration
+    store.patch({ pluginsLoading: true, pluginsError: null })
+    try {
+      const res = await bridge.connection.enterprisePlugins()
+      if (disposed || gen !== pluginsGeneration) return
+      if (!res.ok) throw new Error(res.error ?? 'Failed to load company plugins')
+      store.patch({ plugins: res.plugins ?? [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
+    } catch (error) {
+      if (disposed || gen !== pluginsGeneration) return
+      store.patch({ pluginsLoading: false, pluginsError: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  const applyPluginsSnapshot = (plugins: CompanyPluginItemView[]): void => {
+    ++pluginsGeneration
+    store.patch({ plugins, pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
   }
 
   const loadQuotas = async (): Promise<void> => {
@@ -223,11 +256,11 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     const ent = snap?.enterprise
     if (ent === undefined || ent.mode === 'personal') return
     if (ent.mode === 'file') {
-      await Promise.all([loadSkills(), loadMcps()])
+      await Promise.all([loadSkills(), loadMcps(), loadPlugins()])
       return
     }
     if (ent.mode === 'server' && ent.user !== undefined) {
-      await Promise.all([loadSkills(), loadMcps(), loadQuotas(), loadAccount(), loadSkillSubmissions()])
+      await Promise.all([loadSkills(), loadMcps(), loadPlugins(), loadQuotas(), loadAccount(), loadSkillSubmissions()])
     }
   }
 
@@ -235,6 +268,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     store.patch({ activeTab: tab })
     if (tab === 'quotas' || tab === 'overview') {
       void loadQuotas()
+    } else if (tab === 'plugins') {
+      void loadPlugins()
     }
   }
 
@@ -256,12 +291,14 @@ export function createWorkbenchController(bridge: DesktopBridge) {
         ++skillsGeneration
         ++submissionsGeneration
         ++mcpsGeneration
+        ++pluginsGeneration
         ++quotasGeneration
         quotasInFlight = null
         ++accountGeneration
         store.patch({
           skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
           mcps: [], mcpsLoading: false, mcpsLoaded: false, mcpsError: null,
+          plugins: [], pluginsLoading: false, pluginsLoaded: false, pluginsError: null,
           quotas: [], quotasLoading: false, quotasLoaded: false, quotasError: null,
           account: null, accountLoading: false, accountError: null,
           skillSubmissions: [], skillSubmissionsLoaded: false,
@@ -270,10 +307,13 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       return
     }
     const modeChanged = prevEnt?.mode !== nextEnt.mode
-    if (nextEnt.mode === 'file' && (modeChanged || nextEnt.revision !== prevRevision)) {
-      void loadEnterpriseResources()
-    } else if (nextEnt.mode === 'server' && nextEnt.user !== undefined && (modeChanged || nextEnt.revision !== prevRevision)) {
-      void loadEnterpriseResources()
+    const problemsChanged = JSON.stringify(prevEnt?.problems ?? []) !== JSON.stringify(nextEnt.problems ?? [])
+    if (nextEnt.mode === 'file') {
+      if (modeChanged || nextEnt.revision !== prevRevision) void loadEnterpriseResources()
+      else if (problemsChanged) void loadPlugins()
+    } else if (nextEnt.mode === 'server' && nextEnt.user !== undefined) {
+      if (modeChanged || nextEnt.revision !== prevRevision) void loadEnterpriseResources()
+      else if (problemsChanged) void loadPlugins()
     }
   })
 
@@ -300,6 +340,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     loadSkills,
     loadSkillSubmissions,
     loadMcps,
+    loadPlugins,
+    applyPluginsSnapshot,
     loadQuotas,
     loadAccount,
     loadEnterpriseResources,

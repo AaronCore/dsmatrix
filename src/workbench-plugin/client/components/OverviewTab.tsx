@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { formatDeniedTools } from '../shared/tool-labels.ts'
 import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
-import type { CompanyMcpItem, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn } from '../types.ts'
+import type { CompanyMcpItem, CompanyPluginItemView, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn } from '../types.ts'
+import { isPluginActionRequired } from './PluginsTab.tsx'
 
 export interface OverviewTabProps {
   status: ConnectionStatus
@@ -10,6 +11,8 @@ export interface OverviewTabProps {
   skillsLoaded: boolean
   mcps: CompanyMcpItem[]
   mcpsLoaded: boolean
+  plugins?: CompanyPluginItemView[]
+  pluginsLoaded?: boolean
   quotas: CompanyQuotaItem[]
   quotasLoaded: boolean
   quotasTimeZone: string
@@ -58,6 +61,8 @@ export function OverviewTab({
   skillsLoaded,
   mcps,
   mcpsLoaded,
+  plugins = [],
+  pluginsLoaded = false,
   quotas,
   quotasLoaded,
   quotasTimeZone,
@@ -92,12 +97,15 @@ export function OverviewTab({
   const safeQuotas = Array.isArray(quotas) ? quotas : []
   const safeSkills = Array.isArray(skills) ? skills : []
   const safeMcps = Array.isArray(mcps) ? mcps : []
+  const safePlugins = Array.isArray(plugins) ? plugins : []
   const topQuotas = safeQuotas.slice(0, 3)
 
   const skillsInstalled = safeSkills.filter(s => s.installed).length
   const skillsRequired = safeSkills.filter(s => s.distribution === 'everyone' || s.distribution === 'profile').length
   const mcpsEnabled = safeMcps.filter(m => m.installed).length
   const mcpsEveryone = safeMcps.filter(m => m.distribution === 'everyone' || m.distribution === 'profile').length
+  const pluginsInstalled = safePlugins.filter(p => p.installed).length
+  const pluginsPending = safePlugins.filter(isPluginActionRequired).length
   const exhaustedCount = safeQuotas.filter(q => q.spent).length
 
   const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
@@ -171,6 +179,18 @@ export function OverviewTab({
             {mcpsLoaded
               ? t('wb.kpi.mcpsSub', { enabled: mcpsEnabled, everyone: mcpsEveryone })
               : t('wb.kpi.loading')}
+          </span>
+        </button>
+
+        <button type="button" className="dsh_wb_kpiCard is-clickable" onClick={() => { onSelectTab('plugins') }}>
+          <span className="dsh_wb_kpiLabel">{t('wb.kpi.plugins')}</span>
+          <span className="dsh_wb_kpiVal">{pluginsLoaded ? String(safePlugins.length) : '—'}</span>
+          <span className="dsh_wb_kpiSub">
+            {!pluginsLoaded
+              ? t('wb.kpi.loading')
+              : pluginsPending > 0
+                ? t('wb.kpi.pluginsPending', { installed: pluginsInstalled, pending: pluginsPending })
+                : t('wb.kpi.pluginsSub', { installed: pluginsInstalled })}
           </span>
         </button>
 
@@ -256,11 +276,11 @@ export function OverviewTab({
             </dd>
           </dl>
 
-          <details style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.16))' }}>
-            <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
+          <details className="dsh_wb_details">
+            <summary className="dsh_wb_detailsSummary">
               {t('wb.overview.techDetails')}
             </summary>
-            <dl className="dsh_wb_facts" style={{ marginTop: 10 }}>
+            <dl className="dsh_wb_facts">
               <dt>{t('wb.overview.mode')}</dt>
               <dd>{ent.mode === 'file' ? t('wb.overview.modeFile') : t('wb.overview.modeServer')}</dd>
               {ent.revision !== undefined && (
@@ -301,16 +321,16 @@ export function OverviewTab({
               <p className="dsh_wb_cardDesc">{t('wb.quotas.emptyDesc')}</p>
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="dsh_wb_quotaList">
               {topQuotas.map((q) => {
                 const pct = quotaRatio(q)
                 const line = formatQuotaRuleLine(q, quotasTimeZone, !chinese)
                 const fillTone = q.spent || pct >= 100 ? 'is-err' : pct >= 80 ? 'is-warn' : ''
                 return (
-                  <div key={q.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div key={q.id} className="dsh_wb_quotaItem">
                     <div className="dsh_wb_cardHead">
-                      <span style={{ fontSize: 12.5, fontWeight: 500 }}>{line.title}</span>
-                      <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>{pct}%</span>
+                      <span className="dsh_wb_quotaTitle">{line.title}</span>
+                      <span className="dsh_wb_quotaPct">{pct}%</span>
                     </div>
                     <div className="dsh_wb_progressTrack">
                       <div className={`dsh_wb_progressFill ${fillTone}`} style={{ width: `${String(pct)}%` }} />
@@ -325,13 +345,13 @@ export function OverviewTab({
       </div>
 
       {ent.mode === 'server' && account === null && !accountLoading && accountError !== null && (
-        <div className="dsh_wb_notice is-err" style={{ marginTop: 14 }} role="status">
+        <div className="dsh_wb_notice is-err" role="status">
           {t('wb.overview.accountLoadFailed', { error: accountError })}
         </div>
       )}
 
       {ent.mode === 'server' && account !== null && (
-        <div className="dsh_wb_splitGrid" style={{ marginTop: 14 }}>
+        <div className="dsh_wb_splitGrid">
           <section className="dsh_wb_card">
             <div className="dsh_wb_cardHead">
               <h2 className="dsh_wb_cardTitle">{t('wb.overview.devicesCard')}</h2>
@@ -342,30 +362,19 @@ export function OverviewTab({
               </span>
             </div>
             {deviceNote !== null && (
-              <div className={`dsh_wb_notice ${deviceNote.isError ? 'is-err' : 'is-ok'}`} style={{ marginBottom: 10 }}>
+              <div className={`dsh_wb_notice is-compact ${deviceNote.isError ? 'is-err' : 'is-ok'}`}>
                 {deviceNote.text}
               </div>
             )}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="dsh_wb_subList">
               {account.devices.map((dev) => (
-                <div
-                  key={dev.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    border: '1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.16))',
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <div key={dev.id} className="dsh_wb_subRow">
+                  <div className="dsh_wb_subRowMain">
+                    <div className="dsh_wb_subRowTitle">
                       <span>{dev.hostname || dev.id}</span>
                       {dev.current && <span className="dsh_wb_badge is-ok">{t('wb.overview.deviceCurrent')}</span>}
                     </div>
-                    <div className="dsh_wb_cardDesc" style={{ marginTop: 2 }}>
+                    <div className="dsh_wb_cardDesc">
                       {formatPlatform(dev.platform, dev.arch)}
                       {dev.clientVersion !== '' ? ` · v${dev.clientVersion}` : ''}
                       {' · '}
@@ -397,7 +406,7 @@ export function OverviewTab({
               )}
             </div>
             {pwdNote !== null && (
-              <div className={`dsh_wb_notice ${pwdNote.isError ? 'is-err' : 'is-ok'}`} style={{ marginBottom: 10 }}>
+              <div className={`dsh_wb_notice is-compact ${pwdNote.isError ? 'is-err' : 'is-ok'}`}>
                 {pwdNote.text}
               </div>
             )}
@@ -406,7 +415,7 @@ export function OverviewTab({
             ) : !pwdOpen ? (
               <p className="dsh_wb_cardDesc">{t('wb.password.hint')}</p>
             ) : (
-              <form onSubmit={(event) => { void handlePasswordSubmit(event) }} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <form onSubmit={(event) => { void handlePasswordSubmit(event) }} className="dsh_wb_formStack">
                 <input
                   type="password"
                   className="dsh_wb_input"

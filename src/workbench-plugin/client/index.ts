@@ -88,6 +88,8 @@ export function apply(ctx: CordisClientContext): void {
       controller.setActiveTab(tab)
     } else if (targetTab === 'quotas' || targetTab === 'overview') {
       void controller.loadQuotas()
+    } else if (targetTab === 'plugins') {
+      void controller.loadPlugins()
     }
     ctx.layout.selectPanel(currentPanelId)
   }
@@ -109,6 +111,7 @@ export function apply(ctx: CordisClientContext): void {
     onRepinToSidebar,
     onLoadSkills: async () => { await Promise.all([controller.loadSkills(), controller.loadSkillSubmissions()]) },
     onLoadMcps: () => controller.loadMcps(),
+    onLoadPlugins: () => controller.loadPlugins(),
     onLoadQuotas: () => controller.loadQuotas(),
     onLoadAccount: () => controller.loadAccount(),
     onRevokeDevice: async (id: string) => {
@@ -145,6 +148,29 @@ export function apply(ctx: CordisClientContext): void {
       if (res.saved && res.mcps !== undefined) {
         controller.store.patch({ mcps: res.mcps })
       }
+      return res
+    },
+    onInstallPlugin: async (plugin: { name: string }) => {
+      if (typeof bridge.connection.installEnterprisePlugin !== 'function') return { installed: false, error: 'Unsupported' }
+      const res = await bridge.connection.installEnterprisePlugin({ name: plugin.name })
+      if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
+      await controller.refreshStatus()
+      return res
+    },
+    onRemovePlugin: async (plugin: { name: string }) => {
+      if (typeof bridge.connection.removeEnterprisePlugin !== 'function') return { removed: false, error: 'Unsupported' }
+      const res = await bridge.connection.removeEnterprisePlugin({ name: plugin.name })
+      if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
+      await controller.refreshStatus()
+      return res
+    },
+    onInstallAllPlugins: async () => {
+      if (typeof bridge.connection.installAllEnterprisePlugins !== 'function') {
+        return { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: ['Unsupported'] }
+      }
+      const res = await bridge.connection.installAllEnterprisePlugins()
+      if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
+      await controller.refreshStatus()
       return res
     },
     onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out') => bridge.connection.enterpriseAction(action),

@@ -21,9 +21,9 @@ import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { hostTokensCss } from '../shell-pages/tokens.ts'
 import {
-  API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, OAUTH_CLIENT_ID, pkceChallenge, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateDesiredState, validateEnrollment, verifyDocument,
-  type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type QuotaListResponse, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type WatchResponse,
+  type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PluginInstallPolicy, type QuotaListResponse, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type WatchResponse,
 } from '@dsmatrix/protocol'
 
 export interface SecretCodec {
@@ -266,6 +266,37 @@ async function mcpList(response: Response, chinese?: () => boolean): Promise<Com
         ...sourceProfiles !== undefined && sourceProfiles.length > 0 && { sourceProfiles },
         version: Number(item.version) || 1,
         updatedAt: String(item.updatedAt), installed: item.installed,
+      }
+    })
+}
+
+async function pluginList(response: Response, chinese?: () => boolean): Promise<CompanyPluginItem[]> {
+  const body = await response.json().catch(() => undefined) as { plugins?: unknown } | undefined
+  if (!Array.isArray(body?.plugins)) throw new SessionError('invalid-response', malformedServerMessage(chinese, 'the plugin list is malformed'))
+  const allowedDist = new Set<string>([...PLUGIN_INSTALL_POLICIES, 'optional'])
+  return body.plugins.filter((item): item is CompanyPluginItem => item !== null && typeof item === 'object'
+    && isValidPluginPackageName((item as CompanyPluginItem).name)
+    && isValidPluginSpec((item as CompanyPluginItem).name, (item as CompanyPluginItem).spec)
+    && typeof (item as CompanyPluginItem).title === 'string')
+    .map((item) => {
+      const sourceProfiles = Array.isArray(item.sourceProfiles)
+        ? item.sourceProfiles.filter((name): name is string => typeof name === 'string' && name.trim() !== '').slice(0, 12)
+        : undefined
+      const distribution: PluginInstallPolicy | 'optional' = typeof item.distribution === 'string' && allowedDist.has(item.distribution)
+        ? item.distribution as PluginInstallPolicy | 'optional'
+        : 'exact'
+      const sourceType: CompanyPluginItem['sourceType'] = item.sourceType === 'hosted' || item.sourceType === 'git' ? item.sourceType : 'npm'
+      return {
+        name: item.name,
+        title: item.title.slice(0, 200),
+        ...typeof item.description === 'string' && { description: item.description.slice(0, 1000) },
+        version: typeof item.version === 'string' ? item.version.slice(0, 120) : '',
+        spec: item.spec,
+        distribution,
+        ...sourceProfiles !== undefined && sourceProfiles.length > 0 && { sourceProfiles },
+        sourceType,
+        ...isValidPluginRegistryUrl(item.registry) && { registry: item.registry },
+        ...item.featured === true && { featured: true },
       }
     })
 }
@@ -788,6 +819,18 @@ export class ServerSession {
         'The MCP request is invalid. Refresh and try again; if it still fails, contact your administrator/IT.'), 'not an MCP id'))
     }
     return mcpList(await this.call('PUT', API.mcp + '/' + id + '/subscription', { installed }), this.options.chinese)
+  }
+
+  /** Company plugins configured via profiles and approved in the organisation's market. */
+  async listPlugins(): Promise<CompanyPluginItem[] | undefined> {
+    try {
+      return pluginList(await this.call('GET', API.plugins), this.options.chinese)
+    } catch (error) {
+      if (error instanceof SessionError && error.kind === 'network' && /HTTP 404\b/.test(error.message)) {
+        return undefined
+      }
+      throw error
+    }
   }
 
   async sendAudit(events: AuditEventInput[]): Promise<void> {
