@@ -1,7 +1,7 @@
 /**
  * The identity sources this deployment has: the sign-in connectors, and the
  * directory connector when an upstream directory is configured.
- * @module @dsh-desktop-pro/server/identity
+ * @module @dsmatrix/server/identity
  */
 
 import type { ServerConfig } from '../config.ts'

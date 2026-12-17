@@ -3,7 +3,7 @@
  *
  * Multiple keys are supported so key rotation can ship a new public key before
  * switching the signing private key in GitHub Actions.
- * @module @dsh-desktop-pro/protocol/agent-runtime-keys
+ * @module @dsmatrix/protocol/agent-runtime-keys
  */
 
 import type { PublicKeyRecord } from './signing.ts'

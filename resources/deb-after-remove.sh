@@ -7,10 +7,10 @@ case "${1:-remove}" in
     remove|purge) ;;
     *) exit 0 ;;
 esac
-if update-alternatives --query dsh-desktop >/dev/null 2>&1; then
-    update-alternatives --remove dsh-desktop '/opt/DSH Desktop Pro/dsh-desktop'
+if update-alternatives --query dsmatrix >/dev/null 2>&1; then
+    update-alternatives --remove dsmatrix '/opt/DSMatrix/dsmatrix'
 fi
-for profile_target in '/etc/apparmor.d/dsh-desktop-deb' '/etc/apparmor.d/dsh-desktop'; do
+for profile_target in '/etc/apparmor.d/dsmatrix-deb' '/etc/apparmor.d/dsmatrix'; do
     if [ -f "$profile_target" ]; then
         if command -v apparmor_parser >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1 && ! ischroot; then
             apparmor_parser --remove "$profile_target" || true

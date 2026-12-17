@@ -99,21 +99,25 @@ export interface ConnectionStatus {
   lastError?: string
   runtimeSource?: 'bundled'
   installedDshVersion?: string
-  dshDataMode?: 'shared' | 'isolated'
   dshDataHome?: string
-  dshDataModeSelectable?: boolean
+  dshHomeOverridden?: boolean
   trayIconEnabled?: boolean
   networkProxyMode?: 'system' | 'direct' | 'custom'
   networkProxyUrl?: string
   resolvedSystemProxy?: string
   pluginRegistryMode?: 'auto' | 'npmmirror' | 'official' | 'custom'
   pluginRegistryUrl?: string
-  dshDataFallbackReason?: 'plugin-compatibility'
-  dshDataFallbackPlugin?: string
-  dshDataFallbackPlugins?: string[]
   bundledMarketEnabled?: boolean
   marketRestartAvailable?: boolean
   bundledMarketInstallation?: MarketInstallation
+  legacyImport?: {
+    settingsPath: string
+    sourceDataDir: string | null
+    sourceMode: 'isolated' | 'shared' | 'settings-only'
+    estimatedBytes: number
+  } | null
+  legacyBackupDirs?: string[]
+  legacyImportRemovedPlugins?: string[]
   legacyAgentRuntimePresent?: boolean
   legacyAgentRuntimeDir?: string
   agentRuntime?: AgentRuntimeDiagnosticsView
@@ -184,7 +188,18 @@ export interface DesktopBridge {
     setPluginRegistry?(payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; error?: string }>
     setBundledMarketEnabled(enabled: boolean): Promise<{ enabled: boolean }>
     setTrayIconEnabled?(enabled: boolean): Promise<{ saved: boolean; trayIconEnabled: boolean; error?: string }>
-    setDshDataMode(mode: 'shared' | 'isolated'): Promise<{ saved: boolean; dshDataMode: 'shared' | 'isolated'; applied?: boolean; error?: string }>
+    getLegacyImportInfo?(): Promise<{
+      detection: {
+        settingsPath: string
+        sourceDataDir: string | null
+        sourceMode: 'isolated' | 'shared' | 'settings-only'
+        estimatedBytes: number
+      } | null
+      backupDirs: string[]
+      removedPlugins: string[]
+    }>
+    requestLegacyImport?(): Promise<{ started: boolean; error?: string }>
+    dismissRemovedPlugins?(): Promise<{ ok: boolean }>
     subscribe?(listener: (status: ConnectionStatus) => void): () => void
   }
   agentRuntime?: {

@@ -31,18 +31,18 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: dsh
-          POSTGRES_PASSWORD: dsh
-          POSTGRES_DB: dsh
+          POSTGRES_USER: dsmatrix
+          POSTGRES_PASSWORD: dsmatrix
+          POSTGRES_DB: dsmatrix
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U dsh -d dsh"
+          --health-cmd "pg_isready -U dsmatrix -d dsmatrix"
           --health-interval 5s
           --health-retries 20
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      PGPASSWORD: dsh
+      PGPASSWORD: dsmatrix
 
     steps:
       - name: 检出 tag / Checkout tag
@@ -119,17 +119,17 @@ jobs:
 
       - name: 验证 PostgreSQL 服务端 / Verify server on PostgreSQL
         run: |
-          for db in server gateway mcp_gateway market office_catalog preset_catalog oidc directory_feishu directory_dingtalk directory_wecom; do
-            psql -h 127.0.0.1 -U dsh -d dsh -c "CREATE DATABASE check_$db"
+          for db in server server_migrate gateway mcp_gateway market office_catalog preset_catalog oidc directory_feishu directory_dingtalk directory_wecom; do
+            psql -h 127.0.0.1 -U dsmatrix -d dsmatrix -c "CREATE DATABASE check_$db"
           done
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_server pnpm run check:server
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_gateway pnpm run check:gateway
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_mcp_gateway pnpm run check:mcp-gateway
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_market node scripts/check-market.mjs
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_office_catalog pnpm run check:office-catalog
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_preset_catalog pnpm run check:preset-catalog
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_oidc pnpm run check:oidc
-          DSH_CHECK_DATABASE_URL=postgres://dsh:dsh@127.0.0.1:5432/check_directory pnpm run check:directory
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_server DSMATRIX_CHECK_MIGRATE_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_server_migrate pnpm run check:server
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_gateway pnpm run check:gateway
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_mcp_gateway pnpm run check:mcp-gateway
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_market node scripts/check-market.mjs
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_office_catalog pnpm run check:office-catalog
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_preset_catalog pnpm run check:preset-catalog
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_oidc pnpm run check:oidc
+          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_directory pnpm run check:directory
 
   docker:
     name: 构建并推送服务端镜像 / Build & push server Docker image
@@ -162,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          IMAGE="ghcr.io/$OWNER_LOWER/dsh-desktop-pro-server"
+          IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-server"
           ARGS=(-f apps/server/Dockerfile -t "$IMAGE:$RELEASE_VERSION")
           if [[ "$IS_PRERELEASE" != "true" ]]; then
             ARGS+=(-t "$IMAGE:latest")
@@ -203,7 +203,7 @@ jobs:
         run: |
           set -euo pipefail
           OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          IMAGE="ghcr.io/$OWNER_LOWER/dsh-desktop-pro-server"
+          IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-server"
           node scripts/write-console-release-notes.mjs \
             --version "$RELEASE_VERSION" \
             --changelog apps/console/CHANGELOG.md \
@@ -212,13 +212,13 @@ jobs:
 
           # Keep desktop client's /releases/latest feed pointing strictly to `v*` releases.
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            EDIT_FLAGS=(--title "DSH Desktop Pro Console & Server v$RELEASE_VERSION" --notes-file release-notes.md --latest=false)
+            EDIT_FLAGS=(--title "DSMatrix Console & Server v$RELEASE_VERSION" --notes-file release-notes.md --latest=false)
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               EDIT_FLAGS+=(--prerelease)
             fi
             gh release edit "$RELEASE_TAG" "${EDIT_FLAGS[@]}"
           else
-            CREATE_FLAGS=(--verify-tag --latest=false --title "DSH Desktop Pro Console & Server v$RELEASE_VERSION" --notes-file release-notes.md)
+            CREATE_FLAGS=(--verify-tag --latest=false --title "DSMatrix Console & Server v$RELEASE_VERSION" --notes-file release-notes.md)
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               CREATE_FLAGS+=(--prerelease)
             fi

@@ -14,7 +14,7 @@
  *
  * Self-contained on purpose: it is loaded by DSH's loader from a file path
  * and must not import anything from the client bundle.
- * @module dsh-desktop-pro/enterprise/policy-plugin
+ * @module dsmatrix/enterprise/policy-plugin
  */
 
 import { appendFileSync } from 'node:fs'
@@ -158,9 +158,11 @@ export function maskableNames(config: PolicyConfig | undefined, present: (name: 
   return denyList(config).filter(item => !UNMASKABLE.has(item) && present(item))
 }
 
-const MCP_GUARD_SYMBOL = Symbol.for('dsh-desktop-pro.mcp-guard')
-const SETTINGS_DOC_GUARD_SYMBOL = Symbol.for('dsh-desktop-pro.settings-doc-guard')
-const CREDENTIALS_GUARD_SYMBOL = Symbol.for('dsh-desktop-pro.credentials-guard')
+export const name = 'dsmatrix-policy'
+
+const MCP_GUARD_SYMBOL = Symbol.for('dsmatrix.mcp-guard')
+const SETTINGS_DOC_GUARD_SYMBOL = Symbol.for('dsmatrix.settings-doc-guard')
+const CREDENTIALS_GUARD_SYMBOL = Symbol.for('dsmatrix.credentials-guard')
 
 interface ConfigEditorGuardState {
   managed: ReadonlySet<string>

@@ -1,5 +1,5 @@
 /**
- * The built-in model gateway (`DSH_GATEWAY=direct`): an OpenAI-compatible
+ * The built-in model gateway (`DSMATRIX_GATEWAY=direct`): an OpenAI-compatible
  * endpoint at `<public URL>/llm/v1`. For each request it
  *
  * 1. checks the key of the person's device — a revoked device or a disabled
@@ -9,7 +9,7 @@
  *    or sends it to a cheaper model when the limit says so;
  * 4. looks the model up in the catalog to find its upstream and the name that
  *    upstream knows it by (a model not in the catalog goes to the
- *    `DSH_UPSTREAM_URL` upstream unchanged);
+ *    `DSMATRIX_UPSTREAM_URL` upstream unchanged);
  * 5. forwards it with the organisation's key and passes the reply through,
  *    streamed or not;
  * 6. records the request: tokens, cost, time to first token, how it ended.
@@ -18,12 +18,12 @@
  * gateway stops forwarding while requests cannot be recorded. Each person may
  * run a bounded number of requests at once, and a slow reader slows the
  * upstream read instead of filling this process's memory.
- * @module @dsh-desktop-pro/server/proxy
+ * @module @dsmatrix/server/proxy
  */
 
 import { Readable } from 'node:stream'
 import type { ServerResponse } from 'node:http'
-import { mergeProfiles } from '@dsh-desktop-pro/protocol'
+import { mergeProfiles } from '@dsmatrix/protocol'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
@@ -91,7 +91,7 @@ function formatResetZh(resetMs: number, timeZone: string): string {
 /** The person behind a device gateway key; undefined when the key, the device, the person or its idle session is no longer active. */
 export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: Auth): Promise<{ person: User; deviceId: string } | undefined> {
   const key = bearer(ctx.req) ?? String(ctx.req.headers['x-api-key'] ?? '')
-  if (!key.startsWith('sk-dsh-')) return undefined
+  if (!key.startsWith('sk-dsmatrix-')) return undefined
   const row = await store.db.get<{ user_id: string; device_id: string | null; device_status: string | null }>(
     'SELECT k.user_id AS user_id, k.device_id AS device_id, d.status AS device_status FROM proxy_keys k LEFT JOIN devices d ON d.id = k.device_id AND d.tenant_id = k.tenant_id WHERE k.key_hash = $1 AND k.tenant_id = $2',
     [sha256(key), store.tenantId])
@@ -145,7 +145,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
 
   router.get(PROXY_PREFIX + '/models', async (ctx) => {
     const found = (await caller(ctx))?.person
-    if (found === undefined) { openAiError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSH gateway key'); return }
+    if (found === undefined) { openAiError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSMatrix gateway key'); return }
     const catalog = new Map((await metering.models()).map(model => [model.id, model]))
     const models = (await allowedModels(found)).filter(id => catalog.get(id)?.enabled === true)
     ctx.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
@@ -156,7 +156,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
     router.post(PROXY_PREFIX + '/' + path, async (ctx) => {
       const startedAt = Date.now()
       const from = await caller(ctx)
-      if (from === undefined) { openAiError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSH gateway key'); return }
+      if (from === undefined) { openAiError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSMatrix gateway key'); return }
       const found = from.person
       const running = inFlight.get(found.id) ?? 0
       if (running >= gateway.maxConcurrent) {
@@ -281,7 +281,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         idle.disarm()
       }
       const type = upstream.headers.get('content-type') ?? 'application/json'
-      ctx.res.writeHead(upstream.status, { 'content-type': type, 'cache-control': 'no-store', ...fallbackFrom !== null && { 'x-dsh-fallback-model': model } })
+      ctx.res.writeHead(upstream.status, { 'content-type': type, 'cache-control': 'no-store', ...fallbackFrom !== null && { 'x-dsmatrix-fallback-model': model } })
       // Pass bytes through as they arrive; keep the tail to read usage and the end reason.
       let tail = ''
       let ttftMs: number | null = null

@@ -6,19 +6,19 @@
  *
  * - the runtime always runs from the bundled DSH (the version IT tested) in a
  *   separate data home under the client's own directory, so organisation
- *   data never mixes with a personal `~/.dsh` and signing out can remove it;
+ *   data never mixes with personal data and signing out can remove it;
  * - connection, runtime-source and data-environment settings are fixed;
  * - before each launch the accepted desired state is cached and the launcher
  *   applies it to the profile; after the runtime is up, plugin packages are
  *   synchronised and (server mode) the result is reported;
  * - in server mode the document is re-fetched every few minutes and applied
  *   live; a cached document keeps working offline within its grace period.
- * @module dsh-desktop-pro/enterprise/controller
+ * @module dsmatrix/enterprise/controller
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsh-desktop-pro/protocol'
+import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
 import type { ClientSettings } from '../client-settings.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
@@ -150,14 +150,14 @@ function cleanJoinCandidate(raw: string): string {
 }
 
 /**
- * Unwrap a `dsh-pro://join?...` deep-link or extract a join URL from a pasted
+ * Unwrap a `dsmatrix://join?...` deep-link or extract a join URL from a pasted
  * IM notification message while preserving the `#key=` fingerprint check code.
  */
 export function extractJoinAddressInput(input: string): string {
   const trimmed = input.trim()
   if (trimmed === '') return ''
-  // Custom protocol: dsh-pro://join?url=https%3A%2F%2F... or dsh-pro://join?server=...&key=...
-  const deepLinkMatch = /dsh-pro:\/\/join(?:[/?#][^\s]*)?/i.exec(trimmed)
+  // Custom protocol: dsmatrix://join?url=https%3A%2F%2F... or dsmatrix://join?server=...&key=...
+  const deepLinkMatch = /dsmatrix:\/\/join(?:[/?#][^\s]*)?/i.exec(trimmed)
   if (deepLinkMatch !== null) {
     try {
       const link = new URL(cleanJoinCandidate(deepLinkMatch[0]))
@@ -179,7 +179,7 @@ export function extractJoinAddressInput(input: string): string {
       }
     } catch { /* fall through to normal parsing */ }
   }
-  if (/^dsh-pro:\/\//i.test(trimmed)) {
+  if (/^dsmatrix:\/\//i.test(trimmed)) {
     return trimmed
   }
   // Multi-line or IM message containing an embedded http(s) URL (possibly with #key=...)
@@ -441,9 +441,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function callbackPage() {
     return {
       done: zh('登录成功', 'Signed in'),
-      doneDetail: zh('DSH Desktop Pro 已回到前台，可以关闭这个页面了。', 'DSH Desktop Pro is back in front. You can close this tab.'),
+      doneDetail: zh('DS矩阵 已回到前台，可以关闭这个页面了。', 'DSMatrix is back in front. You can close this tab.'),
       failed: zh('登录没有完成', 'Sign-in did not complete'),
-      failedDetail: zh('请回到 DSH Desktop Pro 重新登录。', 'Return to DSH Desktop Pro and sign in again.'),
+      failedDetail: zh('请回到 DS矩阵 重新登录。', 'Return to DSMatrix and sign in again.'),
       working: zh('正在完成登录…', 'Finishing sign-in…'),
       workingDetail: zh('正在确认账号并登记这台设备，请稍候。', 'Confirming your account and enrolling this device…'),
       lang: zh('zh-CN', 'en'),
@@ -1059,8 +1059,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   /** Enterprise mode fixes how the runtime is chosen and where its data lives. */
   function overlaySettings(settings: ClientSettings): ClientSettings {
-    if (!active()) return settings
-    return { ...settings, dshDataMode: 'isolated' }
+    return settings
   }
 
   function summarizePolicy(state: DesiredState | undefined): EnterpriseStatus['policy'] {

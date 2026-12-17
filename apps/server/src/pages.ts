@@ -4,7 +4,7 @@
  * client's sign-in look so people can tell where they are signing in.
  *
  * Served under `default-src 'none'`: styles are inline, images are inline SVG.
- * @module @dsh-desktop-pro/server/pages
+ * @module @dsmatrix/server/pages
  */
 
 import { escapeHtml } from './http.ts'
@@ -82,7 +82,7 @@ function page(lang: PageLanguage, title: string, body: string, host: string): st
   return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title><style>' + STYLE + '</style></head><body>'
     + '<main>' + body + '</main>'
-    + '<footer>' + LOCK + '<span>' + escapeHtml(host !== '' ? host : 'DSH Desktop Pro') + '</span></footer>'
+    + '<footer>' + LOCK + '<span>' + escapeHtml(host !== '' ? host : (lang === 'zh' ? 'DS矩阵' : 'DSMatrix')) + '</span></footer>'
     + '</body></html>'
 }
 
@@ -92,7 +92,7 @@ export interface SignInPageOptions {
   methods: Array<{ id: string; label: string; labels?: { zh: string; en: string } }>
   devLogin: boolean
   passwordLogin: boolean
-  /** `client` for DSH Desktop Pro, `console` for the management console. */
+  /** `client` for DSMatrix, `console` for the management console. */
   audience: 'client' | 'console'
   lang: PageLanguage
   host: string
@@ -125,7 +125,7 @@ export function signInPage(options: SignInPageOptions): string {
     + '<form method="post" action="/v1/auth/dev"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
     + '<input name="email" type="email" required placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (primary ? ' autofocus' : '') + '>'
     + '<button type="submit"' + (primary ? '' : ' class="secondary"') + '>' + t('继续', 'Continue') + '</button>'
-    + '<p class="help">' + t('评估入口，正式使用前请启用企业 SSO 或账号密码登录，并将 DSH_DEV_LOGIN 设为 0 后重启服务', 'Evaluation sign-in. Enable company SSO or password sign-in, then set DSH_DEV_LOGIN=0 and restart before production use.') + '</p></form>'
+    + '<p class="help">' + t('评估入口，正式使用前请启用企业 SSO 或账号密码登录，并将 DSMATRIX_DEV_LOGIN 设为 0 后重启服务', 'Evaluation sign-in. Enable company SSO or password sign-in, then set DSMATRIX_DEV_LOGIN=0 and restart before production use.') + '</p></form>'
   let content = ''
   if (preferred === 'password') {
     const others = (buttons !== '' ? '<div class="methods">' + buttons + '</div>' : '') + (options.devLogin ? renderDevForm(false) : '')

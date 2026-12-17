@@ -29,7 +29,7 @@
 function isDiagnosticKnob(upperKey) {
   if (upperKey === 'ELECTRON_RUN_AS_NODE') return true
   if (upperKey === 'DSH_HOME') return true
-  return upperKey.startsWith('DSH_DESKTOP_') || upperKey.startsWith('DSH_FIXTURE_')
+  return upperKey.startsWith('DSH_DESKTOP_') || upperKey.startsWith('DSH_FIXTURE_') || upperKey.startsWith('DSMATRIX_')
 }
 
 /** Render local test windows off-screen while preserving CI's native window behavior. */

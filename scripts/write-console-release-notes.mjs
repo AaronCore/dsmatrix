@@ -7,7 +7,7 @@
  *     --version 1.1.0 \
  *     --changelog apps/console/CHANGELOG.md \
  *     --out release-notes.md \
- *     [--image ghcr.io/bruc3van/dsh-desktop-pro-server]
+ *     [--image ghcr.io/bruc3van/dsmatrix-server]
  *
  * @module desktop/scripts/write-console-release-notes
  */
@@ -18,7 +18,7 @@ const args = parseArgs(process.argv.slice(2))
 const version = (args.version ?? '').replace(/^(?:console-)?v/i, '')
 const changelogPath = args.changelog ?? 'apps/console/CHANGELOG.md'
 const out = args.out
-const image = (args.image ?? 'ghcr.io/bruc3van/dsh-desktop-pro-server').replace(/\/+$/, '')
+const image = (args.image ?? 'ghcr.io/bruc3van/dsmatrix-server').replace(/\/+$/, '')
 
 if (version === '' || out === undefined) {
   throw new Error('usage: write-console-release-notes.mjs --version <version> --out <file> [--changelog apps/console/CHANGELOG.md] [--image <repo>]')

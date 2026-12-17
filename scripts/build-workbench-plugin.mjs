@@ -16,7 +16,7 @@ const LIB_DIR = join(OUT_DIR, 'lib')
 rmSync(OUT_DIR, { recursive: true, force: true })
 mkdirSync(LIB_DIR, { recursive: true })
 
-const PLUGIN_PACKAGE_NAME = '@dsh-desktop-pro/workbench-plugin'
+const PLUGIN_PACKAGE_NAME = '@dsmatrix/workbench-plugin'
 const DSH_EXTERNALS = ['@deepseek-ai/cordis', '@deepseek-ai/dsh-*']
 const CLIENT_EXTERNALS = [
   ...DSH_EXTERNALS,

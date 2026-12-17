@@ -11,7 +11,7 @@
  * Secrets at rest (refresh token, device private key) go through the
  * `SecretCodec` the caller supplies — Electron's safeStorage in the app. This
  * module has no Electron dependency, so it runs under plain Node in tests.
- * @module dsh-desktop-pro/enterprise/server-session
+ * @module dsmatrix/enterprise/server-session
  */
 
 import { createPrivateKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
@@ -21,10 +21,10 @@ import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { hostTokensCss } from '../shell-pages/tokens.ts'
 import {
-  API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, pkceChallenge, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, OAUTH_CLIENT_ID, pkceChallenge, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateDesiredState, validateEnrollment, verifyDocument,
   type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type QuotaListResponse, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type WatchResponse,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 
 export interface SecretCodec {
   /** Whether values are encrypted by the OS; false means file-permission protection only. */
@@ -197,7 +197,7 @@ function callbackDocument(tone: 'progress' | 'success' | 'error', title: string,
   const text = (value: string): string => value.replace(/[<>&"]/g, '')
   const color = tone === 'success' ? 'var(--dsw-alias-state-success-primary)' : tone === 'error' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-state-business-primary)'
   const icon = tone === 'success' ? CALLBACK_TICK : tone === 'error' ? CALLBACK_CROSS : CALLBACK_WAIT
-  return '<!doctype html><html lang="' + text(lang) + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark"><title>' + text(title) + ' · DSH Desktop Pro</title>'
+  return '<!doctype html><html lang="' + text(lang) + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark"><title>' + text(title) + ' · DSMatrix</title>'
     + '<style>' + hostTokensCss()
     + '*{box-sizing:border-box;margin:0}body{min-height:100vh;display:grid;place-items:center;padding:24px}'
     + 'main{width:min(380px,100%);background:var(--dsw-alias-settings-card-fill);border:0;border-radius:var(--dsw-radius-panel);box-shadow:var(--dsw-elevation-prominent);padding:32px 24px 24px;text-align:center}'
@@ -205,7 +205,7 @@ function callbackDocument(tone: 'progress' | 'success' | 'error', title: string,
     + 'h1{font-size:20px;line-height:28px;font-weight:500;color:var(--dsw-alias-label-primary)}p{margin-top:8px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary)}'
     + 'footer{margin-top:24px;padding-top:16px;border-top:.5px solid var(--dsw-alias-border-l2);font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}</style>'
     + '<main><div class="mark" id="callback-mark"><svg viewBox="0 0 24 24" aria-hidden="true" id="callback-icon">' + icon + '</svg></div>'
-    + '<h1 id="callback-title">' + text(title) + '</h1><p id="callback-detail"' + (detail === '' ? ' hidden' : '') + '>' + text(detail) + '</p><footer>DSH Desktop Pro</footer></main>'
+    + '<h1 id="callback-title">' + text(title) + '</h1><p id="callback-detail"' + (detail === '' ? ' hidden' : '') + '>' + text(detail) + '</p><footer>DSMatrix</footer></main>'
     + (close ? '</html>' : '')
 }
 
@@ -221,7 +221,7 @@ function javascriptString(value: string): string {
 
 function callbackFinishScript(ok: boolean, title: string, detail: string): string {
   return '<script>(()=>{const ok=' + JSON.stringify(ok) + ',title=' + javascriptString(title) + ',detail=' + javascriptString(detail) + ',tick=' + javascriptString(CALLBACK_TICK) + ',cross=' + javascriptString(CALLBACK_CROSS) + ';'
-    + 'document.title=title+" · DSH Desktop Pro";'
+    + 'document.title=title+" · DSMatrix";'
     + 'const mark=document.getElementById("callback-mark"),icon=document.getElementById("callback-icon"),heading=document.getElementById("callback-title"),note=document.getElementById("callback-detail");'
     + 'if(mark){const tone=ok?"var(--dsw-alias-state-success-primary)":"var(--dsw-alias-state-error-primary)";mark.style.color=tone;mark.style.background="color-mix(in srgb,"+tone+" 12%,transparent)"}'
     + 'if(icon)icon.innerHTML=ok?tick:cross;'
@@ -285,15 +285,15 @@ export async function discoverServer(server: string, fetchImpl: typeof fetch = f
   }
   if (!response.ok) {
     throw new SessionError('invalid-response', withDetail(zh(chinese,
-      '这个地址不是 DSH Desktop Pro 企业服务器。请向管理员/IT 索取完整的加入地址。',
-      'This address is not a DSH Desktop Pro organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSH Desktop Pro management server (HTTP ' + String(response.status) + ')'))
+      '这个地址不是 DSMatrix 企业服务器。请向管理员/IT 索取完整的加入地址。',
+      'This address is not a DSMatrix organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSMatrix management server (HTTP ' + String(response.status) + ')'))
   }
   const body = await response.json().catch(() => undefined) as Partial<DiscoveryResponse> | undefined
   const organization = body?.organization
   if (typeof body?.protocol !== 'number' || typeof organization?.id !== 'string' || typeof organization.name !== 'string') {
     throw new SessionError('invalid-response', withDetail(zh(chinese,
-      '这个地址不是 DSH Desktop Pro 企业服务器。请向管理员/IT 索取完整的加入地址。',
-      'This address is not a DSH Desktop Pro organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSH Desktop Pro management server'))
+      '这个地址不是 DSMatrix 企业服务器。请向管理员/IT 索取完整的加入地址。',
+      'This address is not a DSMatrix organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSMatrix management server'))
   }
   if (body.protocol !== PROTOCOL_VERSION) {
     throw new SessionError('invalid-response', withDetail(zh(chinese,
@@ -378,10 +378,10 @@ export class ServerSession {
     const copy = {
       done: 'Signed in',
       failed: 'Sign-in did not complete',
-      doneDetail: 'You can return to DSH Desktop Pro.',
-      failedDetail: 'Return to DSH Desktop Pro and sign in again.',
+      doneDetail: 'You can return to DSMatrix.',
+      failedDetail: 'Return to DSMatrix and sign in again.',
       working: 'Finishing sign-in…',
-      workingDetail: 'Keep this tab open while DSH Desktop Pro confirms your account and enrols this device.',
+      workingDetail: 'Keep this tab open while DSMatrix confirms your account and enrols this device.',
       lang: 'en',
       ...this.options.callbackPage,
     }
@@ -469,7 +469,7 @@ export class ServerSession {
           const port = typeof address === 'object' && address !== null ? address.port : 0
           const authorize = new URL(API.authorize, this.server)
           authorize.searchParams.set('response_type', 'code')
-          authorize.searchParams.set('client_id', 'dsh-desktop-pro')
+          authorize.searchParams.set('client_id', OAUTH_CLIENT_ID)
           authorize.searchParams.set('redirect_uri', 'http://127.0.0.1:' + String(port) + '/callback')
           authorize.searchParams.set('code_challenge', pkceChallenge(verifier))
           authorize.searchParams.set('code_challenge_method', 'S256')
@@ -483,7 +483,7 @@ export class ServerSession {
         })
       })
       const token = await this.tokenRequest({
-        grant_type: 'authorization_code', code: code.code, code_verifier: verifier, redirect_uri: code.redirectUri, client_id: 'dsh-desktop-pro',
+        grant_type: 'authorization_code', code: code.code, code_verifier: verifier, redirect_uri: code.redirectUri, client_id: OAUTH_CLIENT_ID,
       })
       this.acceptToken(token)
       await this.ensureEnrolled()
@@ -556,7 +556,7 @@ export class ServerSession {
     const session = this.readSession()
     if (session === undefined) throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'not signed in'))
     try {
-      this.acceptToken(await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: session.refreshToken, client_id: 'dsh-desktop-pro' }))
+      this.acceptToken(await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: session.refreshToken, client_id: OAUTH_CLIENT_ID }))
     } catch (error) {
       if (error instanceof SessionError && error.kind === 'sign-in-required') this.forgetSession()
       throw error

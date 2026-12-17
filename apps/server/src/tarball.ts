@@ -7,13 +7,13 @@
  * `version`, `dsh.bundle`), computes npm registry digests (`sha1`, `sha256`,
  * `sha512-...` SRI), and extracts optional display metadata (`title`,
  * `description`, inline icon) and unbundled external dependencies.
- * @module @dsh-desktop-pro/server/tarball
+ * @module @dsmatrix/server/tarball
  */
 
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import { gunzip } from 'node:zlib'
-import { validateSafeLogoSvg } from '@dsh-desktop-pro/protocol'
+import { validateSafeLogoSvg } from '@dsmatrix/protocol'
 import { HttpError } from './http.ts'
 
 const gunzipAsync = promisify(gunzip)

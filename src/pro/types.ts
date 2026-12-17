@@ -66,6 +66,7 @@ export interface ProExtensionHooks {
     syncWindowBranding(): void
   }
   aboutInfo(): { readonly productName: string; readonly detail: string }
+  brandName?(localeId: string): string
   recoveryArgs(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
   onFatalError?(error: unknown, source: string): boolean
   dispose(): void

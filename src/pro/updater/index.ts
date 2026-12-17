@@ -86,9 +86,9 @@ export interface HostUpdateControl {
   inspectQuit?: () => Promise<{ activeTasks: boolean; scheduledTasks: boolean }>
 }
 
-const DEFAULT_FEED_URL = 'https://github.com/bruc3van/dsh-desktop-pro/releases/latest/download/latest.json'
-const DEFAULT_GITHUB_API_URL = 'https://api.github.com/repos/bruc3van/dsh-desktop-pro/releases/latest'
-const RELEASES_PAGE_URL = 'https://github.com/bruc3van/dsh-desktop-pro/releases/latest'
+const DEFAULT_FEED_URL = 'https://github.com/bruc3van/dsmatrix/releases/latest/download/dsmatrix-latest.json'
+const DEFAULT_GITHUB_API_URL = 'https://api.github.com/repos/bruc3van/dsmatrix/releases/latest'
+const RELEASES_PAGE_URL = 'https://github.com/bruc3van/dsmatrix/releases/latest'
 const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
 
 async function sha256File(filePath: string): Promise<string> {
@@ -199,7 +199,7 @@ export class ProUpdater {
         ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
       })
       const urlName = decodeURIComponent(new URL(validatedDownloadUrl).pathname.split('/').pop() || '')
-      const fileName = safeDownloadFileName(urlName || `dsh-desktop-pro-${parsed.version}`)
+      const fileName = safeDownloadFileName(urlName || `dsmatrix-${parsed.version}`)
       this.info = {
         currentVersion: this.options.currentVersion,
         availableVersion: parsed.version,
@@ -227,7 +227,7 @@ export class ProUpdater {
     platforms: Record<string, { url: string; sha256?: string }>
   }> {
     const headers = {
-      'user-agent': `dsh-desktop-pro/${this.options.currentVersion}`,
+      'user-agent': `dsmatrix/${this.options.currentVersion}`,
       accept: 'application/json',
     }
     const res = await this.fetchImpl(feedUrl, { headers, signal: AbortSignal.timeout(20_000) })
@@ -434,7 +434,7 @@ export class ProUpdater {
       throw new Error(chinese ? '请先将应用移至可写的应用程序目录后再更新' : 'Move the app to a writable Applications folder before updating.')
     }
     accessSync(dirname(targetApp), constants.W_OK)
-    const stageDir = join(dirname(targetApp), `.dsh-update-${randomUUID().slice(0, 8)}`)
+    const stageDir = join(dirname(targetApp), `.dsmatrix-update-${randomUUID().slice(0, 8)}`)
     const mountDir = join(stageDir, 'image')
     mkdirSync(stageDir, { recursive: true })
     let mounted = false

@@ -607,7 +607,7 @@ export async function render(ctx) {
     body: table([
       { label: t('方式'), cell: method => h('div', {},
         h('div', { class: 'cell-title' }, method.labels?.[lang] ?? method.label),
-        method.id === 'dev' && h('div', { class: 'cell-sub' }, t('环境变量 DSH_DEV_LOGIN=1 控制，正式使用前需设为 0 并重启')),
+        method.id === 'dev' && h('div', { class: 'cell-sub' }, t('环境变量 DSMATRIX_DEV_LOGIN=1 控制，正式使用前需设为 0 并重启')),
         method.id === 'password' && h('div', { class: 'cell-sub' }, (method.scope === 'admins_only' || passwordLoginMode === 'admins_only')
           ? t('仅限管理员应急登录控制台，客户端不开放密码登录')
           : t('邮箱 + 本地密码，连续输错 5 次锁定 15 分钟'))) },

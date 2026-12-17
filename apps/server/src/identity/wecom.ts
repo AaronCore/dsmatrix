@@ -10,7 +10,7 @@
  *   app's visible range. Apps created after 2022-06-20 no longer receive
  *   e-mail, which is fine: nobody is identified by it here.
  * - The person's key on both sides is the `userid`.
- * @module @dsh-desktop-pro/server/identity/wecom
+ * @module @dsmatrix/server/identity/wecom
  */
 
 import { cachedToken, callJson, IdentityError, type DirectoryConnector, type DirectoryUser, type SignInConnector } from './types.ts'
@@ -56,7 +56,7 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
     } else if (code === '50002' || code === '60021') {
       message = '企业微信成员不在应用可见范围（' + code + '）：请把自建应用的「可见范围」设为全部成员，或至少覆盖需要同步的成员及其部门，再重试同步。'
     } else if (code === '60020') {
-      message = '企业微信服务器出口 IP 不可信（60020）：请把 DSH 服务端所在机器的公网出口 IP 加入企业微信应用的企业可信 IP / 可信 IP 配置，再重试同步。'
+      message = '企业微信服务器出口 IP 不可信（60020）：请把 DSMatrix 服务端所在机器的公网出口 IP 加入企业微信应用的企业可信 IP / 可信 IP 配置，再重试同步。'
     } else if (code === '48001' || code === '48002' || code === '48008' || code === '48009') {
       message = '企业微信通讯录 API 权限不足（' + code + '）：请确认使用的是企业自建应用的 Secret，而不是「通讯录同步」Secret；自建应用应通过可见范围读取通讯录。'
     } else if (code === '40001' || code === '40013') {

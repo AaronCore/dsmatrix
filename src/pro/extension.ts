@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -46,7 +46,7 @@ import {
   withdrawBundledPlugin,
 } from './bundled-market/index.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
-import { dshHomeForMode, normalizeDshDataMode, resolveClientHome, type DshDataMode } from './data-home.ts'
+import { resolveClientHome } from './data-home.ts'
 import { createEnterpriseController, type Readiness } from './enterprise/controller.ts'
 import { systemManagedDir } from './enterprise/managed-source.ts'
 import {
@@ -59,6 +59,20 @@ import {
 import { applyDesiredState, readManagedRequiredPlugins, WORKBENCH_PLUGIN_ID } from './enterprise/reconcile.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
+import {
+  clearPendingLegacyImport,
+  clearPendingPluginReinstall,
+  clearRemovedLegacyPlugins,
+  detectLegacyInstall,
+  hasPendingLegacyImport,
+  importLegacyData,
+  listLegacyBackupDirs,
+  readPendingPluginReinstall,
+  readRemovedLegacyPlugins,
+  writePendingLegacyImport,
+  writeRemovedLegacyPlugins,
+  type LegacyInstallDetection,
+} from './migration/legacy-import.ts'
 import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
   applySessionProxy,
@@ -156,7 +170,7 @@ export function createProExtension(): ProExtensionHooks {
   let pendingUpdatePresentation: ((presentation: ReturnType<typeof toDesktopUpdatePresentation>) => void) | undefined
   const pendingDeepLinks: string[] = []
   let drainingDeepLinks = false
-  let pendingLegacyConnectNotice = false
+  let cachedOnboardingLegacyImport: LegacyInstallDetection | null = null
   let fatalErrorShowing = false
   let enterpriseRetiring = false
   let signingOut = false
@@ -308,6 +322,56 @@ export function createProExtension(): ProExtensionHooks {
     },
   })
 
+  const runDshPluginCommand = async (
+    args: string[],
+    targetHome: string,
+    extraEnv?: Record<string, string | undefined>,
+  ): Promise<{ ok: boolean; output: string }> => {
+    const desktopCliEntry = activeRuntimeAnchor
+      ? join(dirname(dirname(activeRuntimeAnchor)), 'dsh-desktop-host', 'lib', 'cli.js')
+      : ''
+    const fallbackCliEntry = activeRuntimeAnchor ? join(dirname(activeRuntimeAnchor), 'lib', 'bin.js') : ''
+    const cliEntry = desktopCliEntry && existsSync(desktopCliEntry) ? desktopCliEntry : fallbackCliEntry
+    if (!cliEntry || !existsSync(cliEntry)) {
+      return { ok: false, output: 'bundled dsh CLI entry is unavailable' }
+    }
+    const settings = settingsStore.loadSettings()
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      DSH_HOME: targetHome,
+    }
+    const netEnv = runtimeNetworkEnv({
+      proxyMode: settings.networkProxyMode ?? 'system',
+      proxyUrl: settings.networkProxyUrl,
+      systemProxy: resolvedSystemProxy,
+      baseEnv,
+    })
+    const env: NodeJS.ProcessEnv = { ...baseEnv }
+    for (const [key, value] of Object.entries(netEnv)) {
+      if (value === undefined) Reflect.deleteProperty(env, key)
+      else env[key] = value
+    }
+    if (extraEnv !== undefined) {
+      for (const [key, value] of Object.entries(extraEnv)) {
+        if (value === undefined) Reflect.deleteProperty(env, key)
+        else env[key] = value
+      }
+    }
+    try {
+      const { stdout, stderr } = await runExecFile(process.execPath, ['--expose-internals', cliEntry, ...args], {
+        cwd: targetHome,
+        env,
+        timeout: 180_000,
+        windowsHide: true,
+      })
+      return { ok: true, output: `${stdout}${stderr}` }
+    } catch (error) {
+      const err = error as { stdout?: string; stderr?: string; message?: string }
+      return { ok: false, output: `${err.stdout ?? ''}${err.stderr ?? ''}${err.message ?? ''}` }
+    }
+  }
+
   const enterprise = createEnterpriseController({
     clientHome,
     managedDir: (!app.isPackaged ? process.env.DSH_DESKTOP_MANAGED_DIR?.trim() : undefined) || systemManagedDir(),
@@ -331,33 +395,7 @@ export function createProExtension(): ProExtensionHooks {
       if (target) bringWindowToFront(target)
       else if (process.platform === 'darwin') app.focus({ steal: true })
     },
-    runPluginCommand: async (args, cmdOptions) => {
-      const desktopCliEntry = activeRuntimeAnchor
-        ? join(dirname(dirname(activeRuntimeAnchor)), 'dsh-desktop-host', 'lib', 'cli.js')
-        : ''
-      const fallbackCliEntry = activeRuntimeAnchor ? join(dirname(activeRuntimeAnchor), 'lib', 'bin.js') : ''
-      const cliEntry = desktopCliEntry && existsSync(desktopCliEntry) ? desktopCliEntry : fallbackCliEntry
-      if (!cliEntry || !existsSync(cliEntry)) {
-        return { ok: false, output: 'bundled dsh CLI entry is unavailable' }
-      }
-      const targetHome = cmdOptions?.dshHome ?? enterprise.dshHome()
-      try {
-        const { stdout, stderr } = await runExecFile(process.execPath, ['--expose-internals', cliEntry, ...args], {
-          cwd: targetHome,
-          env: {
-            ...process.env,
-            ELECTRON_RUN_AS_NODE: '1',
-            DSH_HOME: targetHome,
-          },
-          timeout: 180_000,
-          windowsHide: true,
-        })
-        return { ok: true, output: `${stdout}${stderr}` }
-      } catch (error) {
-        const err = error as { stdout?: string; stderr?: string; message?: string }
-        return { ok: false, output: `${err.stdout ?? ''}${err.stderr ?? ''}${err.message ?? ''}` }
-      }
-    },
+    runPluginCommand: (args, cmdOptions) => runDshPluginCommand(args, cmdOptions?.dshHome ?? enterprise.dshHome()),
     dshVersion: () => activeBundledDshVersion,
     systemIdleSeconds: () => {
       try { return powerMonitor.getSystemIdleTime() } catch { return 0 }
@@ -409,7 +447,7 @@ export function createProExtension(): ProExtensionHooks {
   const macFolderAccess = createMacFolderAccessController({
     platform: process.platform,
     home: userHome,
-    dshHome: () => activeDshHome ?? join(userHome, '.dsh'),
+    dshHome: () => activeDshHome ?? join(clientHome, 'dsh'),
     managesRuntime: () => true,
     chinese: isChineseLocale,
     dismissed: () => settingsStore.loadSettings().macFolderAccessHintDismissed ?? [],
@@ -439,12 +477,11 @@ export function createProExtension(): ProExtensionHooks {
     },
   })
 
-  const computeEffectiveDshHome = (settings: ClientSettings, fallback: string): string => {
+  const computeEffectiveDshHome = (): string => {
     const envOverride = readDshEnvOverride()
     if (envOverride !== undefined) return envOverride
     if (enterprise.active()) return enterprise.dshHome()
-    const mode = settings.dshDataMode ?? 'shared'
-    return dshHomeForMode(mode, userHome, clientHome) || fallback
+    return join(clientHome, 'dsh')
   }
 
   const applyProxyToAllSessions = async (settings: ClientSettings): Promise<string | undefined> => {
@@ -525,9 +562,8 @@ export function createProExtension(): ProExtensionHooks {
 
   const buildStatusSnapshot = (): Record<string, unknown> => {
     const settings = settingsStore.loadSettings()
-    const dshHome = activeDshHome ?? computeEffectiveDshHome(settings, join(userHome, '.dsh'))
-    const dshDataModeSelectable = readDshEnvOverride() === undefined && !enterprise.active()
-    const dshDataMode: DshDataMode = enterprise.active() ? 'isolated' : normalizeDshDataMode(settings.dshDataMode)
+    const dshHome = activeDshHome ?? computeEffectiveDshHome()
+    const dshHomeOverridden = readDshEnvOverride() !== undefined
     const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
     const runtimeState = refreshActiveAgentRuntime(settings)
     const legacyCleanup = inspectLegacyAgentRuntime(clientHome)
@@ -563,9 +599,8 @@ export function createProExtension(): ProExtensionHooks {
       ...(lastError !== undefined ? { lastError } : {}),
       runtimeSource: 'bundled',
       installedDshVersion: activeBundledDshVersion,
-      dshDataMode,
       dshDataHome: dshHome,
-      dshDataModeSelectable,
+      dshHomeOverridden,
       trayIconEnabled: settings.trayIconEnabled !== false,
       networkProxyMode: normalizeDesktopProxyMode(settings.networkProxyMode),
       ...(settings.networkProxyUrl !== undefined
@@ -576,11 +611,12 @@ export function createProExtension(): ProExtensionHooks {
       ...(settings.pluginRegistryUrl !== undefined
         ? { pluginRegistryUrl: redactPluginRegistryUrlForDisplay(settings.pluginRegistryUrl) }
         : {}),
-      ...(settings.dshDataFallbackReason !== undefined ? { dshDataFallbackReason: settings.dshDataFallbackReason } : {}),
-      ...(settings.dshDataFallbackPlugins !== undefined ? { dshDataFallbackPlugins: settings.dshDataFallbackPlugins } : {}),
       bundledMarketEnabled: settings.bundledMarketDisabled !== true,
       marketRestartAvailable: true,
       bundledMarketInstallation: marketInstall,
+      legacyImport: cachedOnboardingLegacyImport,
+      legacyBackupDirs: listLegacyBackupDirs(clientHome),
+      legacyImportRemovedPlugins: readRemovedLegacyPlugins(clientHome),
       legacyAgentRuntimePresent: legacyCleanup.present,
       legacyAgentRuntimeDir: legacyCleanup.legacyDir,
       ...(diagnosticsView !== undefined ? { agentRuntime: diagnosticsView } : {}),
@@ -590,7 +626,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const resolveBrandName = (): string => {
     const appName = enterprise.active() ? enterprise.status().branding?.appName : undefined
-    return appName?.trim() || 'DSH Desktop Pro'
+    return appName?.trim() || (isChineseLocale() ? 'DS矩阵' : 'DSMatrix')
   }
 
   const buildAboutInfo = (): { readonly productName: string; readonly detail: string; readonly copyright: string } => {
@@ -650,14 +686,28 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const showBootSplash = (): void => {
-    if (mainWindowRaised || (splashWindow && !splashWindow.isDestroyed())) return
+  const showBootSplash = (statusText?: string): void => {
+    if (mainWindowRaised) return
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      if (statusText !== undefined) {
+        const html = renderBootSplashHtml({
+          chinese: isChineseLocale(),
+          dark: nativeTheme.shouldUseDarkColors,
+          brandName: resolveBrandName(),
+          version: desktopVersion,
+          statusText,
+        })
+        void splashWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+      }
+      return
+    }
     acquireBootKeepAlive()
     const html = renderBootSplashHtml({
       chinese: isChineseLocale(),
       dark: nativeTheme.shouldUseDarkColors,
       brandName: resolveBrandName(),
       version: desktopVersion,
+      ...(statusText !== undefined ? { statusText } : {}),
     })
     creatingInternalWindow = true
     let win: BrowserWindow
@@ -829,7 +879,7 @@ export function createProExtension(): ProExtensionHooks {
   const exportEnterpriseDiagnostics = async (): Promise<{ ok: boolean; error?: string }> => {
     const payload = JSON.stringify(enterprise.diagnostics(), null, 2)
     const { canceled, filePath } = await dialog.showSaveDialog({
-      defaultPath: `dsh-enterprise-diagnostics-${Date.now()}.json`,
+      defaultPath: `dsmatrix-enterprise-diagnostics-${Date.now()}.json`,
       filters: [{ name: 'JSON', extensions: ['json'] }],
     })
     if (canceled || !filePath) return { ok: false }
@@ -914,7 +964,7 @@ export function createProExtension(): ProExtensionHooks {
   const renderShellRouteHtml = (route: string): string | undefined => {
     const dark = nativeTheme.shouldUseDarkColors
     const chinese = isChineseLocale()
-    if (route === 'onboarding') return renderOnboardingHtml({ chinese, dark })
+    if (route === 'onboarding') return renderOnboardingHtml({ chinese, dark, legacyImport: cachedOnboardingLegacyImport })
     if (route === 'error') {
       return renderErrorHtml({
         chinese,
@@ -953,8 +1003,7 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const disableThirdPartyPluginsSafely = (): void => {
-    const settings = settingsStore.loadSettings()
-    const dshHome = activeDshHome ?? computeEffectiveDshHome(settings, join(userHome, '.dsh'))
+    const dshHome = activeDshHome ?? computeEffectiveDshHome()
     const patchPath = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml')
     if (existsSync(patchPath)) {
       const backupPath = `${patchPath}.backup-${String(Date.now())}`
@@ -1043,7 +1092,7 @@ export function createProExtension(): ProExtensionHooks {
         resolveResponse(value)
       }
       const handleActionUrl = (url: string): boolean => {
-        const match = /^dsh-pro-confirm:(\d+)$/.exec(url)
+        const match = /^dsmatrix-confirm:(\d+)$/.exec(url)
         if (!match) return false
         const index = Number(match[1])
         if (Number.isInteger(index) && index >= 0 && index < options.buttons.length) {
@@ -1148,7 +1197,7 @@ export function createProExtension(): ProExtensionHooks {
       let win: BrowserWindow
       try {
         const width = route === 'onboarding' ? 820 : 560
-        const height = route === 'onboarding' ? 560 : route === 'update' ? 500 : 460
+        const height = route === 'onboarding' ? (cachedOnboardingLegacyImport ? 650 : 560) : route === 'update' ? 500 : 460
         win = new BrowserWindow({
           width,
           height,
@@ -1520,7 +1569,7 @@ export function createProExtension(): ProExtensionHooks {
           eyebrow: zh ? '客户端更新' : 'Client Update',
           title: zh ? '检查更新' : 'Check for Updates',
           message: zh ? '当前已是最新版本' : 'You are up to date',
-          detail: `DSH Desktop Pro v${desktopVersion}`,
+          detail: `${resolveBrandName()} v${desktopVersion}`,
           buttons: [{ label: zh ? '确定' : 'OK', variant: 'primary' }],
           defaultId: 0,
           cancelId: 0,
@@ -1561,8 +1610,8 @@ export function createProExtension(): ProExtensionHooks {
           ? (zh ? '（HTTP 明文连接，已附带公钥校验码）' : ' (Plain HTTP with verification code.)')
           : (zh ? '（HTTPS 连接，已核验组织公钥校验码）' : ' (HTTPS with verified organisation key check code.)')
       const detail = (zh
-        ? `会在浏览器里打开 ${server} 的登录页，使用你的企业账号登录。登录成功后客户端会重启并应用组织配置的模型、插件与工具权限，企业数据与个人 ~/.dsh 完全隔离。`
-        : `Your browser will open the sign-in page at ${server} for your organisation account. After signing in, the client restarts with organisation models, plugins, and policies, isolated from your personal ~/.dsh.`) + securityNote
+        ? `会在浏览器里打开 ${server} 的登录页，使用你的企业账号登录。登录成功后客户端会重启并应用组织配置的模型、插件与工具权限，企业数据与个人数据完全隔离。`
+        : `Your browser will open the sign-in page at ${server} for your organisation account. After signing in, the client restarts with organisation models, plugins, and policies, isolated from your personal data.`) + securityNote
       const response = await openShellConfirmModal({
         eyebrow: zh ? '加入企业组织' : 'Join Organisation',
         title: zh ? '加入企业组织' : 'Join Organisation',
@@ -1726,7 +1775,7 @@ export function createProExtension(): ProExtensionHooks {
       }
       const nextEnabled = enabled !== false
       settingsStore.patchSettings({ bundledMarketDisabled: !nextEnabled })
-      const dshHome = activeDshHome ?? computeEffectiveDshHome(settingsStore.loadSettings(), join(userHome, '.dsh'))
+      const dshHome = activeDshHome ?? computeEffectiveDshHome()
       if (nextEnabled) {
         clearBundledMarketUninstallRecord(dshHome, 'desktop')
         const { bundledMarketDir } = resolveResourceDirs()
@@ -1745,17 +1794,39 @@ export function createProExtension(): ProExtensionHooks {
       broadcastStatus()
       return { saved: true, trayIconEnabled: nextEnabled }
     })
-    ipcMain.handle(PRO_IPC.connectionSetDataMode, (event, mode: unknown) => {
+    ipcMain.handle(PRO_IPC.connectionGetLegacyImportInfo, async (event) => {
       assertProductSender(event)
-      if (readDshEnvOverride() !== undefined || enterprise.active()) {
-        return { saved: false, dshDataMode: 'isolated', error: 'Data directory mode is fixed' }
+      cachedOnboardingLegacyImport = enterprise.active() ? null : await detectLegacyInstall(userHome)
+      return {
+        detection: cachedOnboardingLegacyImport,
+        backupDirs: listLegacyBackupDirs(clientHome),
+        removedPlugins: readRemovedLegacyPlugins(clientHome),
       }
-      const nextMode = normalizeDshDataMode(mode)
-      settingsStore.patchSettings({ dshDataMode: nextMode })
-      activeDshHome = dshHomeForMode(nextMode, userHome, clientHome)
-      broadcastStatus()
+    })
+    ipcMain.handle(PRO_IPC.connectionRequestLegacyImport, async (event) => {
+      assertProductSender(event)
+      if (enterprise.active()) {
+        return {
+          started: false,
+          error: isChineseLocale() ? '企业模式下不支持导入旧版个人数据' : 'Legacy import is unavailable in enterprise mode',
+        }
+      }
+      const detected = await detectLegacyInstall(userHome)
+      if (detected === null) {
+        return {
+          started: false,
+          error: isChineseLocale() ? '未检测到可导入的旧版数据' : 'No legacy installation detected',
+        }
+      }
+      writePendingLegacyImport(clientHome)
       setImmediate(() => { relaunchClient() })
-      return { saved: true, dshDataMode: nextMode, applied: true }
+      return { started: true }
+    })
+    ipcMain.handle(PRO_IPC.connectionDismissRemovedPlugins, (event) => {
+      assertProductSender(event)
+      clearRemovedLegacyPlugins(clientHome)
+      broadcastStatus()
+      return { ok: true }
     })
     ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown, rawOptions?: unknown) => {
       assertProductSender(event)
@@ -2105,12 +2176,12 @@ export function createProExtension(): ProExtensionHooks {
       while (pendingDeepLinks.length > 0) {
         const nextUrl = pendingDeepLinks.shift()
         if (!nextUrl) continue
-        if (nextUrl.startsWith('dsh-pro://onboarding-enterprise')) {
+        if (nextUrl.startsWith('dsmatrix://onboarding-enterprise')) {
           activeShellEnterprise = {}
           await openShellModal('enterprise')
           continue
         }
-        if (nextUrl.startsWith('dsh-pro://')) {
+        if (nextUrl.startsWith('dsmatrix://')) {
           const result = await handleJoinOrganisation(nextUrl)
           if (result.saved) {
             relaunchClient()
@@ -2139,19 +2210,20 @@ export function createProExtension(): ProExtensionHooks {
   return {
     version: desktopVersion,
     currentDshHome: () => activeDshHome,
+    brandName: (localeId) => (localeId === 'zh-CN' ? 'DS矩阵' : 'DSMatrix'),
     singleInstance: {
       registerProtocol(focusPrimaryWindow, initialUrls) {
         if (initialUrls) {
           for (const url of initialUrls) {
-            if (url.startsWith('dsh-pro://')) pendingDeepLinks.push(url)
+            if (url.startsWith('dsmatrix://')) pendingDeepLinks.push(url)
           }
         }
         if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') {
-          app.setAsDefaultProtocolClient('dsh-pro')
+          app.setAsDefaultProtocolClient('dsmatrix')
         }
         app.on('open-url', (event, url) => {
           event.preventDefault()
-          if (url.startsWith('dsh-pro://')) {
+          if (url.startsWith('dsmatrix://')) {
             pendingDeepLinks.push(url)
             focusPrimaryWindow()
             void drainPendingDeepLinks()
@@ -2163,7 +2235,7 @@ export function createProExtension(): ProExtensionHooks {
         }
       },
       onSecondInstance(argv) {
-        const deepLink = argv?.find((arg) => arg.startsWith('dsh-pro://'))
+        const deepLink = argv?.find((arg) => arg.startsWith('dsmatrix://'))
         if (deepLink) {
           pendingDeepLinks.push(deepLink)
           void drainPendingDeepLinks()
@@ -2174,17 +2246,51 @@ export function createProExtension(): ProExtensionHooks {
     async beforeBoot(options) {
       activeBundledDshVersion = options.bundledDshVersion
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
-      const hasSettingsFile = settingsStore.hasSettingsFile()
-      const loaded = settingsStore.loadWithLegacyCheck()
-      if (loaded.migratedFromLegacyConnect && loaded.settings.legacyConnectNoticeShown !== true) {
-        settingsStore.patchSettings({ legacyConnectNoticeShown: true })
-        pendingLegacyConnectNotice = true
+
+      const runPendingOrSelectedLegacyImport = async (): Promise<void> => {
+        showBootSplash(isChineseLocale() ? '正在导入旧版数据…' : 'Importing legacy data…')
+        try {
+          await importLegacyData({
+            userHome,
+            clientHome,
+            chinese: isChineseLocale(),
+            log: (line) => { console.info(line) },
+          })
+        } catch (error) {
+          closeBootSplash()
+          const zh = isChineseLocale()
+          await openShellConfirmModal({
+            eyebrow: resolveBrandName(),
+            tone: 'warning',
+            title: zh ? '旧版数据导入未完成' : 'Legacy Data Import Failed',
+            message: zh ? '未能完成旧版数据导入，已保留当前数据继续启动' : 'Could not complete legacy import; starting with current data',
+            detail: error instanceof Error ? error.message : String(error),
+            buttons: [{ label: zh ? '继续启动' : 'Continue', variant: 'primary' }],
+            defaultId: 0,
+            cancelId: 0,
+          })
+        }
       }
-      resolvedSystemProxy = await applyProxyToAllSessions(loaded.settings)
+
+      if (hasPendingLegacyImport(clientHome)) {
+        if (enterprise.active()) {
+          clearPendingLegacyImport(clientHome)
+        } else {
+          await runPendingOrSelectedLegacyImport()
+        }
+      }
+
+      const hasSettingsFile = settingsStore.hasSettingsFile()
+      let settings = settingsStore.loadSettings()
+      resolvedSystemProxy = await applyProxyToAllSessions(settings)
+
+      if (!enterprise.active()) {
+        cachedOnboardingLegacyImport = await detectLegacyInstall(userHome)
+      }
 
       if (shouldShowOnboarding({
         hasSettingsFile,
-        onboardingCompleted: loaded.settings.onboardingCompleted,
+        onboardingCompleted: settings.onboardingCompleted,
         enterpriseActive: enterprise.active(),
         joinable: true,
         skipOnboarding: process.env.DSH_PRO_SKIP_ONBOARDING === '1',
@@ -2192,9 +2298,17 @@ export function createProExtension(): ProExtensionHooks {
         const choice = await openShellModal('onboarding')
         if (choice === 'personal') {
           settingsStore.patchSettings({ onboardingCompleted: true })
+          settings = settingsStore.loadSettings()
         } else if (choice === 'enterprise') {
           settingsStore.patchSettings({ onboardingCompleted: true })
           enterprise.reloadManagedSource()
+          settings = settingsStore.loadSettings()
+        } else if (choice === 'legacy-import') {
+          writePendingLegacyImport(clientHome)
+          await runPendingOrSelectedLegacyImport()
+          settings = settingsStore.loadSettings()
+          resolvedSystemProxy = await applyProxyToAllSessions(settings)
+          cachedOnboardingLegacyImport = await detectLegacyInstall(userHome)
         } else {
           closeBootSplash()
           releaseBootKeepAlive()
@@ -2257,7 +2371,7 @@ export function createProExtension(): ProExtensionHooks {
         }
       }
 
-      const dshHome = computeEffectiveDshHome(loaded.settings, options.defaultDshHome)
+      const dshHome = computeEffectiveDshHome()
       activeDshHome = dshHome
       const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
       const platformKey = currentRuntimePlatformKey()
@@ -2270,10 +2384,10 @@ export function createProExtension(): ProExtensionHooks {
           sha256: customPkg.sha256,
         }).catch((err: unknown) => { console.warn('[pro] custom agent runtime install failed:', err) })
       }
-      const resolvedRuntime = refreshActiveAgentRuntime(loaded.settings, options.defaultPrimaryRuntime)
+      const resolvedRuntime = refreshActiveAgentRuntime(settings, options.defaultPrimaryRuntime)
       lastEnterpriseRuntimeSig = enterpriseRuntimeSignature()
 
-      showBootSplash()
+      showBootSplash(isChineseLocale() ? '正在启动，请稍候…' : 'Starting, please wait…')
       return {
         dshHome,
         primaryRuntime: resolvedRuntime?.effectivePrimaryRuntime ?? options.defaultPrimaryRuntime,
@@ -2287,9 +2401,7 @@ export function createProExtension(): ProExtensionHooks {
 
       migrateWebProfileToDesktop({
         dshHome: options.dshHome,
-        mode: enterprise.active()
-          ? 'enterprise'
-          : (settings.dshDataMode === 'isolated' ? 'personal-isolated' : 'personal-shared'),
+        mode: enterprise.active() ? 'enterprise' : 'personal-isolated',
       })
 
       if (enterprise.active()) {
@@ -2305,6 +2417,80 @@ export function createProExtension(): ProExtensionHooks {
         return
       }
 
+      const pendingReinstall = readPendingPluginReinstall(clientHome)
+      if (pendingReinstall.length > 0) {
+        showBootSplash(isChineseLocale() ? '正在重新安装插件…' : 'Reinstalling plugins…')
+        const profileDir = join(options.dshHome, 'profiles', 'desktop')
+        const overlayCfg = buildPluginManagerOverlayConfig({
+          enterpriseActive: false,
+          chinese: isChineseLocale(),
+          registryMode: settings.pluginRegistryMode ?? 'auto',
+          registryUrl: settings.pluginRegistryUrl,
+          userNpmRegistry: readUserNpmRegistry(userHome, profileDir, process.env),
+        })
+        const configuredRegistry = typeof overlayCfg?.['registry'] === 'string' && overlayCfg['registry'].trim() !== ''
+          ? overlayCfg['registry'].trim()
+          : undefined
+        const registryEnv = configuredRegistry !== undefined ? { npm_config_registry: configuredRegistry } : undefined
+        const registryArgs = configuredRegistry !== undefined ? [`--registry=${configuredRegistry}`] : []
+        let keepPendingForRetry = false
+        try {
+          const batchResult = await runDshPluginCommand(
+            ['plugin', '--profile', 'desktop', 'install', ...registryArgs],
+            options.dshHome,
+            registryEnv,
+          )
+          let missing = pendingReinstall.filter((pkg) => !existsSync(join(profileDir, 'node_modules', ...pkg.split('/'))))
+          if (!batchResult.ok && missing.length > 0) {
+            const networkUnavailable = /\b(ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ERR_PNPM_FETCH|EAI_NONAME)\b/i.test(batchResult.output)
+            if (networkUnavailable && missing.length === pendingReinstall.length) {
+              keepPendingForRetry = true
+              console.warn('[pro] deferred legacy plugin reinstall while offline')
+            } else {
+              const confirmedMissing: string[] = []
+              for (const pkg of missing) {
+                const singleRes = await runDshPluginCommand(
+                  ['plugin', '--profile', 'desktop', 'install', pkg, ...registryArgs],
+                  options.dshHome,
+                  registryEnv,
+                )
+                if (!singleRes.ok || !existsSync(join(profileDir, 'node_modules', ...pkg.split('/')))) {
+                  confirmedMissing.push(pkg)
+                }
+              }
+              missing = confirmedMissing
+            }
+          }
+          if (!keepPendingForRetry && missing.length > 0) {
+            const pkgPath = join(profileDir, 'package.json')
+            if (existsSync(pkgPath)) {
+              const rawPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+              const missingSet = new Set(missing)
+              if (rawPkg['dependencies'] && typeof rawPkg['dependencies'] === 'object') {
+                for (const name of missing) {
+                  Reflect.deleteProperty(rawPkg['dependencies'] as Record<string, unknown>, name)
+                }
+              }
+              if (rawPkg['optionalDependencies'] && typeof rawPkg['optionalDependencies'] === 'object') {
+                for (const name of missing) {
+                  Reflect.deleteProperty(rawPkg['optionalDependencies'] as Record<string, unknown>, name)
+                }
+              }
+              const dshMeta = rawPkg['dsh'] as { profile?: { bundles?: unknown } } | undefined
+              if (Array.isArray(dshMeta?.profile?.bundles)) {
+                dshMeta.profile.bundles = dshMeta.profile.bundles.filter((b) => typeof b !== 'string' || !missingSet.has(b))
+              }
+              writeAtomicFile(pkgPath, `${JSON.stringify(rawPkg, null, 2)}\n`)
+            }
+            writeRemovedLegacyPlugins(clientHome, missing)
+          }
+        } finally {
+          if (!keepPendingForRetry) {
+            clearPendingPluginReinstall(clientHome)
+          }
+        }
+      }
+
       const { bundledMarketDir } = resolveResourceDirs()
       seatBundledMarketForDesktop({
         dshHome: options.dshHome,
@@ -2316,7 +2502,7 @@ export function createProExtension(): ProExtensionHooks {
     },
     hostLaunchOptions(base) {
       const settings = settingsStore.loadSettings()
-      const dshHome = activeDshHome ?? computeEffectiveDshHome(settings, join(userHome, '.dsh'))
+      const dshHome = activeDshHome ?? computeEffectiveDshHome()
       const profileDir = join(dshHome, 'profiles', 'desktop')
       const networkConfig = buildPluginManagerOverlayConfig({
         enterpriseActive: enterprise.active(),
@@ -2338,7 +2524,7 @@ export function createProExtension(): ProExtensionHooks {
         patchFiles.push(writeRuntimeNetworkOverlayPatch(clientHome, networkConfig))
       }
       if (pluginOverlayRows.length > 0) {
-        writeAtomicFile(pluginsOverlayPath, `# Generated by DSH Desktop Pro on launch\n${dump(pluginOverlayRows, { lineWidth: -1 })}`)
+        writeAtomicFile(pluginsOverlayPath, `# Generated by DSMatrix on launch\n${dump(pluginOverlayRows, { lineWidth: -1 })}`)
         patchFiles.push(pluginsOverlayPath)
       }
       if (enterprise.active()) {
@@ -2451,23 +2637,6 @@ export function createProExtension(): ProExtensionHooks {
       syncWindowBranding()
       syncTray()
 
-      if (pendingLegacyConnectNotice) {
-        pendingLegacyConnectNotice = false
-        const zh = isChineseLocale()
-        const parent = context.getMainWindow()
-        void openShellConfirmModal({
-          eyebrow: 'DSH Desktop Pro',
-          title: zh ? '已切换为官方内置桌面运行时' : 'Switched to Official Built-in Desktop Runtime',
-          message: zh ? '已切换为官方内置桌面运行时' : 'Switched to Official Built-in Desktop Runtime',
-          detail: zh
-            ? '新版 DSH Desktop Pro 已升级为官方桌面内核架构，原有的自定义地址/连接模式设置已不再使用；你的工作区、对话与凭据已保留。'
-            : 'DSH Desktop Pro now uses the official built-in desktop runtime. Legacy custom Web UI connection settings are no longer used; your workspaces, sessions, and credentials have been preserved.',
-          buttons: [{ label: zh ? '知道了' : 'OK', variant: 'primary' }],
-          defaultId: 0,
-          cancelId: 0,
-          ...(parent && !parent.isDestroyed() ? { parentWindow: parent } : {}),
-        })
-      }
       if (pendingDeepLinks.length > 0) {
         void drainPendingDeepLinks()
       }

@@ -23,12 +23,12 @@ try {
   // 1. Missing web profile returns no-web-profile cleanly.
   const emptyHome = join(scratch, 'empty-home')
   mkdirSync(emptyHome, { recursive: true })
-  const emptyRes = migrateWebProfileToDesktop({ dshHome: emptyHome, mode: 'personal-shared' })
+  const emptyRes = migrateWebProfileToDesktop({ dshHome: emptyHome, mode: 'personal' })
   assert.equal(emptyRes.migrated, false)
   assert.equal(emptyRes.reason, 'no-web-profile')
 
-  // 2. Personal shared, personal isolated, and enterprise modes migrate cleanly without legacy node_modules/workspace/lock files.
-  for (const mode of ['personal-shared', 'personal-isolated', 'enterprise']) {
+  // 2. Personal and enterprise modes migrate cleanly without legacy node_modules/workspace/lock files.
+  for (const mode of ['personal', 'enterprise']) {
     const home = join(scratch, `home-${mode}`)
     const webDir = join(home, 'profiles', 'web')
     mkdirSync(join(webDir, 'node_modules', 'old-pkg'), { recursive: true })
@@ -104,7 +104,7 @@ try {
     const legacyPatch = '- id: mcp-manager\n  config:\n    servers:\n      my-local:\n        transport: stdio\n        command: npx\n'
     writeFileSync(join(webDir, 'cordis.patch.yml'), legacyPatch, 'utf8')
     writeFileSync(join(desktopDir, 'cordis.patch.yml'), '# Generated empty patch\n[]\n', 'utf8')
-    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-isolated' })
+    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal' })
     assert.equal(res.migrated, true)
     assert.ok(res.copiedEntries.includes('cordis.patch.yml'))
     assert.equal(readFileSync(join(desktopDir, 'cordis.patch.yml'), 'utf8'), legacyPatch)
@@ -119,13 +119,13 @@ try {
     mkdirSync(desktopDir, { recursive: true })
     writeFileSync(join(webDir, 'cordis.patch.yml'), 'not: a-yaml-list\n', 'utf8')
     writeFileSync(join(desktopDir, 'cordis.patch.yml'), '# Generated empty patch\n[]\n', 'utf8')
-    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-shared' })
+    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal' })
     assert.equal(res.migrated, true)
     assert.equal(res.copiedEntries.includes('cordis.patch.yml'), false)
     assert.equal(readFileSync(join(desktopDir, 'cordis.patch.yml'), 'utf8'), '# Generated empty patch\n[]\n')
   }
 
-  console.log('✓ check-web-to-desktop-migration ok (personal-shared, personal-isolated, enterprise, template-replace, corrupt-skip, idempotent)')
+  console.log('✓ check-web-to-desktop-migration ok (personal, enterprise, template-replace, corrupt-skip, idempotent)')
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

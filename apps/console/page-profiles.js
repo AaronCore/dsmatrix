@@ -64,7 +64,7 @@ function contentSummary(spec) {
   if (skillCount) parts.push(badge('Skill ' + skillCount, 'plain'))
   const mcpCount = (spec.mcp?.length ?? 0) + (spec.mcpLibrary?.length ?? 0)
   if (mcpCount) parts.push(badge('MCP ' + mcpCount, 'plain'))
-  if (spec.agentRuntime) parts.push(badge(t('Agent 运行环境'), 'plain'))
+  if (spec.agentRuntime) parts.push(badge(t('智能体环境'), 'plain'))
   if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
   return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
 }
@@ -388,7 +388,7 @@ export async function assignTargetProfilesDialog(ctx, { targetType, targetId, ta
 
 /** Unsaved drafts per profile, kept while switching tabs or across 401 re-login. */
 const drafts = new Map()
-const DRAFT_STORAGE_PREFIX = 'dsh-profile-draft:'
+const DRAFT_STORAGE_PREFIX = 'dsmatrix-profile-draft:'
 
 function draftContainsCredentials(draft) {
   const servers = draft.spec.mcp
@@ -670,7 +670,7 @@ function addRow(placeholder, onAdd, writable, validate) {
 function modelsTab(ctx, draft, changed, writable, catalog) {
   const spec = draft.spec
   const host = h('div')
-  const gatewayCredential = ctx.me.gatewayCredential ?? 'DSH_ORG_GATEWAY_KEY'
+  const gatewayCredential = ctx.me.gatewayCredential ?? 'DSMATRIX_ORG_GATEWAY_KEY'
   const catalogById = new Map(catalog.models.map(model => [model.id, model]))
   const providerNames = catalogProviderNames(catalog)
   const redraw = () => { changed(); host.replaceChildren(content()) }
@@ -701,7 +701,7 @@ function modelsTab(ctx, draft, changed, writable, catalog) {
         ? [button(t('选择模型'), { kind: 'small', iconName: 'cpu', onclick: () => busy(null, () => pickFromCatalog(ctx, spec, gatewayCredential, catalog, redraw)) })]
         : [],
       body: [
-        ctx.me.gateway !== 'direct' && callout('info', t('从模型库选择模型需启用服务端内置托管（DSH_GATEWAY=direct）；现有模型配置仍可查看或移除')),
+        ctx.me.gateway !== 'direct' && callout('info', t('从模型库选择模型需启用服务端内置托管（DSMATRIX_GATEWAY=direct）；现有模型配置仍可查看或移除')),
         rows.length === 0
           ? h('p', { class: 'muted' }, t('未指定模型。员工需在客户端自行配置模型与 API Key'))
           : [
@@ -1297,7 +1297,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
     }
 
     return panel({
-      title: t('Agent 运行环境'),
+      title: t('智能体环境'),
       description: t('控制员工电脑上 Agent 执行 Python 脚本及办公库时的运行时来源；企业模式默认与个人版一致，优先使用本机 Python 3.10+，缺少时自动使用内置运行时'),
       body: [
         field(
@@ -1368,7 +1368,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
             if (event.target.value === '') delete current.updates.feedUrl; else current.updates.feedUrl = event.target.value
             if (Object.keys(current.updates).length === 0) delete current.updates
             changed()
-          } }), t('内网更新镜像的 latest.json 地址')),
+          } }), t('内网更新镜像的 dsmatrix-latest.json 地址')),
           field(t('自动检查更新'), autoCheckSelect, t('关闭后客户端不再自动提示更新，由 IT 统一升级')),
           field(t('离线宽限（天）'), graceInput, t('无法连接服务端时，允许继续使用本地缓存配置的天数'), graceError)),
         h('div', { class: 'field-row' },
@@ -1506,7 +1506,7 @@ function replaceRouteModels(spec, key, models) {
 /** Build a shared company gateway provider route from enabled catalog models, reusing an existing route key if present. */
 export function companyModelRoute(ctx, catalog, profiles = []) {
   if (ctx.me.gateway !== 'direct' || !ctx.me.gatewayUrl) return undefined
-  const gatewayCredential = ctx.me.gatewayCredential ?? 'DSH_ORG_GATEWAY_KEY'
+  const gatewayCredential = ctx.me.gatewayCredential ?? 'DSMATRIX_ORG_GATEWAY_KEY'
   const upstreamNames = catalogProviderNames(catalog)
   const available = (catalog.models ?? []).filter(model => model.enabled && upstreamNames.has(model.upstreamId))
   if (available.length === 0) return undefined

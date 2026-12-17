@@ -7,7 +7,7 @@
  * enrollment and refuses any document whose signature does not verify against
  * a pinned key — so a compromised network path or a tampered cache cannot
  * hand it a different configuration.
- * @module @dsh-desktop-pro/protocol/signing
+ * @module @dsmatrix/protocol/signing
  */
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from 'node:crypto'

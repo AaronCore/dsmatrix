@@ -1,16 +1,16 @@
 {
-  "name": "dsh-desktop-pro",
-  "description": "让 Agent 安全常驻桌面的独立 DeepSeek Harness 客户端：官方 Web UI 原封不动，长任务常驻后台，开箱即订阅精选插件 / Independent desktop client that keeps dsh agents resident and secure: the official Web UI untouched, long tasks alive in the tray, a curated plugin index subscribed out of the box",
+  "name": "dsmatrix",
+  "description": "DSMatrix（DS矩阵）桌面客户端：保留完整工作体验，支持系统托盘常驻、插件生态与企业组织管理 / DSMatrix desktop client with tray persistence, curated plugins, and enterprise governance",
   "version": "0.14.0-rc.9",
   "private": true,
   "type": "module",
   "main": ".build/pro-extension.mjs",
-  "desktopName": "dsh-desktop.desktop",
+  "desktopName": "dsmatrix.desktop",
   "author": "bruc3van",
-  "homepage": "https://github.com/bruc3van/dsh-desktop-pro#readme",
+  "homepage": "https://dsmatrix.app",
   "repository": {
     "type": "git",
-    "url": "https://github.com/bruc3van/dsh-desktop-pro.git"
+    "url": "https://github.com/bruc3van/dsmatrix.git"
   },
   "license": "Apache-2.0",
   "engines": {
@@ -33,6 +33,7 @@
     "check:pro": "node scripts/check-pro-extensions.mjs",
     "check:architecture": "node scripts/check-architecture-boundaries.mjs",
     "check:web-to-desktop-migration": "node scripts/check-web-to-desktop-migration.mjs",
+    "check:legacy-import": "node scripts/check-legacy-import.mjs",
     "check:workbench-plugin": "node scripts/check-workbench-plugin.mjs",
     "check:identity": "node scripts/check-identity.mjs",
     "check:dco": "node scripts/check-dco.mjs",
@@ -55,7 +56,7 @@
     "check:console": "node scripts/check-console-logic.mjs && node scripts/check-console-select.mjs && node scripts/check-console-login.mjs"
   },
   "devDependencies": {
-    "@dsh-desktop-pro/protocol": "workspace:*",
+    "@dsmatrix/protocol": "workspace:*",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.0.0",
     "@types/semver": "^7.8.0",

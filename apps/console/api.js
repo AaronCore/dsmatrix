@@ -53,7 +53,7 @@ export async function apiBinary(method, path, body, contentType = 'application/g
 }
 
 const KNOWN_ERRORS = {
-  invalid_token: t('初始令牌不正确，请核对服务端环境变量 DSH_BOOTSTRAP_TOKEN'),
+  invalid_token: t('初始令牌不正确，请核对服务端环境变量 DSMATRIX_BOOTSTRAP_TOKEN'),
   skill_id_taken: t('此 Skill ID 已存在，请换一个 ID 或打开已有 Skill 编辑'),
   binding_conflict: t('场景包分配已被其他操作更新，请刷新页面后重试'),
   mcp_credentials_changed_target: t('MCP 的连接目标已修改，请重新填写凭据'),
@@ -169,7 +169,7 @@ function describeError(code, status) {
     mcp_not_found: t('未找到该 MCP 服务'),
     mcp_not_optional: t('该 MCP 为全员下发，无法单独取消'),
     mcp_proxy_requires_http: t('仅远程 Streamable HTTP 类型的 MCP 支持开启服务端代理'),
-    mcp_proxy_requires_direct_gateway: t('仅内置托管模式（DSH_GATEWAY=direct）支持 MCP 服务端代理'),
+    mcp_proxy_requires_direct_gateway: t('仅内置托管模式（DSMATRIX_GATEWAY=direct）支持 MCP 服务端代理'),
     invalid_target_type: t('请选择有效的管控对象'),
     invalid_target_id: t('未找到目标 MCP 服务'),
     invalid_metric: t('MCP 额度仅支持按调用次数统计'),

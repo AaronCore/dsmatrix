@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { validateDesiredState } from '@dsh-desktop-pro/protocol'
+import { validateDesiredState } from '@dsmatrix/protocol'
 import { applyDesiredState } from './reconcile.ts'
 
 export const MANAGED_STATE_VARIABLE = 'DSH_DESKTOP_MANAGED_STATE'

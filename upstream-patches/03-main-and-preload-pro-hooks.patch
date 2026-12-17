@@ -11,8 +11,52 @@ index d763e90fb3..c03997733f 100644
      status(): Promise<DesktopUpdatePresentation>
      open(): Promise<void>
      subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void
+diff --git a/apps/desktop/src/locale.ts b/apps/desktop/src/locale.ts
+index ea261784b1..3d9e142a5c 100644
+--- a/apps/desktop/src/locale.ts
++++ b/apps/desktop/src/locale.ts
+@@ -1561,14 +1561,35 @@ export interface DesktopLocale {
+   readonly messages: DesktopMessages
+ }
+ 
++type DesktopBrandResolver = (id: DesktopLocale['id']) => string
++
++let desktopBrandResolver: DesktopBrandResolver | undefined
++const cachedBrandMessages = new Map<string, DesktopMessages>()
++
++export function setDesktopBrandResolver(resolver?: DesktopBrandResolver): void {
++  desktopBrandResolver = resolver
++  cachedBrandMessages.clear()
++}
++
+ /** Resolve Electron's locale to one shipped Desktop dictionary. */
+ export function resolveDesktopLocale(locale: string): DesktopLocale {
+   const primary = locale.toLowerCase().split('-')[0]
+-  if (primary !== undefined && Object.hasOwn(dictionaries, primary)) {
+-    const id = primary as keyof typeof dictionaries
+-    return { id: id === 'zh' ? 'zh-CN' : id, messages: dictionaries[id] }
++  const dictKey: keyof typeof dictionaries = primary !== undefined && Object.hasOwn(dictionaries, primary)
++    ? primary as keyof typeof dictionaries
++    : 'en'
++  const id: DesktopLocale['id'] = dictKey === 'zh' ? 'zh-CN' : dictKey
++  const base = dictionaries[dictKey]
++  if (!desktopBrandResolver) return { id, messages: base }
++  const brand = desktopBrandResolver(id)
++  const cacheKey = `${id}:${brand}`
++  let messages = cachedBrandMessages.get(cacheKey)
++  if (!messages) {
++    messages = Object.fromEntries(
++      Object.entries(base).map(([key, value]) => [key, value.replaceAll('DeepSeek Harness', brand)]),
++    ) as unknown as DesktopMessages
++    cachedBrandMessages.set(cacheKey, messages)
+   }
+-  return { id: 'en', messages: en }
++  return { id, messages }
+ }
+ 
+ /**
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index ede9ee2cb1..1662bbbc20 100644
+index ede9ee2cb1..cf09f5e784 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -27,7 +27,7 @@ import {
@@ -43,7 +87,7 @@ index ede9ee2cb1..1662bbbc20 100644
    exit: () => { quitWithoutConfirmation() },
 @@ -173,6 +174,7 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
  }
-
+ 
  function reportFatal(error: unknown, source: CrashReportSource): void {
 +  if (proHooks?.onFatalError?.(error, source) === true) { console.error(error); void persistCrashReport(error, source); return }
    console.error(error)
@@ -101,7 +145,7 @@ index ede9ee2cb1..1662bbbc20 100644
 @@ -836,7 +836,9 @@ async function main(): Promise<void> {
      window.once('closed', () => { resolve() })
    })
-
+ 
 +  const proBridge = proHooks?.brandingAndBridge({ getMainWindow: () => mainWindow, focusPrimaryWindow: () => { focusPrimaryWindow() }, stopHost: () => backend.stop(), restartHost: async () => { if (!quitting) { app.relaunch(); quitWithoutConfirmation() } }, quitWithoutConfirmation: () => { quitWithoutConfirmation() }, getHostState: () => ({ url: hostUrl, pid: backend.host !== undefined ? activeHost?.pid : undefined }), setHostUpdateControl: { updateTasks: a => backend.host?.updateTasks(a) ?? Promise.resolve(false), inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }) }, onUpdatePresentation: (p) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.updatesPresentation, p) }, appIconPath: development ? join(app.getAppPath(), 'resources', 'icon-windows.png') : join(process.resourcesPath, 'icon.png') })
    protocol.handle(SCHEME, (request) => {
 +    const proShell = proBridge?.handleShellRequest(request); if (proShell !== undefined) return proShell
@@ -156,14 +200,14 @@ index ede9ee2cb1..1662bbbc20 100644
      }
 @@ -1231,6 +1238,7 @@ async function main(): Promise<void> {
    }
-
+ 
    const automaticCheck = (): void => {
 +    if (!quitting && proHooks) { proHooks.updater.automaticCheck(); return }
      if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
      if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
    }
 @@ -1243,7 +1251,7 @@ async function main(): Promise<void> {
-
+ 
    const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
      : join(process.resourcesPath, 'icon.png')
 -  app.setAboutPanelOptions({
@@ -191,7 +235,7 @@ index ede9ee2cb1..1662bbbc20 100644
 @@ -1586,11 +1595,13 @@ async function main(): Promise<void> {
      window.focus()
    }
-
+ 
 +  if (proHooks) proHooks.singleInstance.registerProtocol(focusPrimaryWindow, earlyOpenUrls()); else { earlyOpenUrls()
    if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
    app.on('open-url', (event, url) => {
@@ -199,7 +243,7 @@ index ede9ee2cb1..1662bbbc20 100644
      if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
    })
 +  }
-
+ 
    app.on('activate', (_event, hasVisibleWindows) => {
      if (!hasVisibleWindows) focusPrimaryWindow()
 @@ -1606,6 +1617,7 @@ async function main(): Promise<void> {
@@ -234,31 +278,32 @@ index ede9ee2cb1..1662bbbc20 100644
 -  publishUpdate(updateState)
 +  if (!proHooks) publishUpdate(updateState)
  }
-
+ 
 -const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
 +const earlyOpenUrls = createEarlyOpenUrlBuffer(app)
 +const ownsDesktopInstance = claimDesktopSingleInstance(app, (argv, cwd) => { if (proHooks) proHooks.singleInstance.onSecondInstance(argv, cwd, focusPrimaryWindow); else focusPrimaryWindow() })
-
+ 
  if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
    const message = error instanceof Error ? error.message : String(error)
 diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
-index cf03e38c36..504779cf8a 100644
+index cf03e38c36..831c02d4e2 100644
 --- a/apps/desktop/src/paths.ts
 +++ b/apps/desktop/src/paths.ts
-@@ -1,7 +1,12 @@
+@@ -1,7 +1,13 @@
  /** Filesystem ownership for the Electron-managed desktop installation. */
-
+ 
 +import { existsSync } from 'node:fs'
  import { join } from 'node:path'
 +import { fileURLToPath } from 'node:url'
  import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 +import type { DesktopUpdatePresentation } from './ipc.ts'
++import { setDesktopBrandResolver } from './locale.ts'
 +
 +export { resolveDshHome }
-
+ 
  /** Stable desktop installation paths under the shared Harness home. */
  export interface DesktopPaths {
-@@ -20,3 +25,82 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
+@@ -20,3 +26,85 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
      lock: join(dshHome, 'profiles', 'desktop', 'lock'),
    }
  }
@@ -312,6 +357,7 @@ index cf03e38c36..504779cf8a 100644
 +    syncWindowBranding?(): void
 +  }
 +  aboutInfo?(): { readonly productName: string; readonly detail: string }
++  brandName?(localeId: string): string
 +  recoveryArgs?(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
 +  onFatalError?(error: unknown, source: string): boolean
 +  dispose(): void
@@ -323,7 +369,7 @@ index cf03e38c36..504779cf8a 100644
 +}): () => readonly string[] {
 +  const urls: string[] = []
 +  const listener = (event: { preventDefault(): void }, url: string): void => {
-+    if (url.startsWith('dsh-pro://')) {
++    if (url.startsWith('dsmatrix://')) {
 +      event.preventDefault()
 +      urls.push(url)
 +    }
@@ -339,7 +385,9 @@ index cf03e38c36..504779cf8a 100644
 +  const url = new URL('./pro-extension.mjs', import.meta.url)
 +  if (!existsSync(fileURLToPath(url))) return undefined
 +  const mod = await import(url.href) as { createProExtension?: () => ProExtensionHooks }
-+  return mod.createProExtension?.()
++  const hooks = mod.createProExtension?.()
++  if (hooks) setDesktopBrandResolver((id) => hooks.brandName?.(id) ?? (id === 'zh-CN' ? 'DS矩阵' : 'DSMatrix'))
++  return hooks
 +}
 diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
 index 89f2b18c16..7ed9bf5dd8 100644
@@ -348,7 +396,7 @@ index 89f2b18c16..7ed9bf5dd8 100644
 @@ -1,11 +1,9 @@
  import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
  /** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
-
+ 
 -import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
  import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
  import { contextBridge, ipcRenderer, webUtils } from 'electron'
@@ -384,7 +432,7 @@ index 89f2b18c16..7ed9bf5dd8 100644
 -    close: () => ipcRenderer.invoke(PLATFORM_IPC.close),
 -  })
  }
-
+ 
  markDocumentPlatform()
 @@ -133,6 +116,13 @@ syncWindowFullscreen()
  syncNativeTheme()
@@ -397,7 +445,7 @@ index 89f2b18c16..7ed9bf5dd8 100644
 +    if ((error as { code?: unknown }).code !== 'MODULE_NOT_FOUND') throw error
 +  }
 +}
-
+ 
  if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
    contextBridge.exposeInMainWorld('__DSH_LOCALE__', {
 diff --git a/apps/desktop/src/single-instance.ts b/apps/desktop/src/single-instance.ts
@@ -411,7 +459,7 @@ index 7911b46c5b..9e6c871491 100644
 -  on(event: 'second-instance', listener: () => void): unknown
 +  on(event: 'second-instance', listener: (event: unknown, argv: readonly string[], workingDirectory: string) => void): unknown
  }
-
+ 
  /**
 @@ -15,12 +15,12 @@ export interface DesktopSingleInstanceApplication {
   */
@@ -434,8 +482,8 @@ index e216554b56..78719be0d8 100644
 +++ b/apps/desktop/tests/preload-app.spec.ts
 @@ -314,32 +314,10 @@ it.each(['dsh-app://app/?next', 'dsh-app://app/#part', 'https://example.com/'])(
  })
-
-
+ 
+ 
 -it('exposes channel choices and scoped subscriptions without exposing updater objects', async () => {
 +it('omits upstream channel switching and platform overlay APIs under Pro preload', async () => {
    vi.stubGlobal('location', new URL('dsh-app://app/index.html'))

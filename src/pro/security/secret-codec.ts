@@ -70,14 +70,11 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
 
     if (needsAuthorization && deps.confirmAuthorization) {
       const answer = await deps.confirmAuthorization({
-        title: 'DSH Desktop Pro',
+        title: zh ? 'DS矩阵' : 'DSMatrix',
         message: zh ? '允许访问钥匙串' : 'Allow Keychain access',
-        detail: (zh
-          ? '客户端需要加密保存在本机的企业登录凭据。'
-          : 'The client needs to encrypt your organisation sign-in credentials on this Mac. ')
-          + (zh
-            ? `macOS 将请求访问「${deps.applicationName} Safe Storage」这一项。请在系统弹窗中点按「允许」。`
-            : `macOS will request access to the "${deps.applicationName} Safe Storage" item. Choose Allow in the system dialog.`),
+        detail: zh
+          ? '为了安全保存你的登录信息，macOS 会弹出一个钥匙串授权提示。这是本应用的正常操作，请点击「允许」。'
+          : `The client needs to encrypt your organisation sign-in credentials on this Mac. macOS will request access to the "${deps.applicationName} Safe Storage" item. Choose Allow in the system dialog.`,
         buttons: zh ? ['稍后', '继续'] : ['Not Now', 'Continue'],
         defaultId: 0,
         cancelId: 0,

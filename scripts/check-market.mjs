@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { build as esbuild } from 'esbuild'
-import { validateEnrollment } from '@dsh-desktop-pro/protocol'
+import { validateEnrollment } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { createSealer } from '../apps/server/src/crypto.ts'
@@ -108,10 +108,10 @@ await new Promise(resolve => indexServer.listen(0, '127.0.0.1', resolve))
 const indexBase = 'http://127.0.0.1:' + String(indexServer.address().port)
 
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'm'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'm'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
 })
-const app = await createApp({ config, db: await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
+const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
 const base = await app.listen()
 config.publicUrl = base
 

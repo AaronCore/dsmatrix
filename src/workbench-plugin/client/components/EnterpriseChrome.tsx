@@ -9,6 +9,7 @@ export interface EnterpriseStatusFooterProps {
   t: TranslateFn
   isChinese?: () => boolean
   onOpenWorkbench: (tab?: WorkbenchTabId) => void
+  onDismissRemovedPlugins?: () => void
 }
 
 type ToastTone = 'err' | 'warn' | 'info' | 'ok'
@@ -71,6 +72,7 @@ export function EnterpriseStatusFooter({
   t,
   isChinese,
   onOpenWorkbench,
+  onDismissRemovedPlugins,
 }: EnterpriseStatusFooterProps) {
   const status = useWorkbench(s => s.status)
   const quotas = useWorkbench(s => s.quotas)
@@ -184,6 +186,23 @@ export function EnterpriseStatusFooter({
         onDismiss: () => { setCompletedBanner(false) },
       })
     }
+  }
+
+  const removedLegacyPlugins = status?.legacyImportRemovedPlugins ?? []
+  if (removedLegacyPlugins.length > 0) {
+    items.push({
+      key: `legacy-removed-plugins:${removedLegacyPlugins.join(',')}`,
+      tone: 'warn',
+      title: t('set.legacy.removedTitle'),
+      description: removedLegacyPlugins.join(', '),
+      actionLabel: t('wb.footer.open'),
+      actionTab: isEnterprise ? 'client' : 'connection',
+      dismissible: true,
+      onDismiss: () => {
+        dismissKey(`legacy-removed-plugins:${removedLegacyPlugins.join(',')}`)
+        onDismissRemovedPlugins?.()
+      },
+    })
   }
 
   const activeKeysSig = items.map(i => i.key).join('\0')

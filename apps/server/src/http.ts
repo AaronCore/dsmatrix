@@ -1,7 +1,7 @@
 /**
  * A deliberately small HTTP layer on `node:http`: a path router, bounded JSON
  * and form bodies, cookies, and security headers on every response.
- * @module @dsh-desktop-pro/server/http
+ * @module @dsmatrix/server/http
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'

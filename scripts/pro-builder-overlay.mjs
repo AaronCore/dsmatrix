@@ -125,32 +125,32 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
   const proExtendInfo = {
     CFBundleLocalizations: ['en', 'zh_CN'],
     NSMicrophoneUsageDescription:
-      'DSH Desktop Pro 需要访问麦克风以进行语音转文字输入。/ DSH Desktop Pro uses your microphone to transcribe speech into message drafts.',
+      'DS矩阵需要访问麦克风以进行语音转文字输入。/ DSMatrix uses your microphone to transcribe speech into message drafts.',
     NSDesktopFolderUsageDescription:
-      'DSH Desktop Pro 需要访问桌面上的文件来完成你交给它的任务。/ DSH Desktop Pro needs Desktop files to carry out the tasks you give it.',
+      'DS矩阵需要访问桌面上的文件来完成你交给它的任务。/ DSMatrix needs Desktop files to carry out the tasks you give it.',
     NSDocumentsFolderUsageDescription:
-      'DSH Desktop Pro 需要访问「文稿」中的文件来完成你交给它的任务。/ DSH Desktop Pro needs Documents files to carry out the tasks you give it.',
+      'DS矩阵需要访问「文稿」中的文件来完成你交给它的任务。/ DSMatrix needs Documents files to carry out the tasks you give it.',
     NSDownloadsFolderUsageDescription:
-      'DSH Desktop Pro 需要访问「下载」中的文件来完成你交给它的任务。/ DSH Desktop Pro needs Downloads files to carry out the tasks you give it.',
+      'DS矩阵需要访问「下载」中的文件来完成你交给它的任务。/ DSMatrix needs Downloads files to carry out the tasks you give it.',
     NSRemovableVolumesUsageDescription:
-      'DSH Desktop Pro 需要访问可移动磁盘上的项目文件。/ DSH Desktop Pro needs project files stored on removable volumes.',
+      'DS矩阵需要访问可移动磁盘上的项目文件。/ DSMatrix needs project files stored on removable volumes.',
     NSNetworkVolumesUsageDescription:
-      'DSH Desktop Pro 需要访问网络位置上的项目文件。/ DSH Desktop Pro needs project files stored on network volumes.',
+      'DS矩阵需要访问网络位置上的项目文件。/ DSMatrix needs project files stored on network volumes.',
   }
 
   return {
     ...baseConfig,
-    appId: 'io.github.bruc3van.dsh-desktop',
-    productName: 'DSH Desktop Pro',
+    appId: 'app.dsmatrix.desktop',
+    productName: 'DSMatrix',
     copyright: `Copyright © ${new Date().getFullYear()} bruc3van`,
-    protocols: [{ name: 'DSH Desktop Pro Join Link', schemes: ['dsh-pro'] }],
+    protocols: [{ name: 'DSMatrix Join Link', schemes: ['dsmatrix'] }],
     electronLanguages: ['zh-CN', 'zh_CN', 'en-US', 'en'],
-    artifactName: `dsh-desktop-pro-\${version}-\${os}-\${arch}${artifactSuffix}.\${ext}`,
+    artifactName: `dsmatrix-\${version}-\${os}-\${arch}${artifactSuffix}.\${ext}`,
     // Distinct package name isolates userData and Electron single-instance lock from official DeepSeek Harness.
     extraMetadata: {
       ...(baseConfig.extraMetadata ?? {}),
-      name: 'dsh-desktop-pro',
-      productName: 'DSH Desktop Pro',
+      name: 'dsmatrix',
+      productName: 'DSMatrix',
       version: proVersion,
       ...(typeof proManifest.description === 'string' ? { description: proManifest.description } : {}),
       ...(typeof proManifest.homepage === 'string' ? { homepage: proManifest.homepage } : {}),
@@ -158,7 +158,7 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       ...(proManifest.author !== undefined ? { author: proManifest.author } : {}),
       ...(typeof proManifest.license === 'string' ? { license: proManifest.license } : {}),
       ...(typeof proManifest.desktopName === 'string' ? { desktopName: proManifest.desktopName } : {}),
-      dshDesktopAppId: 'io.github.bruc3van.dsh-desktop',
+      dshDesktopAppId: 'app.dsmatrix.desktop',
       dshProAppVersion: proVersion,
     },
     beforeBuild,
@@ -186,22 +186,22 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
     },
     linux: {
       ...(baseConfig.linux ?? {}),
-      executableName: 'dsh-desktop',
+      executableName: 'dsmatrix',
       syncDesktopName: true,
       icon: join(RESOURCES_DIR, 'icon-app.png'),
       category: 'Development',
       target: ['AppImage', 'deb'],
       desktop: {
         entry: {
-          StartupWMClass: 'dsh-desktop',
+          StartupWMClass: 'dsmatrix',
         },
       },
     },
     deb: {
       ...(baseConfig.deb ?? {}),
-      packageName: 'dsh-desktop',
+      packageName: 'dsmatrix',
       maintainer: 'bruc3van',
-      synopsis: 'Independent DeepSeek Harness desktop client',
+      synopsis: 'DSMatrix desktop client',
       packageCategory: 'devel',
       recommends: ['libayatana-appindicator3-1'],
       depends: [
@@ -220,8 +220,8 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       afterInstall: join(RESOURCES_DIR, 'deb-after-install.sh'),
       afterRemove: join(RESOURCES_DIR, 'deb-after-remove.sh'),
       fpm: [
-        join(RESOURCES_DIR, 'dsh-desktop-deb.apparmor') + '=/opt/DSH Desktop Pro/resources/apparmor-profile',
-        join(RESOURCES_DIR, 'linux-package-type') + '=/opt/DSH Desktop Pro/resources/package-type',
+        join(RESOURCES_DIR, 'dsmatrix-deb.apparmor') + '=/opt/DSMatrix/resources/apparmor-profile',
+        join(RESOURCES_DIR, 'linux-package-type') + '=/opt/DSMatrix/resources/package-type',
       ],
     },
     appImage: {

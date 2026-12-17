@@ -429,7 +429,7 @@ function mcpDialog(ctx, { item, preset, pasted } = {}, attributeKeys = []) {
               h('div', {},
                 h('div', { class: 'check-title' }, t('通过服务端代理（隐藏密钥并统计用量）')),
                 h('div', { class: 'check-desc' }, t('开启后，真实地址与密钥仅保存在服务端，客户端改由服务端转发请求，并支持权限校验、调用限额与用量统计')))),
-            ctx.me.gateway !== 'direct' ? t('仅内置托管模式（DSH_GATEWAY=direct）支持 MCP 服务端代理') : null),
+            ctx.me.gateway !== 'direct' ? t('仅内置托管模式（DSMATRIX_GATEWAY=direct）支持 MCP 服务端代理') : null),
             draft.proxy && field(t('透传员工身份头（服务端注入，防篡改）'), h('div', {},
               ...draft.identityHeaders.map((rule, index) => h('div', { class: 'field-row', style: 'grid-template-columns: 1fr 1.4fr auto auto; align-items: center; margin-bottom: 8px;' },
                 h('input', {

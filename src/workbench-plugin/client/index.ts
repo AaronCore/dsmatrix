@@ -6,8 +6,8 @@ import { en, zh } from './locales.ts'
 import { adoptStyles } from './styles.ts'
 import type { ConnectionStatus, CordisClientContext } from './types.ts'
 
-const NS = 'dshDesktopWorkbench'
-export const WORKBENCH_PANEL_ID = 'dsh-desktop-workbench'
+const NS = 'dsmatrixWorkbench'
+export const WORKBENCH_PANEL_ID = 'dsmatrix-workbench'
 
 export const inject = ['slots', 'locale', 'layout']
 
@@ -36,12 +36,12 @@ export function apply(ctx: CordisClientContext): void {
   // Electron's preload bridge; stay completely silent outside Electron.
   if (bridge === undefined) return
 
-  ctx.effect(() => adoptStyles(), 'dsh-desktop-workbench: styles')
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-desktop-workbench: dictionaries')
+  ctx.effect(() => adoptStyles(), 'dsmatrix-workbench: styles')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsmatrix-workbench: dictionaries')
   const t = ctx.locale.bind(NS)
 
   const controller = createWorkbenchController(bridge)
-  ctx.effect(() => () => { controller.dispose() }, 'dsh-desktop-workbench: controller')
+  ctx.effect(() => () => { controller.dispose() }, 'dsmatrix-workbench: controller')
   void controller.init()
 
   // Unified sidebar entry + main page for both Personal ("桌面设置") and Enterprise ("企业工作台").
@@ -227,12 +227,15 @@ export function apply(ctx: CordisClientContext): void {
       currentHasFooter = true
       disposeEnterpriseFooter = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
         name: 'shell.overlay',
-        id: 'dsh-desktop-pro.status-toast',
+        id: 'dsmatrix.status-toast',
         locale: NS,
         inject: () => ({
           hooks: { workbench: controller.store },
           isChinese: () => isChineseLocale(ctx),
           onOpenWorkbench: (tab?: WorkbenchTabId) => { openWorkbench(tab ?? 'overview') },
+          onDismissRemovedPlugins: () => {
+            void bridge.connection.dismissRemovedPlugins?.().then(() => controller.refreshStatus())
+          },
         }),
       }, EnterpriseStatusFooter))
     }
@@ -276,13 +279,13 @@ export function apply(ctx: CordisClientContext): void {
       lastNotifiedHasSidebar = undefined
       bridge.workbench?.notifyMounted({ mounted: false, hasSidebar: false })
     }
-  }, 'dsh-desktop-workbench: dynamic slots')
+  }, 'dsmatrix-workbench: dynamic slots')
 
   if (bridge.workbench?.onNavigate !== undefined) {
     ctx.effect(() => bridge.workbench?.onNavigate((payload) => {
       if ((payload.target === 'workbench' || payload.target === 'settings') && currentSidebarKey !== '' && currentSidebarKey !== 'loading') {
         openWorkbench(payload.tab)
       }
-    }), 'dsh-desktop-workbench: main navigation listener')
+    }), 'dsmatrix-workbench: main navigation listener')
   }
 }

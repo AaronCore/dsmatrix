@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { build } from 'esbuild'
-import { logoToSafeImageUrl, validateSafeLogoSvg } from '@dsh-desktop-pro/protocol'
+import { logoToSafeImageUrl, validateSafeLogoSvg } from '@dsmatrix/protocol'
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
 const PLUGIN_DIR = join(APP_DIR, '.build', 'workbench-plugin')
@@ -20,7 +20,7 @@ assert.ok(existsSync(join(PLUGIN_DIR, 'lib', 'index.js')), 'missing .build/workb
 assert.ok(existsSync(join(PLUGIN_DIR, 'lib', 'client.js')), 'missing .build/workbench-plugin/lib/client.js')
 
 const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
-assert.equal(manifest.name, '@dsh-desktop-pro/workbench-plugin')
+assert.equal(manifest.name, '@dsmatrix/workbench-plugin')
 assert.equal(manifest.dsh?.client?.platform, 'web')
 assert.equal(manifest.exports?.['./client'], './lib/client.js')
 
@@ -91,8 +91,8 @@ assert.equal(typeof hostModule.apply, 'function')
     enterprise: true,
     deny: ['bash'],
     managedMcps: ['corp'],
-    lockedIds: ['plugin-market', 'dsh-desktop-workbench'],
-    managedCredentials: ['DSH_ORG_KEY'],
+    lockedIds: ['plugin-market', 'dsmatrix-workbench'],
+    managedCredentials: ['DSMATRIX_ORG_KEY'],
     disableSettingsDocument: true,
   })
   assert.ok(injectedServices.includes('tools') && injectedServices.includes('configEditor') && injectedServices.includes('settingsController') && injectedServices.includes('credentialsController'))
@@ -102,22 +102,22 @@ assert.equal(typeof hostModule.apply, 'function')
   agentCreatedListener({ agent: { ctx: { tools: { restrict: (f) => { deniedRestricted = f.deny } } } } })
   assert.deepEqual(deniedRestricted, ['bash'])
   await assert.rejects(() => hostEditor.edit({ options: { id: 'plugin-market' } }, () => ({})), /插件索引源由企业管理/)
-  await assert.rejects(() => hostEditor.remove({ options: { id: 'dsh-desktop-workbench' } }), /dsh-desktop-workbench/)
+  await assert.rejects(() => hostEditor.remove({ options: { id: 'dsmatrix-workbench' } }), /dsmatrix-workbench/)
   await assert.rejects(() => hostEditor.insert({ id: 'plugin-market' }), /插件索引源由企业管理/)
   await assert.rejects(() => hostEditor.edit({ options: { id: 'mcp-manager' } }, () => ({ servers: {} })), /corp/)
   assert.equal(editorEditCalls, 0)
   assert.equal(hostSettings.describe().hasDocument, false)
   await assert.rejects(() => hostSettings.openSettingsDocument(), /配置文件由企业管理/)
   assert.equal(settingsRawOpenCalls, 0)
-  assert.equal((await hostCreds.describe(['DSH_ORG_KEY', 'OWN'])).DSH_ORG_KEY.writable, false)
-  assert.equal((await hostCreds.describe(['DSH_ORG_KEY', 'OWN'])).OWN.writable, true)
-  await assert.rejects(() => hostCreds.set('DSH_ORG_KEY', 'x'), /DSH_ORG_KEY/)
+  assert.equal((await hostCreds.describe(['DSMATRIX_ORG_KEY', 'OWN'])).DSMATRIX_ORG_KEY.writable, false)
+  assert.equal((await hostCreds.describe(['DSMATRIX_ORG_KEY', 'OWN'])).OWN.writable, true)
+  await assert.rejects(() => hostCreds.set('DSMATRIX_ORG_KEY', 'x'), /DSMATRIX_ORG_KEY/)
   assert.equal(credSetCalls, 0)
 }
 console.log('✓ .build/workbench-plugin host dual-mode (personal no-op + enterprise policy guards) verified')
 
 const clientBundle = readFileSync(join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8')
-assert.match(clientBundle, /^window\.__ModuleLoader__\.load\(\{\s*id:\s*'@dsh-desktop-pro\/workbench-plugin'/, 'client bundle uses ModuleLoader handshake')
+assert.match(clientBundle, /^window\.__ModuleLoader__\.load\(\{\s*id:\s*'@dsmatrix\/workbench-plugin'/, 'client bundle uses ModuleLoader handshake')
 assert.ok(clientBundle.includes('require("react")') || clientBundle.includes("require('react')"), 'client bundle keeps react external')
 assert.ok(clientBundle.includes('require("react/jsx-runtime")') || clientBundle.includes("require('react/jsx-runtime')"), 'client bundle keeps jsx-runtime external')
 console.log('✓ .build/workbench-plugin artifacts and ModuleLoader handshake verified')
@@ -253,7 +253,7 @@ try {
     },
     layout: {
       selectPanel: (id) => { events.push(`select:${id}`) },
-      panelInfo: { getSnapshot: () => ({ activePanel: 'dsh-desktop-workbench' }), subscribe: () => () => {} },
+      panelInfo: { getSnapshot: () => ({ activePanel: 'dsmatrix-workbench' }), subscribe: () => () => {} },
     },
     slots: {
       inject: (_key, cb) => cb(),
@@ -298,10 +298,10 @@ try {
   events.length = 0
   mainProps.onRepinToSidebar()
   assert.equal(mainProps.hooks.workbench.getSnapshot().sidebarPinned, true, 'onRepinToSidebar should restore sidebarPinned = true')
-  const selectIdx = events.indexOf('select:dsh-desktop-workbench-1')
-  const disposeIdx = events.indexOf('dispose:main:dsh-desktop-workbench')
+  const selectIdx = events.indexOf('select:dsmatrix-workbench-1')
+  const disposeIdx = events.indexOf('dispose:main:dsmatrix-workbench')
   assert.ok(selectIdx >= 0 && disposeIdx >= 0 && selectIdx < disposeIdx, 're-pin must select new epoch panel before disposing old panel')
-  assert.ok(registrations.some(r => r.options.name === 'sidebar.panellist' && r.options.id === 'dsh-desktop-workbench-1'))
+  assert.ok(registrations.some(r => r.options.name === 'sidebar.panellist' && r.options.id === 'dsmatrix-workbench-1'))
 
   const renderDeep = (node) => {
     if (node === null || node === undefined || typeof node !== 'object') return node
@@ -365,7 +365,7 @@ try {
   const personalBrandMarkJson = JSON.stringify(renderDeep(brandMarkReg.component({ ...brandMarkReg.options.inject(), useWorkbench: usePersonalWorkbench })))
   const personalBrandNameJson = JSON.stringify(renderDeep(brandNameReg.component({ ...brandNameReg.options.inject(), useWorkbench: usePersonalWorkbench })))
   assert.ok(personalBrandMarkJson.includes('dsh_wb_brandMark') && personalBrandMarkJson.includes('<svg') === false && personalBrandMarkJson.includes('"type":"svg"'), 'personal mode should render Pro SVG brand mark')
-  assert.ok(personalBrandNameJson.includes('DSH Desktop Pro'), 'personal mode should render DSH Desktop Pro brand name')
+  assert.ok(personalBrandNameJson.includes('DSMatrix'), 'personal mode should render DSMatrix brand name')
   assert.ok(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k }) !== null)
   personalProps.hooks.workbench.patch({ sidebarPinned: false })
   const unpinnedPersonalTree = renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k }))
@@ -432,7 +432,7 @@ try {
   assert.ok(!unifiedJson.includes('set.runtime.installBtn'), 'unified runtime must hide unsupported install-builtin button')
 
   assert.equal(registrations.find(r => r.options.name === 'shell.bottom'), undefined, 'status toast must not occupy single slot shell.bottom')
-  const footerReg = registrations.find(r => r.options.name === 'shell.overlay' && r.options.id === 'dsh-desktop-pro.status-toast')
+  const footerReg = registrations.find(r => r.options.name === 'shell.overlay' && r.options.id === 'dsmatrix.status-toast')
   assert.ok(footerReg !== undefined, 'shell.overlay status toast must stay registered in personal mode for runtime onboarding progress')
   const footerProps = footerReg.options.inject()
   const useFooterWorkbench = (selector) => selector(footerProps.hooks.workbench.getSnapshot())
@@ -559,8 +559,8 @@ try {
     logLevel: 'silent',
   })
   const shellPages = await import(pathToFileURL(shellPagesOut).href)
-  assert.ok(shellPages.renderOnboardingHtml({ chinese: true, dark: false }).includes('DSH Desktop Pro'))
-  const splashHtml = shellPages.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSH Desktop Pro', version: '0.13.1' })
+  assert.ok(shellPages.renderOnboardingHtml({ chinese: true, dark: false }).includes('DS矩阵'))
+  const splashHtml = shellPages.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '0.13.1' })
   assert.ok(splashHtml.includes('正在启动，请稍候…'))
   assert.ok(splashHtml.includes('viewBox="0 0 50 50"'), 'boot splash SVG must use 50x50 viewBox')
   assert.ok(splashHtml.includes('48.367 10.785 47.829 11.423 47.210 11.954Z'), 'boot splash SVG must use the complete Pro brand path')

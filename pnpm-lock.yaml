@@ -13,7 +13,7 @@ importers:
 
   .:
     devDependencies:
-      '@dsh-desktop-pro/protocol':
+      '@dsmatrix/protocol':
         specifier: workspace:*
         version: link:packages/protocol
       '@types/js-yaml':
@@ -54,7 +54,7 @@ importers:
 
   apps/server:
     dependencies:
-      '@dsh-desktop-pro/protocol':
+      '@dsmatrix/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
       jose:

@@ -1,9 +1,9 @@
 /**
- * Built-in Streamable HTTP MCP proxy (`DSH_GATEWAY=direct`): exposes
+ * Built-in Streamable HTTP MCP proxy (`DSMATRIX_GATEWAY=direct`): exposes
  * `<public URL>/mcp/<mcpId>` so upstream API keys and URLs stay on the server.
  *
  * For each request it:
- * 1. Authenticates the device's personal gateway key (`sk-dsh-...`), rejecting
+ * 1. Authenticates the device's personal gateway key (`sk-dsmatrix-...`), rejecting
  *    disabled users or revoked devices immediately;
  * 2. Verifies the target MCP exists, has proxy mode enabled, is enabled, and
  *    the caller currently has permission (everyone / subscribed / profile);
@@ -12,7 +12,7 @@
  * 4. Strips client auth headers, injects the server-stored upstream headers,
  *    and streams JSON or SSE responses back with backpressure;
  * 5. Records every `tools/call` (and permission/quota refusals) in `mcp_requests`.
- * @module @dsh-desktop-pro/server/mcp-proxy
+ * @module @dsmatrix/server/mcp-proxy
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -56,7 +56,7 @@ function sendToolQuotaRefusal(res: ServerResponse, parsed: ParsedJsonRpc, messag
   if (res.headersSent) { res.end(); return }
   const headers = {
     'content-type': 'application/json; charset=utf-8',
-    'x-dsh-mcp-refused': 'quota_exceeded',
+    'x-dsmatrix-mcp-refused': 'quota_exceeded',
     'retry-after': String(retrySeconds),
   }
   if (!parsed.isBatch && parsed.toolCalls.length === 1 && parsed.toolCalls[0]?.id !== undefined) {
@@ -274,7 +274,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     const startedAt = Date.now()
     const from = await authenticateDeviceKey(store, ctx, auth)
     if (from === undefined) {
-      sendJsonError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSH gateway key')
+      sendJsonError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSMatrix gateway key')
       return undefined
     }
     const mcpId = ctx.params['id'] ?? ''

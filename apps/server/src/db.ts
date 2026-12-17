@@ -8,7 +8,7 @@
  * no RETURNING, no JSON operators. Timestamps are epoch milliseconds,
  * booleans are 0/1 integers, structured values are JSON text. Keeping to that
  * subset is what lets other relational databases be added later.
- * @module @dsh-desktop-pro/server/db
+ * @module @dsmatrix/server/db
  */
 
 import { mkdirSync } from 'node:fs'

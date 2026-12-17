@@ -29,13 +29,14 @@
       "cannotMoveToPluginReason": "Electron main process lifecycle, preload contextBridge, and custom protocol registration run outside Cordis Host.",
       "allowedTargets": [
         "apps/desktop/src/ipc.ts",
+        "apps/desktop/src/locale.ts",
         "apps/desktop/src/main.ts",
         "apps/desktop/src/paths.ts",
         "apps/desktop/src/preload-app.ts",
         "apps/desktop/src/single-instance.ts",
         "apps/desktop/tests/preload-app.spec.ts"
       ],
-      "maxAddedLines": 130
+      "maxAddedLines": 159
     },
     {
       "file": "04-packaging-pro-overlay.patch",
@@ -61,9 +62,10 @@
         "apps/desktop/installer/restart-banner.h",
         "apps/desktop/installer/restart-status.h",
         "apps/desktop/installer/uninstall-report.h",
+        "apps/desktop/installer/uninstall.nsh",
         "apps/desktop/installer/window-frame.cpp"
       ],
-      "maxAddedLines": 10
+      "maxAddedLines": 12
     },
     {
       "file": "06-subprocess-runner-electron-node-mode.patch",

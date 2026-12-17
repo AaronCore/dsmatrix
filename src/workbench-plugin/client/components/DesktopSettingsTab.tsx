@@ -352,16 +352,16 @@ function PluginRegistrySection({
   )
 }
 
-const PRO_REPOSITORY_URL = 'https://github.com/bruc3van/dsh-desktop-pro'
+const PRO_REPOSITORY_URL = 'https://github.com/bruc3van/dsmatrix'
 
-function AboutProSection({ t }: { t: TranslateFn }) {
+function AboutProSection({ t, chinese }: { t: TranslateFn; chinese: boolean }) {
   return (
     <div className="dsh_wb_group">
       <h2 className="dsh_wb_groupTitle">{t('set.about.title')}</h2>
       <div className="dsh_wb_groupCard">
         <div className="dsh_wb_groupRow is-col">
           <div className="dsh_wb_groupMain">
-            <div className="dsh_wb_groupLabel">DSH Desktop Pro</div>
+            <div className="dsh_wb_groupLabel">{chinese ? 'DS矩阵 (DSMatrix)' : 'DSMatrix'}</div>
             <div className="dsh_wb_groupHint">{t('set.about.summary')}</div>
           </div>
         </div>
@@ -515,7 +515,7 @@ export function EnterpriseClientSettingsTab({
         </div>
       </div>
 
-      <AboutProSection t={t} />
+      <AboutProSection t={t} chinese={chinese} />
 
       {ent?.mode === 'server' && (
         <div className="dsh_wb_group">
@@ -568,6 +568,13 @@ export function EnterpriseClientSettingsTab({
   )
 }
 
+function formatLegacyBytes(bytes: number, chinese: boolean): string {
+  if (bytes <= 0) return chinese ? '仅配置' : 'Settings only'
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
 export function PersonalDesktopPage({
   useWorkbench,
   t,
@@ -585,8 +592,24 @@ export function PersonalDesktopPage({
   const releaseNotes = update?.info?.notes ?? ''
   const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
 
-  const [dataModeBusy, setDataModeBusy] = useState(false)
-  const [dataModeNote, setDataModeNote] = useState<{ text: string; isError: boolean } | null>(null)
+  const [legacyInfo, setLegacyInfo] = useState<{
+    detection: ConnectionStatus['legacyImport']
+    backupDirs: string[]
+    removedPlugins: string[]
+  } | null>(null)
+  const [legacyConfirmOpen, setLegacyConfirmOpen] = useState(false)
+  const [legacyBusy, setLegacyBusy] = useState(false)
+  const [legacyNote, setLegacyNote] = useState<{ text: string; isError: boolean } | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    if (typeof bridge.connection.getLegacyImportInfo === 'function') {
+      void bridge.connection.getLegacyImportInfo().then((info) => {
+        if (!cancelled) setLegacyInfo(info)
+      }).catch(() => undefined)
+    }
+    return () => { cancelled = true }
+  }, [bridge])
 
   const [joinUrl, setJoinUrl] = useState('')
   const [joinBusy, setJoinBusy] = useState(false)
@@ -633,23 +656,29 @@ export function PersonalDesktopPage({
     ? t('set.update.installedDsh', { ver: status.installedDshVersion })
     : '')
 
-  const handleSelectDataMode = async (mode: 'shared' | 'isolated'): Promise<void> => {
-    if (status.dshDataModeSelectable === false || dataModeBusy || mode === status.dshDataMode) return
-    setDataModeBusy(true)
-    setDataModeNote({ text: t('set.data.savingRestart'), isError: false })
+  const legacyDetection = legacyInfo !== null ? legacyInfo.detection : (status.legacyImport ?? null)
+  const legacyBackupDirs = legacyInfo !== null ? legacyInfo.backupDirs : (status.legacyBackupDirs ?? [])
+  const removedLegacyPlugins = legacyInfo !== null ? legacyInfo.removedPlugins : (status.legacyImportRemovedPlugins ?? [])
+
+  const handleRequestLegacyImport = async (): Promise<void> => {
+    if (legacyBusy || typeof bridge.connection.requestLegacyImport !== 'function') return
+    setLegacyBusy(true)
+    setLegacyNote({ text: t('set.legacy.restarting'), isError: false })
     try {
-      const res = await bridge.connection.setDshDataMode(mode)
-      if (!res.saved) throw new Error(res.error ?? 'Switch failed')
-      if (res.applied === true) {
-        setDataModeNote({ text: t('set.data.savedRestart'), isError: false })
-      } else {
-        setDataModeNote(null)
-        await onRefreshStatus()
-      }
+      const res = await bridge.connection.requestLegacyImport()
+      if (!res.started) throw new Error(res.error ?? 'Legacy import failed')
     } catch (err) {
-      setDataModeNote({ text: err instanceof Error ? err.message : String(err), isError: true })
-      setDataModeBusy(false)
+      setLegacyNote({ text: err instanceof Error ? err.message : String(err), isError: true })
+      setLegacyBusy(false)
+      setLegacyConfirmOpen(false)
     }
+  }
+
+  const handleDismissRemovedPlugins = async (): Promise<void> => {
+    if (typeof bridge.connection.dismissRemovedPlugins !== 'function') return
+    await bridge.connection.dismissRemovedPlugins()
+    setLegacyInfo((prev) => (prev ? { ...prev, removedPlugins: [] } : prev))
+    await onRefreshStatus()
   }
 
   const handleToggleMarket = async (): Promise<void> => {
@@ -734,17 +763,9 @@ export function PersonalDesktopPage({
     }
   }
 
-  const dataDescription = dataModeNote !== null
-    ? dataModeNote.text
-    : status.dshDataModeSelectable === false
-      ? t('set.data.dshHomeNote')
-      : status.dshDataFallbackReason === 'plugin-compatibility'
-        ? t('set.data.fallbackNote') + (status.dshDataFallbackPlugins?.length
-          ? t('set.data.problemPlugins') + status.dshDataFallbackPlugins.join(chinese ? '、' : ', ')
-          : '')
-        : status.dshDataMode === 'isolated'
-          ? t('set.data.isolatedNote')
-          : t('set.data.sharedNote')
+  const dataDescription = status.dshHomeOverridden === true
+    ? t('set.data.dshHomeNote')
+    : t('set.data.isolatedNote')
 
   const tabs: Array<{ id: 'connection' | 'runtime' | 'enterprise' | 'updates'; label: string; attention?: boolean }> = [
     { id: 'connection', label: t('set.tab.connection') },
@@ -824,39 +845,76 @@ export function PersonalDesktopPage({
               <div className="dsh_wb_group">
                 <h2 className="dsh_wb_groupTitle">
                   {t('set.data.title')}
-                  {status.dshDataModeSelectable === false && <span className="dsh_wb_tag">DSH_HOME</span>}
+                  {status.dshHomeOverridden === true && <span className="dsh_wb_tag">DSH_HOME</span>}
                 </h2>
                 <div className="dsh_wb_groupCard">
                   <div className="dsh_wb_cardSection">
-                    <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.data.modeLabel')}>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={status.dshDataMode !== 'isolated' ? 'true' : 'false'}
-                        className={`dsh_wb_segBtn ${status.dshDataMode !== 'isolated' ? 'is-selected' : ''}`}
-                        disabled={status.dshDataModeSelectable === false || dataModeBusy}
-                        onClick={() => { void handleSelectDataMode('shared') }}
-                      >
-                        {t('set.data.sharedShort')}
-                      </button>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={status.dshDataMode === 'isolated' ? 'true' : 'false'}
-                        className={`dsh_wb_segBtn ${status.dshDataMode === 'isolated' ? 'is-selected' : ''}`}
-                        disabled={status.dshDataModeSelectable === false || dataModeBusy}
-                        onClick={() => { void handleSelectDataMode('isolated') }}
-                      >
-                        {t('set.data.isolatedShort')}
-                      </button>
-                    </div>
-
                     {status.dshDataHome !== undefined && (
-                      <div className="dsh_wb_mono" style={{ marginTop: 10 }}>{status.dshDataHome}</div>
+                      <div className="dsh_wb_mono">{status.dshDataHome}</div>
                     )}
-                    <p className={`dsh_wb_caption ${dataModeNote?.isError === true ? 'is-err' : ''}`} aria-live="polite">
+                    <p className="dsh_wb_caption" style={{ marginTop: status.dshDataHome !== undefined ? 8 : 0 }} aria-live="polite">
                       {dataDescription}
                     </p>
+
+                    {legacyDetection !== null && legacyDetection !== undefined && (
+                      <>
+                        <div className="dsh_wb_sectionDivider" />
+                        <div className="dsh_wb_flatRow">
+                          <div className="dsh_wb_groupMain">
+                            <div className="dsh_wb_groupLabel">{t('set.legacy.title')}</div>
+                            <div className="dsh_wb_groupHint">{t('set.legacy.desc')}</div>
+                          </div>
+                          <div className="dsh_wb_groupControl">
+                            <button
+                              type="button"
+                              className="dsh_wb_btn"
+                              disabled={legacyBusy}
+                              onClick={() => { setLegacyConfirmOpen(true) }}
+                            >
+                              {t('set.legacy.btn')}
+                            </button>
+                          </div>
+                        </div>
+                        {legacyNote !== null && (
+                          <p className={`dsh_wb_caption ${legacyNote.isError ? 'is-err' : ''}`} style={{ marginTop: 8 }} role="status">
+                            {legacyNote.text}
+                          </p>
+                        )}
+                      </>
+                    )}
+
+                    {legacyBackupDirs.length > 0 && (
+                      <>
+                        <div className="dsh_wb_sectionDivider" />
+                        <div className="dsh_wb_subhead">{t('set.legacy.backupsTitle')}</div>
+                        {legacyBackupDirs.map((dir) => (
+                          <div key={dir} className="dsh_wb_mono" style={{ marginTop: 6 }}>{dir}</div>
+                        ))}
+                      </>
+                    )}
+
+                    {removedLegacyPlugins.length > 0 && (
+                      <>
+                        <div className="dsh_wb_sectionDivider" />
+                        <div className="dsh_wb_flatRow">
+                          <div className="dsh_wb_groupMain">
+                            <div className="dsh_wb_groupLabel">{t('set.legacy.removedTitle')}</div>
+                            <div className="dsh_wb_mono" style={{ marginTop: 6 }}>
+                              {removedLegacyPlugins.join(', ')}
+                            </div>
+                          </div>
+                          <div className="dsh_wb_groupControl">
+                            <button
+                              type="button"
+                              className="dsh_wb_btn"
+                              onClick={() => { void handleDismissRemovedPlugins() }}
+                            >
+                              {t('set.legacy.dismissBtn')}
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
 
                     <div className="dsh_wb_sectionDivider" />
 
@@ -997,7 +1055,7 @@ export function PersonalDesktopPage({
                   <div className="dsh_wb_groupRow is-col">
                     <div className="dsh_wb_groupRow" style={{ padding: 0, borderBottom: 0 }}>
                       <div className="dsh_wb_groupMain">
-                        <div className="dsh_wb_groupLabel">DSH Desktop Pro</div>
+                        <div className="dsh_wb_groupLabel">{chinese ? 'DS矩阵' : 'DSMatrix'}</div>
                         <div className="dsh_wb_groupHint">{versionLine}</div>
                       </div>
                       <div className="dsh_wb_groupControl">
@@ -1056,7 +1114,7 @@ export function PersonalDesktopPage({
                 </div>
               </div>
 
-              <AboutProSection t={t} />
+              <AboutProSection t={t} chinese={chinese} />
             </>
           )}
         </div>
@@ -1101,6 +1159,23 @@ export function PersonalDesktopPage({
         busy={leaveBusy}
         onCancel={() => { setLeaveOrgModalOpen(false) }}
         onConfirm={() => { void confirmLeaveFromPersonal() }}
+      />
+
+      <ConfirmModal
+        open={legacyConfirmOpen}
+        eyebrow={t('modal.legacy.eyebrow')}
+        title={t('modal.legacy.title')}
+        detail={legacyDetection === null || legacyDetection === undefined
+          ? ''
+          : t('modal.legacy.detail', {
+            source: legacyDetection.sourceDataDir ?? legacyDetection.settingsPath,
+            size: formatLegacyBytes(legacyDetection.estimatedBytes, chinese),
+          })}
+        confirmLabel={t('modal.legacy.confirm')}
+        cancelLabel={t('modal.cancel')}
+        busy={legacyBusy}
+        onCancel={() => { if (!legacyBusy) setLegacyConfirmOpen(false) }}
+        onConfirm={() => { void handleRequestLegacyImport() }}
       />
     </div>
   )

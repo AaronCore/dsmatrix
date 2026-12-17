@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { validateEnrollment } from '@dsh-desktop-pro/protocol'
+import { validateEnrollment } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -105,11 +105,11 @@ const upstreamLlm = createServer((req, res) => {
 await new Promise(resolve => upstreamLlm.listen(0, '127.0.0.1', resolve))
 
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret',
-  DSH_GATEWAY: 'direct', DSH_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstreamLlm.address().port) + '/v1', DSH_UPSTREAM_KEY: 'sk-llm-upstream',
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_GATEWAY: 'direct', DSMATRIX_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstreamLlm.address().port) + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-llm-upstream',
 })
-const app = await createApp({ config, db: await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
+const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
 const base = await app.listen()
 config.publicUrl = base
 
@@ -197,17 +197,17 @@ try {
   assert.equal((await admin('GET', '/admin/api/mcps/web-search')).body.config.url, upstreamMcpBase + '/search?apiKey=secret-query-token', 'masked credentials cannot be reused against a new URL')
   console.log('✓ stdio proxy rejected; proxied Streamable HTTP MCPs saved with encrypted upstream credentials')
 
-  // Alice signs in BEFORE any LLM model is configured: she must still get DSH_ORG_GATEWAY_KEY for proxied MCPs.
+  // Alice signs in BEFORE any LLM model is configured: she must still get DSMATRIX_ORG_GATEWAY_KEY for proxied MCPs.
   const enrollment = validateEnrollment((await admin('GET', '/admin/api/enrollment')).body).value
   const aliceSession = new ServerSession({ enrollment, home: join(work, 'alice'), secrets: PLAIN_CODEC, openBrowser: browserFor('alice@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await aliceSession.signIn()
   const state = await aliceSession.fetchDesiredState()
-  const key = state.credentials.DSH_ORG_GATEWAY_KEY
-  assert.match(key, /^sk-dsh-/, 'user with only proxied MCPs still receives a personal gateway key')
+  const key = state.credentials.DSMATRIX_ORG_GATEWAY_KEY
+  assert.match(key, /^sk-dsmatrix-/, 'user with only proxied MCPs still receives a personal gateway key')
 
   const proxiedEntry = state.mcp.find(entry => entry.name === 'web-search')
   assert.equal(proxiedEntry.url, base + '/mcp/web-search')
-  assert.deepEqual(proxiedEntry.headers, { Authorization: 'Bearer ${credential:DSH_ORG_GATEWAY_KEY}' })
+  assert.deepEqual(proxiedEntry.headers, { Authorization: 'Bearer ${credential:DSMATRIX_ORG_GATEWAY_KEY}' })
   const serialisedState = JSON.stringify(state)
   for (const secret of ['secret-query-token', 'upstream-secret-token', 'vendor-xyz', upstreamMcpBase + '/search']) {
     assert.equal(serialisedState.includes(secret), false, 'desired state must never expose ' + secret)
@@ -222,7 +222,7 @@ try {
   const patchText = readFileSync(join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8')
   const credText = readFileSync(join(dshHome, '.credentials.yaml'), 'utf8')
   assert.match(patchText, new RegExp(base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/mcp/web-search'))
-  assert.match(patchText, /\$\{credential:DSH_ORG_GATEWAY_KEY\}/)
+  assert.match(patchText, /\$\{credential:DSMATRIX_ORG_GATEWAY_KEY\}/)
   assert.match(credText, new RegExp(key))
   for (const secret of ['secret-query-token', 'upstream-secret-token', 'vendor-xyz']) {
     assert.equal(patchText.includes(secret), false)
@@ -305,7 +305,7 @@ try {
 
   const q5Blocked = await mcpPost(key, 'web-search', { jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'web_search', arguments: { q: '5' } } })
   assert.equal(q5Blocked.status, 200, 'single JSON-RPC tools/call returns 200 with isError tool result so the model sees the limit message')
-  assert.equal(q5Blocked.headers.get('x-dsh-mcp-refused'), 'quota_exceeded')
+  assert.equal(q5Blocked.headers.get('x-dsmatrix-mcp-refused'), 'quota_exceeded')
   assert.ok(Number(q5Blocked.headers.get('retry-after')) > 0)
   const q5Body = await q5Blocked.json()
   assert.equal(q5Body.result.isError, true)
@@ -319,7 +319,7 @@ try {
   const qDept = (await admin('POST', '/admin/api/quotas', { targetType: 'mcp', targetId: null, scopeType: 'department', scopeId: eng.id, period: 'day', metric: 'requests', amount: 6, action: 'block' })).body
   // Alice now has 5 on web-search + 1 on docs-mcp = 6 total MCP tools/call in Search (child of Engineering).
   const blockedByDept = await mcpPost(key, 'web-search', { jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'web_search', arguments: { q: '6' } } })
-  assert.equal(blockedByDept.headers.get('x-dsh-mcp-refused'), 'quota_exceeded', 'department quota sums across sub-departments and across all MCPs')
+  assert.equal(blockedByDept.headers.get('x-dsmatrix-mcp-refused'), 'quota_exceeded', 'department quota sums across sub-departments and across all MCPs')
   await admin('DELETE', '/admin/api/quotas/' + qDept.id)
   await admin('DELETE', '/admin/api/quotas/' + qUser.id)
   await admin('DELETE', '/admin/api/quotas/' + qMember.id)
@@ -327,7 +327,7 @@ try {
   // Isolation between LLM quotas and MCP quotas.
   await admin('PUT', '/admin/api/catalog/models/deepseek-chat', { name: 'DeepSeek Chat', upstreamId: 'default', upstreamModel: 'deepseek-chat', prices: { input: null, output: null } })
   const llmProfile = (await admin('POST', '/admin/api/profiles', { name: 'LLM', spec: {
-    models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } } },
+    models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } } },
   } })).body
   await admin('POST', '/admin/api/bindings', { profileId: llmProfile.id, targetType: 'tenant' })
   const mcpBlock = (await admin('POST', '/admin/api/quotas', { targetType: 'mcp', targetId: 'web-search', scopeType: 'tenant', period: 'day', metric: 'requests', amount: 1, action: 'block' })).body
@@ -337,7 +337,7 @@ try {
   const llmBlock = (await admin('POST', '/admin/api/quotas', { targetType: 'llm', scopeType: 'tenant', period: 'day', metric: 'requests', amount: 1, action: 'block' })).body
   assert.equal((await llmChat(key, 'deepseek-chat')).status, 429)
   const mcpWhileLlmBlocked = await mcpPost(key, 'web-search', { jsonrpc: '2.0', id: 25, method: 'tools/call', params: { name: 'web_search', arguments: { q: 'ok' } } })
-  assert.equal(mcpWhileLlmBlocked.headers.get('x-dsh-mcp-refused'), null, 'spent LLM quota must not block MCP calls')
+  assert.equal(mcpWhileLlmBlocked.headers.get('x-dsmatrix-mcp-refused'), null, 'spent LLM quota must not block MCP calls')
   await admin('DELETE', '/admin/api/quotas/' + llmBlock.id)
   console.log('✓ call-count quotas enforce member_default, user override, global MCP, sub-department rollup, and LLM isolation')
 
@@ -483,7 +483,7 @@ try {
   // Device revocation & user disable immediately reject MCP proxy calls.
   const bobSession = new ServerSession({ enrollment, home: join(work, 'bob'), secrets: PLAIN_CODEC, openBrowser: browserFor('bob@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await bobSession.signIn()
-  const bobKey = (await bobSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const bobKey = (await bobSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
 
   const bobMissingAttr = await mcpPost(bobKey, 'hr-data', { jsonrpc: '2.0', id: 51, method: 'tools/call', params: { name: 'web_search', arguments: { q: 'salary' } } })
   assert.equal(bobMissingAttr.status, 403)
@@ -504,12 +504,12 @@ try {
   await app.store.createUser({ email: 'charlie@acme.example', name: 'Charlie', role: 'member', status: 'active', departmentId: eng.id })
   const charlieSession = new ServerSession({ enrollment, home: join(work, 'charlie'), secrets: PLAIN_CODEC, openBrowser: browserFor('charlie@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await charlieSession.signIn()
-  const charlieKey = (await charlieSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const charlieKey = (await charlieSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
 
   await app.store.createUser({ email: 'dave@acme.example', name: 'Dave', role: 'member', status: 'active' })
   const daveSession = new ServerSession({ enrollment, home: join(work, 'dave'), secrets: PLAIN_CODEC, openBrowser: browserFor('dave@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await daveSession.signIn()
-  const daveKey = (await daveSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const daveKey = (await daveSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
 
   assert.equal((await admin('PUT', '/admin/api/mcps/dept-secret', {
     title: 'Dept Secret', distribution: 'optional', proxy: true,

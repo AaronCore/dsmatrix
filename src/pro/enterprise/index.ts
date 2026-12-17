@@ -1,6 +1,6 @@
 /**
  * Pure-Node enterprise core public barrel for Electron main process and standalone tooling.
- * @module dsh-desktop-pro/enterprise
+ * @module dsmatrix/enterprise
  */
 
 export * from './controller.ts'

@@ -10,7 +10,7 @@
  *
  * The snapshot is the truth; nothing here depends on change events, so a run
  * repairs whatever an earlier one missed.
- * @module @dsh-desktop-pro/server/identity/sync
+ * @module @dsmatrix/server/identity/sync
  */
 
 import { newId } from '../crypto.ts'

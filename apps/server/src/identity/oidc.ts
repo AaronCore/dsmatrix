@@ -5,7 +5,7 @@
  *
  * An e-mail identifies someone only when the provider marks it verified, or
  * when the deployment says the provider can be trusted with it.
- * @module @dsh-desktop-pro/server/identity/oidc
+ * @module @dsmatrix/server/identity/oidc
  */
 
 import { createRemoteJWKSet, jwtVerify } from 'jose'

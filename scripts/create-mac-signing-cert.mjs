@@ -3,8 +3,8 @@
  * Run once; every future release must be signed with the result (see
  * scripts/sign-mac.mjs for why the identity has to stay the same).
  *
- * Writes into the output directory (default ~/.dsh-desktop-signing, mode 700):
- *   dsh-desktop-mac-signing.p12   certificate + private key; back it up
+ * Writes into the output directory (default ~/.dsmatrix-signing, mode 700):
+ *   dsmatrix-mac-signing.p12      certificate + private key; back it up
  *   p12-password.txt              its export password
  *   certificate.pem               public certificate, for reference
  * and pins the certificate's SHA-1 in scripts/mac-signing-cert.sha1.
@@ -28,15 +28,15 @@ import { join, resolve } from 'node:path'
 import { PIN_FILE, readPinnedFingerprint } from './sign-mac.mjs'
 
 const OPENSSL = '/usr/bin/openssl'
-const COMMON_NAME = 'DSH Desktop Code Signing (bruc3van)'
+const COMMON_NAME = 'DSMatrix Code Signing'
 // codesign refuses an expired identity, so the certificate has to outlive the
 // project. Nothing checks the dates after signing: neither TCC nor
 // `codesign --verify` evaluates trust for a self-signed leaf.
 const VALID_DAYS = 365 * 30
 
 const outIndex = process.argv.indexOf('--out')
-const outDir = resolve(outIndex === -1 ? join(homedir(), '.dsh-desktop-signing') : process.argv[outIndex + 1])
-const p12Path = join(outDir, 'dsh-desktop-mac-signing.p12')
+const outDir = resolve(outIndex === -1 ? join(homedir(), '.dsmatrix-signing') : process.argv[outIndex + 1])
+const p12Path = join(outDir, 'dsmatrix-mac-signing.p12')
 
 if (!existsSync(OPENSSL)) throw new Error(OPENSSL + ' not found; run this on macOS')
 if (existsSync(p12Path)) {
@@ -52,7 +52,7 @@ if (previous !== undefined) {
 
 mkdirSync(outDir, { recursive: true, mode: 0o700 })
 chmodSync(outDir, 0o700)
-const work = mkdtempSync(join(tmpdir(), 'dsh-mac-cert-'))
+const work = mkdtempSync(join(tmpdir(), 'dsmatrix-mac-cert-'))
 try {
   const config = join(work, 'cert.cnf')
   writeFileSync(config, [
@@ -96,7 +96,7 @@ try {
   console.log('')
   console.log('Local signed build:')
   console.log('  DSH_MAC_SIGN_P12_BASE64="$(base64 -i "' + p12Path + '")" \\')
-  console.log('  DSH_MAC_SIGN_P12_PASSWORD="$(cat "' + passwordFile + '")" pnpm run pack')
+  console.log('  DSH_MAC_SIGN_P12_PASSWORD="$(cat "' + passwordFile + '")" pnpm run package:desktop')
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

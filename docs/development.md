@@ -2,15 +2,15 @@
 
 [中文](development.zh.md)
 
-This document covers source setup, upstream submodule workflow, verification commands, platform packaging, and releases for `dsh-desktop-pro`. For the client architecture and boundary between the upstream shell and Pro extensions see [Desktop client architecture](desktop-client-architecture.md).
+This document covers source setup, upstream submodule workflow, verification commands, platform packaging, and releases for `dsmatrix` (DSMatrix). For the client architecture and boundary between the upstream shell and Pro extensions see [Desktop client architecture](desktop-client-architecture.md).
 
 ## Source setup
 
 Source development requires Node.js `^22.19.0 || >=24.0.0`, [pnpm](https://pnpm.io/) (via Corepack), and Git with submodules.
 
 ```sh
-git clone --recurse-submodules https://github.com/bruc3van/dsh-desktop-pro.git
-cd dsh-desktop-pro
+git clone --recurse-submodules https://github.com/bruc3van/dsmatrix.git
+cd dsmatrix
 # Or on an existing clone:
 git submodule update --init --recursive
 
@@ -54,7 +54,8 @@ pnpm run check:mac-folder-access        # macOS folder access check helpers
 
 pnpm run check:protocol                 # shared protocol & CUA policy tests
 pnpm run check:enterprise               # enterprise reconciler and plugin policy cache tests
-pnpm run check:server                   # server integration suite (SQLite or DSH_CHECK_DATABASE_URL)
+pnpm run check:legacy-import            # client legacy import verification
+pnpm run check:server                   # server integration suite (SQLite or DSMATRIX_CHECK_DATABASE_URL)
 pnpm run check:gateway                  # LLM gateway proxy tests
 pnpm run check:mcp-gateway              # remote MCP gateway tests
 pnpm run check:market                   # private plugin market tests
@@ -85,7 +86,7 @@ node scripts/smoke-upstream-desktop.mjs
 
 ### Linux x64
 
-Linux builds target x64 AppImage and DEB on Ubuntu 24.04. Ubuntu 24.04 restricts unprivileged user namespaces by default; the DEB package stages [resources/dsh-desktop-deb.apparmor](../resources/dsh-desktop-deb.apparmor) to `/opt/DSH Desktop Pro/resources/apparmor-profile` and installs `/etc/apparmor.d/dsh-desktop-deb` via `resources/deb-after-install.sh` when the host AppArmor ABI supports it.
+Linux builds target x64 AppImage and DEB on Ubuntu 24.04. Ubuntu 24.04 restricts unprivileged user namespaces by default; the DEB package stages [resources/dsmatrix-deb.apparmor](../resources/dsmatrix-deb.apparmor) to `/opt/DSMatrix/resources/apparmor-profile` and installs `/etc/apparmor.d/dsmatrix-deb` via `resources/deb-after-install.sh` when the host AppArmor ABI supports it.
 
 ### macOS signing certificate
 
@@ -97,4 +98,4 @@ pnpm run check:mac-signature
 
 ## Releasing a version
 
-Push a `v*` tag to trigger `.github/workflows/release.yml`, which validates the tag, builds and tests all four targets (`mac-arm64`, `mac-x64`, `win-x64`, `linux-x64`) using `node scripts/package-desktop.mjs <target> --release`, generates `SHA256SUMS.txt` and `latest.json`, and publishes the GitHub Release.
+Push a `v*` tag to trigger `.github/workflows/release.yml`, which validates the tag, builds and tests all four targets (`mac-arm64`, `mac-x64`, `win-x64`, `linux-x64`) using `node scripts/package-desktop.mjs <target> --release`, generates `SHA256SUMS.txt` and `dsmatrix-latest.json`, and publishes the GitHub Release.

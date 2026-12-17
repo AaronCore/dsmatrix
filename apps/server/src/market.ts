@@ -14,11 +14,11 @@
  * The index carries no signature (the official reader has none): what it
  * lists is a recommendation. What a device must or must not run stays in the
  * signed desired state.
- * @module @dsh-desktop-pro/server/market
+ * @module @dsmatrix/server/market
  */
 
 import { createHmac } from 'node:crypto'
-import { validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsh-desktop-pro/protocol'
+import { validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
 import { parseStoredIdentityHeaders, validateIdentityHeaders, type McpIdentityHeader } from './attributes.ts'
 import type { ServerConfig } from './config.ts'
 import { newId, safeEqual, type Sealer } from './crypto.ts'
@@ -1108,7 +1108,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
           throw new HttpError(400, 'mcp_proxy_requires_http', 'Gateway proxy is only supported for streamable-http MCP servers')
         }
         if (config.gateway.kind !== 'direct') {
-          throw new HttpError(400, 'mcp_proxy_requires_direct_gateway', 'Gateway proxy requires the built-in gateway (DSH_GATEWAY=direct)')
+          throw new HttpError(400, 'mcp_proxy_requires_direct_gateway', 'Gateway proxy requires the built-in gateway (DSMATRIX_GATEWAY=direct)')
         }
       }
       const existingIdentityHeaders = current === undefined ? [] : parseStoredIdentityHeaders(current.identity_headers)

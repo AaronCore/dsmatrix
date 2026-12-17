@@ -10,19 +10,24 @@
  * auditors, and the hash-chained audit log.
  */
 import assert from 'node:assert/strict'
+import { createCipheriv, hkdfSync, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { API, keyFingerprint, normalizeKeyFingerprint, validateEnrollment, verifyDocument } from '@dsh-desktop-pro/protocol'
+import { crc32 } from 'node:zlib'
+import { API, keyFingerprint, normalizeKeyFingerprint, validateEnrollment, verifyDocument } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
-import { loadConfig } from '../apps/server/src/config.ts'
+import { assertNoLegacyEnvVars, loadConfig } from '../apps/server/src/config.ts'
+import { createSealer } from '../apps/server/src/crypto.ts'
 import { describePostgresTarget, isRetryable, openDb } from '../apps/server/src/db.ts'
+import { migrateLegacy } from '../apps/server/src/migrate-legacy.ts'
+import { migrate } from '../apps/server/src/migrations.ts'
 import { discoverServer, PLAIN_CODEC, ServerSession, SessionError } from '../src/pro/enterprise/server-session.ts'
 import { createEnterpriseController, parseJoinAddress } from '../src/pro/enterprise/controller.ts'
 
-const work = mkdtempSync(join(tmpdir(), 'dsh-server-check-'))
+const work = mkdtempSync(join(tmpdir(), 'dsmatrix-server-check-'))
 const litellm = { issued: [], deleted: [], deleteFailuresLeft: 0 }
 const gateway = createServer((req, res) => {
   let body = ''
@@ -49,15 +54,15 @@ const gateway = createServer((req, res) => {
 await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve))
 
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret',
-  DSH_GATEWAY: 'litellm', LITELLM_URL: 'http://127.0.0.1:' + String(gateway.address().port), LITELLM_MASTER_KEY: 'sk-master',
-  DSH_ACCESS_TOKEN_SECONDS: '1',
-  DSH_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
-  DSH_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_GATEWAY: 'litellm', LITELLM_URL: 'http://127.0.0.1:' + String(gateway.address().port), LITELLM_MASTER_KEY: 'sk-master',
+  DSMATRIX_ACCESS_TOKEN_SECONDS: '1',
+  DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
+  DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
 })
-// DSH_CHECK_DATABASE_URL=postgres://… runs the same flow against PostgreSQL (an empty database).
-const app = await createApp({ config, db: await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
+// DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same flow against PostgreSQL (an empty database).
+const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
 assert.ok(app.server.keepAliveTimeout >= 60_000, 'keepAliveTimeout is raised above Node 5s default for proxy/Docker reuse')
 assert.ok(app.server.headersTimeout > app.server.keepAliveTimeout, 'headersTimeout exceeds keepAliveTimeout')
 const base = await app.listen()
@@ -114,7 +119,7 @@ try {
 
   // Console sign-in respects the console language cookie and gives actionable
   // recovery buttons when a first-time user tries to sign in before an admin exists.
-  const consoleLoginPage = await fetch(base + '/admin/login', { headers: { cookie: 'dsh_lang=zh', 'accept-language': 'en-US' } })
+  const consoleLoginPage = await fetch(base + '/admin/login', { headers: { cookie: 'dsmatrix_lang=zh', 'accept-language': 'en-US' } })
   const audCookie = (consoleLoginPage.headers.get('set-cookie') ?? '').split(';')[0]
   const consoleLoginHtml = await consoleLoginPage.text()
   assert.match(consoleLoginHtml, /<h1>登录管理控制台<\/h1>/)
@@ -124,7 +129,7 @@ try {
   assert.ok(consoleFlow)
   const premature = await fetch(base + '/v1/auth/dev', {
     method: 'POST', redirect: 'manual',
-    headers: { cookie: audCookie + '; dsh_lang=zh' },
+    headers: { cookie: audCookie + '; dsmatrix_lang=zh' },
     body: new URLSearchParams({ flow: consoleFlow, email: 'nobody@acme.example' }),
   })
   assert.equal(premature.status, 403)
@@ -140,10 +145,10 @@ try {
   assert.deepEqual(initialNavigation.counts, { members: 0, devices: 0, profiles: 0 })
 
   for (const issuer of ['http://idp.acme.example', 'https://idp.acme.example/?x=1', 'https://idp.acme.example/#x', 'https://user:pass@idp.acme.example', 'ftp://idp.acme.example']) {
-    const answer = await admin('PUT', '/admin/api/identity/oidc', { issuer, clientId: 'dsh-console' })
+    const answer = await admin('PUT', '/admin/api/identity/oidc', { issuer, clientId: 'dsmatrix-console' })
     assert.deepEqual([answer.status, answer.body.error], [400, 'invalid_oidc_issuer'], issuer)
   }
-  const loopbackOidc = await admin('PUT', '/admin/api/identity/oidc', { issuer: 'http://127.0.0.1:9999', clientId: 'dsh-console' })
+  const loopbackOidc = await admin('PUT', '/admin/api/identity/oidc', { issuer: 'http://127.0.0.1:9999', clientId: 'dsmatrix-console' })
   assert.equal(loopbackOidc.status, 200, JSON.stringify(loopbackOidc.body))
   assert.equal(loopbackOidc.body.oidc.issuer, 'http://127.0.0.1:9999')
   await admin('DELETE', '/admin/api/identity/oidc')
@@ -179,7 +184,7 @@ try {
   assert.equal(departments.find(dep => dep.name === 'Payables').parent_id, finance.id, 'department paths become a tree')
 
   const company = (await admin('POST', '/admin/api/profiles', { name: 'Company', spec: {
-    models: { providers: { 'acme-gateway': { api: 'openai-completions', baseURL: 'https://llm.acme.example/v1', credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'acme-chat' }] } }, default: { provider: 'acme-gateway', model: 'acme-chat' } },
+    models: { providers: { 'acme-gateway': { api: 'openai-completions', baseURL: 'https://llm.acme.example/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'acme-chat' }] } }, default: { provider: 'acme-gateway', model: 'acme-chat' } },
     tools: { deny: ['bash'] }, plugins: { indexes: ['https://market.acme.example/index.json'], blocked: ['dsh-purge'] },
   } })).body
   const financeSpec = {
@@ -274,7 +279,7 @@ try {
   assert.deepEqual(state.tools.deny, ['bash', 'web_fetch'], 'the department profile reaches a sub-department member')
   assert.deepEqual(state.skills.map(skill => skill.name), ['invoice'])
   assert.deepEqual(state.plugins.required, [{ name: 'dsh-im', spec: 'dsh-im@1.2.3' }])
-  assert.equal(state.credentials.DSH_ORG_GATEWAY_KEY, 'sk-litellm-1', 'a personal gateway key is delivered')
+  assert.equal(state.credentials.DSMATRIX_ORG_GATEWAY_KEY, 'sk-litellm-1', 'a personal gateway key is delivered')
   assert.deepEqual(litellm.issued[0].models, ['acme-chat'])
   assert.equal(litellm.issued[0].user_id, alice.id)
   assert.equal(state.source.profiles.length, 2)
@@ -301,7 +306,7 @@ try {
 
   const bob = await (async () => { const s = client('bob@acme.example', enrollment.value, 'bob'); await s.signIn(); return s.fetchDesiredState() })()
   assert.deepEqual(bob.tools.deny, ['bash'], 'another department does not receive Finance settings')
-  assert.equal(bob.credentials.DSH_ORG_GATEWAY_KEY, 'sk-litellm-2')
+  assert.equal(bob.credentials.DSMATRIX_ORG_GATEWAY_KEY, 'sk-litellm-2')
 
   const bobUser = await app.store.userByEmail('bob@acme.example')
   const bobKeyRow = await app.store.db.get('SELECT id FROM devices WHERE user_id = $1', [bobUser.id])
@@ -309,7 +314,7 @@ try {
   await app.store.db.run('UPDATE device_keys SET expires_at = $1 WHERE device_id = $2', [Date.now() + 60_000, bobKeyRow.id])
   litellm.deleteFailuresLeft = 1
   const kept = await app.composer.compose(bobUser, bobKeyRow.id)
-  assert.equal(kept.credentials.DSH_ORG_GATEWAY_KEY, 'sk-litellm-2', 'renewal keeps the stored key when LiteLLM delete fails')
+  assert.equal(kept.credentials.DSMATRIX_ORG_GATEWAY_KEY, 'sk-litellm-2', 'renewal keeps the stored key when LiteLLM delete fails')
   assert.equal(litellm.issued.length, issuedBeforeRenew + 1, 'a replacement key is issued so it can be deleted')
   const replacement = litellm.issued[issuedBeforeRenew].key
   assert.ok(litellm.deleted.includes(replacement), 'the unused replacement is deleted after the previous key could not be revoked')
@@ -321,10 +326,10 @@ try {
 
   // ---- device proof and token lifetime ----
   const sessionFile = JSON.parse((await import('node:fs')).readFileSync(join(work, 'alice', 'session.json'), 'utf8'))
-  const token = await fetch(base + API.token, { method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: sessionFile.sealed, client_id: 'dsh-desktop-pro' }) })
+  const token = await fetch(base + API.token, { method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: sessionFile.sealed, client_id: 'dsmatrix' }) })
   assert.equal(token.status, 200)
   const { access_token: stolen, refresh_token: rotated } = await token.json()
-  const proofless = await fetch(base + API.desiredState, { headers: { authorization: 'Bearer ' + stolen, 'x-dsh-device-id': session.deviceId() } })
+  const proofless = await fetch(base + API.desiredState, { headers: { authorization: 'Bearer ' + stolen, 'x-dsmatrix-device-id': session.deviceId() } })
   assert.equal(proofless.status, 401, 'a token without the device key is useless')
   // Put the rotated token back where the client keeps it, then let the 1 s access token expire.
   ;(await import('node:fs')).writeFileSync(join(work, 'alice', 'session.json'), JSON.stringify({ ...sessionFile, sealed: rotated }))
@@ -332,7 +337,7 @@ try {
   const refreshed = await session.fetchDesiredState()
   assert.equal(refreshed.revision, state.revision, 'an expired access token is refreshed transparently')
   // The token rotated away twice now comes back: someone kept a copy. Both holders lose the session.
-  const replay = await fetch(base + API.token, { method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rotated, client_id: 'dsh-desktop-pro' }) })
+  const replay = await fetch(base + API.token, { method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rotated, client_id: 'dsmatrix' }) })
   assert.equal(replay.status, 400, 'refresh tokens rotate on use')
   await new Promise(resolve => setTimeout(resolve, 1200))
   await assert.rejects(session.fetchDesiredState(), error => error.kind === 'sign-in-required', 'a reused refresh token ends the session for every holder')
@@ -381,7 +386,7 @@ try {
   console.log('✓ intermediate status reports advance applied state and late reports preserve the latest result')
   assert.equal((await admin('GET', '/admin/api/profiles/' + financeProfile.id)).body.versions.length, 3)
   const preview = (await admin('GET', '/admin/api/users/' + alice.id + '/desired-state')).body
-  assert.equal(preview.credentials.DSH_ORG_GATEWAY_KEY, '••••••', 'previews never show keys')
+  assert.equal(preview.credentials.DSMATRIX_ORG_GATEWAY_KEY, '••••••', 'previews never show keys')
 
   // ---- profile archive and restore (FIX-011) ----
   const tempProfile = (await admin('POST', '/admin/api/profiles', { name: 'Temp Archive', spec: { tools: { deny: ['bash'] } } })).body
@@ -534,7 +539,7 @@ try {
 
   // ---- auditors read, never write ----
   const audrey = users.find(user => user.email === 'audit@acme.example')
-  const auditorCookie = 'dsh_console=' + await app.auth.consoleSession(await app.store.user(audrey.id))
+  const auditorCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(audrey.id))
   assert.equal((await admin('GET', '/admin/api/devices', undefined, auditorCookie)).status, 200)
   assert.equal((await admin('POST', '/admin/api/devices/' + session.deviceId() + '/revoke', undefined, auditorCookie)).status, 403)
   console.log('✓ unknown people cannot sign in; auditors are read-only')
@@ -626,7 +631,7 @@ try {
   }
   const pendingBoot = (await admin('GET', '/admin/api/bootstrap', undefined, '')).body
   assert.deepEqual([pendingBoot.open, pendingBoot.hasAdmin], [true, true], 'bootstrap stays open until an admin signs in, while reporting hasAdmin')
-  const adaCookie = 'dsh_console=' + await app.auth.consoleSession(await app.store.user(firstAdmin.id))
+  const adaCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(firstAdmin.id))
   const closedBoot = (await admin('GET', '/admin/api/bootstrap', undefined, '')).body
   assert.deepEqual([closedBoot.open, closedBoot.hasAdmin, closedBoot.authenticated], [false, true, false], 'bootstrap closes once an admin signs in and reports authenticated:false without cookie')
   assert.equal((await admin('GET', '/admin/api/bootstrap', undefined, adaCookie)).body.authenticated, true, 'FIX-031: /admin/api/bootstrap reports authenticated:true when signed in')
@@ -808,7 +813,7 @@ try {
   }, adaCookie)
   assert.equal(brandUpdate.status, 200)
   assert.equal(brandUpdate.body.branding.appName, 'Acme AI')
-  const discRes = await fetch(base + '/v1/discovery', { headers: { 'x-dsh-protocol': '4' } })
+  const discRes = await fetch(base + '/v1/discovery', { headers: { 'x-dsmatrix-protocol': '4' } })
   assert.equal(discRes.status, 200)
   const discBody = await discRes.json()
   assert.deepEqual(discBody.branding, { appName: 'Acme AI' }, 'pre-auth discovery only exposes appName without logoSvg/workbenchTitle')
@@ -949,7 +954,7 @@ try {
   console.log('✓ disabled employee keeps retired explanation across restart and clears it on re-sign-in (FIX-016)')
 
   // Server-hosted client releases & mandatory upgrade policy (Requirement 1).
-  const emptyFeed = await (await fetch(base + '/v1/client-updates/latest.json')).json()
+  const emptyFeed = await (await fetch(base + '/v1/client-updates/dsmatrix-latest.json')).json()
   assert.deepEqual(emptyFeed, { version: '0.0.0', platforms: {} }, 'unpublished hosted feed returns silent 0.0.0 so clients stay put')
 
   // Auditor cannot modify client update policy or upload releases.
@@ -965,7 +970,7 @@ try {
 
   // Upload draft installer without putting notes in the query string, then save a large (>16 KiB) changelog via JSON body.
   const winBytes11 = Buffer.from('MZ-fake-win-installer-0.11.0')
-  const up11Res = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets?platform=win-x64&filename=dsh-desktop-pro-0.11.0-win-x64.exe', {
+  const up11Res = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets?platform=win-x64&filename=dsmatrix-0.11.0-win-x64.exe', {
     method: 'POST', headers: { cookie: adaCookie, 'content-type': 'application/octet-stream' }, body: winBytes11,
   })
   assert.equal(up11Res.status, 200)
@@ -977,15 +982,15 @@ try {
   assert.ok(Buffer.byteLength(longNotes, 'utf8') > 20_000, 'fixture changelog exceeds Node 16 KiB HTTP header limit')
   const notesRes = await admin('POST', '/admin/api/client-updates/releases', { version: '0.11.0', notes: longNotes }, adaCookie)
   assert.equal(notesRes.status, 200)
-  assert.deepEqual(await (await fetch(base + '/v1/client-updates/latest.json')).json(), { version: '0.0.0', platforms: {} }, 'draft release is not exposed in latest.json until published')
+  assert.deepEqual(await (await fetch(base + '/v1/client-updates/dsmatrix-latest.json')).json(), { version: '0.0.0', platforms: {} }, 'draft release is not exposed in dsmatrix-latest.json until published')
 
-  // Publish 0.11.0 and verify latest.json + content-addressed download + ETag/304/HEAD.
+  // Publish 0.11.0 and verify dsmatrix-latest.json + content-addressed download + ETag/304/HEAD.
   const pub11 = await admin('POST', '/admin/api/client-updates/releases/0.11.0/publish', undefined, adaCookie)
   assert.equal(pub11.status, 200)
   assert.equal(pub11.body.status, 'published')
-  const liveFeed11 = await (await fetch(base + '/v1/client-updates/latest.json')).json()
+  const liveFeed11 = await (await fetch(base + '/v1/client-updates/dsmatrix-latest.json')).json()
   assert.equal(liveFeed11.version, '0.11.0')
-  assert.equal(liveFeed11.notes, longNotes, 'large Markdown changelog saved via JSON body is served intact in latest.json')
+  assert.equal(liveFeed11.notes, longNotes, 'large Markdown changelog saved via JSON body is served intact in dsmatrix-latest.json')
   assert.equal(liveFeed11.platforms['win-x64'].sha256, up11.sha256)
   assert.equal(liveFeed11.platforms['win-x64'].url, up11.downloadUrl)
   const dl11 = await fetch(up11.downloadUrl)
@@ -1023,28 +1028,28 @@ try {
   assert.equal(policyRes.body.policy.force, true)
   const proto7State = await app.composer.compose(joUser, undefined, { mcp: true, branding: true, modelCapabilities: true, agentRuntime: true, forceUpdates: true })
   assert.deepEqual(proto7State.updates, {
-    feedUrl: base + '/v1/client-updates/latest.json',
+    feedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
     autoCheck: true,
     force: true,
     minVersion: '0.11.0',
   })
   const proto6State = await app.composer.compose(joUser, undefined, { mcp: true, branding: true, modelCapabilities: true, agentRuntime: true, forceUpdates: false })
   assert.deepEqual(proto6State.updates, {
-    feedUrl: base + '/v1/client-updates/latest.json',
+    feedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
     autoCheck: true,
   }, 'protocol-6 clients still get the hosted feedUrl without unknown force/minVersion keys')
 
-  // Verify HTTP x-dsh-protocol gating on /v1/desired-state (protocol 6 omits force/minVersion; protocol 7 includes them).
+  // Verify HTTP x-dsmatrix-protocol gating on /v1/desired-state (protocol 6 omits force/minVersion; protocol 7 includes them).
   const protoSession = client('jo@acme.example', enrollment.value, 'jo-proto-gate')
   await protoSession.signIn()
   const protoSessionFile = JSON.parse(readFileSync(join(work, 'jo-proto-gate', 'session.json'), 'utf8'))
   const protoTokRes = await fetch(base + API.token, {
     method: 'POST',
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: protoSessionFile.sealed, client_id: 'dsh-desktop-pro' }),
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: protoSessionFile.sealed, client_id: 'dsmatrix' }),
   })
   assert.equal(protoTokRes.status, 200)
   const { access_token: protoAccess } = await protoTokRes.json()
-  const { createDeviceProof } = await import('@dsh-desktop-pro/protocol')
+  const { createDeviceProof } = await import('@dsmatrix/protocol')
   const { createPrivateKey } = await import('node:crypto')
   const protoDeviceFile = JSON.parse(readFileSync(join(work, 'jo-proto-gate', 'device.json'), 'utf8'))
   const protoKey = createPrivateKey(protoDeviceFile.privateKey)
@@ -1053,9 +1058,9 @@ try {
     const res = await fetch(base + API.desiredState, {
       headers: {
         authorization: 'Bearer ' + protoAccess,
-        'x-dsh-device-id': protoSession.deviceId(),
-        'x-dsh-device-proof': proof,
-        'x-dsh-protocol': String(protoHeader),
+        'x-dsmatrix-device-id': protoSession.deviceId(),
+        'x-dsmatrix-device-proof': proof,
+        'x-dsmatrix-protocol': String(protoHeader),
       },
     })
     assert.equal(res.status, 200)
@@ -1064,15 +1069,15 @@ try {
     return verifiedDoc.value
   }
   const httpProto6 = await fetchDesiredWithProto(6)
-  assert.equal(httpProto6.updates?.feedUrl, base + '/v1/client-updates/latest.json')
-  assert.equal(httpProto6.updates?.force, undefined, 'HTTP x-dsh-protocol: 6 omits force')
+  assert.equal(httpProto6.updates?.feedUrl, base + '/v1/client-updates/dsmatrix-latest.json')
+  assert.equal(httpProto6.updates?.force, undefined, 'HTTP x-dsmatrix-protocol: 6 omits force')
   const httpProto7 = await fetchDesiredWithProto(7)
-  assert.equal(httpProto7.updates?.force, true, 'HTTP x-dsh-protocol: 7 delivers force')
+  assert.equal(httpProto7.updates?.force, true, 'HTTP x-dsmatrix-protocol: 7 delivers force')
   assert.equal(httpProto7.updates?.minVersion, '0.11.0')
 
   // Upload a second platform asset to published 0.11.0, delete one platform cleanly, then verify deleting the last remaining published asset is refused (409).
   const macBytes11 = Buffer.from('DMG-fake-mac-installer-0.11.0')
-  const up11MacRes = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets?platform=mac-arm64&filename=dsh-desktop-pro-0.11.0-mac-arm64.dmg', {
+  const up11MacRes = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets?platform=mac-arm64&filename=dsmatrix-0.11.0-mac-arm64.dmg', {
     method: 'POST', headers: { cookie: adaCookie, 'content-type': 'application/octet-stream' }, body: macBytes11,
   })
   assert.equal(up11MacRes.status, 200)
@@ -1083,7 +1088,7 @@ try {
 
   // Continuous iteration: upload & publish 0.12.0 automatically archives 0.11.0 and advances minVersion.
   const winBytes12 = Buffer.from('MZ-fake-win-installer-0.12.0')
-  const up12Res = await fetch(base + '/admin/api/client-updates/releases/0.12.0/assets?platform=win-x64&filename=dsh-desktop-pro-0.12.0-win-x64.exe', {
+  const up12Res = await fetch(base + '/admin/api/client-updates/releases/0.12.0/assets?platform=win-x64&filename=dsmatrix-0.12.0-win-x64.exe', {
     method: 'POST', headers: { cookie: adaCookie, 'content-type': 'application/octet-stream' }, body: winBytes12,
   })
   assert.equal(up12Res.status, 200)
@@ -1096,7 +1101,7 @@ try {
   assert.equal((await app.composer.compose(joUser, undefined, { forceUpdates: true })).updates?.minVersion, '0.11.0')
   assert.equal((await admin('POST', '/admin/api/client-updates/unpublish', undefined, adaCookie)).status, 200)
   assert.deepEqual((await app.composer.compose(joUser, undefined, { forceUpdates: true })).updates, {
-    feedUrl: base + '/v1/client-updates/latest.json',
+    feedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
     autoCheck: true,
   }, 'unpublishing in hosted mode suppresses force/minVersion even when policy has explicit minVersion')
   // Re-publish 0.11.0, remove its disk file to simulate missing storage: publishedVersion and compose must treat it as unpublished.
@@ -1131,7 +1136,7 @@ try {
     const legacyPolicy = (await admin('GET', '/admin/api/client-updates', undefined, adaCookie)).body.policy
     assert.equal(legacyPolicy.mode, 'hosted', `legacy mode ${legacyMode} maps defensively to hosted`)
     assert.deepEqual((await app.composer.compose(joUser, undefined, { forceUpdates: true })).updates, {
-      feedUrl: base + '/v1/client-updates/latest.json',
+      feedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
       autoCheck: false,
     }, `legacy mode ${legacyMode} stays on hosted feed instead of falling back to official`)
   }
@@ -1158,9 +1163,510 @@ try {
     assert.equal(lastTen[i].prev_hash, lastTen[i - 1].hash, 'client-update audit events maintain continuous prev_hash chain')
   }
   assert.ok(createHash('sha256').update(lastTen[lastTen.length - 1].hash).digest('hex').length === 64)
+  // Legacy client headers and OAuth client_id must be rejected with exact 400/401 errors even with real credentials.
+  const legacyTokenRes = await fetch(base + API.token, {
+    method: 'POST',
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: protoSessionFile.sealed, client_id: 'dsh-desktop-pro' }),
+  })
+  assert.equal(legacyTokenRes.status, 400, 'legacy client_id on /v1/auth/token returns 400')
+  assert.equal((await legacyTokenRes.json()).error, 'invalid_client', 'legacy client_id reports invalid_client')
+
+  const legacyAuthzUrl = new URL(base + API.authorize)
+  legacyAuthzUrl.searchParams.set('client_id', 'dsh-desktop-pro')
+  legacyAuthzUrl.searchParams.set('response_type', 'code')
+  legacyAuthzUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:9999/callback')
+  legacyAuthzUrl.searchParams.set('code_challenge', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM1')
+  legacyAuthzUrl.searchParams.set('code_challenge_method', 'S256')
+  legacyAuthzUrl.searchParams.set('state', 'legacy-check')
+  const legacyAuthzRes = await fetch(legacyAuthzUrl, { redirect: 'manual' })
+  assert.equal(legacyAuthzRes.status, 400, 'legacy client_id on /v1/auth/authorize returns 400')
+  assert.match(await legacyAuthzRes.text(), /This sign-in link is not valid/)
+  legacyAuthzUrl.searchParams.set('client_id', 'dsmatrix')
+  const currentAuthzRes = await fetch(legacyAuthzUrl, { redirect: 'manual' })
+  assert.ok(currentAuthzRes.status === 200 || currentAuthzRes.status === 302, 'same /v1/auth/authorize request with client_id=dsmatrix succeeds')
+
+  const validProof = createDeviceProof(protoKey, 'GET', API.desiredState, Date.now(), '')
+  const legacyDeviceRes = await fetch(base + API.desiredState, {
+    headers: {
+      authorization: 'Bearer ' + protoAccess,
+      'x-dsh-device-id': protoSession.deviceId(),
+      'x-dsh-device-proof': validProof,
+      'x-dsh-protocol': '7',
+    },
+  })
+  assert.equal(legacyDeviceRes.status, 401, 'valid token + valid proof with legacy x-dsh-* headers is rejected with 401')
+  const currentDeviceRes = await fetch(base + API.desiredState, {
+    headers: {
+      authorization: 'Bearer ' + protoAccess,
+      'x-dsmatrix-device-id': protoSession.deviceId(),
+      'x-dsmatrix-device-proof': validProof,
+      'x-dsmatrix-protocol': '7',
+    },
+  })
+  assert.equal(currentDeviceRes.status, 200, 'same token + proof with x-dsmatrix-* headers succeeds with 200')
+
   console.log('✓ server-hosted client releases, JSON/mode validation, single-asset delete, HTTP protocol gating, and audit chain verified')
 } finally {
   await app.close()
   gateway.close()
   rmSync(work, { recursive: true, force: true })
+}
+
+// Offline legacy server migration (dsh-server.sqlite -> dsmatrix-server.sqlite, salt rotation, schema/index cleanup, rollback & idempotency).
+function buildStoredZip(filename, content) {
+  const nameBuf = Buffer.from(filename, 'utf8')
+  const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8')
+  const crc = crc32(data) >>> 0
+
+  const lfh = Buffer.alloc(30 + nameBuf.length)
+  lfh.writeUInt32LE(0x04034b50, 0)
+  lfh.writeUInt16LE(20, 4)
+  lfh.writeUInt16LE(0, 6)
+  lfh.writeUInt16LE(0, 8) // method: stored
+  lfh.writeUInt16LE(0, 10)
+  lfh.writeUInt16LE(0, 12)
+  lfh.writeUInt32LE(crc, 14)
+  lfh.writeUInt32LE(data.length, 18)
+  lfh.writeUInt32LE(data.length, 22)
+  lfh.writeUInt16LE(nameBuf.length, 26)
+  lfh.writeUInt16LE(0, 28)
+  nameBuf.copy(lfh, 30)
+
+  const cd = Buffer.alloc(46 + nameBuf.length)
+  cd.writeUInt32LE(0x02014b50, 0)
+  cd.writeUInt16LE(20, 4)
+  cd.writeUInt16LE(20, 6)
+  cd.writeUInt16LE(0, 8)
+  cd.writeUInt16LE(0, 10)
+  cd.writeUInt16LE(0, 12)
+  cd.writeUInt16LE(0, 14)
+  cd.writeUInt32LE(crc, 16)
+  cd.writeUInt32LE(data.length, 20)
+  cd.writeUInt32LE(data.length, 24)
+  cd.writeUInt16LE(nameBuf.length, 28)
+  cd.writeUInt16LE(0, 30)
+  cd.writeUInt16LE(0, 32)
+  cd.writeUInt16LE(0, 34)
+  cd.writeUInt16LE(0, 36)
+  cd.writeUInt32LE(0, 38)
+  cd.writeUInt32LE(0, 42)
+  nameBuf.copy(cd, 46)
+
+  const cdOffset = lfh.length + data.length
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(1, 8)
+  eocd.writeUInt16LE(1, 10)
+  eocd.writeUInt32LE(cd.length, 12)
+  eocd.writeUInt32LE(cdOffset, 16)
+  eocd.writeUInt16LE(0, 20)
+
+  return Buffer.concat([lfh, data, cd, eocd])
+}
+
+function legacySealWithSecret(secret, plain) {
+  const key = Buffer.from(hkdfSync('sha256', secret, 'dsh-desktop-pro-server', 'seal-v1', 32))
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+  return 'v1.' + Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64')
+}
+
+const migSecret = 's'.repeat(48)
+// Startup env guard must reject leftover DSH_* variables and point to DSMATRIX_* replacements.
+assert.throws(
+  () => assertNoLegacyEnvVars({ DSH_PUBLIC_URL: 'https://legacy.example.com' }),
+  /DSH_PUBLIC_URL.*DSMATRIX_PUBLIC_URL/,
+)
+assert.throws(
+  () => loadConfig({ DSH_PUBLIC_URL: 'https://legacy.example.com', DSMATRIX_PUBLIC_URL: 'https://new.example.com', DSMATRIX_SERVER_SECRET: migSecret }),
+  /DSH_PUBLIC_URL.*DSMATRIX_PUBLIC_URL/,
+)
+
+async function runLegacyMigrationSuite({ label, seedUrl, targetUrl, expectSqliteRename, legacySqlitePath, newSqlitePath }) {
+  const migWork = mkdtempSync(join(tmpdir(), `dsmatrix-migrate-${label}-`))
+  try {
+    const releasesDir = join(migWork, 'client-releases')
+    const packsDir = join(migWork, 'runtime-packs')
+    mkdirSync(join(releasesDir, 'default'), { recursive: true })
+    mkdirSync(join(packsDir, 'default'), { recursive: true })
+
+    const legacyAssetSha = 'a'.repeat(64)
+    const newAssetSha = 'b'.repeat(64)
+    const legacyZipSha = 'c'.repeat(64)
+    const newZipSha = 'd'.repeat(64)
+    const legacyAssetFile = join(releasesDir, 'default', legacyAssetSha + '.bin')
+    const newAssetFile = join(releasesDir, 'default', newAssetSha + '.bin')
+    const legacyZipFile = join(packsDir, 'default', legacyZipSha + '.zip')
+    const newZipFile = join(packsDir, 'default', newZipSha + '.zip')
+    writeFileSync(legacyAssetFile, Buffer.from('legacy-installer-bytes'))
+    writeFileSync(newAssetFile, Buffer.from('new-installer-bytes'))
+    writeFileSync(legacyZipFile, buildStoredZip('runtime.json', JSON.stringify({ schema: 'dsh-desktop-pro/agent-runtime-manifest', version: '1.0.0' })))
+    writeFileSync(newZipFile, buildStoredZip('runtime.json', JSON.stringify({ schema: 'dsmatrix/agent-runtime-manifest', version: '1.0.1' })))
+
+    const seedDb = await openDb(seedUrl)
+    const now = Date.now()
+    try {
+      await migrate(seedDb)
+      await seedDb.run('INSERT INTO tenants (id, name, config_revision, created_at) VALUES ($1, $2, 1, $3)', ['default', 'Default Org', now])
+      await seedDb.run('INSERT INTO tenants (id, name, config_revision, created_at) VALUES ($1, $2, 1, $3)', ['other', 'Other Org', now])
+      await seedDb.run(
+        'INSERT INTO users (id, tenant_id, name, email, role, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        ['u_mig', 'default', 'Ada', 'ada@acme.example', 'admin', 'active', now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO org_keys (tenant_id, key_id, public_key, private_key_sealed, active, created_at) VALUES ($1, $2, $3, $4, 1, $5)',
+        ['default', 'k1', 'pub-pem', legacySealWithSecret(migSecret, 'priv-pem-secret'), now],
+      )
+      await seedDb.run(
+        'INSERT INTO upstreams (id, tenant_id, name, base_url, key_sealed, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        ['up1', 'default', 'DeepSeek', 'https://api.deepseek.com/v1', legacySealWithSecret(migSecret, 'sk-upstream-secret'), now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO identity_settings (tenant_id, directory_sealed, oidc_sealed, updated_at) VALUES ($1, $2, $3, $4)',
+        ['default', legacySealWithSecret(migSecret, '{"appSecret":"feishu-sec"}'), legacySealWithSecret(migSecret, '{"clientSecret":"oidc-sec"}'), now],
+      )
+      await seedDb.run(
+        'INSERT INTO market_mcps (tenant_id, id, title, description, distribution, config, version, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)',
+        [
+          'default',
+          'mcp1',
+          'Corp MCP',
+          'desc',
+          'optional',
+          'sealed:' + legacySealWithSecret(
+            migSecret,
+            JSON.stringify({
+              transport: 'streamable-http',
+              url: 'https://mcp.acme.example/sse',
+              headers: { Authorization: 'Bearer mcp-secret' },
+            }),
+          ),
+          now,
+          now,
+        ],
+      )
+      await seedDb.run(
+        'INSERT INTO profiles (id, tenant_id, name, current_version, created_at, updated_at) VALUES ($1, $2, $3, 1, $4, $5)',
+        ['p1', 'default', 'Company', now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO profiles (id, tenant_id, name, current_version, created_at, updated_at) VALUES ($1, $2, $3, 1, $4, $5)',
+        ['p2', 'default', 'Legacy Runtime Only', now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO profile_versions (tenant_id, profile_id, version, spec, created_at) VALUES ($1, $2, 1, $3, $4)',
+        [
+          'default',
+          'p1',
+          JSON.stringify({
+            models: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'm1' }] } } },
+            credentials: { DSH_ORG_GATEWAY_KEY: '', PERSONAL_KEEP: 'val' },
+            plugins: { indexes: ['https://bruc3van.com/dsh-plugins/index.json', 'https://custom.example/index.json'] },
+            agentRuntime: {
+              python: 'bundled',
+              packages: {
+                'mac-arm64': { sha256: legacyZipSha },
+                'win-x64': { sha256: newZipSha },
+              },
+            },
+          }),
+          now,
+        ],
+      )
+      await seedDb.run(
+        'INSERT INTO profile_versions (tenant_id, profile_id, version, spec, created_at) VALUES ($1, $2, 1, $3, $4)',
+        [
+          'default',
+          'p2',
+          JSON.stringify({
+            agentRuntime: {
+              packages: {
+                'mac-arm64': { sha256: legacyZipSha },
+              },
+            },
+          }),
+          now,
+        ],
+      )
+      // Duplicate scenario on 'default' (both old and new URL exist) + rewrite scenario on 'other'.
+      await seedDb.run(
+        'INSERT INTO market_sources (id, tenant_id, url, title, plugin_count, created_at) VALUES ($1, $2, $3, $4, 1, $5)',
+        ['src_old_default', 'default', 'https://bruc3van.com/dsh-plugins/index.json', 'Old', now],
+      )
+      await seedDb.run(
+        'INSERT INTO market_sources (id, tenant_id, url, title, plugin_count, created_at) VALUES ($1, $2, $3, $4, 2, $5)',
+        ['src_new_default', 'default', 'https://dsh-market-pro.com/index.json', 'New', now],
+      )
+      await seedDb.run(
+        'INSERT INTO market_sources (id, tenant_id, url, title, plugin_count, created_at) VALUES ($1, $2, $3, $4, 3, $5)',
+        ['src_old_other', 'other', 'https://bruc3van.com/dsh-plugins/index.json', 'Other Old', now],
+      )
+      await seedDb.run(
+        'INSERT INTO devices (id, tenant_id, user_id, public_key, status, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        ['dev1', 'default', 'u_mig', 'dev-pub', 'active', now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO sessions (id, tenant_id, user_id, kind, created_at, expires_at, revoked) VALUES ($1, $2, $3, $4, $5, $6, 0)',
+        ['sess1', 'default', 'u_mig', 'client', now, now + 10000],
+      )
+      await seedDb.run(
+        'INSERT INTO access_tokens (token_hash, tenant_id, session_id, user_id, expires_at) VALUES ($1, $2, $3, $4, $5)',
+        ['th1', 'default', 'sess1', 'u_mig', now + 10000],
+      )
+      await seedDb.run(
+        'INSERT INTO proxy_keys (key_hash, tenant_id, user_id, device_id, created_at) VALUES ($1, $2, $3, $4, $5)',
+        ['pk1', 'default', 'u_mig', 'dev1', now],
+      )
+      await seedDb.run(
+        'INSERT INTO device_keys (tenant_id, device_id, user_id, gateway, key_sealed, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        ['default', 'dev1', 'u_mig', 'litellm', legacySealWithSecret(migSecret, 'sk-litellm-legacy-key'), now],
+      )
+      await seedDb.run(
+        'INSERT INTO client_releases (tenant_id, version, notes, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        ['default', '0.12.0', 'legacy', 'published', now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO client_releases (tenant_id, version, notes, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        ['default', '0.13.0', 'new', 'draft', now, now],
+      )
+      await seedDb.run(
+        'INSERT INTO client_release_assets (tenant_id, version, platform, filename, sha256, size_bytes, uploaded_at) VALUES ($1, $2, $3, $4, $5, 22, $6)',
+        ['default', '0.12.0', 'win-x64', 'dsh-desktop-pro-0.12.0-win-x64.exe', legacyAssetSha, now],
+      )
+      await seedDb.run(
+        'INSERT INTO client_release_assets (tenant_id, version, platform, filename, sha256, size_bytes, uploaded_at) VALUES ($1, $2, $3, $4, $5, 19, $6)',
+        ['default', '0.13.0', 'win-x64', 'dsmatrix-0.13.0-win-x64.exe', newAssetSha, now],
+      )
+      await seedDb.run(
+        'INSERT INTO agent_runtime_packages (tenant_id, sha256, platform, runtime_version, python_version, filename, size_bytes, uploaded_at) VALUES ($1, $2, $3, $4, $5, $6, 100, $7)',
+        ['default', legacyZipSha, 'mac-arm64', '1.0.0', '3.12.16', 'old.zip', now],
+      )
+      await seedDb.run(
+        'INSERT INTO agent_runtime_packages (tenant_id, sha256, platform, runtime_version, python_version, filename, size_bytes, uploaded_at) VALUES ($1, $2, $3, $4, $5, $6, 100, $7)',
+        ['default', newZipSha, 'win-x64', '1.0.1', '3.12.16', 'new.zip', now],
+      )
+    } finally {
+      await seedDb.close()
+    }
+
+    // Starting new server on an unmigrated database must fail with explicit migration guidance (both matching and mismatched tenant ID, S1).
+    const preMigConfig = loadConfig({
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+      DSMATRIX_SERVER_SECRET: migSecret,
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DSMATRIX_TENANT_ID: 'default',
+      DSMATRIX_TENANT_NAME: 'Default Org',
+      DSMATRIX_CLIENT_RELEASES_DIR: releasesDir,
+      DSMATRIX_RUNTIME_PACKS_DIR: packsDir,
+    })
+    const mismatchedTenantConfig = loadConfig({
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+      DSMATRIX_SERVER_SECRET: migSecret,
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DSMATRIX_TENANT_ID: 'wrong-tenant-id',
+      DSMATRIX_TENANT_NAME: 'Wrong Org',
+      DSMATRIX_CLIENT_RELEASES_DIR: releasesDir,
+      DSMATRIX_RUNTIME_PACKS_DIR: packsDir,
+    })
+    for (const cfg of [preMigConfig, mismatchedTenantConfig]) {
+      const preCheckDb = await openDb(seedUrl)
+      try {
+        await assert.rejects(() => createApp({ config: cfg, db: preCheckDb }), /migrate-legacy|DSMATRIX_SERVER_SECRET|decrypt/i)
+      } finally {
+        await preCheckDb.close()
+      }
+    }
+
+    // Transaction failure via onBeforeCommit must roll back DB changes, leave SQLite unrenamed (B8), and leave all disk files untouched.
+    await assert.rejects(
+      () =>
+        migrateLegacy({
+          databaseUrl: targetUrl,
+          secret: migSecret,
+          clientReleasesDir: releasesDir,
+          runtimePacksDir: packsDir,
+          onBeforeCommit: () => {
+            throw new Error('simulated commit abort')
+          },
+        }),
+      /simulated commit abort/,
+    )
+    assert.equal(existsSync(legacyAssetFile), true)
+    assert.equal(existsSync(legacyZipFile), true)
+    if (expectSqliteRename) {
+      assert.equal(existsSync(legacySqlitePath), true, 'failed migration must not rename dsh-server.sqlite')
+      assert.equal(existsSync(newSqlitePath), false, 'failed migration must not create dsmatrix-server.sqlite')
+    }
+    const rbCheck = await openDb(seedUrl)
+    try {
+      const k = await rbCheck.get('SELECT private_key_sealed FROM org_keys WHERE key_id = $1', ['k1'])
+      assert.throws(() => createSealer(migSecret).open(k.private_key_sealed))
+      assert.equal(Number((await rbCheck.get('SELECT COUNT(*) AS n FROM client_releases')).n), 2)
+    } finally {
+      await rbCheck.close()
+    }
+
+    // Successful migration (with whitespace-padded secret to verify B9 trim): renames sqlite, rotates ciphertexts, updates profiles/sources, prunes dangling runtime refs (B7), clears sessions/devices, drops legacy files.
+    const migRes = await migrateLegacy({
+      databaseUrl: targetUrl,
+      secret: `  ${migSecret} \n`,
+      clientReleasesDir: releasesDir,
+      runtimePacksDir: packsDir,
+    })
+    assert.equal(migRes.sqliteRenamed, expectSqliteRename)
+    assert.equal(migRes.orgKeysReencrypted, 1)
+    assert.equal(migRes.upstreamsReencrypted, 1)
+    assert.equal(migRes.identitySettingsReencrypted, 1)
+    assert.equal(migRes.marketMcpsReencrypted, 1)
+    assert.equal(migRes.profilesUpdated, 2)
+    assert.deepEqual(migRes.affectedProfileIds, ['p1', 'p2'])
+    assert.equal(migRes.marketSourcesUpdated, 2)
+    assert.equal(migRes.devicesDeleted, 1)
+    assert.equal(migRes.sessionsDeleted, 1)
+    assert.equal(migRes.deviceKeysDeleted, 1)
+    assert.equal(migRes.proxyKeysDeleted, 1)
+    assert.equal(migRes.sessionsClearedSkipped, false)
+    assert.equal(migRes.clientReleaseAssetsDeleted, 1)
+    assert.equal(migRes.clientReleasesDeleted, 1)
+    assert.equal(migRes.runtimePacksDeleted, 1)
+    assert.equal(migRes.missingRuntimePackFiles, 0)
+    assert.equal(migRes.diskFilesDeleted, 2)
+    assert.equal(migRes.litellmRevocations.length, 1)
+    assert.equal(migRes.litellmRevocations[0].userId, 'u_mig')
+    assert.equal(migRes.litellmRevocations[0].keyPrefix, 'sk-litel...')
+    if (expectSqliteRename) {
+      assert.equal(existsSync(legacySqlitePath), false)
+      assert.equal(existsSync(newSqlitePath), true)
+    }
+    assert.equal(existsSync(legacyAssetFile), false)
+    assert.equal(existsSync(legacyZipFile), false)
+    assert.equal(existsSync(newAssetFile), true)
+    assert.equal(existsSync(newZipFile), true)
+
+    const newSealer = createSealer(migSecret)
+    const checkDb = await openDb(targetUrl)
+    try {
+      const orgKey = await checkDb.get('SELECT private_key_sealed FROM org_keys WHERE tenant_id = $1 AND key_id = $2', ['default', 'k1'])
+      assert.equal(newSealer.open(orgKey.private_key_sealed), 'priv-pem-secret')
+      const up = await checkDb.get('SELECT key_sealed FROM upstreams WHERE id = $1', ['up1'])
+      assert.equal(newSealer.open(up.key_sealed), 'sk-upstream-secret')
+      const idSet = await checkDb.get('SELECT directory_sealed, oidc_sealed FROM identity_settings WHERE tenant_id = $1', ['default'])
+      assert.equal(newSealer.open(idSet.directory_sealed), '{"appSecret":"feishu-sec"}')
+      assert.equal(newSealer.open(idSet.oidc_sealed), '{"clientSecret":"oidc-sec"}')
+      const mcp = await checkDb.get('SELECT config FROM market_mcps WHERE id = $1', ['mcp1'])
+      assert.equal(mcp.config.startsWith('sealed:'), true)
+      const mcpCfg = JSON.parse(newSealer.open(mcp.config.slice('sealed:'.length)))
+      assert.equal(mcpCfg.headers.Authorization, 'Bearer mcp-secret')
+      const prof1 = await checkDb.get('SELECT spec FROM profile_versions WHERE profile_id = $1', ['p1'])
+      const prof1Spec = JSON.parse(prof1.spec)
+      assert.equal(prof1Spec.models.providers.gw.credential, 'DSMATRIX_ORG_GATEWAY_KEY')
+      assert.equal(prof1Spec.credentials.DSMATRIX_ORG_GATEWAY_KEY, '')
+      assert.equal(prof1Spec.credentials.DSH_ORG_GATEWAY_KEY, undefined)
+      assert.deepEqual(prof1Spec.plugins.indexes, ['https://dsh-market-pro.com/index.json', 'https://custom.example/index.json'])
+      assert.equal(prof1Spec.agentRuntime.packages['mac-arm64'], undefined, 'dangling legacy runtime ref removed')
+      assert.equal(prof1Spec.agentRuntime.packages['win-x64'].sha256, newZipSha, 'valid DSMatrix runtime ref preserved')
+      const prof2 = await checkDb.get('SELECT spec FROM profile_versions WHERE profile_id = $1', ['p2'])
+      const prof2Spec = JSON.parse(prof2.spec)
+      assert.equal(prof2Spec.agentRuntime, undefined, 'empty agentRuntime removed cleanly')
+      const defSources = await checkDb.all('SELECT url FROM market_sources WHERE tenant_id = $1', ['default'])
+      assert.deepEqual(defSources.map(r => r.url), ['https://dsh-market-pro.com/index.json'])
+      const otherSources = await checkDb.all('SELECT url FROM market_sources WHERE tenant_id = $1', ['other'])
+      assert.deepEqual(otherSources.map(r => r.url), ['https://dsh-market-pro.com/index.json'])
+    } finally {
+      await checkDb.close()
+    }
+
+    // Migrated database boots cleanly in DSMatrix server and passes org_keys decryption startup check.
+    const migratedApp = await createApp({ config: preMigConfig, db: await openDb(targetUrl) })
+    await migratedApp.close()
+
+    // S2: Seed an active post-migration DSMatrix device/session and verify accidental re-run does NOT wipe it unless --force-clear-sessions is passed.
+    const liveDb = await openDb(targetUrl)
+    try {
+      await liveDb.run(
+        'INSERT INTO devices (id, tenant_id, user_id, public_key, status, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        ['dev_live', 'default', 'u_mig', 'live-pub', 'active', now, now],
+      )
+      await liveDb.run(
+        'INSERT INTO sessions (id, tenant_id, user_id, kind, created_at, expires_at, revoked) VALUES ($1, $2, $3, $4, $5, $6, 0)',
+        ['sess_live', 'default', 'u_mig', 'client', now, now + 10000],
+      )
+      await liveDb.run(
+        'INSERT INTO device_keys (tenant_id, device_id, user_id, gateway, key_sealed, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        ['default', 'dev_live', 'u_mig', 'litellm', newSealer.seal('sk-dsmatrix-live-key'), now],
+      )
+    } finally {
+      await liveDb.close()
+    }
+
+    const secondRun = await migrateLegacy({
+      databaseUrl: targetUrl,
+      secret: migSecret,
+      clientReleasesDir: releasesDir,
+      runtimePacksDir: packsDir,
+    })
+    assert.equal(secondRun.sqliteRenamed, false)
+    assert.equal(secondRun.orgKeysReencrypted, 0)
+    assert.equal(secondRun.profilesUpdated, 0)
+    assert.equal(secondRun.sessionsClearedSkipped, true, 'accidental re-run on live DSMatrix DB preserves active sessions')
+    assert.equal(secondRun.devicesDeleted, 0)
+    assert.equal(secondRun.sessionsDeleted, 0)
+
+    const forcedRun = await migrateLegacy({
+      databaseUrl: targetUrl,
+      secret: migSecret,
+      clientReleasesDir: releasesDir,
+      runtimePacksDir: packsDir,
+      forceClearSessions: true,
+    })
+    assert.equal(forcedRun.sessionsClearedSkipped, false)
+    assert.equal(forcedRun.devicesDeleted, 1)
+    assert.equal(forcedRun.sessionsDeleted, 1)
+
+    console.log(`✓ legacy server migration (${label}: salt rotation, runtime-ref cleanup, rollback, post-launch guard, startup guards) verified`)
+  } finally {
+    rmSync(migWork, { recursive: true, force: true })
+  }
+}
+
+// SQLite migration suite + orphan WAL sidecar protection (B8).
+const sqliteMigDir = mkdtempSync(join(tmpdir(), 'dsmatrix-sqlite-mig-'))
+try {
+  const legacySqlitePath = join(sqliteMigDir, 'dsh-server.sqlite')
+  const newSqlitePath = join(sqliteMigDir, 'dsmatrix-server.sqlite')
+  await runLegacyMigrationSuite({
+    label: 'sqlite',
+    seedUrl: 'sqlite:' + legacySqlitePath,
+    targetUrl: 'sqlite:' + newSqlitePath,
+    expectSqliteRename: true,
+    legacySqlitePath,
+    newSqlitePath,
+  })
+
+  const orphanDir = join(sqliteMigDir, 'orphan-wal')
+  mkdirSync(orphanDir, { recursive: true })
+  const orphanTarget = join(orphanDir, 'dsmatrix-server.sqlite')
+  writeFileSync(orphanTarget + '-wal', 'stale-wal')
+  await assert.rejects(
+    () => migrateLegacy({ databaseUrl: 'sqlite:' + orphanTarget, secret: migSecret }),
+    /orphan sidecar/i,
+  )
+} finally {
+  rmSync(sqliteMigDir, { recursive: true, force: true })
+}
+
+// PostgreSQL migration suite (B11) when DSMATRIX_CHECK_MIGRATE_DATABASE_URL is provided.
+if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
+  const pgMigUrl = process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL
+  await runLegacyMigrationSuite({
+    label: 'postgres',
+    seedUrl: pgMigUrl,
+    targetUrl: pgMigUrl,
+    expectSqliteRename: false,
+  })
 }

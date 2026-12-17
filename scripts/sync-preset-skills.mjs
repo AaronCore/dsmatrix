@@ -15,7 +15,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateProfileSpec } from '@dsh-desktop-pro/protocol'
+import { validateProfileSpec } from '@dsmatrix/protocol'
 
 const ROOT = fileURLToPath(new URL('../apps/server/preset-skills/', import.meta.url))
 const CATALOG_VERSION = 'preset-skills-2+official-im+skills-sh'
@@ -431,7 +431,7 @@ async function main() {
     }
 
     const manifest = {
-      schema: 'dsh-desktop-pro/preset-skill-snapshot',
+      schema: 'dsmatrix/preset-skill-snapshot',
       version: 1,
       catalogVersion: CATALOG_VERSION,
       sources: REPOS,

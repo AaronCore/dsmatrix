@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { validateDesiredState, type DesiredState } from '@dsh-desktop-pro/protocol'
+import { validateDesiredState, type DesiredState } from '@dsmatrix/protocol'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import { LOCKED_PATCH_IDS } from './reconcile.ts'
 

@@ -1,7 +1,7 @@
 /**
  * User extended attributes (OIDC claims, CSV/admin metadata) and MCP proxy
  * identity header mapping & rendering helpers.
- * @module @dsh-desktop-pro/server/attributes
+ * @module @dsmatrix/server/attributes
  */
 
 import { HttpError } from './http.ts'

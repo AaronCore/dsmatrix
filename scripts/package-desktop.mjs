@@ -55,8 +55,8 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
     DSH_PRO_ROOT: ROOT_DIR,
     DSH_PRO_APP_VERSION: proVersion,
-    DSH_PRO_PRODUCT_NAME: 'DSH Desktop Pro',
-    DSH_PRO_LINUX_EXECUTABLE: 'dsh-desktop',
+    DSH_PRO_PRODUCT_NAME: 'DSMatrix',
+    DSH_PRO_LINUX_EXECUTABLE: 'dsmatrix',
     ...(releaseMode ? { DSH_PRO_RELEASE: '1' } : {}),
   }
   if (env.http_proxy || env.https_proxy || env.HTTP_PROXY || env.HTTPS_PROXY) {

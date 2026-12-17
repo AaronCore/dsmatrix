@@ -3,13 +3,13 @@
  *
  * - Sign-in leftovers (expired flows, codes, access tokens, ended sessions)
  *   go as soon as they can no longer be used.
- * - Per-request gateway records go after `DSH_REQUEST_RETENTION_DAYS`
+ * - Per-request gateway records go after `DSMATRIX_REQUEST_RETENTION_DAYS`
  *   (400 by default: a year of month-over-month comparisons).
- * - The audit log is kept for good unless `DSH_AUDIT_RETENTION_DAYS` is set.
+ * - The audit log is kept for good unless `DSMATRIX_AUDIT_RETENTION_DAYS` is set.
  *   Pruning keeps the chain checkable: the hash of the last removed event is
  *   written down as a checkpoint, and verification starts from it, so cutting
  *   events off the start without a checkpoint is still detected.
- * @module @dsh-desktop-pro/server/retention
+ * @module @dsmatrix/server/retention
  */
 
 import { appendAudit } from './audit.ts'

@@ -15,11 +15,11 @@
  * @module desktop/scripts/check-identity
  */
 
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { applyProBuilderOverlay } from './pro-builder-overlay.mjs'
-import { ARTIFACT_NAME_TEMPLATE } from './release-artifacts.mjs'
+import { ARTIFACT_NAME_TEMPLATE, checkArtifactNameTemplate } from './release-artifacts.mjs'
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
 
@@ -30,10 +30,10 @@ const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
  * string arriving with the rest of the default_app manifest.
  */
 const EXPECTED = {
-  name: 'dsh-desktop-pro',
+  name: 'dsmatrix',
   main: '.build/pro-extension.mjs',
-  appId: 'io.github.bruc3van.dsh-desktop',
-  productName: 'DSH Desktop Pro',
+  appId: 'app.dsmatrix.desktop',
+  productName: 'DSMatrix',
 }
 
 /**
@@ -67,7 +67,8 @@ export function checkClientIdentity() {
     check('pro-builder-overlay productName', overlay.productName, overlay.productName === EXPECTED.productName)
     check('pro-builder-overlay extraMetadata.name', overlay.extraMetadata?.name, overlay.extraMetadata?.name === EXPECTED.name)
     check('pro-builder-overlay artifactName', overlay.artifactName, overlay.artifactName === ARTIFACT_NAME_TEMPLATE)
-    check('pro-builder-overlay deb.packageName', overlay.deb?.packageName, overlay.deb?.packageName === 'dsh-desktop')
+    check('pro-builder-overlay deb.packageName', overlay.deb?.packageName, overlay.deb?.packageName === 'dsmatrix')
+    for (const msg of checkArtifactNameTemplate()) failures.push(msg)
   } catch (error) {
     failures.push('pro-builder-overlay failed to evaluate: ' + describe(error))
   }
@@ -140,7 +141,7 @@ export function assertDistributionContract() {
   try {
     const consolePkg = JSON.parse(read('apps/console/package.json'))
     const serverPkg = JSON.parse(read('apps/server/package.json'))
-    if (consolePkg.name !== '@dsh-desktop-pro/console') {
+    if (consolePkg.name !== '@dsmatrix/console') {
       failures.push('apps/console/package.json name: ' + String(consolePkg.name))
     }
     if (consolePkg.private !== true) failures.push('apps/console/package.json must be private')
@@ -168,10 +169,116 @@ export function assertDistributionContract() {
   console.log('✓ identity: FAQ copy, server LICENSE/NOTICE, console workspace package')
 }
 
+const LEGACY_SCAN_ROOTS = [
+  'package.json',
+  'NOTICE',
+  'packages',
+  'src',
+  'apps',
+  'scripts',
+  'resources',
+  'deploy',
+  'runtime-packs',
+  'upstream-patches',
+  '.github/workflows',
+]
+const LEGACY_SCAN_ALLOWLIST = new Set([
+  'src/pro/migration/legacy-import.ts',
+  'apps/server/src/migrate-legacy.ts',
+  'apps/console/CHANGELOG.md',
+  'scripts/check-legacy-import.mjs',
+  'scripts/check-server.mjs',
+  'scripts/check-identity.mjs',
+  'scripts/check-protocol.mjs',
+  'scripts/write-release-notes.mjs',
+])
+const LEGACY_TEXT_EXT = /(?:^|\/)(?:Dockerfile|NOTICE)$|\.(?:ts|tsx|mts|cts|js|mjs|cjs|json|yml|yaml|html|css|sh|ps1|apparmor|patch)$/u
+const LEGACY_PATTERNS = [
+  'dsh-desktop-pro',
+  'DSH Desktop Pro',
+  'DSH Desktop Code Signing',
+  'io.github.bruc3van.dsh-desktop',
+  'dsh-pro://',
+  'bruc3van.com/dsh-plugins',
+  'x-dsh-device-',
+  'x-dsh-protocol',
+  'x-dsh-mcp-refused',
+  'x-dsh-fallback-model',
+  'sk-dsh-',
+  'DSH_ORG_GATEWAY_KEY',
+  'DSH_CHECK_DATABASE_URL',
+  'DSH_PUBLIC_URL',
+  'DSH_SERVER_SECRET',
+  'DSH_BOOTSTRAP_TOKEN',
+  'DSH_GATEWAY',
+  'dsh-server.sqlite',
+  'dsh_console',
+  'dsh_auth_',
+  'dsh_lang',
+  'dsh-console-',
+  'dsh-profile-draft',
+  '.bruc3van-dsh-desktop',
+  '.dsh-desktop-',
+  'dsh-desktop-workbench',
+  'dsh-enterprise-diagnostics-',
+  'dsh-audit-',
+  'dsh-mcp-usage-',
+  'dsh-usage-',
+  'dsh-desktop.desktop',
+  'dsh-desktop-deb.apparmor',
+]
+
+function collectScanFiles(relPath, out) {
+  const fullPath = join(APP_DIR, relPath)
+  try {
+    const entries = readdirSync(fullPath, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.build' || entry.name === 'dist') continue
+      collectScanFiles(join(relPath, entry.name), out)
+    }
+  } catch {
+    const normalized = relPath.replaceAll('\\', '/')
+    if (LEGACY_TEXT_EXT.test(normalized)) out.push(normalized)
+  }
+}
+
+function textForLegacyScan(rel, raw) {
+  if (rel.endsWith('.patch')) {
+    return raw
+      .split(/\r?\n/)
+      .filter(line => line.startsWith('+') && !line.startsWith('+++'))
+      .join('\n')
+  }
+  if (rel === 'apps/server/src/config.ts') {
+    // Strip the intentional LEGACY_ENV_MAP table while scanning the rest of config.ts.
+    return raw.replace(/export const LEGACY_ENV_MAP[\s\S]*?\n\}/u, '')
+  }
+  return raw
+}
+
+export function assertNoLegacyBrandResidues() {
+  const files = []
+  for (const root of LEGACY_SCAN_ROOTS) collectScanFiles(root, files)
+  const failures = []
+  for (const rel of files) {
+    if (LEGACY_SCAN_ALLOWLIST.has(rel)) continue
+    const text = textForLegacyScan(rel, readFileSync(join(APP_DIR, rel), 'utf8'))
+    for (const needle of LEGACY_PATTERNS) {
+      if (text.includes(needle)) failures.push(`${rel} still contains legacy identifier: ${needle}`)
+    }
+  }
+  if (failures.length > 0) {
+    for (const failure of failures) console.log('✗ legacy residue: ' + failure)
+    process.exit(1)
+  }
+  console.log('✓ identity: no unexpected legacy brand residues across ' + files.length + ' files')
+}
+
 // Only when run as the script, so importing it costs nothing. pathToFileURL,
 // not a string concat: a Windows argv[1] is `C:\...`, which does not survive
 // being pasted after `file://`.
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   assertClientIdentity()
   assertDistributionContract()
+  assertNoLegacyBrandResidues()
 }

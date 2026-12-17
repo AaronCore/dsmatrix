@@ -85,14 +85,14 @@ await new Promise(resolve => idp.listen(0, '127.0.0.1', resolve))
 const issuer = 'http://127.0.0.1:' + String(idp.address().port)
 
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_GATEWAY: 'none', DSH_BOOTSTRAP_TOKEN: 'boot-secret',
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_GATEWAY: 'none', DSMATRIX_BOOTSTRAP_TOKEN: 'boot-secret',
   OIDC_ISSUER: issuer, OIDC_CLIENT_ID: 'dsh-console', OIDC_CLIENT_SECRET: 'secret',
   OIDC_SCOPES: 'openid profile email employee',
   OIDC_CLAIM_MAPPINGS: 'employee_id=employeeNumber,dept_code=ext.deptCode',
 })
-// DSH_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (an empty database).
-const app = await createApp({ config, db: await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
+// DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (an empty database).
+const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
 const base = await app.listen()
 config.publicUrl = base
 
@@ -102,7 +102,7 @@ async function signIn(who) {
   const verifier = randomBytes(32).toString('base64url')
   const authorize = new URL(base + '/v1/auth/authorize')
   authorize.search = new URLSearchParams({
-    client_id: 'dsh-desktop-pro', response_type: 'code', code_challenge_method: 'S256', state: 'xyz',
+    client_id: 'dsmatrix', response_type: 'code', code_challenge_method: 'S256', state: 'xyz',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), redirect_uri: 'http://127.0.0.1:5599/callback',
   }).toString()
   let response = await fetch(authorize, { redirect: 'manual' })

@@ -2,7 +2,7 @@
  * Tiny structural validation helpers. The protocol package has no runtime
  * dependencies, so both the Electron main process and the server can load it
  * as-is; every validator reports the first violation with a JSON path.
- * @module @dsh-desktop-pro/protocol/validation
+ * @module @dsmatrix/protocol/validation
  */
 
 export type Result<T> = { ok: true; value: T } | { ok: false; path: string; reason: string }

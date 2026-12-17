@@ -7,7 +7,7 @@
  * LiteLLM is supported first (`/key/generate`, `/key/delete`). An adapter
  * only needs `issue` and `revoke`, so others (new-api, Higress, a built-in
  * gateway) slot in later.
- * @module @dsh-desktop-pro/server/gateway
+ * @module @dsmatrix/server/gateway
  */
 
 import type { GatewayConfig } from './config.ts'
@@ -32,11 +32,11 @@ function litellm(config: GatewayConfig, fetchImpl: typeof fetch): GatewayAdapter
         headers,
         body: JSON.stringify({
           user_id: person.id,
-          key_alias: 'dsh-desktop-pro-' + person.id + '-' + String(Date.now()),
+          key_alias: 'dsmatrix-' + person.id + '-' + String(Date.now()),
           duration: config.duration,
           ...models.length > 0 && { models },
           ...config.maxBudget !== undefined && { max_budget: config.maxBudget },
-          metadata: { issued_by: 'dsh-desktop-pro-server', email: person.email ?? undefined, name: person.name, device: deviceId },
+          metadata: { issued_by: 'dsmatrix-server', email: person.email ?? undefined, name: person.name, device: deviceId },
         }),
         signal: AbortSignal.timeout(20_000),
       })
@@ -60,7 +60,7 @@ function direct(db: Db, tenantId: string): GatewayAdapter {
   return {
     kind: 'direct',
     async issue(person, _models, deviceId) {
-      const key = 'sk-dsh-' + randomToken(32)
+      const key = 'sk-dsmatrix-' + randomToken(32)
       await db.run('INSERT INTO proxy_keys (key_hash, tenant_id, user_id, device_id, created_at) VALUES ($1, $2, $3, $4, $5)', [sha256(key), tenantId, person.id, deviceId, Date.now()])
       return { key }
     },

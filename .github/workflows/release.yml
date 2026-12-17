@@ -108,6 +108,7 @@ jobs:
       - name: 验证 Pro 扩展、企业控制与服务端 / Verify Pro extensions, enterprise controls and server
         run: |
           pnpm run check:pro
+          pnpm run check:legacy-import
           pnpm run check:web-to-desktop-migration
           pnpm run check:workbench-plugin
           pnpm run check:runtime-network
@@ -162,13 +163,13 @@ jobs:
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
-              --title "DSH Desktop Pro $RELEASE_TAG" \
+              --title "DSMatrix $RELEASE_TAG" \
               --notes-file release-notes.md
             echo "Release $RELEASE_TAG 已存在，正文已刷新 / already exists; notes refreshed"
             exit 0
           fi
 
-          FLAGS=(--draft --verify-tag --title "DSH Desktop Pro $RELEASE_TAG" --notes-file release-notes.md)
+          FLAGS=(--draft --verify-tag --title "DSMatrix $RELEASE_TAG" --notes-file release-notes.md)
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             FLAGS+=(--prerelease)
           fi
@@ -251,11 +252,11 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
-            ${{ runner.temp }}/dsh-desktop-cache
+            ${{ runner.temp }}/dsmatrix-cache
             .build/downloads
-          key: dsh-pkg-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/extend-primary-runtime.mjs', 'runtime-packs/agent/package.json', 'runtime-packs/agent/requirements.lock', 'runtime-packs/agent/pnpm-lock.yaml', 'scripts/stage-macos-cua-helper.mjs', 'scripts/stage-bundled-market.mjs') }}
+          key: dsmatrix-pkg-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('upstream/deepseek-harness/pnpm-lock.yaml', 'upstream/deepseek-harness/scripts/primary-runtime/lock.json', 'scripts/extend-primary-runtime.mjs', 'runtime-packs/agent/package.json', 'runtime-packs/agent/requirements.lock', 'runtime-packs/agent/pnpm-lock.yaml', 'scripts/stage-macos-cua-helper.mjs', 'scripts/stage-bundled-market.mjs') }}
           restore-keys: |
-            dsh-pkg-${{ runner.os }}-${{ matrix.target }}-
+            dsmatrix-pkg-${{ runner.os }}-${{ matrix.target }}-
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
@@ -281,7 +282,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           DSH_PRO_RELEASE: "1"
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
-          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-desktop-cache
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           DSH_MAC_SIGN_REQUIRED: ${{ runner.os == 'macOS' && '1' || '' }}
           DSH_MAC_SIGN_P12_BASE64: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_BASE64 || '' }}
           DSH_MAC_SIGN_P12_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_PASSWORD || '' }}
@@ -319,7 +320,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: dsh-desktop-${{ matrix.id }}
+          name: dsmatrix-${{ matrix.id }}
           if-no-files-found: warn
           retention-days: 1
           path: |
@@ -366,8 +367,8 @@ jobs:
         run: |
           set -euo pipefail
           cd assets
-          rm -f SHA256SUMS.txt latest.json
-          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name latest.json ! -name release-notes.md -printf '%P\0' \
+          rm -f SHA256SUMS.txt dsmatrix-latest.json
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name dsmatrix-latest.json ! -name release-notes.md -printf '%P\0' \
             | sort -z \
             | xargs -0 -r sha256sum > SHA256SUMS.txt
           gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber
@@ -388,8 +389,8 @@ jobs:
             --version "$RELEASE_VERSION" \
             --repo "$GH_REPO" \
             --notes-file assets/release-changes.md \
-            --out assets/latest.json
-          gh release upload "$RELEASE_TAG" assets/latest.json --clobber
+            --out assets/dsmatrix-latest.json
+          gh release upload "$RELEASE_TAG" assets/dsmatrix-latest.json --clobber
 
       - name: 将草稿转为正式发布 / Publish completed release
         shell: bash

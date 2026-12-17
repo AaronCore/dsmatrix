@@ -5,13 +5,13 @@
  * upstream commit. They are read from the repository image rather than fetched when a
  * tenant server starts, so intranet deployments do not depend on GitHub and a
  * server upgrade can never silently pull new instructions.
- * @module @dsh-desktop-pro/server/office-catalog
+ * @module @dsmatrix/server/office-catalog
  */
 
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateProfileSpec } from '@dsh-desktop-pro/protocol'
+import { validateProfileSpec } from '@dsmatrix/protocol'
 
 export const OFFICE_SKILLS_SOURCE = {
   repository: 'https://github.com/anthropics/skills',

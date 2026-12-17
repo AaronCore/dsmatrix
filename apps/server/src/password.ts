@@ -9,7 +9,7 @@ const SCRYPT_N = 16_384
 const SCRYPT_R = 8
 const SCRYPT_P = 1
 const SCRYPT_KEYLEN = 64
-const DUMMY_SALT = Buffer.from('dsh-desktop-pro-dummy-salt-0000', 'utf8')
+const DUMMY_SALT = Buffer.from('dsmatrix-dummy-salt-0000', 'utf8')
 const DUMMY_DERIVED = Buffer.alloc(SCRYPT_KEYLEN)
 
 function deriveScrypt(password: string, salt: Buffer, n = SCRYPT_N, r = SCRYPT_R, p = SCRYPT_P): Promise<Buffer> {
@@ -64,7 +64,7 @@ export async function hashPassword(password: string): Promise<string> {
 
 export async function verifyPassword(password: string, storedHash: string | null): Promise<boolean> {
   if (password.length > PASSWORD_MAX_LENGTH) {
-    await deriveScrypt('dsh-dummy-overlong-password', DUMMY_SALT)
+    await deriveScrypt('dsmatrix-dummy-overlong-password', DUMMY_SALT)
     timingSafeEqual(DUMMY_DERIVED, DUMMY_DERIVED)
     return false
   }

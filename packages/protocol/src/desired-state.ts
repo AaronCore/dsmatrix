@@ -11,7 +11,7 @@
  * budgets, content audit) belong to the model gateway the credentials point
  * at; this document only configures the desktop client and its DSH profile,
  * which a determined user on their own machine can always change.
- * @module @dsh-desktop-pro/protocol/desired-state
+ * @module @dsmatrix/protocol/desired-state
  */
 
 import { logoToSafeImageUrl, validateSafeLogoSvg } from './svg-sanitize.ts'
@@ -22,7 +22,7 @@ import {
 
 export { logoToSafeImageUrl, validateSafeLogoSvg }
 
-export const DESIRED_STATE_SCHEMA = 'dsh-desktop-pro/desired-state'
+export const DESIRED_STATE_SCHEMA = 'dsmatrix/desired-state'
 export const DESIRED_STATE_VERSION = 1
 
 /** Wire protocols a gateway route can speak (the pi-ai adapter's `api`). */
@@ -390,7 +390,7 @@ function parse(value: unknown): DesiredState {
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
     'credentials', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
-  if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSH Desktop Pro')
+  if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
   onlyKeys(organization, '$.organization', ['id', 'name'])
   const state: DesiredState = {

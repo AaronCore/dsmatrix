@@ -7,7 +7,7 @@ index cdfbbad22b..ee0df0b50c 100644
  inline std::wstring Compose(int code, const std::wstring& archive, const std::wstring& destination, const std::wstring& output,
                              const std::wstring& timestamp, const std::wstring& windowsVersion) {
 -    std::wstring report = L"DeepSeek Harness installer: extraction failed\r\n";
-+    std::wstring report = L"DSH Desktop Pro installer: extraction failed\r\n";
++    std::wstring report = L"DSMatrix installer: extraction failed\r\n";
      report += L"Time: " + timestamp + L"\r\n";
      report += L"Result: " + DescribeResult(code) + L"\r\n";
      report += L"Archive: " + archive + L"\r\n";
@@ -52,7 +52,7 @@ index e9d403b514..dfdba0a2e1 100644
      const HWND title = GetDlgItem(window, restart_banner::titleId);
      SetWindowLongPtrW(title, GWL_STYLE, (GetWindowLongPtrW(title, GWL_STYLE) & ~SS_TYPEMASK) | SS_LEFT | SS_NOPREFIX);
 -    SetWindowTextW(title, L"DeepSeek Harness");
-+    SetWindowTextW(title, L"DSH Desktop Pro");
++    SetWindowTextW(title, L"DSMatrix");
      SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(state->titleFont), FALSE);
      SetWindowPos(title, nullptr, padding + iconSize + gap, (height - textHeight) / 2,
          width - 2 * padding - gap - iconSize, titleHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
@@ -65,7 +65,7 @@ index d19ea79921..f9c22fef96 100644
      HWND window = CreateDialogIndirectParamW(instance, &layout.dialog, nullptr, restart_status::Dialog, 0);
      if (!window) return;
 -    SetWindowTextW(window, L"DeepSeek Harness");
-+    SetWindowTextW(window, L"DSH Desktop Pro");
++    SetWindowTextW(window, L"DSMatrix");
      const DWORD style = WS_CHILD | WS_VISIBLE;
      HWND image = CreateWindowW(L"STATIC", L"", style | SS_ICON, 0,0,0,0, window,
          reinterpret_cast<HMENU>(restart_banner::iconId), instance, nullptr);
@@ -78,7 +78,7 @@ index 32c685593d..7a2e1eb45c 100644
  namespace uninstall_report {
  struct Session {
 -    std::wstring text = L"DeepSeek Harness uninstall report\r\n";
-+    std::wstring text = L"DSH Desktop Pro uninstall report\r\n";
++    std::wstring text = L"DSMatrix uninstall report\r\n";
      std::wstring path;
      bool issues = false;
      bool mainBlocked = false;
@@ -95,3 +95,24 @@ index 210f11b2f9..2b08826e54 100644
      RestoreDC(dc,saved);
      return CDRF_SKIPDEFAULT;
  }
+diff --git a/apps/desktop/installer/uninstall.nsh b/apps/desktop/installer/uninstall.nsh
+--- a/apps/desktop/installer/uninstall.nsh
++++ b/apps/desktop/installer/uninstall.nsh
+@@ -34,7 +34,7 @@ Function un.BeginCleanup
+   InitPluginsDir
+   File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
+   System::Call 'kernel32::GetCurrentProcessId() i.r0'
+-  StrCpy $UnReportPath "$TEMP\DeepSeek-Harness-uninstall-$0.txt"
++  StrCpy $UnReportPath "$TEMP\DSMatrix-uninstall-$0.txt"
+   System::Call '$PLUGINSDIR\window-frame.dll::UninstallBegin(w "$UnReportPath") p.r0 ?c'
+   StrCpy $UnSession $0
+   ${If} $UnSession == 0
+@@ -144,7 +144,7 @@ FunctionEnd
+ ; Upgrade replacement retains integrations; KEEP_APP_DATA controls only user data.
+ !define /ifndef DSH_COMMAND_ENVIRONMENT_KEY "Environment"
+ !define /ifndef DSH_COMMAND_OWNER_KEY "Software\DeepSeekHarness\Command"
+-!define /ifndef DSH_PROTOCOL_KEY "Software\Classes\dsh"
++!define /ifndef DSH_PROTOCOL_KEY "Software\Classes\dsmatrix"
+ !define /ifndef DSH_COMMAND_MUTEX "default"
+ Function un.CleanRegistration
+   ${If} ${isUpdated}

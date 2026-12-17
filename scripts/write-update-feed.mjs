@@ -1,9 +1,9 @@
 /**
- * Build latest.json for the in-app updater from packaged artifacts and
+ * Build dsmatrix-latest.json for the in-app updater from packaged artifacts and
  * SHA256SUMS.txt. Used by the release workflow after every platform upload.
  *
  * Usage:
- *   node scripts/write-update-feed.mjs --dir assets --version 0.1.7 --out assets/latest.json
+ *   node scripts/write-update-feed.mjs --dir assets --version 0.1.7 --out assets/dsmatrix-latest.json
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -14,7 +14,7 @@ const args = parseArgs(process.argv.slice(2))
 const dir = args.dir
 const version = (args.version ?? '').replace(/^v/i, '')
 const out = args.out
-const repo = args.repo ?? 'bruc3van/dsh-desktop-pro'
+const repo = args.repo ?? 'bruc3van/dsmatrix'
 const notes = args['notes-file'] !== undefined
   ? readFileSync(args['notes-file'], 'utf8')
   : (args.notes ?? '')

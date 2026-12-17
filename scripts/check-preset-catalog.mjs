@@ -11,7 +11,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateProfileSpec } from '@dsh-desktop-pro/protocol'
+import { validateProfileSpec } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -41,7 +41,7 @@ const PYTHON = resolvePythonBin()
 
 const root = fileURLToPath(new URL('../apps/server/preset-skills/', import.meta.url))
 const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'))
-assert.equal(manifest.schema, 'dsh-desktop-pro/preset-skill-snapshot')
+assert.equal(manifest.schema, 'dsmatrix/preset-skill-snapshot')
 assert.equal(manifest.version, 1)
 assert.equal(manifest.catalogVersion, PRESET_SKILLS_CATALOG_VERSION)
 assert.equal(PRESET_SKILLS.length, 70, 'expected 70 curated open-source preset skills')
@@ -140,16 +140,16 @@ console.log('✓ scene-pack templates and preset catalog cross-check completely 
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-preset-catalog-'))
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1',
-  DSH_SERVER_SECRET: 'p'.repeat(40),
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+  DSMATRIX_SERVER_SECRET: 'p'.repeat(40),
   PORT: '0',
   HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme',
-  DSH_TENANT_NAME: 'Acme',
-  DSH_DEV_LOGIN: '1',
-  DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_TENANT_ID: 'acme',
+  DSMATRIX_TENANT_NAME: 'Acme',
+  DSMATRIX_DEV_LOGIN: '1',
+  DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
 })
-const app = await createApp({ config, db: await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
+const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
 const base = await app.listen()
 config.publicUrl = base
 let cookie = ''
@@ -302,7 +302,7 @@ try {
 
   // Auditors may browse preset skills and slim previews, but cannot seed skills.
   const audrey = (await admin('POST', '/admin/api/users', { name: 'Audrey', email: 'audrey@acme.example', role: 'auditor' })).body
-  const auditorCookie = 'dsh_console=' + await app.auth.consoleSession(await app.store.user(audrey.id))
+  const auditorCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(audrey.id))
   assert.equal((await admin('GET', '/admin/api/preset-skills', undefined, auditorCookie)).status, 200)
   assert.equal((await admin('GET', '/admin/api/preset-skills/lark-im?preview=1', undefined, auditorCookie)).status, 200)
   assert.equal((await admin('POST', '/admin/api/preset-skills/seed', { ids: ['ops-process-doc'] }, auditorCookie)).status, 403)

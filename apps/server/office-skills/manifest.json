@@ -1,5 +1,5 @@
 {
-  "schema": "dsh-desktop-pro/office-skill-snapshot",
+  "schema": "dsmatrix/office-skill-snapshot",
   "version": 1,
   "source": {
     "repository": "https://github.com/anthropics/skills",

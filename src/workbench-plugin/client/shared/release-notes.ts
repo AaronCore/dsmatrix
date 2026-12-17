@@ -1,5 +1,5 @@
 /**
- * Release notes arrive as Markdown (latest.json `notes`, or a GitHub release
+ * Release notes arrive as Markdown (dsmatrix-latest.json `notes`, or a GitHub release
  * body), and every update surface shows them — the card injected into the Web
  * UI settings dialog, the client's own connection-settings page, and the
  * update prompt window. Rendering them as plain text prints the source, so
@@ -13,7 +13,7 @@
  *
  * `renderReleaseNotesText`, the plain-text rendering the old native update
  * dialog needed, is kept only for the updater checks (scripts/check-updater.mjs).
- * @module dsh-desktop/release-notes
+ * @module dsmatrix/release-notes
  */
 
 /** Inline spans, in match order: code, link, bold, strike, italic. */

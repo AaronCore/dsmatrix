@@ -1,7 +1,7 @@
 /**
  * Strict whitelist SVG & raster brand logo sanitizer shared by the protocol
  * validator, management server, and workbench UI.
- * @module @dsh-desktop-pro/protocol/svg-sanitize
+ * @module @dsmatrix/protocol/svg-sanitize
  */
 
 import { fail } from './validation.ts'

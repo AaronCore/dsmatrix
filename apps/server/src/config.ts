@@ -1,7 +1,7 @@
 /**
  * Server configuration from the environment. Everything has a safe default
  * except what identifies the deployment: its public URL and a server secret.
- * @module @dsh-desktop-pro/server/config
+ * @module @dsmatrix/server/config
  */
 
 import { dirname, join } from 'node:path'
@@ -77,7 +77,7 @@ export type DirectoryConfig =
 export interface ServerConfig {
   port: number
   host: string
-  /** Origin clients and browsers use, e.g. https://dsh.example.com */
+  /** Origin clients and browsers use, e.g. https://dsmatrix.example.com */
   publicUrl: string
   /** 32+ random bytes; encrypts stored secrets and derives cookie keys. */
   secret: string
@@ -113,7 +113,7 @@ export interface ServerConfig {
 }
 
 function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
-  const kind = env['DSH_DIRECTORY']?.trim() ?? ''
+  const kind = env['DSMATRIX_DIRECTORY']?.trim() ?? ''
   if (kind === '' || kind === 'none') return undefined
   // Base URLs are settable for Lark (international Feishu) and for tests.
   const base = (name: string, fallback: string): string => new URL(env[name]?.trim() || fallback).origin
@@ -135,7 +135,7 @@ function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
       apiUrl: base('WECOM_API_URL', 'https://qyapi.weixin.qq.com'), loginUrl: base('WECOM_LOGIN_URL', 'https://login.work.weixin.qq.com'),
     } }
   }
-  throw new Error('DSH_DIRECTORY must be feishu, dingtalk, wecom or empty')
+  throw new Error('DSMATRIX_DIRECTORY must be feishu, dingtalk, wecom or empty')
 }
 
 function days(value: string | undefined, fallback: number): number {
@@ -166,35 +166,77 @@ function flag(value: string | undefined): boolean {
 
 const TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
+export const LEGACY_ENV_MAP: Readonly<Record<string, string>> = {
+  DSH_PUBLIC_URL: 'DSMATRIX_PUBLIC_URL',
+  DSH_SERVER_SECRET: 'DSMATRIX_SERVER_SECRET',
+  DSH_TENANT_ID: 'DSMATRIX_TENANT_ID',
+  DSH_TENANT_NAME: 'DSMATRIX_TENANT_NAME',
+  DSH_BOOTSTRAP_TOKEN: 'DSMATRIX_BOOTSTRAP_TOKEN',
+  DSH_DEV_LOGIN: 'DSMATRIX_DEV_LOGIN',
+  DSH_PASSWORD_LOGIN: 'DSMATRIX_PASSWORD_LOGIN',
+  DSH_AUTO_PROVISION: 'DSMATRIX_AUTO_PROVISION',
+  DSH_DIRECTORY: 'DSMATRIX_DIRECTORY',
+  DSH_DIRECTORY_SYNC_MINUTES: 'DSMATRIX_DIRECTORY_SYNC_MINUTES',
+  DSH_DIRECTORY_MAX_DISABLE_PERCENT: 'DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT',
+  DSH_GATEWAY: 'DSMATRIX_GATEWAY',
+  DSH_GATEWAY_CREDENTIAL: 'DSMATRIX_GATEWAY_CREDENTIAL',
+  DSH_GATEWAY_KEY_DURATION: 'DSMATRIX_GATEWAY_KEY_DURATION',
+  DSH_GATEWAY_MAX_CONCURRENT: 'DSMATRIX_GATEWAY_MAX_CONCURRENT',
+  DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS: 'DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS',
+  DSH_GATEWAY_MAX_BUDGET: 'DSMATRIX_GATEWAY_MAX_BUDGET',
+  DSH_UPSTREAM_URL: 'DSMATRIX_UPSTREAM_URL',
+  DSH_UPSTREAM_KEY: 'DSMATRIX_UPSTREAM_KEY',
+  DSH_TIMEZONE: 'DSMATRIX_TIMEZONE',
+  DSH_ACCESS_TOKEN_SECONDS: 'DSMATRIX_ACCESS_TOKEN_SECONDS',
+  DSH_REFRESH_TOKEN_DAYS: 'DSMATRIX_REFRESH_TOKEN_DAYS',
+  DSH_REQUEST_RETENTION_DAYS: 'DSMATRIX_REQUEST_RETENTION_DAYS',
+  DSH_AUDIT_RETENTION_DAYS: 'DSMATRIX_AUDIT_RETENTION_DAYS',
+  DSH_MARKET_PACKAGE_MAX_MB: 'DSMATRIX_MARKET_PACKAGE_MAX_MB',
+  DSH_RUNTIME_PACKS_DIR: 'DSMATRIX_RUNTIME_PACKS_DIR',
+  DSH_RUNTIME_PACK_MAX_MB: 'DSMATRIX_RUNTIME_PACK_MAX_MB',
+  DSH_CLIENT_RELEASES_DIR: 'DSMATRIX_CLIENT_RELEASES_DIR',
+  DSH_CLIENT_RELEASE_MAX_MB: 'DSMATRIX_CLIENT_RELEASE_MAX_MB',
+  DSH_CONSOLE_DIR: 'DSMATRIX_CONSOLE_DIR',
+}
+
+export function assertNoLegacyEnvVars(env: NodeJS.ProcessEnv): void {
+  const found = Object.entries(LEGACY_ENV_MAP)
+    .filter(([oldName]) => env[oldName] !== undefined && env[oldName] !== '')
+  if (found.length === 0) return
+  const details = found.map(([oldName, newName]) => `  ${oldName} -> ${newName}`).join('\n')
+  throw new Error(`Legacy environment variable(s) detected; rename them before starting:\n${details}`)
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const publicUrl = new URL(required(env, 'DSH_PUBLIC_URL')).origin
-  const secret = required(env, 'DSH_SERVER_SECRET')
-  if (Buffer.byteLength(secret) < 32) throw new Error('DSH_SERVER_SECRET must be at least 32 characters')
-  const gatewayKind = env['DSH_GATEWAY'] ?? 'direct'
-  if (gatewayKind !== 'none' && gatewayKind !== 'litellm' && gatewayKind !== 'direct') throw new Error('DSH_GATEWAY must be none, direct or litellm')
+  assertNoLegacyEnvVars(env)
+  const publicUrl = new URL(required(env, 'DSMATRIX_PUBLIC_URL')).origin
+  const secret = required(env, 'DSMATRIX_SERVER_SECRET')
+  if (Buffer.byteLength(secret) < 32) throw new Error('DSMATRIX_SERVER_SECRET must be at least 32 characters')
+  const gatewayKind = env['DSMATRIX_GATEWAY'] ?? 'direct'
+  if (gatewayKind !== 'none' && gatewayKind !== 'litellm' && gatewayKind !== 'direct') throw new Error('DSMATRIX_GATEWAY must be none, direct or litellm')
   const gateway: GatewayConfig = {
     kind: gatewayKind,
-    credential: env['DSH_GATEWAY_CREDENTIAL'] ?? 'DSH_ORG_GATEWAY_KEY',
-    duration: env['DSH_GATEWAY_KEY_DURATION'] ?? '30d',
-    maxConcurrent: Math.max(1, Math.floor(Number(env['DSH_GATEWAY_MAX_CONCURRENT'] ?? 8)) || 8),
-    streamIdleTimeoutMs: positiveMs(env['DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS'], DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS, 'DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS'),
+    credential: env['DSMATRIX_GATEWAY_CREDENTIAL'] ?? 'DSMATRIX_ORG_GATEWAY_KEY',
+    duration: env['DSMATRIX_GATEWAY_KEY_DURATION'] ?? '30d',
+    maxConcurrent: Math.max(1, Math.floor(Number(env['DSMATRIX_GATEWAY_MAX_CONCURRENT'] ?? 8)) || 8),
+    streamIdleTimeoutMs: positiveMs(env['DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS'], DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS, 'DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS'),
   }
   if (gatewayKind === 'litellm') {
     gateway.url = new URL(required(env, 'LITELLM_URL')).href.replace(/\/$/, '')
     gateway.masterKey = required(env, 'LITELLM_MASTER_KEY')
-    if (env['DSH_GATEWAY_MAX_BUDGET'] !== undefined) gateway.maxBudget = Number(env['DSH_GATEWAY_MAX_BUDGET'])
+    if (env['DSMATRIX_GATEWAY_MAX_BUDGET'] !== undefined) gateway.maxBudget = Number(env['DSMATRIX_GATEWAY_MAX_BUDGET'])
   }
   if (gatewayKind === 'direct') {
     // Optional: upstreams can also be added in the console's model catalog.
-    const upstream = env['DSH_UPSTREAM_URL']?.trim()
+    const upstream = env['DSMATRIX_UPSTREAM_URL']?.trim()
     if (upstream !== undefined && upstream !== '') {
       gateway.upstreamUrl = new URL(upstream).href.replace(/\/$/, '')
-      gateway.upstreamKey = required(env, 'DSH_UPSTREAM_KEY')
+      gateway.upstreamKey = required(env, 'DSMATRIX_UPSTREAM_KEY')
     }
   }
-  const timeZone = env['DSH_TIMEZONE']?.trim() || 'Asia/Shanghai'
-  try { new Intl.DateTimeFormat('en-US', { timeZone }) } catch { throw new Error('DSH_TIMEZONE is not a valid IANA time zone: ' + timeZone) }
-  const databaseUrl = env['DATABASE_URL'] ?? 'sqlite:./data/dsh-server.sqlite'
+  const timeZone = env['DSMATRIX_TIMEZONE']?.trim() || 'Asia/Shanghai'
+  try { new Intl.DateTimeFormat('en-US', { timeZone }) } catch { throw new Error('DSMATRIX_TIMEZONE is not a valid IANA time zone: ' + timeZone) }
+  const databaseUrl = env['DATABASE_URL'] ?? 'sqlite:./data/dsmatrix-server.sqlite'
   const defaultRuntimePacksDir = (() => {
     if (databaseUrl.startsWith('sqlite:')) {
       const dbPath = databaseUrl.slice('sqlite:'.length)
@@ -209,9 +251,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     }
     return './data/client-releases'
   })()
-  const tenantId = env['DSH_TENANT_ID']?.trim() || 'default'
+  const tenantId = env['DSMATRIX_TENANT_ID']?.trim() || 'default'
   if (tenantId === '.' || tenantId === '..' || !TENANT_ID_RE.test(tenantId)) {
-    throw new Error('DSH_TENANT_ID must start with an alphanumeric character and only contain A-Za-z0-9._- (max 128 chars)')
+    throw new Error('DSMATRIX_TENANT_ID must start with an alphanumeric character and only contain A-Za-z0-9._- (max 128 chars)')
   }
   const config: ServerConfig = {
     port: Number(env['PORT'] ?? 8080),
@@ -219,28 +261,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     publicUrl,
     secret,
     databaseUrl,
-    tenant: { id: tenantId, name: env['DSH_TENANT_NAME'] ?? 'My Organisation' },
-    devLogin: flag(env['DSH_DEV_LOGIN']),
-    passwordLogin: flag(env['DSH_PASSWORD_LOGIN']),
-    autoProvision: flag(env['DSH_AUTO_PROVISION']),
+    tenant: { id: tenantId, name: env['DSMATRIX_TENANT_NAME'] ?? 'My Organisation' },
+    devLogin: flag(env['DSMATRIX_DEV_LOGIN']),
+    passwordLogin: flag(env['DSMATRIX_PASSWORD_LOGIN']),
+    autoProvision: flag(env['DSMATRIX_AUTO_PROVISION']),
     gateway,
-    accessTokenSeconds: Number(env['DSH_ACCESS_TOKEN_SECONDS'] ?? 3600),
-    refreshTokenDays: Number(env['DSH_REFRESH_TOKEN_DAYS'] ?? 30),
+    accessTokenSeconds: Number(env['DSMATRIX_ACCESS_TOKEN_SECONDS'] ?? 3600),
+    refreshTokenDays: Number(env['DSMATRIX_REFRESH_TOKEN_DAYS'] ?? 30),
     timeZone,
-    retention: { requestDays: days(env['DSH_REQUEST_RETENTION_DAYS'], 400), auditDays: days(env['DSH_AUDIT_RETENTION_DAYS'], 0) },
+    retention: { requestDays: days(env['DSMATRIX_REQUEST_RETENTION_DAYS'], 400), auditDays: days(env['DSMATRIX_AUDIT_RETENTION_DAYS'], 0) },
     directorySync: {
-      intervalMinutes: Math.max(1, days(env['DSH_DIRECTORY_SYNC_MINUTES'], 15)),
-      maxDisablePercent: Math.min(100, days(env['DSH_DIRECTORY_MAX_DISABLE_PERCENT'], 20)),
+      intervalMinutes: Math.max(1, days(env['DSMATRIX_DIRECTORY_SYNC_MINUTES'], 15)),
+      maxDisablePercent: Math.min(100, days(env['DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT'], 20)),
     },
-    marketPackageMaxBytes: Math.min(100, Math.max(1, days(env['DSH_MARKET_PACKAGE_MAX_MB'], 32) || 32)) * 1024 * 1024,
-    runtimePacksDir: env['DSH_RUNTIME_PACKS_DIR']?.trim() || defaultRuntimePacksDir,
-    runtimePackMaxBytes: Math.min(1024, Math.max(10, days(env['DSH_RUNTIME_PACK_MAX_MB'], 512) || 512)) * 1024 * 1024,
-    clientReleasesDir: env['DSH_CLIENT_RELEASES_DIR']?.trim() || defaultClientReleasesDir,
-    clientReleaseMaxBytes: Math.min(2048, Math.max(10, days(env['DSH_CLIENT_RELEASE_MAX_MB'], 512) || 512)) * 1024 * 1024,
+    marketPackageMaxBytes: Math.min(100, Math.max(1, days(env['DSMATRIX_MARKET_PACKAGE_MAX_MB'], 32) || 32)) * 1024 * 1024,
+    runtimePacksDir: env['DSMATRIX_RUNTIME_PACKS_DIR']?.trim() || defaultRuntimePacksDir,
+    runtimePackMaxBytes: Math.min(1024, Math.max(10, days(env['DSMATRIX_RUNTIME_PACK_MAX_MB'], 512) || 512)) * 1024 * 1024,
+    clientReleasesDir: env['DSMATRIX_CLIENT_RELEASES_DIR']?.trim() || defaultClientReleasesDir,
+    clientReleaseMaxBytes: Math.min(2048, Math.max(10, days(env['DSMATRIX_CLIENT_RELEASE_MAX_MB'], 512) || 512)) * 1024 * 1024,
   }
   const directory = directoryFrom(env)
   if (directory !== undefined) config.directory = directory
-  if (env['DSH_BOOTSTRAP_TOKEN'] !== undefined && env['DSH_BOOTSTRAP_TOKEN'] !== '') config.bootstrapToken = env['DSH_BOOTSTRAP_TOKEN']
+  if (env['DSMATRIX_BOOTSTRAP_TOKEN'] !== undefined && env['DSMATRIX_BOOTSTRAP_TOKEN'] !== '') config.bootstrapToken = env['DSMATRIX_BOOTSTRAP_TOKEN']
   if (env['OIDC_ISSUER'] !== undefined && env['OIDC_ISSUER'] !== '') {
     const rawScopes = env['OIDC_SCOPES']?.trim() || 'openid profile email'
     const scopeTokens = rawScopes.split(/\s+/).filter(Boolean)
@@ -270,6 +312,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       ...env['OIDC_CLIENT_SECRET'] !== undefined && { clientSecret: env['OIDC_CLIENT_SECRET'] },
     }
   }
-  if (env['DSH_CONSOLE_DIR'] !== undefined) config.consoleDir = env['DSH_CONSOLE_DIR']
+  if (env['DSMATRIX_CONSOLE_DIR'] !== undefined) config.consoleDir = env['DSMATRIX_CONSOLE_DIR']
   return config
 }

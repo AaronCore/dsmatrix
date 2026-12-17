@@ -2,22 +2,23 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import {
-  canonicalJson, checkDeviceProof, createDeviceProof, generateOrganizationKey, logoToSafeImageUrl, mergeProfiles, PROTOCOL_VERSION, signDocument,
-  usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec, validateSafeLogoSvg, verifyDocument,
-} from '@dsh-desktop-pro/protocol'
+  canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, logoToSafeImageUrl, mergeProfiles,
+  OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, signDocument, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
+  validateSafeLogoSvg, verifyDocument,
+} from '@dsmatrix/protocol'
 
 const base = {
-  schema: 'dsh-desktop-pro/desired-state', version: 1, revision: 3, issuedAt: '2026-11-15T00:00:00Z',
+  schema: 'dsmatrix/desired-state', version: 1, revision: 3, issuedAt: '2026-11-15T00:00:00Z',
   organization: { id: 'acme', name: 'Acme' },
 }
 const full = {
   ...base,
-  models: { providers: { 'acme-gateway': { api: 'openai-completions', baseURL: 'https://llm.acme.example/v1', credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat', contextWindow: 128000, maxTokens: 16384, input: ['text', 'image'], reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high' } }] } } },
-  credentials: { DSH_ORG_GATEWAY_KEY: 'sk-virtual' },
+  models: { providers: { 'acme-gateway': { api: 'openai-completions', baseURL: 'https://llm.acme.example/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat', contextWindow: 128000, maxTokens: 16384, input: ['text', 'image'], reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high' } }] } } },
+  credentials: { DSMATRIX_ORG_GATEWAY_KEY: 'sk-virtual' },
   plugins: { indexes: ['https://market.acme.example/index.json'], registry: 'https://npm.acme.example/', required: [{ name: 'dsh-im', spec: 'dsh-im@1.2.3' }], blocked: ['dsh-purge'] },
   skills: [{ name: 'invoice', files: { 'SKILL.md': '---\nname: invoice\ndescription: x\n---\n' } }],
   tools: { deny: ['bash', 'pwsh'], message: 'Blocked by Acme IT' },
-  updates: { feedUrl: 'https://mirror.acme.example/latest.json' }, offline: { graceDays: 3 },
+  updates: { feedUrl: 'https://mirror.acme.example/dsmatrix-latest.json' }, offline: { graceDays: 3 },
 }
 assert.equal(validateDesiredState(full).ok, true, JSON.stringify(validateDesiredState(full)))
 for (const [label, doc, path] of [
@@ -67,11 +68,19 @@ const forged = { ...org.record, keyId: signed.signature.keyId, publicKey: genera
 assert.equal(verifyDocument(signed, [forged]).ok, false, 'a key relabelled with another id fails')
 console.log('✓ signatures verify only with a pinned key and only for the exact payload')
 
-const enrollment = { schema: 'dsh-desktop-pro/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }
+const enrollment = { schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }
 assert.equal(validateEnrollment(enrollment).ok, true)
 assert.equal(validateEnrollment({ ...enrollment, server: 'https://dsh.acme.example/app' }).ok, false)
 assert.equal(validateEnrollment({ ...enrollment, keys: [] }).ok, false)
 console.log('✓ enrollment files name an origin and pin at least one key')
+
+assert.equal(OAUTH_CLIENT_ID, 'dsmatrix')
+assert.equal(DEVICE_ID_HEADER, 'x-dsmatrix-device-id')
+assert.equal(DEVICE_PROOF_HEADER, 'x-dsmatrix-device-proof')
+assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
+assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
+assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
+console.log('✓ DSMatrix protocol constants and legacy schema rejection verified')
 
 const company = validateProfileSpec({ tools: { deny: ['bash'] }, plugins: { blocked: ['dsh-purge'], required: [{ name: 'a', spec: 'a@1.0.0' }] }, offline: { graceDays: 7 } })
 const finance = validateProfileSpec({ tools: { deny: ['web_fetch'] }, plugins: { required: [{ name: 'a', spec: 'a@2.0.0' }, { name: 'dsh-purge', spec: 'dsh-purge@1.0.0' }] }, offline: { graceDays: 30 } })
@@ -202,7 +211,7 @@ console.log('✓ agentRuntime policy validation and profile merge rules verified
 assert.equal(PROTOCOL_VERSION, 7)
 const mandatoryDoc = validateDesiredState({
   ...base,
-  updates: { feedUrl: 'https://intranet.example/v1/client-updates/latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },
+  updates: { feedUrl: 'https://intranet.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },
 })
 assert.equal(mandatoryDoc.ok, true)
 assert.equal(mandatoryDoc.value.updates.force, true)
@@ -218,11 +227,11 @@ for (const [label, updatesDoc, path] of [
   assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
 }
 const mergedUpdates = mergeProfiles([
-  { updates: { feedUrl: 'https://server.example/v1/client-updates/latest.json', autoCheck: true, force: true, minVersion: '0.11.0' } },
+  { updates: { feedUrl: 'https://server.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0' } },
   { updates: { minVersion: '0.12.0' } },
 ])
 assert.deepEqual(mergedUpdates.updates, {
-  feedUrl: 'https://server.example/v1/client-updates/latest.json',
+  feedUrl: 'https://server.example/v1/client-updates/dsmatrix-latest.json',
   autoCheck: true,
   force: true,
   minVersion: '0.12.0',

@@ -3,7 +3,7 @@
  * proves only the exact configuration it used; changing a client secret,
  * issuer, app credential or claim mapping must require that proof again before
  * the server lets an administrator remove the password fallback.
- * @module @dsh-desktop-pro/server/identity/fingerprint
+ * @module @dsmatrix/server/identity/fingerprint
  */
 
 import { sha256 } from '../crypto.ts'

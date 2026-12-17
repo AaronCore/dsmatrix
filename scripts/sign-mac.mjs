@@ -117,7 +117,7 @@ async function userKeychains() {
 
 /** Import the certificate into a private keychain, sign, then delete the keychain. */
 async function signWithCertificate(signAsync, opts, p12Base64) {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-mac-sign-'))
+  const dir = await mkdtemp(join(tmpdir(), 'dsmatrix-mac-sign-'))
   const keychain = join(dir, 'signing.keychain-db')
   const keychainPassword = randomBytes(24).toString('hex')
   const p12 = join(dir, 'signing.p12')

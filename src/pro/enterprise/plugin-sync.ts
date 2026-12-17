@@ -9,12 +9,12 @@
  * Only `required` and `blocked` packages are touched. Anything else the
  * person installed stays; organisations that want an allow-list enforce it at
  * the registry they point `plugins.registry` at.
- * @module dsh-desktop-pro/enterprise/plugin-sync
+ * @module dsmatrix/enterprise/plugin-sync
  */
 
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { DesiredState } from '@dsh-desktop-pro/protocol'
+import type { DesiredState } from '@dsmatrix/protocol'
 import { DESKTOP_PROFILE } from './profile-name.ts'
 import { readManagedRequiredPlugins, writeManagedRequiredPlugins } from './reconcile.ts'
 

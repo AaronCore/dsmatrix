@@ -6,7 +6,7 @@
  * table, and check:updater's fixtures — with nothing tying them together. Only
  * a *total* rename was caught (the feed throws when it matches nothing); a
  * partial drift published a release whose download table named files that do
- * not exist and whose latest.json silently dropped a platform. A dropped
+ * not exist and whose dsmatrix-latest.json silently dropped a platform. A dropped
  * platform is invisible to the people it affects: the updater treats a missing
  * key as "up to date" rather than as an error, so those users simply stop being
  * offered updates.
@@ -24,11 +24,11 @@ import { fileURLToPath } from 'node:url'
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
 
 /** Mirrors scripts/pro-builder-overlay.mjs `artifactName`; asserted equal by the check below. */
-export const ARTIFACT_NAME_TEMPLATE = 'dsh-desktop-pro-${version}-${os}-${arch}.${ext}'
+export const ARTIFACT_NAME_TEMPLATE = 'dsmatrix-${version}-${os}-${arch}.${ext}'
 
 /**
  * Every artifact the release matrix produces, in the order the download table
- * lists them. `key` is the updater's platform key in latest.json, so adding a
+ * lists them. `key` is the updater's platform key in dsmatrix-latest.json, so adding a
  * matrix leg here is what makes the feed require it.
  *
  * Keep this table aligned with the native build matrix in release.yml.
@@ -44,10 +44,10 @@ export const RELEASE_TARGETS = [
 
 /** The file electron-builder produces for one target at one version. */
 export function artifactName(version, target) {
-  return 'dsh-desktop-pro-' + version + '-' + target.os + '-' + target.arch + '.' + target.ext
+  return 'dsmatrix-' + version + '-' + target.os + '-' + target.arch + '.' + target.ext
 }
 
-/** Look up a target by its latest.json platform key. */
+/** Look up a target by its dsmatrix-latest.json platform key. */
 export function targetForKey(key) {
   return RELEASE_TARGETS.find(target => target.key === key)
 }
@@ -59,8 +59,8 @@ export function targetForKey(key) {
 export function parseArtifactName(name) {
   for (const target of RELEASE_TARGETS) {
     const suffix = '-' + target.os + '-' + target.arch + '.' + target.ext
-    if (!name.startsWith('dsh-desktop-pro-') || !name.endsWith(suffix)) continue
-    const version = name.slice('dsh-desktop-pro-'.length, name.length - suffix.length)
+    if (!name.startsWith('dsmatrix-') || !name.endsWith(suffix)) continue
+    const version = name.slice('dsmatrix-'.length, name.length - suffix.length)
     if (version === '') continue
     return { version, target }
   }
@@ -68,7 +68,7 @@ export function parseArtifactName(name) {
 }
 
 /**
- * The keys latest.json must carry. A feed missing one of these is not a partial
+ * The keys dsmatrix-latest.json must carry. A feed missing one of these is not a partial
  * success — it is an update blackout for that platform, with no error anywhere.
  */
 export function requiredPlatformKeys() {
@@ -87,7 +87,7 @@ export function checkArtifactNameTemplate() {
   } catch (error) {
     return ['scripts/pro-builder-overlay.mjs is unreadable: ' + (error instanceof Error ? error.message : String(error))]
   }
-  const expectedOverlayExpr = 'dsh-desktop-pro-\\${version}-\\${os}-\\${arch}${artifactSuffix}.\\${ext}'
+  const expectedOverlayExpr = 'dsmatrix-\\${version}-\\${os}-\\${arch}${artifactSuffix}.\\${ext}'
   if (!overlaySrc.includes(expectedOverlayExpr)) {
     failures.push('scripts/pro-builder-overlay.mjs artifactName does not match scripts/release-artifacts.mjs template '
       + JSON.stringify(ARTIFACT_NAME_TEMPLATE))

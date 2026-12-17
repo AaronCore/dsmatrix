@@ -9,7 +9,7 @@
  *   `topapi/v2/department/listsub`, then each department's members through
  *   `topapi/v2/user/list`. People who left are simply no longer listed.
  * - The person's key on both sides is the `unionId`.
- * @module @dsh-desktop-pro/server/identity/dingtalk
+ * @module @dsmatrix/server/identity/dingtalk
  */
 
 import { cachedToken, callJson, IdentityError, type DirectoryConnector, type DirectoryDepartment, type DirectoryUser, type SignInConnector } from './types.ts'
@@ -66,7 +66,7 @@ export function createDingTalk(config: DingTalkConfig, fetchImpl: typeof fetch =
     } else if (code === '50002') {
       message = '钉钉成员不在授权范围（50002）：应用读取不到部分成员。请在「权限管理 → 通讯录权限 → 授权范围」设为全部员工，并确认应用可使用范围覆盖全员；修改并发布后重试同步。'
     } else if (code === '60020') {
-      message = '钉钉服务器出口 IP 不在白名单（60020）：请把 DSH 服务端所在机器的公网出口 IP 加入钉钉应用的服务器出口 IP / 安全设置，再重试同步。'
+      message = '钉钉服务器出口 IP 不在白名单（60020）：请把 DSMatrix 服务端所在机器的公网出口 IP 加入钉钉应用的服务器出口 IP / 安全设置，再重试同步。'
     }
     if (message === undefined) return error
     return new IdentityError(error.code, message + (requestId === undefined ? '' : ' request_id: ' + requestId), error.status)

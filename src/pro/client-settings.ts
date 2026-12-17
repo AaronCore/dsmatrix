@@ -1,6 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { normalizeDshDataMode, normalizePluginPackageName, type DshDataMode } from './data-home.ts'
 import {
   normalizeDesktopProxyMode,
   normalizeDesktopProxyUrl,
@@ -15,16 +14,9 @@ export type ProtectedFolder = typeof PROTECTED_FOLDERS[number]
 
 export interface ClientSettings {
   updateDismissedVersion?: string
-  legacyBundleNoticeShown?: boolean
-  legacyConnectNoticeShown?: boolean
   legacyAgentRuntimeCleanupDismissed?: boolean
   updateLastCheckedAt?: number
   bundledMarketDisabled?: boolean
-  dshDataMode?: DshDataMode
-  dshDataFallbackReason?: 'plugin-compatibility'
-  dshDataFallbackPlugin?: string
-  dshDataFallbackPlugins?: string[]
-  dshDataFallbackNoticeShown?: boolean
   macFolderAccessHintDismissed?: ProtectedFolder[]
   onboardingCompleted?: boolean
   trayIconEnabled?: boolean
@@ -34,19 +26,6 @@ export interface ClientSettings {
   networkProxyUrl?: string
   pluginRegistryMode?: DesktopPluginRegistryMode
   pluginRegistryUrl?: string
-}
-
-interface RawLegacySettings extends ClientSettings {
-  serverUrl?: unknown
-  customUrl?: unknown
-  connectionMode?: unknown
-  smartRuntimes?: unknown
-  localWebPort?: unknown
-}
-
-export interface LoadedClientSettings {
-  readonly settings: ClientSettings
-  readonly migratedFromLegacyConnect: boolean
 }
 
 export function shouldShowOnboarding(options: {
@@ -61,26 +40,13 @@ export function shouldShowOnboarding(options: {
   return !options.hasSettingsFile || options.onboardingCompleted === false
 }
 
-function sanitizeClientSettings(raw: RawLegacySettings): ClientSettings {
+function sanitizeClientSettings(raw: Partial<ClientSettings>): ClientSettings {
   const next: ClientSettings = {}
   if (typeof raw.bundledMarketDisabled === 'boolean') next.bundledMarketDisabled = raw.bundledMarketDisabled
-  if (raw.dshDataMode !== undefined) next.dshDataMode = normalizeDshDataMode(raw.dshDataMode)
-  if (raw.dshDataFallbackReason === 'plugin-compatibility') next.dshDataFallbackReason = raw.dshDataFallbackReason
-  const plugin = normalizePluginPackageName(raw.dshDataFallbackPlugin)
-  if (plugin !== undefined) next.dshDataFallbackPlugin = plugin
-  if (Array.isArray(raw.dshDataFallbackPlugins)) {
-    const plugins = [...new Set(raw.dshDataFallbackPlugins
-      .map(normalizePluginPackageName)
-      .filter((item): item is string => item !== undefined))]
-    if (plugins.length > 0) next.dshDataFallbackPlugins = plugins
-  }
-  if (typeof raw.dshDataFallbackNoticeShown === 'boolean') next.dshDataFallbackNoticeShown = raw.dshDataFallbackNoticeShown
   if (typeof raw.updateDismissedVersion === 'string') next.updateDismissedVersion = raw.updateDismissedVersion
   if (typeof raw.updateLastCheckedAt === 'number' && Number.isFinite(raw.updateLastCheckedAt)) {
     next.updateLastCheckedAt = raw.updateLastCheckedAt
   }
-  if (typeof raw.legacyBundleNoticeShown === 'boolean') next.legacyBundleNoticeShown = raw.legacyBundleNoticeShown
-  if (typeof raw.legacyConnectNoticeShown === 'boolean') next.legacyConnectNoticeShown = raw.legacyConnectNoticeShown
   if (typeof raw.legacyAgentRuntimeCleanupDismissed === 'boolean') {
     next.legacyAgentRuntimeCleanupDismissed = raw.legacyAgentRuntimeCleanupDismissed
   }
@@ -105,21 +71,13 @@ function sanitizeClientSettings(raw: RawLegacySettings): ClientSettings {
   return next
 }
 
-function hasDeprecatedFields(raw: RawLegacySettings): boolean {
-  return raw.connectionMode !== undefined
-    || raw.smartRuntimes !== undefined
-    || raw.customUrl !== undefined
-    || raw.serverUrl !== undefined
-    || raw.localWebPort !== undefined
-}
-
 export function createClientSettingsStore(home: string) {
   const settingsFile = join(home, 'settings.json')
   let reportedReadFailure = false
 
-  function readRawSettings(): RawLegacySettings {
+  function readRawSettings(): Partial<ClientSettings> {
     try {
-      const parsed = JSON.parse(readFileSync(settingsFile, 'utf8')) as RawLegacySettings
+      const parsed = JSON.parse(readFileSync(settingsFile, 'utf8')) as Partial<ClientSettings>
       reportedReadFailure = false
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
     } catch (error) {
@@ -162,22 +120,12 @@ export function createClientSettingsStore(home: string) {
     }
   }
 
-  function loadWithLegacyCheck(): LoadedClientSettings {
-    const raw = readRawSettings()
-    const migratedFromLegacyConnect = raw.connectionMode === 'connect' && raw.legacyConnectNoticeShown !== true
-    const clean = sanitizeClientSettings(raw)
-    if (existsSync(settingsFile) && hasDeprecatedFields(raw)) {
-      saveSettings(clean)
-    }
-    return { settings: clean, migratedFromLegacyConnect }
-  }
-
   function loadSettings(): ClientSettings {
     return sanitizeClientSettings(readRawSettings())
   }
 
   function patchSettings(patch: Partial<ClientSettings> = {}, unset: readonly (keyof ClientSettings)[] = []): void {
-    const merged: RawLegacySettings = { ...loadSettings(), ...patch }
+    const merged: Partial<ClientSettings> = { ...loadSettings(), ...patch }
     const next = sanitizeClientSettings(merged)
     for (const key of unset) {
       Reflect.deleteProperty(next, key)
@@ -187,7 +135,6 @@ export function createClientSettingsStore(home: string) {
 
   return {
     loadSettings,
-    loadWithLegacyCheck,
     patchSettings,
     hasSettingsFile: () => existsSync(settingsFile),
   }

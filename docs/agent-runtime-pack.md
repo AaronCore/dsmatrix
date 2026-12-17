@@ -349,8 +349,8 @@ interface AgentToolEnv {
 
 系统目录的位置复用 `systemManagedDir()`：
 
-- Windows：`%ProgramData%\DSH Desktop Pro\runtimes\`
-- macOS：`/Library/Application Support/DSH Desktop Pro/runtimes/`
+- Windows：`%ProgramData%\DSMatrix\runtimes\`
+- macOS：`/Library/Application Support/DSMatrix/runtimes/`
 
 卸载客户端时，Windows 按 `scripts/installer-directories.nsh` 的现有逻辑一起删除；macOS 和现有数据目录的处理方式一致。
 
@@ -474,7 +474,7 @@ zip 里自带的逐文件哈希只能发现文件损坏：造一个恶意 zip，
 
 ## 6. 设置页与诊断
 
-- 设置页新增「Agent 运行环境」卡片，参照 `src/main/pages/settings.ts` 现有运行时卡片的写法：
+- 设置页新增「智能体环境」卡片，参照 `src/main/pages/settings.ts` 现有运行时卡片的写法：
   - Python：内置 3.12.8 / 本机 3.11.4（显示路径）/ 只有占位符 / 安装中（显示进度）/ 未安装 / 组织要求内置但还没准备好 / 已损坏，正在修复 / 本平台暂不提供内置运行时；
   - 办公库：已就绪 / 不可用。使用本机 Python 时，用它试着 `import openpyxl, docx, pptx` 来判断；
   - 版本信息：客户端内置的版本、已安装的版本、企业指定的版本（如果有）；已安装的包是「官方签名」还是「组织指定」；低于最低允许版本时提示；
@@ -549,4 +549,4 @@ zip 里自带的逐文件哈希只能发现文件损坏：造一个恶意 zip，
 - **加固部署**（5.7）：已实现（只读系统目录直连，损坏停用上报但不自动修复）。
 - **5.8 列出的现有问题**：`actions/cache` 已固定 SHA；其余三项各自单独跟进。
 - **解压库**：已采用零外部依赖的 Node 内置 `node:zlib` + `node:fs/promises` 流式 ZIP 读写实现（`src/main/agent-runtime-zip.ts`）。
-- **控制台托管运行时包**：已实现（管理员在控制台「场景包 → 高级与历史 → Agent 运行环境」上传运行时 zip 至服务端本地目录，并通过 `/v1/runtime-packs/:sha256/:filename` 无凭据供客户端按策略固定 SHA-256 下载）。
+- **控制台托管运行时包**：已实现（管理员在控制台「场景包 → 高级与历史 → 智能体环境」上传运行时 zip 至服务端本地目录，并通过 `/v1/runtime-packs/:sha256/:filename` 无凭据供客户端按策略固定 SHA-256 下载）。

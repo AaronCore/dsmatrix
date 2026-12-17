@@ -16,13 +16,13 @@
  *
  * Gateway keys belong to a device, not to a person: revoking one device ends
  * its key and leaves the person's other devices alone.
- * @module @dsh-desktop-pro/server/compose
+ * @module @dsmatrix/server/compose
  */
 
 import {
   canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, mergeProfiles, signDocument, validateDesiredState,
   type DesiredState, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type SignedDocument,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
@@ -170,11 +170,11 @@ export function createComposer(
     if (orgUpdatePolicy.mode === 'hosted') {
       const publishedVer = publishedClientVersion === undefined ? undefined : await publishedClientVersion()
       const updates: NonNullable<ProfileSpec['updates']> = {
-        feedUrl: publicBase + '/v1/client-updates/latest.json',
+        feedUrl: publicBase + '/v1/client-updates/dsmatrix-latest.json',
         autoCheck: orgUpdatePolicy.autoCheck ?? true,
       }
       // Only enforce mandatory updates in hosted mode when a downloadable release is actually published;
-      // otherwise latest.json serves 0.0.0 and clients should stay on their current version.
+      // otherwise dsmatrix-latest.json serves 0.0.0 and clients should stay on their current version.
       if (orgUpdatePolicy.force && publishedVer !== undefined) {
         updates.force = true
         updates.minVersion = orgUpdatePolicy.minVersion ?? publishedVer

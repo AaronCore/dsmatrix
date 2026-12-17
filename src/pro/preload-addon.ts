@@ -39,7 +39,9 @@ export function installProPreload(): void {
       setPluginRegistry: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.connectionSetPluginRegistry, payload),
       setBundledMarketEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetBundledMarket, enabled),
       setTrayIconEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetTrayIcon, enabled),
-      setDshDataMode: (mode: 'shared' | 'isolated') => ipcRenderer.invoke(PRO_IPC.connectionSetDataMode, mode),
+      getLegacyImportInfo: () => ipcRenderer.invoke(PRO_IPC.connectionGetLegacyImportInfo),
+      requestLegacyImport: () => ipcRenderer.invoke(PRO_IPC.connectionRequestLegacyImport),
+      dismissRemovedPlugins: () => ipcRenderer.invoke(PRO_IPC.connectionDismissRemovedPlugins),
       subscribe: (listener: (status: unknown) => void) => subscribeChannel(PRO_IPC.connectionStatusChanged, listener),
     },
     agentRuntime: {

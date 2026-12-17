@@ -20,7 +20,7 @@
  * only when IT has put nothing in the system directory — what IT installs
  * always wins — and it is the person's to remove: an unreadable one is
  * ignored rather than locking them out of their own machine.
- * @module dsh-desktop-pro/enterprise/managed-source
+ * @module dsmatrix/enterprise/managed-source
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import {
   isSignedDocument, validateDesiredState, validateEnrollment, verifyDocument,
   type DesiredState, type Enrollment, type PublicKeyRecord,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 
 export const ENROLLMENT_FILE = 'enrollment.json'
 export const MANAGED_FILE = 'managed.json'
@@ -43,9 +43,9 @@ export type ManagedSource =
 
 /** The system-wide directory IT writes to. Not writable by a standard user on a managed machine. */
 export function systemManagedDir(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
-  if (platform === 'darwin') return '/Library/Application Support/DSH Desktop Pro'
-  if (platform === 'win32') return join(env['ProgramData'] ?? env['PROGRAMDATA'] ?? 'C:\\ProgramData', 'DSH Desktop Pro')
-  return '/etc/dsh-desktop-pro'
+  if (platform === 'darwin') return '/Library/Application Support/DSMatrix'
+  if (platform === 'win32') return join(env['ProgramData'] ?? env['PROGRAMDATA'] ?? 'C:\\ProgramData', 'DSMatrix')
+  return '/etc/dsmatrix'
 }
 
 function readJson(file: string): { ok: true; value: unknown } | { ok: false; reason: string } {

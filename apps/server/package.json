@@ -1,7 +1,7 @@
 {
-  "name": "@dsh-desktop-pro/server",
+  "name": "@dsmatrix/server",
   "version": "1.9.1",
-  "description": "DSH Desktop Pro management server: organisation sign-in, desired-state distribution, devices and audit",
+  "description": "DSMatrix management server: organisation sign-in, desired-state distribution, devices and audit",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -10,7 +10,7 @@
     "start": "node src/main.ts"
   },
   "dependencies": {
-    "@dsh-desktop-pro/protocol": "workspace:*",
+    "@dsmatrix/protocol": "workspace:*",
     "jose": "6.2.17",
     "pg": "8.23.1"
   },

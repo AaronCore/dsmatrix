@@ -1,7 +1,7 @@
 {
-  "name": "@dsh-desktop-pro/protocol",
+  "name": "@dsmatrix/protocol",
   "version": "1.0.0",
-  "description": "Desired-state, enrollment and signing contract shared by DSH Desktop Pro and its management server",
+  "description": "Desired-state, enrollment and signing contract shared by DSMatrix and its management server",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",

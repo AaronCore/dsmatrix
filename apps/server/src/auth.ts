@@ -2,7 +2,7 @@
  * Sign-in for the desktop client and the console.
  *
  * The server is an OAuth 2.0 authorization server for one public client
- * (`dsh-desktop`, PKCE required, loopback redirect only) and federates the
+ * (`dsmatrix`, PKCE required, loopback redirect only) and federates the
  * actual authentication to identity sources (ADR-0008): an OpenID Connect
  * provider, the organisation's Feishu, DingTalk or WeCom, or a development
  * login for evaluation. People are matched by the provider's subject first.
@@ -20,10 +20,10 @@
  * An e-mail address only identifies someone when the identity provider says
  * it verified it (or the deployment states that it does), so an account at the
  * provider cannot claim a member by setting their address.
- * @module @dsh-desktop-pro/server/auth
+ * @module @dsmatrix/server/auth
  */
 
-import { pkceChallenge } from '@dsh-desktop-pro/protocol'
+import { OAUTH_CLIENT_ID, pkceChallenge } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256 } from './crypto.ts'
 import { retryTransaction } from './db.ts'
@@ -222,7 +222,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   async function flow(id: string): Promise<Flow> {
     const row = await store.db.get<Flow & { expires_at: number }>(
       'SELECT id, kind, client_redirect, client_state, code_challenge, idp, idp_nonce, idp_verifier, pending_user_id, expires_at FROM login_flows WHERE tenant_id = $1 AND id = $2', [store.tenantId, id])
-    if (row === undefined || Number(row.expires_at) < Date.now()) throw new HttpError(400, 'login_expired', 'This sign-in link expired. Start again from DSH Desktop Pro.')
+    if (row === undefined || Number(row.expires_at) < Date.now()) throw new HttpError(400, 'login_expired', 'This sign-in link expired. Start again from DSMatrix.')
     return row
   }
 
@@ -305,9 +305,9 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     }
     if (person === undefined) {
       await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'unknown', email: email ?? '' } })
-      throw new HttpError(403, 'not_a_member', 'Your account is not set up for DSH Desktop Pro yet. Ask your IT administrator to add you.')
+      throw new HttpError(403, 'not_a_member', 'Your account is not set up for DSMatrix yet. Ask your IT administrator to add you.')
     }
-    if (person.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSH Desktop Pro access is disabled.')
+    if (person.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
     await store.linkIdentity(person.id, provider, subject)
     if (identity.attributes !== undefined || (identity.managedAttributeKeys?.length ?? 0) > 0) {
       const changedKeys = await store.syncUserAttributes(person.id, identity.attributes ?? {}, identity.managedAttributeKeys)
@@ -375,7 +375,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       if (record.user.status !== 'active') {
         await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'user_disabled' } })
         if (current.kind === 'client' && current.client_redirect !== null) return { kind: 'refused', flow: current, errorCode: 'user_disabled' }
-        throw new HttpError(403, 'user_disabled', 'Your DSH Desktop Pro access is disabled.')
+        throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
       }
       if (current.kind === 'console' && record.user.role === 'member') {
         throw new HttpError(403, 'not_an_administrator', 'Only administrators and auditors can open the console.')
@@ -399,7 +399,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     const record = await store.userAuthRecord(current.pending_user_id)
     if (record === undefined) throw new HttpError(400, 'login_state')
     if (record.password_hash === null || record.must_change_password === 0) throw new HttpError(400, 'login_state')
-    if (record.user.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSH Desktop Pro access is disabled.')
+    if (record.user.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
     if (current.kind === 'console' && record.user.role === 'member') {
       throw new HttpError(403, 'not_an_administrator', 'Only administrators and auditors can open the console.')
     }
@@ -481,14 +481,14 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   async function issueCode(current: Flow, person: User): Promise<string> {
     if (current.client_redirect === null || current.code_challenge === null) throw new HttpError(400, 'login_state')
     const consumed = await store.db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND id = $2', [store.tenantId, current.id])
-    if (consumed !== 1) throw new HttpError(400, 'login_expired', 'This sign-in link expired. Start again from DSH Desktop Pro.')
+    if (consumed !== 1) throw new HttpError(400, 'login_expired', 'This sign-in link expired. Start again from DSMatrix.')
     const code = randomToken(32)
     await store.db.run('INSERT INTO auth_codes (code_hash, tenant_id, user_id, client_redirect, code_challenge, expires_at) VALUES ($1, $2, $3, $4, $5, $6)',
       [sha256(code), store.tenantId, person.id, current.client_redirect, current.code_challenge, Date.now() + CODE_TTL_MS])
     const redirect = new URL(current.client_redirect)
     redirect.searchParams.set('code', code)
     redirect.searchParams.set('state', current.client_state ?? '')
-    await store.audit({ actorType: 'user', actorId: person.id, action: 'login.succeeded', detail: { client: 'dsh-desktop-pro' } })
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'login.succeeded', detail: { client: OAUTH_CLIENT_ID } })
     return redirect.href
   }
 
@@ -512,7 +512,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   /** POST /v1/auth/token for both grants. */
   async function token(form: URLSearchParams): Promise<{ access_token: string; token_type: 'Bearer'; expires_in: number; refresh_token: string; user: { id: string; name: string; email?: string } }> {
-    if (form.get('client_id') !== 'dsh-desktop-pro') throw new HttpError(400, 'invalid_client')
+    if (form.get('client_id') !== OAUTH_CLIENT_ID) throw new HttpError(400, 'invalid_client')
     const grant = form.get('grant_type')
     let person: User | undefined
     let issued: { refreshToken: string; accessToken: string; expiresIn: number }

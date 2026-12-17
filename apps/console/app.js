@@ -71,7 +71,7 @@ const ROUTES = [
   [/^#\/branding$/, branding.render],
 ]
 
-const RETURN_HASH_KEY = 'dsh-console-return-hash'
+const RETURN_HASH_KEY = 'dsmatrix-console-return-hash'
 
 function rememberReturnHash() {
   try {
@@ -91,10 +91,10 @@ function clearReturnHash() {
   try { sessionStorage.removeItem(RETURN_HASH_KEY) } catch { /* storage unavailable */ }
 }
 
-const DOCS_ENTERPRISE_URL = () => 'https://github.com/bruc3van/dsh-desktop-pro/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
+const DOCS_ENTERPRISE_URL = () => 'https://github.com/bruc3van/dsmatrix/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
 
 function shell(crumbs, content) {
-  const baseTitle = t('DSH Desktop Pro 控制台')
+  const baseTitle = t('DS矩阵控制台')
   const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
   document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
   const hash = (location.hash || '#/overview').split('?')[0]
@@ -176,10 +176,10 @@ function shell(crumbs, content) {
         const hasVerifiedSsoAdmin = (health.verifiedSsoAdminCount ?? 0) > 0
         const hasUsableAdmin = (health.activeAdminCount ?? 0) > 0 && (hasVerifiedSsoAdmin || (hasPw && (health.passwordAdminCount ?? 0) > 0))
         const subText = (!hasMethod
-          ? t('任何能访问服务端的人均可用成员邮箱免密登录。请先在「登录与通讯录」启用企业 SSO 或账号密码登录，再将 DSH_DEV_LOGIN 设为 0 并重启')
+          ? t('任何能访问服务端的人均可用成员邮箱免密登录。请先在「登录与通讯录」启用企业 SSO 或账号密码登录，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
           : !hasUsableAdmin
-            ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSH_DEV_LOGIN 设为 0 并重启')
-            : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSH_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
+            ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
+            : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSMATRIX_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
         const actionBtn = !ctx.canWrite()
           ? null
           : !hasMethod
@@ -190,7 +190,7 @@ function shell(crumbs, content) {
         return h('div', { class: 'security-banner', role: 'alert' },
           icon('alert'),
           h('div', { class: 'security-banner-text' },
-            h('div', { class: 'security-banner-title' }, t('当前已开启免密评估登录（DSH_DEV_LOGIN=1）'), badge(t('高危模式'), 'bad')),
+            h('div', { class: 'security-banner-title' }, t('当前已开启免密评估登录（DSMATRIX_DEV_LOGIN=1）'), badge(t('高危模式'), 'bad')),
             h('div', { class: 'security-banner-sub' }, subText)),
           actionBtn)
       })(),
@@ -362,7 +362,7 @@ window.addEventListener('beforeunload', (event) => { if (dirty) event.preventDef
 async function login(prefetchedInfo) {
   dirty = false
   dirtyScope = ''
-  document.title = t('DSH Desktop Pro 控制台')
+  document.title = t('DS矩阵控制台')
   closeAllDialogs({ includeLeaveGuard: true })
   rememberReturnHash()
   // Ask the server for first-run setup state and configured sign-in methods
@@ -520,7 +520,7 @@ async function login(prefetchedInfo) {
         h('div', { class: 'field' },
           h('label', {}, t('评估邮箱'), ' ', badge(t('仅限试用'), 'warn plain')),
           emailInput,
-          h('div', { class: 'help' }, t('由 DSH_DEV_LOGIN=1 控制，正式使用前请启用正式登录方式并将其设为 0 后重启')),
+          h('div', { class: 'help' }, t('由 DSMATRIX_DEV_LOGIN=1 控制，正式使用前请启用正式登录方式并将其设为 0 后重启')),
           formError),
         submitBtn),
     }
@@ -595,7 +595,7 @@ async function login(prefetchedInfo) {
         setFieldError(token, error, failure.code === 'bootstrap_closed'
           ? t('已有管理员使用企业账号登录，初始令牌已失效，请改用企业账号登录')
           : failure.status === 401
-            ? t('初始令牌不正确，请核对服务端环境变量 DSH_BOOTSTRAP_TOKEN')
+            ? t('初始令牌不正确，请核对服务端环境变量 DSMATRIX_BOOTSTRAP_TOKEN')
             : failure.message)
         token.focus()
       } finally {
@@ -605,8 +605,8 @@ async function login(prefetchedInfo) {
     }
     const help = h('span', {},
       primary
-        ? t('取自服务端环境变量 DSH_BOOTSTRAP_TOKEN，正式管理员首次登录后自动失效')
-        : t('取自服务端环境变量 DSH_BOOTSTRAP_TOKEN'),
+        ? t('取自服务端环境变量 DSMATRIX_BOOTSTRAP_TOKEN，正式管理员首次登录后自动失效')
+        : t('取自服务端环境变量 DSMATRIX_BOOTSTRAP_TOKEN'),
       ' ',
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer' }, t('如何获取 ↗')))
     return {
@@ -635,7 +635,7 @@ async function login(prefetchedInfo) {
     )
   } else {
     if (missingBootstrap) {
-      body.push(callout('warn', t('当前没有活跃管理员。首次部署请配置 DSH_BOOTSTRAP_TOKEN。已完成初始化的组织请由服务端运维人员恢复管理权限。')))
+      body.push(callout('warn', t('当前没有活跃管理员。首次部署请配置 DSMATRIX_BOOTSTRAP_TOKEN。已完成初始化的组织请由服务端运维人员恢复管理权限。')))
     }
     const methodsView = buildSignInMethods(!missingBootstrap)
     focusTarget = methodsView.input
@@ -653,13 +653,13 @@ async function login(prefetchedInfo) {
 
   root.replaceChildren(h('main', { class: 'login' }, h('div', { class: 'login-card' },
     h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }), languageSwitch()),
-    h('h1', {}, orgName || t('DSH Desktop Pro 控制台')),
+    h('h1', {}, orgName || t('DS矩阵控制台')),
     h('p', {}, subtitle),
     ...body)))
   focusTarget?.focus()
 }
 
-document.title = t('DSH Desktop Pro 控制台')
+document.title = t('DS矩阵控制台')
 setUnauthorizedHandler((_, code) => {
   if (me === null) return
   me = null

@@ -2,9 +2,9 @@
 
 [English](enterprise.md) | 中文
 
-这份指南写给 IT 管理员：怎样让公司员工装好 DSH Desktop Pro 就能直接用，模型、插件、Skill 和工具权限都由 IT 统一配置。
+这份指南写给 IT 管理员：怎样让公司员工装好 **DSMatrix（DS矩阵）** 就能直接用，模型、插件、Skill 和工具权限都由 IT 统一配置。
 
-DSH Desktop Pro 是社区项目，不是 DeepSeek 官方产品。企业功能全部开源（Apache-2.0），没有付费版，也不限人数。
+DSMatrix 是社区项目，不是 DeepSeek 官方产品。企业功能全部开源（Apache-2.0），没有付费版，也不限人数。
 
 ## 两种管理方式
 
@@ -24,7 +24,7 @@ DSH Desktop Pro 是社区项目，不是 DeepSeek 官方产品。企业功能全
 
 - 首次打开时：文件模式直接可用；服务端模式显示「登录 XX」，写明登录后会配好什么，在系统浏览器里完成公司 SSO 登录。
 - 默认模型已经选好，不会弹出要求填 API Key 的窗口。
-- 运行时固定用安装包内置的 DSH（IT 测过的版本），数据放在客户端自己的目录（`~/.bruc3van-dsh-desktop/enterprise/dsh`），**不碰员工个人的 `~/.dsh`**。
+- 运行时固定用安装包内置的 DSH（IT 测过的版本），数据放在客户端自己的目录（`~/.dsmatrix/enterprise/dsh`），**不碰员工个人的 `~/.dsh` 或个人模式目录 `~/.dsmatrix/dsh`**。
 - 连接方式、运行时来源、数据环境不能修改，设置里会显示「由 XX 统一管理」。
 - 托盘菜单多出「导出诊断信息…」，员工可以把诊断文件发给 IT；里面只有名称和状态，不含任何密钥。服务端模式还有「退出企业账号…」。
 - 断网时继续用上次的配置，宽限期默认 7 天，可以配置。
@@ -36,7 +36,7 @@ DSH Desktop Pro 是社区项目，不是 DeepSeek 官方产品。企业功能全
 员工自带电脑（BYOD）等场景，可以在控制台「注册与分发」里选「允许」再下载 `enrollment.json`（文件里会多一行 `"allowPersonal": true`）；文件模式在 `managed.json` 里写 `"allowPersonal": true`。这样：
 
 - 登录页、托盘菜单和桌面设置里会出现「改用个人模式」。
-- 个人模式和没装企业配置时一样：员工用自己的模型 Key，数据在个人的 `~/.dsh`，不应用任何组织配置。
+- 个人模式和没装企业配置时一样：员工用自己的模型 Key，数据在独立的 `~/.dsmatrix/dsh`，不应用任何组织配置。
 - 组织的会话和配置原样保留在企业数据目录里，从托盘或设置选「使用 XX 账号登录」即可切回。
 - 控制台的设备列表会把这台设备标成「员工改用了个人模式」，审计日志里也有记录。
 
@@ -48,9 +48,9 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
 
 | 系统 | 目录 |
 |---|---|
-| macOS | `/Library/Application Support/DSH Desktop Pro/` |
-| Windows | `%ProgramData%\DSH Desktop Pro\` |
-| Linux | `/etc/dsh-desktop-pro/` |
+| macOS | `/Library/Application Support/DSMatrix/` |
+| Windows | `%ProgramData%\DSMatrix\` |
+| Linux | `/etc/dsmatrix/` |
 
 - 有 `enrollment.json` → 服务端模式。
 - 只有 `managed.json` → 文件模式。
@@ -58,7 +58,7 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
 
 ### 没有 MDM：员工自己加入
 
-服务端模式也可以不分发任何文件。控制台「注册与分发」里有一个**加入地址**，形如 `https://dsh.example.com/#key=7F3A-92C1-…`，末尾是组织签名公钥的校验码。把它通过企业微信、邮件等渠道发给员工。员工装好客户端后，打开「桌面设置 → 组织」，粘贴加入地址，点「登录并加入」：
+服务端模式也可以不分发任何文件。控制台「注册与分发」里有一个**加入地址**，形如 `https://dsmatrix.example.com/#key=7F3A-92C1-…`（也可点击 `dsmatrix://join` 链接），末尾是组织签名公钥的校验码。把它通过企业微信、邮件等渠道发给员工。员工装好客户端后，打开「桌面设置 → 组织」，粘贴加入地址，点「登录并加入」：
 
 1. 客户端弹出确认框，写明组织名称和服务端地址。
 2. 浏览器打开公司登录页，员工用公司账号登录。
@@ -74,7 +74,7 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
 
 ```json
 {
-  "schema": "dsh-desktop-pro/desired-state",
+  "schema": "dsmatrix/desired-state",
   "version": 1,
   "revision": 1,
   "issuedAt": "2026-11-15T00:00:00Z",
@@ -85,14 +85,14 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
         "displayName": "公司模型网关",
         "api": "openai-completions",
         "baseURL": "https://llm.youjigeyisi.example/v1",
-        "credential": "DSH_ORG_GATEWAY_KEY",
+        "credential": "DSMATRIX_ORG_GATEWAY_KEY",
         "models": [{ "id": "deepseek-chat", "name": "DeepSeek Chat" }]
       }
     },
     "default": { "provider": "company-gateway", "model": "deepseek-chat" }
   },
-  "credentials": { "DSH_ORG_GATEWAY_KEY": "sk-团队网关虚拟Key" },
-  "plugins": { "indexes": ["https://bruc3van.com/dsh-plugins/index.json"] },
+  "credentials": { "DSMATRIX_ORG_GATEWAY_KEY": "sk-团队网关虚拟Key" },
+  "plugins": { "indexes": ["https://dsh-market-pro.com/index.json"] },
   "tools": { "deny": ["bash", "pwsh", "run_code"], "message": "公司 IT 已禁用此工具" }
 }
 ```
@@ -119,28 +119,28 @@ cp .env.example .env
 docker compose up -d
 ```
 
-`.env` 里至少要填：`DSH_PUBLIC_URL`（员工电脑访问服务端的地址）、`DSH_SERVER_SECRET`（32 位以上随机字符，用来加密存储的 Key，**务必备份**）、`POSTGRES_PASSWORD`，以及首次初始化用的 `DSH_BOOTSTRAP_TOKEN`（或预先配置一种登录方式）。
+`.env` 里至少要填：`DSMATRIX_PUBLIC_URL`（员工电脑访问服务端的地址）、`DSMATRIX_SERVER_SECRET`（32 位以上随机字符，用来加密存储的 Key，**务必备份**）、`POSTGRES_PASSWORD`，以及首次初始化用的 `DSMATRIX_BOOTSTRAP_TOKEN`（或预先配置一种登录方式）。
 
-- **标准首次部署（推荐）**：只需设置 `DSH_BOOTSTRAP_TOKEN` 即可启动服务端，登录控制台后按总览页三步初始化向导接入企业 SSO（支持保存前「测试连接」）或开启账号密码登录，建好正式管理员并完成一次正式登录验证后，`DSH_BOOTSTRAP_TOKEN` 会永久失效，再从 `.env` 删除即可。
-- **公司 SSO**：任意 OpenID Connect 提供方都可以，比如 Azure AD / Entra ID、Okta、Keycloak、Authing。在 IdP 里登记回调地址 `<DSH_PUBLIC_URL>/v1/auth/oidc/callback`，再填写 `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`（也可在控制台直接配置）。
+- **标准首次部署（推荐）**：只需设置 `DSMATRIX_BOOTSTRAP_TOKEN` 即可启动服务端，登录控制台后按总览页三步初始化向导接入企业 SSO（支持保存前「测试连接」）或开启账号密码登录，建好正式管理员并完成一次正式登录验证后，`DSMATRIX_BOOTSTRAP_TOKEN` 会永久失效，再从 `.env` 删除即可。
+- **公司 SSO**：任意 OpenID Connect 提供方都可以，比如 Azure AD / Entra ID、Okta、Keycloak、Authing。在 IdP 里登记回调地址 `<DSMATRIX_PUBLIC_URL>/v1/auth/oidc/callback`，再填写 `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`（也可在控制台直接配置）。
   - Issuer 必须使用 `https://`，且不能带凭据、查询参数或 fragment；`http://` 只允许指向 `localhost`、`127.0.0.0/8` 或 `::1` 的本机开发 IdP。
   - OIDC「测试连接」只验证服务端到 Discovery 与 JWKS 的连通性，**不能**验证 Client Secret、Redirect URI 注册、scope 授权或完整登录流程；飞书 / 钉钉 / 企业微信测试也只覆盖应用凭证与通讯录权限。保存后必须完成一次真实管理员登录，才算验证 SSO 可用。
   - 成员第一次登录时靠邮箱认人，**只认 IdP 标明已验证（`email_verified`）的邮箱**；之后靠 IdP 的用户 ID 认人。有些 IdP（例如部分 Entra ID 配置）不发送 `email_verified`，如果你的 IdP 里邮箱只能由管理员设置，可以设 `OIDC_TRUST_EMAIL=1`；否则任何能在 IdP 注册账号的人都可能冒用成员的邮箱。
   - **工号与扩展属性采集**：支持自定义 `OIDC_SCOPES`（控制台可配），默认在登录时自动请求 `userinfo_endpoint` 与 `id_token` 合并；可通过 `OIDC_CLAIM_MAPPINGS`（如 `employee_id=employeeNumber`）显式映射，或开启「自动收录所有自定义声明」（`OIDC_CAPTURE_EXTRA_CLAIMS=1`）自动接收所有非保留标量字段。也支持可选的首次登录属性匹配（`OIDC_MATCH_ATTRIBUTE=employee_id`）。采集到的属性可在「MCP 库 → 服务端代理」中配置为请求头（如 `X-Employee-Id: {{user.attr.employee_id}}`），由服务端按当前调用人实时注入并覆盖客户端自带同名头，安全串接企业底层数据底座。
 - **账号密码登录（含管理员应急通道）**：在控制台「登录与通讯录」可在「关闭 / 仅管理员应急 / 全员启用」三态之间切换。搭配企业 SSO 时推荐选择「仅管理员应急」，普通员工客户端不显示密码入口，管理员在 IdP 故障时仍可通过本地密码应急登录控制台。初始令牌关闭后，如果要移除最后的密码应急通道，服务端会要求至少一名活跃管理员已经通过**当前 SSO 配置**成功登录；仅保存过 SSO 配置或连接测试通过不算数，修改 SSO 配置后也需要重新验证；如果密码应急通道已经不可用，服务端会阻止替换最后一个已验证的 SSO 配置，需先恢复「仅管理员应急」通道。存量纯 SSO 部署升级至包含迁移 22 的版本后，请先由至少一位活跃管理员通过当前 SSO 重新登录一次以回填验证记录。旧版布尔字段 `passwordLoginEnabled: true` 仍表示「全员启用」，但在「仅管理员应急」模式下写入 `false` 会被拒绝，自动化应改用三态字段 `passwordLoginMode`。
-- **本地开发 / 试用**：`DSH_DEV_LOGIN=1` 会提供一个只填邮箱的免密登录入口，**只能在本机或内网试用时开**，开启期间控制台全站顶部会持续显示不可关闭的高危告警横幅；免密登录不计入正式登录方式，也不会绕过防锁死保护。配置好并验证正式登录方式后，将 `DSH_DEV_LOGIN=0` 并重启即可。
+- **本地开发 / 试用**：`DSMATRIX_DEV_LOGIN=1` 会提供一个只填邮箱的免密登录入口，**只能在本机或内网试用时开**，开启期间控制台全站顶部会持续显示不可关闭的高危告警横幅；免密登录不计入正式登录方式，也不会绕过防锁死保护。配置好并验证正式登录方式后，将 `DSMATRIX_DEV_LOGIN=0` 并重启即可。
 
 正式使用时请在前面加一层 HTTPS 反向代理。
 
 **数据库**：正式部署只支持 PostgreSQL。不想装 PostgreSQL 的话，单机试用、演示可以用内置的 SQLite，但 SQLite 不承诺升级路径和备份恢复：
 
 ```bash
-DSH_PUBLIC_URL=http://127.0.0.1:8080 DSH_SERVER_SECRET=$(openssl rand -base64 48) DSH_DEV_LOGIN=1 DSH_BOOTSTRAP_TOKEN=change-me pnpm run server
+DSMATRIX_PUBLIC_URL=http://127.0.0.1:8080 DSMATRIX_SERVER_SECRET=$(openssl rand -base64 48) DSMATRIX_DEV_LOGIN=1 DSMATRIX_BOOTSTRAP_TOKEN=change-me pnpm run server
 ```
 
 ### 身份源：飞书、钉钉、企业微信
 
-接入公司的飞书、钉钉或企业微信后，**成员从通讯录来**：入职自动出现，调岗自动换部门，离职自动停用（结束登录、吊销所有设备的网关 Key、吊销设备），员工用同一个应用登录。一个组织只接一个通讯录（`DSH_DIRECTORY`）。设计和取舍见 [ADR-0008](adr/0008-identity-sources.md)。
+接入公司的飞书、钉钉或企业微信后，**成员从通讯录来**：入职自动出现，调岗自动换部门，离职自动停用（结束登录、吊销所有设备的网关 Key、吊销设备），员工用同一个应用登录。一个组织只接一个通讯录（`DSMATRIX_DIRECTORY`）。设计和取舍见 [ADR-0008](adr/0008-identity-sources.md)。
 
 **规则**
 
@@ -149,29 +149,29 @@ DSH_PUBLIC_URL=http://127.0.0.1:8080 DSH_SERVER_SECRET=$(openssl rand -base64 48
 - 控制台里已有的成员，如果邮箱和通讯录里某人相同，第一次同步时会被**认领**：保留角色、设备和历史，之后由通讯录管理。
 - 受通讯录管理的成员，姓名、邮箱、部门只读，在平台里改；角色、停用、场景包仍在控制台改。
 - 离职或从应用的可见范围消失 → 停用，不删除；重新出现会自动恢复。管理员手动停用的人不会被同步恢复。
-- 每 `DSH_DIRECTORY_SYNC_MINUTES` 分钟（默认 15）全量对一次账，控制台「身份源」页可以预览和立即同步。
-- **防误停**：一次同步要停用的人超过受管理在职人数的 `DSH_DIRECTORY_MAX_DISABLE_PERCENT`（默认 20%，至少 3 人），或会停用所有人时，这次同步不执行，等管理员预览后强制执行。常见原因是应用的通讯录范围被改小。
+- 每 `DSMATRIX_DIRECTORY_SYNC_MINUTES` 分钟（默认 15）全量对一次账，控制台「身份源」页可以预览和立即同步。
+- **防误停**：一次同步要停用的人超过受管理在职人数的 `DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT`（默认 20%，至少 3 人），或会停用所有人时，这次同步不执行，等管理员预览后强制执行。常见原因是应用的通讯录范围被改小。
 
-**飞书**（`DSH_DIRECTORY=feishu`）
+**飞书**（`DSMATRIX_DIRECTORY=feishu`）
 
 1. 在飞书开放平台创建**企业自建应用**，开启「网页应用」，记下 App ID 和 App Secret。
-2. 「安全设置」里添加重定向 URL：`<DSH_PUBLIC_URL>/v1/auth/feishu/callback`。
+2. 「安全设置」里添加重定向 URL：`<DSMATRIX_PUBLIC_URL>/v1/auth/feishu/callback`。
 3. 「权限管理」里开通通讯录的只读权限：部门信息、成员基本信息、成员所属部门、成员状态（在职/离职）、邮箱（可选）。权限名称以开放平台后台为准。
 4. 把应用的**通讯录权限范围**设为全部成员，然后发布应用版本。当前实现从根部门 `0` 递归读取，飞书对部分范围会返回 `40004 no dept authority error`。
 5. `.env`：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。国际版 Lark 另设 `FEISHU_API_URL=https://open.larksuite.com`、`FEISHU_ACCOUNTS_URL=https://accounts.larksuite.com`。
 
-**钉钉**（`DSH_DIRECTORY=dingtalk`）
+**钉钉**（`DSMATRIX_DIRECTORY=dingtalk`）
 
 1. 在钉钉开放平台创建**企业内部应用**，记下 Client ID（AppKey）、Client Secret 和企业的 CorpId。
-2. 「开发配置 → 安全设置」里添加重定向 URL（回调域名）：`<DSH_PUBLIC_URL>/v1/auth/dingtalk/callback`。
+2. 「开发配置 → 安全设置」里添加重定向 URL（回调域名）：`<DSMATRIX_PUBLIC_URL>/v1/auth/dingtalk/callback`。
 3. 开通权限：通讯录部门信息读、通讯录部门成员读、个人信息读（`Contact.User.Read`）。通讯录授权范围与应用可使用范围都设为全部员工；不需要为登录额外申请手机号权限。
 4. 权限或授权范围修改后创建并发布新版本。部门/成员不在范围内会返回 `50004` / `50002`，未开通接口权限会返回 `60011`。
 5. `.env`：`DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID`。登录时选择了其他组织的人会被拒绝。
 
-**企业微信**（`DSH_DIRECTORY=wecom`）
+**企业微信**（`DSMATRIX_DIRECTORY=wecom`）
 
 1. 在企业微信管理后台创建**自建应用**，记下 CorpID、AgentId、Secret。这里必须使用自建应用 Secret，不要使用「通讯录同步」Secret；应用的**可见范围**就是同步范围，建议设为全部成员。
-2. 设置 OAuth 可信域名或「网页授权及 JS-SDK」可信域名为服务端的域名（企业微信要求域名的备案主体与企业相关）。登录回调地址是 `<DSH_PUBLIC_URL>/v1/auth/wecom/callback`。
+2. 设置 OAuth 可信域名或「网页授权及 JS-SDK」可信域名为服务端的域名（企业微信要求域名的备案主体与企业相关）。登录回调地址是 `<DSMATRIX_PUBLIC_URL>/v1/auth/wecom/callback`。
 3. 设置「企业可信 IP」为服务端访问企业微信接口时的出口 IP；漏配常见表现为 `60020`。
 4. `.env`：`WECOM_CORP_ID`、`WECOM_AGENT_ID`、`WECOM_SECRET`。
 5. 2022 年 6 月以后创建的应用拿不到成员邮箱，不影响登录和同步。
@@ -180,22 +180,22 @@ DSH_PUBLIC_URL=http://127.0.0.1:8080 DSH_SERVER_SECRET=$(openssl rand -base64 48
 
 不管用哪种网关，员工电脑上都只有服务端给他签发的个人 Key，真实的模型 Key 拿不到；员工停用后，个人 Key 立即失效。
 
-**内置网关（`DSH_GATEWAY=direct`，默认）**：服务端自己做网关，对接任意 OpenAI 兼容接口，比如 DeepSeek、通义千问、Kimi、智谱，或者内网的 vLLM。上游可以在 `.env` 里设一个默认的，也可以在控制台「模型目录」里添加多个：
+**内置网关（`DSMATRIX_GATEWAY=direct`，默认）**：服务端自己做网关，对接任意 OpenAI 兼容接口，比如 DeepSeek、通义千问、Kimi、智谱，或者内网的 vLLM。上游可以在 `.env` 里设一个默认的，也可以在控制台「模型目录」里添加多个：
 
 ```
-DSH_GATEWAY=direct
+DSMATRIX_GATEWAY=direct
 # 可选：默认上游。不设时，在控制台「模型目录」里添加上游。
-DSH_UPSTREAM_URL=https://api.deepseek.com/v1
-DSH_UPSTREAM_KEY=sk-...
+DSMATRIX_UPSTREAM_URL=https://api.deepseek.com/v1
+DSMATRIX_UPSTREAM_KEY=sk-...
 # 用量按天、周、月统计和重置所用的时区，默认 Asia/Shanghai。
-DSH_TIMEZONE=Asia/Shanghai
+DSMATRIX_TIMEZONE=Asia/Shanghai
 ```
 
-- 在控制台的「场景包 → 模型」里按服务商选择可用模型。控制台会填入公司网关地址 `<DSH_PUBLIC_URL>/llm/v1` 及凭据 `DSH_ORG_GATEWAY_KEY`。工具策略在同一场景包的「工具权限」页签设置。
+- 在控制台的「场景包 → 模型」里按服务商选择可用模型。控制台会填入公司网关地址 `<DSMATRIX_PUBLIC_URL>/llm/v1` 及凭据 `DSMATRIX_ORG_GATEWAY_KEY`。工具策略在同一场景包的「工具权限」页签设置。
 - 网关只放行这个人的场景包里列出的模型；改了场景包，下一个请求就按新的来。
 - 每个请求都会记录：成员、设备、部门、模型、实际回答的模型、Token（输入、缓存命中、输出、推理）、费用、首字延迟、总耗时、结果和失败原因。**不记录对话内容。**
 - 记账写不进数据库时，网关停止转发并返回 `503`，直到能记账为止：额度建立在记账之上。
-- 每人同时进行的请求数有上限，默认 8（`DSH_GATEWAY_MAX_CONCURRENT`），超过时返回 `429`。
+- 每人同时进行的请求数有上限，默认 8（`DSMATRIX_GATEWAY_MAX_CONCURRENT`），超过时返回 `429`。
 
 **模型目录**（控制台「模型目录」）：
 
@@ -218,18 +218,18 @@ DSH_TIMEZONE=Asia/Shanghai
 - 给某个人单独设了同周期、同指标的额度后，以他自己的为准，不再套用「每位成员（默认）」。
 - 「额度」页列出个人额度用到 80% 以上的人；成员详情页能看到他的用量和每条生效额度的进度。
 
-**LiteLLM（`DSH_GATEWAY=litellm`）**：已经在用 LiteLLM，或者需要内容审计、更多厂商协议时用。模型目录、用量分析和额度只对内置网关生效；用 LiteLLM 时请在它的管理界面里看用量、设预算。服务端通过 LiteLLM 的 `/key/generate` 给每个员工签发专属 Key，只放行场景包里列出的模型。真实的模型厂商 Key 只放在 LiteLLM 里（`deploy/litellm.env`）。`docker compose --profile litellm up -d` 会一起启动 LiteLLM。
+**LiteLLM（`DSMATRIX_GATEWAY=litellm`）**：已经在用 LiteLLM，或者需要内容审计、更多厂商协议时用。模型目录、用量分析和额度只对内置网关生效；用 LiteLLM 时请在它的管理界面里看用量、设预算。服务端通过 LiteLLM 的 `/key/generate` 给每个员工签发专属 Key，只放行场景包里列出的模型。真实的模型厂商 Key 只放在 LiteLLM 里（`deploy/litellm.env`）。`docker compose --profile litellm up -d` 会一起启动 LiteLLM。
 
 **硬管控在网关**：模型白名单、预算、内容审计都在网关执行，员工绕不过去。客户端上的工具禁用、界面锁定属于软管控，作用是防止误操作，不是安全边界。
 
 ### 控制台
 
-浏览器打开 `<DSH_PUBLIC_URL>/console/`。第一次登录用 `DSH_BOOTSTRAP_TOKEN`，它换来一个 8 小时的临时初始化会话。按总览页向导配置好正式登录方式（企业 SSO 或账号密码）并建好管理员账号，这位管理员**第一次通过正式方式（SSO 或本地密码）登录控制台后，初始令牌就永久失效**；之后把这个变量从 `.env` 删掉即可。
+浏览器打开 `<DSMATRIX_PUBLIC_URL>/console/`。第一次登录用 `DSMATRIX_BOOTSTRAP_TOKEN`，它换来一个 8 小时的临时初始化会话。按总览页向导配置好正式登录方式（企业 SSO 或账号密码）并建好管理员账号，这位管理员**第一次通过正式方式（SSO 或本地密码）登录控制台后，初始令牌就永久失效**；之后把这个变量从 `.env` 删掉即可。
 
 - **成员**：导入 CSV（`name,email,department,role`，部门用 `/` 分隔层级，比如 `财务部/应付组`）、修改角色、停用或恢复、预览某个人实际会收到的配置。
 - **场景包**：用表单编辑一类人的配置（模型、工具权限、插件、Skill、更新与离线），也可以直接看和改 JSON；每次保存都是一个新版本，可以回滚到任意历史版本；绑定到全员、部门或个人。
 - **设备**：每台设备是否已用上它该有的配置、应用结果、最后在线时间；可以吊销设备，吊销后这台设备的网关 Key 立即失效，这个人的其他设备不受影响。「已生效」按设备算：别的成员或别的部门的修改不会让这台设备变成「等待同步」。
-- **审计**：登录、设备注册、配置下发、应用结果、员工端的工具拦截、所有管理员操作（包括改模型目录、改额度、导出用量）都有记录。下发和应用只在内容或结果变化时记录。日志只追加，并用哈希链串起来，「校验完整性」可以发现任何一条被删改。默认永久保留；设置 `DSH_AUDIT_RETENTION_DAYS` 后会清理旧事件，并留下检查点，校验仍然有效。
+- **审计**：登录、设备注册、配置下发、应用结果、员工端的工具拦截、所有管理员操作（包括改模型目录、改额度、导出用量）都有记录。下发和应用只在内容或结果变化时记录。日志只追加，并用哈希链串起来，「校验完整性」可以发现任何一条被删改。默认永久保留；设置 `DSMATRIX_AUDIT_RETENTION_DAYS` 后会清理旧事件，并留下检查点，校验仍然有效。
 - **模型目录、用量分析、额度**：见上面「模型网关」。
 - **插件市场、Skill 库**：见下面「插件市场与 Skill 库」。
 - **注册与分发**：下载 `enrollment.json`。这个文件里只有服务地址和组织公钥，不含密钥，可以放心分发。
@@ -248,9 +248,9 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 
 **插件市场**：IT 审核过的插件清单。
 
-- 先在「来源」里添加公开的插件索引（与 DSH 发现页同一种格式，例如 DSH 社区精选 `https://bruc3van.com/dsh-plugins/index.json`），服务端读取后，在控制台里搜索、挑选。
+- 先在「来源」里添加公开的插件索引（与发现页同一种格式，例如社区精选 `https://dsh-market-pro.com/index.json`），服务端读取后，在控制台里搜索、挑选。
 - 每个插件上架一个固定版本，可以写审核备注、设为「公司推荐」。来源后来改了内容，已上架的插件不受影响；要更新，在这里换版本。
-- **上传安装包（`.tgz`）**：企业自研或审核后的插件可通过 `npm pack` / `pnpm pack` 打成 `.tgz` 后直接上传至控制台，由服务端内置只读 npm 源托管分发，员工无需连接外网、Git 或额外搭建私服。单包上限默认为 32 MB（可通过环境变量 `DSH_MARKET_PACKAGE_MAX_MB` 调整）。如插件包含外部 npm 依赖，建议打入包内（`bundleDependencies` 或打包构建），或在控制台「镜像与源设置」中配置内部 npm 镜像站。
+- **上传安装包（`.tgz`）**：企业自研或审核后的插件可通过 `npm pack` / `pnpm pack` 打成 `.tgz` 后直接上传至控制台，由服务端内置只读 npm 源托管分发，员工无需连接外网、Git 或额外搭建私服。单包上限默认为 32 MB（可通过环境变量 `DSMATRIX_MARKET_PACKAGE_MAX_MB` 调整）。如插件包含外部 npm 依赖，建议打入包内（`bundleDependencies` 或打包构建），或在控制台「镜像与源设置」中配置内部 npm 镜像站。
 - **镜像与源设置**：在「插件市场 → 镜像与源设置」中可配置全员默认的内部 npm 镜像地址和备用镜像列表（纯内网推荐将备用镜像留空，避免客户端回退访问公网）。场景包中单独填写的 `npm 源` 或 `备用镜像源` 会优先覆盖组织默认配置。
 - 公司内部的插件（内网 npm 私服或 Git 仓库）也可以手动添加，版本同样要写死，Git 要固定到提交。
 - 上架了插件后，每位员工的发现页最前面会多一个「<公司名> 精选插件」列表。员工自己决定装不装；要给一类人强制安装，在场景包的「必装插件」里点「从插件市场选择」。
@@ -317,8 +317,8 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 - **默认行为**：Windows x64 与 macOS Apple Silicon (arm64) 的企业客户端默认强制使用内置离线 Python 3.12 及办公库（包含 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`，以及通过 `NODE_PATH` 暴露的 `docx`、`pptxgenjs`、`react`、`react-dom`、`react-icons`、`sharp`、`pdf-lib`），缺失时不回退到本机 Python，而是通过报错入口明确提示员工等待导入或联系 IT。
 - **定位说明（软管控）**：强制内置用于保证团队 Python 与依赖版本一致；运行时解压在用户自己的数据目录下，与 ADR-0004 一致，属于软管控而非安全边界。
 - **自定义分发与离线覆盖（A / B 渠道）**：
-  - **MDM 推送（A）**：把运行时 zip 放到系统托管目录的 `runtimes/` 子目录下（Windows：`%ProgramData%\DSH Desktop Pro\runtimes\`；macOS：`/Library/Application Support/DSH Desktop Pro/runtimes/`）。系统目录里的包必须带官方发布签名，或匹配期望状态里固定的 `sha256`。
-  - **内网地址下载与控制台托管（B）**：在控制台场景包「高级与历史 → Agent 运行环境」或 `managed.json` 的 `agentRuntime.packages` 中为 `win-x64` / `mac-arm64` 固定 `sha256` 并填写内网 `url`（支持 HTTP/HTTPS，下载不带凭据），客户端走系统代理和证书库下载校验。服务端模式下也可以直接在该面板上传运行时 zip 由管理服务端托管（存储目录由 `DSH_RUNTIME_PACKS_DIR` 指定，默认随 `DATABASE_URL` SQLite 文件旁边的 `runtime-packs/` 或 `./data/runtime-packs/`；单包上限由 `DSH_RUNTIME_PACK_MAX_MB` 配置，默认 512 MB），并一键填入下载地址。固定了 `sha256` 的企业自建包可以不带官方发布签名；只有企业固定哈希但低于客户端最低允许版本时仍允许导入（界面、日志和控制台均会提示）。
+  - **MDM 推送（A）**：把运行时 zip 放到系统托管目录的 `runtimes/` 子目录下（Windows：`%ProgramData%\DSMatrix\runtimes\`；macOS：`/Library/Application Support/DSMatrix/runtimes/`）。系统目录里的包必须带官方发布签名，或匹配期望状态里固定的 `sha256`。
+  - **内网地址下载与控制台托管（B）**：在控制台场景包「高级与历史 → 智能体环境」或 `managed.json` 的 `agentRuntime.packages` 中为 `win-x64` / `mac-arm64` 固定 `sha256` 并填写内网 `url`（支持 HTTP/HTTPS，下载不带凭据），客户端走系统代理和证书库下载校验。服务端模式下也可以直接在该面板上传运行时 zip 由管理服务端托管（存储目录由 `DSMATRIX_RUNTIME_PACKS_DIR` 指定，默认随 `DATABASE_URL` SQLite 文件旁边的 `runtime-packs/` 或 `./data/runtime-packs/`；单包上限由 `DSMATRIX_RUNTIME_PACK_MAX_MB` 配置，默认 512 MB），并一键填入下载地址。固定了 `sha256` 的企业自建包可以不带官方发布签名；只有企业固定哈希但低于客户端最低允许版本时仍允许导入（界面、日志和控制台均会提示）。
 - **加固部署（可选，防篡改与系统目录直连）**：IT 将解压校验后的运行时目录放到 `<systemManagedDir>/runtimes/agent/<version>/` 并设为仅管理员可写（普通用户只读），且清单带官方签名或匹配期望状态固定哈希时，客户端验证后直接通过 `current` 指向该目录、不复制到用户数据目录。若当前用户可写该目录则自动忽略并按普通 A 渠道处理；若启动核对发现异常则立即停用并上报控制台，不自动修复。
 - **设备状态上报与白名单核对**：服务端模式下客户端随状态报告向控制台上报每台设备的 Agent Python 运行时状态、版本、信任来源、部署方式（用户目录 / 加固部署）及完整性异常，可在「设备与接入」页面查看。运行时包根目录带有 `runtime.json`（含全量文件的大小与 SHA-256），每次发布附带 CycloneDX SBOM（`*.sbom.cdx.json`）及 GitHub 构建证明，可用 `gh attestation verify` 核对。
 
@@ -326,7 +326,7 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 
 - 第一次启动时，必装插件要等运行时建好数据目录后才装，会晚一点生效；之后每次启动都在打开窗口前装好。
 - 额度按已完成的请求计算：同时发出的几个请求可能让用量略微超过上限（每人并发上限限制了超出的幅度）。
-- 逐请求的用量记录默认保留 400 天（`DSH_REQUEST_RETENTION_DAYS`，0 表示永久）。
+- 逐请求的用量记录默认保留 400 天（`DSMATRIX_REQUEST_RETENTION_DAYS`，0 表示永久）。
 - 设备证明「每个只能用一次」只在同一个服务端实例内成立；多实例部署时请求体绑定和 5 分钟有效期仍然成立。
 - 费用是按目录价格的估算，以上游厂商的账单为准。
 - 员工的发现页会缓存插件列表约 10 分钟，上架、下架后可能要等一会儿才显示；禁用和必装随配置几秒内生效。
@@ -336,8 +336,33 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 - 灰度发布功能仍在后续版本规划中。
 - **离线运行时已知限制**：未内置 LibreOffice（`soffice`）和 Poppler（`pdftoppm`），Excel 公式重算、PPT 缩略图与 Word 接受修订功能不可用；macOS Intel（x64）与 Linux 安装包不附带离线 Python 运行时，仍使用本机 Python；内置运行时期间 `PYTHONNOUSERSITE=1` 与 `PIP_NO_INDEX=1` 会随进程环境一并传给 `dsh` 启动的 stdio MCP 服务（依赖本机用户级 Python 包的 MCP 建议写绝对解释器路径）；智能模式复用用户已在终端启动的 `dsh` 或使用自定义远程地址时，内置运行时不生效（企业模式固定使用内置 `dsh`）。
 
+## 存量部署升级（从旧版 DSH Desktop Pro 迁移至 DSMatrix）
+
+DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户端协议及旧版客户端安装包，升级存量部署请按以下顺序操作：
+
+1. **停止服务并备份**：停止旧版容器，完整备份 PostgreSQL（或 SQLite 数据文件）与 `/data` 持久卷。
+2. **更新 `.env` 变量**：将 `.env` 中所有 `DSH_*` 环境变量改名为对应的 `DSMATRIX_*`（`DSMATRIX_SERVER_SECRET` 的值保持不变；如继续对接 `DSH_GATEWAY` 改名为 `DSMATRIX_GATEWAY`）。若发现残留未改名的 `DSH_*` 变量，新版服务端将拒绝启动。
+3. **保留既有卷与库名**：在 `.env` 中显式保留：
+   ```dotenv
+   COMPOSE_PROJECT_NAME=dsh-desktop-pro
+   POSTGRES_USER=dsh
+   POSTGRES_DB=dsh
+   ```
+   使 Compose 继续挂载既有 PostgreSQL 数据卷与数据库（`deploy/docker-compose.yml` 通过上述变量覆盖默认 `dsmatrix` 命名）。
+4. **切换服务端镜像**：将服务端镜像改为 `ghcr.io/bruc3van/dsmatrix-server`。
+5. **执行离线数据迁移并启动**：
+   ```bash
+   docker compose -f deploy/docker-compose.yml run --rm server node src/migrate-legacy.ts
+   docker compose -f deploy/docker-compose.yml up -d
+   ```
+   迁移脚本将在单个数据库事务内以新密钥重加密既有凭据与签名私钥、将预置索引与 `DSH_ORG_GATEWAY_KEY` 引用改写为新值、清除旧设备会话/设备网关 Key（若使用 `litellm`，输出待吊销的旧 Key 列表）、清理旧版安装包与旧运行时包，并在 SQLite 模式下将同目录 `dsh-server.sqlite` 自动重命名为 `dsmatrix-server.sqlite`。未执行迁移直接启动新版服务端时，若检测到旧库密文无法解密，服务端将报错退出并拒绝启动。
+6. **控制台重上传与分发**：管理员登录控制台，重新上传新版 DSMatrix 客户端安装包与运行时包，下载新的 `enrollment.json` 或获取新的加入地址与校验码分发给员工。
+7. **员工端重装加入**：员工安装 DSMatrix 客户端并重新加入组织。
+
+**回滚方案**：若升级中断或需回退，先停止新版容器，恢复步骤 1 备份的数据库与 `/data` 卷，还原 `.env` 变量并启动旧版服务端镜像即可。
+
 ## 排错
 
 - **服务端 `/healthz` 不通或启动后反复重启**：先执行 `docker compose logs server` 查看日志。服务端启动时会打印 `[db] connecting to database at <host>:<port>/<db>`（不含密码）；如果日志停在这里或报连接超时/拒绝连接，检查 PostgreSQL 容器是否已就绪、两者是否在同一 Docker Compose 网络下，以及 `DATABASE_URL` 中的主机名与端口是否可达。
-- **单机 SQLite 启动失败**：确认 Node.js 版本满足 `^22.19.0 || >=24.0.0`（SQLite 依赖内置 `node:sqlite`），且 `DATABASE_URL`（未设置时默认为 `sqlite:./data/dsh-server.sqlite`）所在目录有写权限。
-- **客户端提示签名或公钥问题**：在控制台「注册与分发」重新核对加入地址校验码或 `enrollment.json` 是否与当前服务端公钥一致；确认 `DSH_PUBLIC_URL` 与员工实际访问地址一致。
+- **单机 SQLite 启动失败**：确认 Node.js 版本满足 `^22.19.0 || >=24.0.0`（SQLite 依赖内置 `node:sqlite`），且 `DATABASE_URL`（未设置时默认为 `sqlite:./data/dsmatrix-server.sqlite`）所在目录有写权限。
+- **客户端提示签名或公钥问题**：在控制台「注册与分发」重新核对加入地址校验码或 `enrollment.json` 是否与当前服务端公钥一致；确认 `DSMATRIX_PUBLIC_URL` 与员工实际访问地址一致。

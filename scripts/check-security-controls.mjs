@@ -2,7 +2,7 @@
  * Integration tests for enterprise security controls without mocks:
  * 1. Device concurrency limit (default 1, reuse on re-login, kick_oldest, reject, multi-device, unlimited)
  * 2. Idle session timeout (server toggle, polling does not keep alive, activity/gateway keeps alive, console timeout)
- * 3. Standalone password authentication & password policy (strength, lockout, unlock, forced change, self-change, directory user fallback, DSH_PASSWORD_LOGIN=1)
+ * 3. Standalone password authentication & password policy (strength, lockout, unlock, forced change, self-change, directory user fallback, DSMATRIX_PASSWORD_LOGIN=1)
  */
 import assert from 'node:assert/strict'
 import { createPrivateKey } from 'node:crypto'
@@ -10,7 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION } from '@dsh-desktop-pro/protocol'
+import { API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -39,20 +39,20 @@ const upstreamUrl = 'http://127.0.0.1:' + String(upstream.address().port) + '/v1
 const dbPath = join(work, 'server.sqlite')
 const db = await openDb('sqlite:' + dbPath)
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1',
-  DSH_SERVER_SECRET: 's'.repeat(40),
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+  DSMATRIX_SERVER_SECRET: 's'.repeat(40),
   PORT: '0',
   HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'sec-org',
-  DSH_TENANT_NAME: 'Security Org',
-  DSH_DEV_LOGIN: '1',
-  DSH_BOOTSTRAP_TOKEN: 'boot-sec-token',
-  DSH_GATEWAY: 'direct',
-  DSH_UPSTREAM_URL: upstreamUrl,
-  DSH_UPSTREAM_KEY: 'sk-upstream-test',
-  DSH_ACCESS_TOKEN_SECONDS: '2',
-  DSH_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
-  DSH_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
+  DSMATRIX_TENANT_ID: 'sec-org',
+  DSMATRIX_TENANT_NAME: 'Security Org',
+  DSMATRIX_DEV_LOGIN: '1',
+  DSMATRIX_BOOTSTRAP_TOKEN: 'boot-sec-token',
+  DSMATRIX_GATEWAY: 'direct',
+  DSMATRIX_UPSTREAM_URL: upstreamUrl,
+  DSMATRIX_UPSTREAM_KEY: 'sk-upstream-test',
+  DSMATRIX_ACCESS_TOKEN_SECONDS: '2',
+  DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
+  DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
 })
 const app = await createApp({ config, db })
 const base = await app.listen()
@@ -94,7 +94,7 @@ function passwordBrowser(email, password, newPassword) {
   return async (url) => {
     const pwd = typeof password === 'function' ? password() : password
     const page = await fetch(url, { redirect: 'manual' })
-    const flowCookie = extractCookie(page.headers, 'dsh_auth_flow')
+    const flowCookie = extractCookie(page.headers, 'dsmatrix_auth_flow')
     const html = await page.text()
     const flow = /name="flow" value="([^"]+)"/.exec(html)?.[1]
     assert.ok(flow, 'password login form renders flow id')
@@ -124,7 +124,7 @@ try {
   // Bootstrap console and create admin + profile + model catalog for direct gateway testing
   const boot = await admin('POST', '/admin/api/session', { token: 'boot-sec-token' }, '')
   assert.equal(boot.status, 200)
-  consoleCookie = extractCookie(boot.headers, 'dsh_console')
+  consoleCookie = extractCookie(boot.headers, 'dsmatrix_console')
 
   const meInit = (await admin('GET', '/admin/api/me')).body
   assert.equal(meInit.organization.maxDevicesPerUser, 1, 'default device limit is 1')
@@ -144,7 +144,7 @@ try {
           company: {
             api: 'openai-completions',
             baseURL: meInit.gatewayUrl,
-            credential: 'DSH_ORG_GATEWAY_KEY',
+            credential: 'DSMATRIX_ORG_GATEWAY_KEY',
             models: [{ id: 'deepseek-chat' }],
           },
         },
@@ -164,14 +164,14 @@ try {
   await dev1.signIn()
   const dev1Id = dev1.deviceId()
   assert.ok(dev1Id)
-  const dev1Key = (await dev1.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const dev1Key = (await dev1.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
   assert.ok(dev1Key)
 
   // Re-signing on the same machine reuses the deviceId without evicting itself
   await dev1.signOut()
   await dev1.signIn()
   assert.equal(dev1.deviceId(), dev1Id, 're-signing in on the same device reuses deviceId')
-  const dev1KeyAfterRelogin = (await dev1.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const dev1KeyAfterRelogin = (await dev1.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
 
   // Second device signs in -> kicks dev1 under default kick_oldest policy
   const dev2 = new ServerSession({
@@ -180,7 +180,7 @@ try {
   await dev2.signIn()
   const dev2Id = dev2.deviceId()
   assert.notEqual(dev2Id, dev1Id)
-  const dev2Key = (await dev2.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const dev2Key = (await dev2.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
 
   // dev1 session is evicted (sign-in-required, NOT device-revoked) and gateway key stops working
   await assert.rejects(
@@ -254,7 +254,7 @@ try {
   })
   await idleSession.signIn()
   const idleState = await idleSession.fetchDesiredState()
-  const idleKey = idleState.credentials.DSH_ORG_GATEWAY_KEY
+  const idleKey = idleState.credentials.DSMATRIX_ORG_GATEWAY_KEY
 
   // Background polling (fetchDesiredState, reportStatus, sendAudit) does NOT bump last_active_at even outside the 30s throttle window
   const sessionRowBefore = await db.get("SELECT id, last_active_at FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND kind = 'client' AND revoked = 0", ['sec-org', idleSession.deviceId()])
@@ -317,7 +317,7 @@ try {
   // Re-sign in and confirm activity heartbeat + LLM request + legacy unbound session fallback keep session alive
   await idleSession.signIn()
   const freshState = await idleSession.fetchDesiredState()
-  const freshKey = freshState.credentials.DSH_ORG_GATEWAY_KEY
+  const freshKey = freshState.credentials.DSMATRIX_ORG_GATEWAY_KEY
   const freshRow = await db.get("SELECT id FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND kind = 'client' AND revoked = 0", ['sec-org', idleSession.deviceId()])
   await db.run('UPDATE sessions SET last_active_at = $1 WHERE id = $2', [Date.now() - 10 * 60_000, freshRow.id])
   await idleSession.reportActivity()
@@ -342,7 +342,7 @@ try {
   assert.equal(expiredBoot.body.error, 'session_idle_expired', 'bootstrap session expires on idle timeout')
   const reBoot = await admin('POST', '/admin/api/session', { token: 'boot-sec-token' }, '')
   assert.equal(reBoot.status, 200)
-  consoleCookie = extractCookie(reBoot.headers, 'dsh_console')
+  consoleCookie = extractCookie(reBoot.headers, 'dsmatrix_console')
 
   // EnterpriseController activity timer respects lock state, suspend/resume, and watchLoop terminal errors
   const ctrlHome = join(work, 'ctrl-idle')
@@ -392,7 +392,7 @@ try {
     const done = await fetch(base + '/v1/auth/dev', {
       method: 'POST', redirect: 'manual', body: new URLSearchParams({ flow, email: 'alice@sec.example' }),
     })
-    return extractCookie(done.headers, 'dsh_console')
+    return extractCookie(done.headers, 'dsmatrix_console')
   }
   const aliceConsoleCookie = await loginAliceConsole()
   assert.equal((await admin('GET', '/admin/api/bootstrap', undefined, '')).body.open, true, 'evaluation sign-in does not close the bootstrap token')
@@ -427,15 +427,15 @@ try {
   assert.equal(bob.password_hash, undefined, 'password_hash is never leaked by API')
 
   // 5 wrong password attempts lock the account; expired lockout resets counter instead of re-locking on 1st failure
-  const lockPage = await fetch(base + '/v1/auth/authorize?response_type=code&client_id=dsh-desktop-pro&redirect_uri=' + encodeURIComponent('http://127.0.0.1:41234/callback') + '&code_challenge=' + 'a'.repeat(43) + '&code_challenge_method=S256&state=s1')
-  const lockFlowCookie = extractCookie(lockPage.headers, 'dsh_auth_flow')
+  const lockPage = await fetch(base + '/v1/auth/authorize?response_type=code&client_id=dsmatrix&redirect_uri=' + encodeURIComponent('http://127.0.0.1:41234/callback') + '&code_challenge=' + 'a'.repeat(43) + '&code_challenge_method=S256&state=s1')
+  const lockFlowCookie = extractCookie(lockPage.headers, 'dsmatrix_auth_flow')
   const lockFlow = /name="flow" value="([^"]+)"/.exec(await lockPage.text())?.[1]
 
   // Login CSRF: missing cookie or cross-site Origin rejected with 403
   const noCookieRes = await fetch(base + '/v1/auth/password', {
     method: 'POST', redirect: 'manual', body: new URLSearchParams({ flow: lockFlow, email: 'bob@sec.example', password: 'InitPass123' }),
   })
-  assert.equal(noCookieRes.status, 403, 'password POST without dsh_auth_flow cookie is rejected')
+  assert.equal(noCookieRes.status, 403, 'password POST without dsmatrix_auth_flow cookie is rejected')
   const crossOriginRes = await fetch(base + '/v1/auth/password', {
     method: 'POST', redirect: 'manual', headers: { cookie: lockFlowCookie, origin: 'https://evil.example' },
     body: new URLSearchParams({ flow: lockFlow, email: 'bob@sec.example', password: 'InitPass123' }),
@@ -472,8 +472,8 @@ try {
   assert.equal((await admin('POST', '/admin/api/users/' + bob.id + '/unlock')).status, 200)
 
   // Forced initial password change error paths (mismatch, weak, unchanged) + successful change + replay refusal
-  const initPage = await fetch(base + '/v1/auth/authorize?response_type=code&client_id=dsh-desktop-pro&redirect_uri=' + encodeURIComponent('http://127.0.0.1:41234/callback') + '&code_challenge=' + 'b'.repeat(43) + '&code_challenge_method=S256&state=s2')
-  const initCookie = extractCookie(initPage.headers, 'dsh_auth_flow')
+  const initPage = await fetch(base + '/v1/auth/authorize?response_type=code&client_id=dsmatrix&redirect_uri=' + encodeURIComponent('http://127.0.0.1:41234/callback') + '&code_challenge=' + 'b'.repeat(43) + '&code_challenge_method=S256&state=s2')
+  const initCookie = extractCookie(initPage.headers, 'dsmatrix_auth_flow')
   const initFlow = /name="flow" value="([^"]+)"/.exec(await initPage.text())?.[1]
   const mustChangeRes = await fetch(base + '/v1/auth/password', {
     method: 'POST', redirect: 'manual', headers: { cookie: initCookie },
@@ -506,7 +506,7 @@ try {
   })
   await bobClient.signIn()
   assert.equal(bobClient.user().email, 'bob@sec.example')
-  const bobClientKey = (await bobClient.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const bobClientKey = (await bobClient.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
   const bobAfterChange = (await admin('GET', '/admin/api/users')).body.find(u => u.id === bob.id)
   assert.equal(bobAfterChange.must_change_password, false)
 
@@ -514,7 +514,7 @@ try {
   assert.equal((await admin('GET', '/admin/api/bootstrap', undefined, '')).body.open, true)
   const bobConsolePage = await fetch(base + '/admin/login?idp=password')
   assert.equal(bobConsolePage.headers.get('referrer-policy'), 'same-origin')
-  const bobConsoleCookie = extractCookie(bobConsolePage.headers, 'dsh_auth_flow')
+  const bobConsoleCookie = extractCookie(bobConsolePage.headers, 'dsmatrix_auth_flow')
   const bobConsoleFlow = /name="flow" value="([^"]+)"/.exec(await bobConsolePage.text())?.[1]
   const bobConsoleDone = await fetch(base + '/v1/auth/password', {
     method: 'POST', redirect: 'manual',
@@ -539,7 +539,7 @@ try {
     body: new URLSearchParams({ flow: devLoginFlow, email: 'alice@sec.example' }),
   })
   assert.equal(sameOriginDev.status, 302)
-  const bobCookie = extractCookie(bobConsoleDone.headers, 'dsh_console')
+  const bobCookie = extractCookie(bobConsoleDone.headers, 'dsmatrix_console')
   assert.equal((await admin('GET', '/admin/api/me', undefined, bobCookie)).body.hasPassword, true)
   // Wrong current password on self-service change is rejected and audited
   assert.equal((await admin('POST', '/admin/api/me/password', { currentPassword: 'WrongCurrent1', newPassword: 'BobSecret100' }, bobCookie)).status, 400)
@@ -560,7 +560,7 @@ try {
   const bobTokenRes = await fetch(base + API.token, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: bobSessionJson.sealed, client_id: 'dsh-desktop-pro' }),
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: bobSessionJson.sealed, client_id: 'dsmatrix' }),
   })
   assert.equal(bobTokenRes.status, 200)
   const bobAccessToken = (await bobTokenRes.json()).access_token
@@ -587,7 +587,7 @@ try {
   // Regular member cannot open console even with valid password
   assert.equal((await admin('POST', '/admin/api/users/usr_dir_1/password', { password: 'Fallback99', mustChangePassword: false })).status, 200)
   const memberConsolePage = await fetch(base + '/admin/login?idp=password')
-  const memberConsoleCookie = extractCookie(memberConsolePage.headers, 'dsh_auth_flow')
+  const memberConsoleCookie = extractCookie(memberConsolePage.headers, 'dsmatrix_auth_flow')
   const memberConsoleFlow = /name="flow" value="([^"]+)"/.exec(await memberConsolePage.text())?.[1]
   const memberConsoleAttempt = await fetch(base + '/v1/auth/password', {
     method: 'POST', redirect: 'manual', headers: { cookie: memberConsoleCookie },
@@ -604,11 +604,11 @@ try {
   const clearedUser = (await admin('GET', '/admin/api/users')).body.find(u => u.id === 'usr_dir_1')
   assert.equal(clearedUser.has_password, false)
 
-  // DSH_PASSWORD_LOGIN=1 alone satisfies server config sign-in requirement
+  // DSMATRIX_PASSWORD_LOGIN=1 alone satisfies server config sign-in requirement
   const standaloneCfg = loadConfig({
-    DSH_PUBLIC_URL: 'http://127.0.0.1',
-    DSH_SERVER_SECRET: 'z'.repeat(40),
-    DSH_PASSWORD_LOGIN: '1',
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'z'.repeat(40),
+    DSMATRIX_PASSWORD_LOGIN: '1',
   })
   assert.equal(standaloneCfg.passwordLogin, true)
 
@@ -619,9 +619,9 @@ try {
   try {
     const noMethodCfg = loadConfig({
       PORT: '0',
-      DSH_PUBLIC_URL: 'http://127.0.0.1',
-      DSH_SERVER_SECRET: 'z'.repeat(40),
-      DSH_GATEWAY: 'none',
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+      DSMATRIX_SERVER_SECRET: 'z'.repeat(40),
+      DSMATRIX_GATEWAY: 'none',
     })
     await assert.rejects(
       () => createApp({ config: noMethodCfg, db: noMethodDb }),
@@ -637,11 +637,11 @@ try {
   const bootDb1 = await openDb(bootDbPath)
   const bootCfg1 = loadConfig({
     PORT: '0',
-    DSH_PUBLIC_URL: 'http://127.0.0.1',
-    DSH_SERVER_SECRET: 'b'.repeat(40),
-    DSH_TENANT_ID: 'boot-org',
-    DSH_BOOTSTRAP_TOKEN: 'boot-only-token',
-    DSH_GATEWAY: 'none',
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'b'.repeat(40),
+    DSMATRIX_TENANT_ID: 'boot-org',
+    DSMATRIX_BOOTSTRAP_TOKEN: 'boot-only-token',
+    DSMATRIX_GATEWAY: 'none',
   })
   const bootApp1 = await createApp({ config: bootCfg1, db: bootDb1 })
   try {
@@ -652,7 +652,7 @@ try {
       body: JSON.stringify({ token: 'boot-only-token' }),
     })
     assert.equal(bSess.status, 200)
-    const bCookie = extractCookie(bSess.headers, 'dsh_console')
+    const bCookie = extractCookie(bSess.headers, 'dsmatrix_console')
     const bAdmin = async (method, path, body) => {
       const res = await fetch(bootBase + path, {
         method,
@@ -720,7 +720,7 @@ try {
     assert.equal(mustChangeRes.status, 200)
     const mustChangeBody = await mustChangeRes.json()
     assert.equal(mustChangeBody.status, 'must_change_password')
-    const flowCookie = extractCookie(mustChangeRes.headers, 'dsh_auth_flow')
+    const flowCookie = extractCookie(mustChangeRes.headers, 'dsmatrix_auth_flow')
     assert.ok(flowCookie)
 
     const changedRes = await fetch(bootBase + '/admin/api/login/password/change', {
@@ -729,20 +729,20 @@ try {
     })
     assert.equal(changedRes.status, 200)
     assert.equal((await changedRes.json()).status, 'ok')
-    assert.ok(extractCookie(changedRes.headers, 'dsh_console'))
+    assert.ok(extractCookie(changedRes.headers, 'dsmatrix_console'))
     assert.equal(await bootApp1.auth.bootstrapOpen(), false, 'formal console password login closes bootstrap')
   } finally {
     await bootApp1.close()
   }
 
-  // Restart the SAME database with NO DSH_BOOTSTRAP_TOKEN and NO DSH_DEV_LOGIN and NO .env SSO -> succeeds using DB passwordLoginMode
+  // Restart the SAME database with NO DSMATRIX_BOOTSTRAP_TOKEN and NO DSMATRIX_DEV_LOGIN and NO .env SSO -> succeeds using DB passwordLoginMode
   const bootDb2 = await openDb(bootDbPath)
   const bootCfg2 = loadConfig({
     PORT: '0',
-    DSH_PUBLIC_URL: 'http://127.0.0.1',
-    DSH_SERVER_SECRET: 'b'.repeat(40),
-    DSH_TENANT_ID: 'boot-org',
-    DSH_GATEWAY: 'none',
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'b'.repeat(40),
+    DSMATRIX_TENANT_ID: 'boot-org',
+    DSMATRIX_GATEWAY: 'none',
   })
   const bootApp2 = await createApp({ config: bootCfg2, db: bootDb2 })
   try {
@@ -753,7 +753,7 @@ try {
       body: JSON.stringify({ email: 'bg@boot.example', password: 'FinalAdmin99' }),
     })
     assert.equal(loginRes.status, 200)
-    const adminCookie2 = extractCookie(loginRes.headers, 'dsh_console')
+    const adminCookie2 = extractCookie(loginRes.headers, 'dsmatrix_console')
     const admin2 = async (method, path, body) => {
       const res = await fetch(bootBase2 + path, {
         method,
@@ -784,7 +784,7 @@ try {
       body: JSON.stringify({ email: 'backup@boot.example', password: 'BackupPass1' }),
     })
     assert.equal(backupLoginRes.status, 200)
-    const backupCookie = extractCookie(backupLoginRes.headers, 'dsh_console')
+    const backupCookie = extractCookie(backupLoginRes.headers, 'dsmatrix_console')
     assert.ok(backupCookie)
     const backupAdminApi = async (method, path, body) => {
       const res = await fetch(bootBase2 + path, {
@@ -885,12 +885,12 @@ try {
   const devDb = await openDb('sqlite:' + join(work, 'dev-login.sqlite'))
   const devCfg = loadConfig({
     PORT: '0',
-    DSH_PUBLIC_URL: 'http://127.0.0.1',
-    DSH_SERVER_SECRET: 'd'.repeat(40),
-    DSH_TENANT_ID: 'dev-org',
-    DSH_DEV_LOGIN: '1',
-    DSH_BOOTSTRAP_TOKEN: 'dev-boot',
-    DSH_GATEWAY: 'none',
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'd'.repeat(40),
+    DSMATRIX_TENANT_ID: 'dev-org',
+    DSMATRIX_DEV_LOGIN: '1',
+    DSMATRIX_BOOTSTRAP_TOKEN: 'dev-boot',
+    DSMATRIX_GATEWAY: 'none',
   })
   const devApp = await createApp({ config: devCfg, db: devDb })
   try {
@@ -902,7 +902,7 @@ try {
       body: JSON.stringify({ email: 'dev@dev.example' }),
     })
     assert.equal(devRes.status, 200)
-    const devCookie = extractCookie(devRes.headers, 'dsh_console')
+    const devCookie = extractCookie(devRes.headers, 'dsmatrix_console')
     assert.ok(devCookie)
     assert.equal(await devApp.auth.bootstrapOpen(), true, 'dev login must not close bootstrap')
     const devAdmin = async (method, path, body) => {
@@ -929,7 +929,7 @@ try {
     })).status, 200)
     await devDb.run('UPDATE tenants SET bootstrap_closed_at = $1 WHERE id = $2', [Date.now(), devApp.store.tenantId])
     const devBypassAttempt = await devAdmin('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })
-    assert.equal(devBypassAttempt.status, 409, 'DSH_DEV_LOGIN must not bypass formal sign-in lockout protection')
+    assert.equal(devBypassAttempt.status, 409, 'DSMATRIX_DEV_LOGIN must not bypass formal sign-in lockout protection')
     assert.equal(devBypassAttempt.body.error, 'last_sign_in_method')
 
   } finally {

@@ -1,5 +1,5 @@
 {
-  "schema": "dsh-desktop-pro/agent-runtime-pin",
+  "schema": "dsmatrix/agent-runtime-pin",
   "version": 1,
   "runtimeVersion": "3.12.16-r1",
   "minAllowedVersion": "3.12.16-r1",

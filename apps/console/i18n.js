@@ -2,7 +2,7 @@
 // The choice is remembered per browser; switching reloads the page so module-level labels follow.
 import { EN } from './i18n-en.js'
 
-const STORAGE_KEY = 'dsh-console-lang'
+const STORAGE_KEY = 'dsmatrix-console-lang'
 
 function initial() {
   try {
@@ -13,7 +13,7 @@ function initial() {
 }
 
 function syncLangCookie(code) {
-  try { document.cookie = 'dsh_lang=' + code + '; Path=/; SameSite=Lax' } catch { /* cookie unavailable */ }
+  try { document.cookie = 'dsmatrix_lang=' + code + '; Path=/; SameSite=Lax' } catch { /* cookie unavailable */ }
 }
 
 export const lang = initial()

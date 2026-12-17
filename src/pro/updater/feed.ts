@@ -140,12 +140,12 @@ export function fallbackReleaseAssetName(
   arch: string = process.arch,
   resourcesPath?: string,
 ): string {
-  if (platform === 'win32') return `dsh-desktop-pro-${version}-win-${arch}.exe`
-  if (platform === 'darwin') return `dsh-desktop-pro-${version}-mac-${arch}.dmg`
+  if (platform === 'win32') return `dsmatrix-${version}-win-${arch}.exe`
+  if (platform === 'darwin') return `dsmatrix-${version}-mac-${arch}.dmg`
   if (isLinuxDebPackage(platform, resourcesPath)) {
-    return `dsh-desktop-pro-${version}-linux-${arch === 'x64' ? 'amd64' : arch}.deb`
+    return `dsmatrix-${version}-linux-${arch === 'x64' ? 'amd64' : arch}.deb`
   }
-  return `dsh-desktop-pro-${version}-linux-${arch === 'x64' ? 'x86_64' : arch}.AppImage`
+  return `dsmatrix-${version}-linux-${arch === 'x64' ? 'x86_64' : arch}.AppImage`
 }
 
 export function isMandatoryUpdate(policy: ManagedUpdatePolicy | undefined, currentVersion: string, availableVersion?: string): boolean {

@@ -100,7 +100,7 @@ export async function render(ctx) {
       title: t('模型库'),
       actions: writable && hasProviders ? [button(t('添加服务商'), { kind: 'primary', iconName: 'plus', onclick: () => providerPickerDialog(ctx, catalog) })] : [],
     }),
-    ctx.me.gateway !== 'direct' && callout('warn', t('模型库仅在内置托管模式下生效（DSH_GATEWAY=direct）')),
+    ctx.me.gateway !== 'direct' && callout('warn', t('模型库仅在内置托管模式下生效（DSMATRIX_GATEWAY=direct）')),
     !hasProviders && panel({ body: empty({
       iconName: 'gateway',
       title: t('暂无模型服务商'),
@@ -160,8 +160,8 @@ function gatewayAccess(ctx) {
       h('dt', {}, t('凭据名称')), h('dd', {}, h('code', { class: 'mono' }, gatewayCredential)),
       h('dt', {}, t('签发与吊销')), h('dd', {}, t('首次同步配置时自动签发并续期，停用成员时通过 /key/delete 立即吊销')))
     : [
-      h('p', { class: 'muted' }, t('在服务端环境变量中设置 DSH_GATEWAY=direct 并重启后，即可在本页添加模型服务商')),
-      h('p', { class: 'muted' }, t('如需对接 LiteLLM，请设置 DSH_GATEWAY=litellm，并配置 LITELLM_URL 与 LITELLM_MASTER_KEY')),
+      h('p', { class: 'muted' }, t('在服务端环境变量中设置 DSMATRIX_GATEWAY=direct 并重启后，即可在本页添加模型服务商')),
+      h('p', { class: 'muted' }, t('如需对接 LiteLLM，请设置 DSMATRIX_GATEWAY=litellm，并配置 LITELLM_URL 与 LITELLM_MASTER_KEY')),
       h('p', { class: 'muted' }, t('未启用服务端托管时，可由员工在客户端自行配置模型与 API Key')),
     ]
   return h('details', { class: 'panel gateway-access', open: ctx.query.get('section') === 'gateway' },

@@ -36,7 +36,7 @@ export async function render(ctx) {
     ctx.render([{ label: t('用量与额度') }], [
       pageHead({ title: t('用量与额度') }),
       usageTabs,
-      panel({ body: empty({ iconName: 'chart', title: t('需要启用服务端内置托管'), text: t('在服务端启用内置托管（DSH_GATEWAY=direct）后，所有模型请求与费用将记录在此。若使用 LiteLLM，请在 LiteLLM 控制台查看用量'), action: h('a', { class: 'btn', href: '#/models?section=gateway' }, t('查看配置')) }) }),
+      panel({ body: empty({ iconName: 'chart', title: t('需要启用服务端内置托管'), text: t('在服务端启用内置托管（DSMATRIX_GATEWAY=direct）后，所有模型请求与费用将记录在此。若使用 LiteLLM，请在 LiteLLM 控制台查看用量'), action: h('a', { class: 'btn', href: '#/models?section=gateway' }, t('查看配置')) }) }),
     ])
     return
   }
@@ -269,7 +269,7 @@ export async function renderMcp(ctx) {
     ctx.render([{ label: t('用量与额度') }], [
       pageHead({ title: t('用量与额度') }),
       usageTabs,
-      panel({ body: empty({ iconName: 'chart', title: t('需要启用服务端内置托管'), text: t('在服务端启用内置托管（DSH_GATEWAY=direct）并为 MCP 开启服务端代理后，工具调用次数、耗时与成功率将记录在此'), action: h('a', { class: 'btn', href: '#/mcps' }, t('前往 MCP 库')) }) }),
+      panel({ body: empty({ iconName: 'chart', title: t('需要启用服务端内置托管'), text: t('在服务端启用内置托管（DSMATRIX_GATEWAY=direct）并为 MCP 开启服务端代理后，工具调用次数、耗时与成功率将记录在此'), action: h('a', { class: 'btn', href: '#/mcps' }, t('前往 MCP 库')) }) }),
     ])
     return
   }

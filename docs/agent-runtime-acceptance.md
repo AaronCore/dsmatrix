@@ -7,7 +7,7 @@
 ## 一、通用实机冒烟（Windows x64 + macOS arm64）
 
 1. **环境变量完整到达 Agent**
-   - 启动打包客户端，待「设置 → Agent 运行环境」显示「内置 3.12.x」。
+   - 启动打包客户端，待「设置 → 智能体环境」显示「内置 3.12.x」。
    - 在官方对话界面的 Agent 会话中运行一条 shell 命令：
      - Windows：`pwsh` 执行 `Get-Command python; python -c "import os, sys; print(sys.executable, os.environ.get('PYTHONNOUSERSITE'), os.environ.get('NODE_PATH'))"`
      - macOS：`bash` 执行 `which python; python -c "import os, sys; print(sys.executable, os.environ.get('PYTHONNOUSERSITE'), os.environ.get('NODE_PATH'))"`
@@ -25,7 +25,7 @@
 
 1. **安装与首次导入无弹窗**
    - 运行 NSIS 安装包并启动客户端，确认全程不弹 UAC、SmartScreen 或 Windows Store 弹窗。
-   - 设置页「Agent 运行环境」应识别占位符并自动后台导入内置运行时，无提示、无联网。
+   - 设置页「智能体环境」应识别占位符并自动后台导入内置运行时，无提示、无联网。
 2. **`Path` 与 `PATH` 并存及 `pwsh` 前置优先级**
    - 确认系统环境变量使用 `Path`，子进程接收环境同时覆盖 `Path` / `PATH`，内置 `python` 排在系统与 `WindowsApps` 之前。
 3. **Windows ACL 沙箱下运行办公 Skill（Python + Node `sharp`）**

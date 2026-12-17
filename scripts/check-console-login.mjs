@@ -18,11 +18,11 @@ import { openDb } from '../apps/server/src/db.ts'
 import { sanitizedElectronEnv } from './lib/electron-env.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const work = mkdtempSync(join(tmpdir(), 'dsh-console-login-'))
+const work = mkdtempSync(join(tmpdir(), 'dsmatrix-console-login-'))
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'c'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'console-e2e', DSH_TENANT_NAME: 'Console E2E', DSH_GATEWAY: 'none',
-  DSH_BOOTSTRAP_TOKEN: 'boot-console-e2e', DSH_DEV_LOGIN: '1',
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'c'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSMATRIX_TENANT_ID: 'console-e2e', DSMATRIX_TENANT_NAME: 'Console E2E', DSMATRIX_GATEWAY: 'none',
+  DSMATRIX_BOOTSTRAP_TOKEN: 'boot-console-e2e', DSMATRIX_DEV_LOGIN: '1',
 })
 const server = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
 let browser

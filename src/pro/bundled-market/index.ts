@@ -19,15 +19,15 @@ import satisfies from 'semver/functions/satisfies.js'
 import valid from 'semver/functions/valid.js'
 
 export const BUNDLED_PLUGIN_NAME = 'dsh-market-pro'
-export const PRESET_INDEX_URL = 'https://bruc3van.com/dsh-plugins/index.json'
+export const PRESET_INDEX_URL = 'https://dsh-market-pro.com/index.json'
 export const PLUGIN_MARKET_BUNDLE = '@deepseek-ai/dsh-experimental-plugin-market-bundle'
-export const PRESET_RECORD_FILE = '.dsh-desktop-preset.json'
+export const PRESET_RECORD_FILE = '.dsmatrix-preset.json'
 
 const MARKET_ROW_ID = 'plugin-market'
 const MARKET_ROW_NAME = '@deepseek-ai/dsh-plugin-market'
-const SEAT_MARKER = '.dsh-desktop-seat.json'
-const SEAT_OWNER = 'dsh-desktop'
-const SEAT_STATE_FILE = '.dsh-desktop-market.json'
+const SEAT_MARKER = '.dsmatrix-seat.json'
+const SEAT_OWNER = 'dsmatrix'
+const SEAT_STATE_FILE = '.dsmatrix-market.json'
 
 interface ProfileManifest {
   version?: string
@@ -46,6 +46,9 @@ interface PackageManifest {
 }
 
 export const PATCH_SCHEMA = DEFAULT_SCHEMA.extend([
+  new Type('!js', { kind: 'scalar', construct: (data: unknown) => String(data) }),
+  new Type('!js', { kind: 'mapping', construct: (data: unknown) => data }),
+  new Type('!js', { kind: 'sequence', construct: (data: unknown) => data }),
   new Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: (data: unknown) => String(data) }),
   new Type('tag:yaml.org,2002:js', { kind: 'mapping', construct: (data: unknown) => data }),
   new Type('tag:yaml.org,2002:js', { kind: 'sequence', construct: (data: unknown) => data }),
@@ -247,7 +250,7 @@ export function patchWithMarketRow(source: string, url: string): string | undefi
     .map((line, index) => ({ index, line, text: line.trim() }))
     .filter(({ text }) => text !== '' && !text.startsWith('#'))
   const block = [
-    '# Added once by DSH Desktop Pro: the curated plugin index for the Discover page.',
+    '# Added once by DSMatrix: the curated plugin index for the Discover page.',
     '# Remove the index in Plugins → Discover → Manage sources; it will not be added again.',
     `- id: ${MARKET_ROW_ID}`,
     `  name: "${MARKET_ROW_NAME}"`,

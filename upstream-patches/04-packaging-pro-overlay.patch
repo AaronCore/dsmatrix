@@ -13,7 +13,7 @@ index 4b2a131627..82c1df8934 100644
 +const proOverlayPath = resolve(proRoot, 'scripts', 'pro-builder-overlay.mjs')
 +const hasProOverlay = existsSync(proOverlayPath)
 +if (hasProOverlay && !process.env.DSH_DESKTOP_APP_ID) {
-+  process.env.DSH_DESKTOP_APP_ID = 'io.github.bruc3van.dsh-desktop'
++  process.env.DSH_DESKTOP_APP_ID = 'app.dsmatrix.desktop'
 +}
 +
 +const baseConfig = createElectronBuilderConfig()
@@ -107,7 +107,7 @@ index 0142f9d745..4bf2fb646f 100644
 +      const proManifest = JSON.parse(readFileSync(join(proRoot, 'package.json'), 'utf8')) as { version?: unknown }
 +      const proVersion = process.env.DSH_PRO_APP_VERSION?.trim() || (typeof proManifest.version === 'string' ? proManifest.version : buildVersion)
 +      const proSuffix = (process.env.DSH_PRO_RELEASE === '1' || !invocation.unsigned) ? '' : '-unsigned'
-+      filename = `dsh-desktop-pro-${proVersion}-mac-${target.arch}${proSuffix}.dmg`
++      filename = `dsmatrix-${proVersion}-mac-${target.arch}${proSuffix}.dmg`
 +    }
      console.log(`DMG: ${join(output.directory, filename)}`)
    }
@@ -126,8 +126,8 @@ index 0142f9d745..4bf2fb646f 100644
      DSH_DESKTOP_TARGET_ARCH: target.arch,
 +    ...(existsSync(proBuilderOverlay) ? {
 +      DSH_PRO_ROOT: proRoot,
-+      DSH_PRO_PRODUCT_NAME: process.env.DSH_PRO_PRODUCT_NAME ?? 'DSH Desktop Pro',
-+      DSH_PRO_LINUX_EXECUTABLE: process.env.DSH_PRO_LINUX_EXECUTABLE ?? 'dsh-desktop',
++      DSH_PRO_PRODUCT_NAME: process.env.DSH_PRO_PRODUCT_NAME ?? 'DSMatrix',
++      DSH_PRO_LINUX_EXECUTABLE: process.env.DSH_PRO_LINUX_EXECUTABLE ?? 'dsmatrix',
 +    } : {}),
    }
    const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
@@ -161,7 +161,7 @@ index 0142f9d745..4bf2fb646f 100644
      await execute([...desktopElectronBuilderArguments(target, true), '--config.mac.notarize=false'], electronBuilderEnv)
      await execute(['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts'], targetEnv)
 -    const appPath = join(buildPaths.artifacts, target.arch === 'arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app')
-+    const macAppBundle = `${environment.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'}.app`
++    const macAppBundle = `${targetEnv.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'}.app`
 +    const appPath = join(buildPaths.artifacts, target.arch === 'arm64' ? 'mac-arm64' : 'mac', macAppBundle)
      await withMacOSNotarizationProxy(mac?.notarizationProxy,
        () => notarizeMacOS({ appPath, ...resolveMacOSNotarizationEnvironment(environment) }), undefined, undefined, proxyEvent)
@@ -169,7 +169,7 @@ index 0142f9d745..4bf2fb646f 100644
      if (target.platform === 'darwin' && invocation.skipNotarization && !invocation.directory) {
        await execute(desktopElectronBuilderArguments(target, true), electronBuilderEnv)
 -      const appPath = join(artifactsRoot, target.arch === 'arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app')
-+      const macAppBundle = `${environment.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'}.app`
++      const macAppBundle = `${targetEnv.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'}.app`
 +      const appPath = join(artifactsRoot, target.arch === 'arm64' ? 'mac-arm64' : 'mac', macAppBundle)
        for (const format of ['dmg', 'zip'] as const) {
          await buildMacArtifact({ format, appPath, output: artifactsRoot })

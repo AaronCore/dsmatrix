@@ -6,7 +6,7 @@ import { full } from './format.js'
 import { badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, select, setFieldError, tabs, timeCell, toast } from './ui.js'
 
 /** The community index this client offers to personal users. */
-const COMMUNITY_INDEX = 'https://bruc3van.com/dsh-plugins/index.json'
+const COMMUNITY_INDEX = 'https://dsh-market-pro.com/index.json'
 
 /** An inline icon, or a letter: remote images would tell third parties who is browsing. */
 function pluginIcon(plugin) {
@@ -219,7 +219,7 @@ export async function render(ctx, section = 'approved') {
             await busy(null, async () => { await api('DELETE', '/admin/api/market/sources/' + encodeURIComponent(source.id)); toast(t('已删除来源')); ctx.refresh() })
           } }),
         ],
-      }), { emptyState: empty({ iconName: 'book', title: t('暂无插件来源'), text: t('添加公开插件索引，如 DSH 社区精选'), action: writable && button(t('添加来源'), { kind: 'primary', iconName: 'plus', onclick: () => sourceDialog(ctx) }) }) }),
+      }), { emptyState: empty({ iconName: 'book', title: t('暂无插件来源'), text: t('添加公开插件索引，如社区精选'), action: writable && button(t('添加来源'), { kind: 'primary', iconName: 'plus', onclick: () => sourceDialog(ctx) }) }) }),
     }),
   }
 
@@ -527,8 +527,8 @@ function sourceDialog(ctx) {
       }) })
       return {
         body: [
-          field(t('索引地址'), input, t('DSH 发现页使用的插件索引 JSON 地址，服务端读取后供管理员挑选'), error),
-          h('div', { class: 'suggest' }, h('span', { class: 'muted' }, t('常用：')), button(t('DSH 社区精选'), { kind: 'small', onclick: () => { input.value = COMMUNITY_INDEX; draft.url = COMMUNITY_INDEX; setFieldError(input, error, '') } })),
+          field(t('索引地址'), input, t('发现页使用的插件索引 JSON 地址，服务端读取后供管理员挑选'), error),
+          h('div', { class: 'suggest' }, h('span', { class: 'muted' }, t('常用：')), button(t('社区精选'), { kind: 'small', onclick: () => { input.value = COMMUNITY_INDEX; draft.url = COMMUNITY_INDEX; setFieldError(input, error, '') } })),
         ],
         actions: [button(t('取消'), { onclick: () => close() }), save],
       }

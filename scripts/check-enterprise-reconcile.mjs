@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
-import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsh-desktop-pro/protocol'
+import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsmatrix/protocol'
 import { applyDesiredState, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
 import { PLAIN_CODEC } from '../src/pro/enterprise/server-session.ts'
@@ -34,11 +34,11 @@ function home({ patch = TEMPLATE, credentials, bundles = ['@deepseek-ai/dsh-base
   return dir
 }
 const read = (dir, ...path) => readFileSync(join(dir, ...path), 'utf8')
-const base = { schema: 'dsh-desktop-pro/desired-state', version: 1, revision: 1, issuedAt: '2026-11-15T00:00:00Z', organization: { id: 'acme', name: 'Acme' } }
+const base = { schema: 'dsmatrix/desired-state', version: 1, revision: 1, issuedAt: '2026-11-15T00:00:00Z', organization: { id: 'acme', name: 'Acme' } }
 const state = {
   ...base,
-  models: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.acme.example/v1', credential: 'DSH_ORG_KEY', models: [{ id: 'm' }] } } },
-  credentials: { DSH_ORG_KEY: 'sk-1' },
+  models: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.acme.example/v1', credential: 'DSMATRIX_ORG_KEY', models: [{ id: 'm' }] } } },
+  credentials: { DSMATRIX_ORG_KEY: 'sk-1' },
   plugins: { indexes: ['https://idx.acme.example/index.json'] },
   skills: [{ name: 'acme', files: { 'SKILL.md': 'v1', 'ref/notes.md': 'notes' } }],
   tools: { deny: ['bash'] },
@@ -70,7 +70,7 @@ try {
     assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
     assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: false }, 'idempotent')
     const credentials = read(dir, '.credentials.yaml')
-    assert.match(credentials, /DSH_ORG_KEY: sk-1/)
+    assert.match(credentials, /DSMATRIX_ORG_KEY: sk-1/)
     assert.match(credentials, /MY_OWN_KEY: mine/, 'the person\'s own credential stays')
     assert.match(credentials, /client-connection\/browser-session/, 'records stay')
     assert.ok(JSON.parse(read(dir, 'profiles', 'desktop', 'package.json')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'))
@@ -92,7 +92,7 @@ try {
     // A narrower document removes exactly what the old one added.
     const next = { ...base, revision: 2, skills: [{ name: 'acme', files: { 'SKILL.md': 'v2' } }] }
     applyDesiredState(next, { dshHome: dir, policyPluginAvailable: true })
-    assert.doesNotMatch(read(dir, '.credentials.yaml'), /DSH_ORG_KEY/)
+    assert.doesNotMatch(read(dir, '.credentials.yaml'), /DSMATRIX_ORG_KEY/)
     assert.match(read(dir, '.credentials.yaml'), /MY_OWN_KEY/)
     assert.equal(existsSync(join(dir, 'skills', 'acme', 'ref')), false, 'stale skill files go')
     assert.equal(read(dir, 'skills', 'acme', 'SKILL.md'), 'v2')
@@ -203,7 +203,7 @@ try {
     removeManagedConfiguration({ dshHome: dir })
     const afterRemove = read(dir, 'profiles', 'desktop', 'cordis.patch.yml')
     assert.doesNotMatch(afterRemove, new RegExp(MANAGED_BLOCK_START + '|' + MANAGED_BLOCK_END))
-    assert.doesNotMatch(afterRemove, /ui-settings-account|llm-deepseek|dsh-desktop-pro-policy/)
+    assert.doesNotMatch(afterRemove, /ui-settings-account|llm-deepseek|dsmatrix-policy/)
     assert.match(afterRemove, /id:\s*ui-theme/)
     assert.match(afterRemove, /id:\s*ui-settings-general/)
     assert.match(afterRemove, /id:\s*ui-shortcuts/)
@@ -295,7 +295,7 @@ try {
       assert.equal(loadManagedSource(badRuntimeDir).kind, 'invalid', `invalid agentRuntime (${label}) must fail closed`)
     }
     const server = dir('server')
-    writeFileSync(join(server, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+    writeFileSync(join(server, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(server, 'managed.json'), JSON.stringify(state))
     assert.equal(loadManagedSource(server).kind, 'server', 'an enrollment wins over a managed file')
     console.log('✓ managed sources: personal, file, signed file, server, and fail-closed invalid files')
@@ -357,7 +357,7 @@ try {
     mkdirSync(entRoot, { recursive: true })
     mkdirSync(emptyManaged, { recursive: true })
     const kp = generateKeyPairSync('ed25519')
-    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: base, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: base, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: base, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
     writeFileSync(join(entRoot, 'device.json'), JSON.stringify({
       server: base, deviceId: 'dev_1',
@@ -465,7 +465,7 @@ try {
     writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
     writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
     const kp = generateKeyPairSync('ed25519')
-    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: baseUrl, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
     writeFileSync(join(entRoot, 'device.json'), JSON.stringify({
       server: baseUrl, deviceId: 'dev_1',
@@ -545,7 +545,7 @@ try {
     writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
     writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
     const kp = generateKeyPairSync('ed25519')
-    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: baseUrl, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
     writeFileSync(join(entRoot, 'device.json'), JSON.stringify({
       server: baseUrl, deviceId: 'dev_1',
@@ -609,7 +609,7 @@ try {
           gw: {
             api: 'openai-completions',
             baseURL: 'https://gw.acme.example/v1',
-            credential: 'DSH_ORG_KEY',
+            credential: 'DSMATRIX_ORG_KEY',
             models: [
               {
                 id: 'deepseek-flash',
@@ -631,7 +631,7 @@ try {
         },
         default: { provider: 'gw', model: 'deepseek-flash' },
       },
-      credentials: { DSH_ORG_KEY: 'sk-cap' },
+      credentials: { DSMATRIX_ORG_KEY: 'sk-cap' },
     }
     assert.deepEqual(applyDesiredState(capState, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
     const homePatch = parseYaml(read(dir, 'cordis.patch.yml'))
@@ -689,7 +689,7 @@ try {
     const renameManaged = join(work, 'rename-managed')
     mkdirSync(renameEnt, { recursive: true })
     mkdirSync(renameManaged, { recursive: true })
-    writeFileSync(join(renameManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Old Org' }, keys: [generateOrganizationKey().record] }))
+    writeFileSync(join(renameManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Old Org' }, keys: [generateOrganizationKey().record] }))
     writeFileSync(join(renameEnt, 'state.json'), JSON.stringify({ receivedAt: Date.now(), source: 'server', state: capState }))
     const renameCtrl = createEnterpriseController({
       clientHome: renameClient, managedDir: renameManaged, clientVersion: '1.0.0', chinese: () => true,
@@ -996,7 +996,7 @@ try {
     mkdirSync(entRoot, { recursive: true })
     mkdirSync(emptyManaged, { recursive: true })
     const kp = generateKeyPairSync('ed25519')
-    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+    writeFileSync(join(emptyManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: baseUrl, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
     writeFileSync(join(entRoot, 'device.json'), JSON.stringify({
       server: baseUrl, deviceId: 'dev_1',
@@ -1272,7 +1272,7 @@ try {
     writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
     writeFileSync(join(entRoot, 'dsh', 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
     const kp = generateKeyPairSync('ed25519')
-    writeFileSync(join(entRoot, 'enrollment.json'), JSON.stringify({ schema: 'dsh-desktop-pro/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+    writeFileSync(join(entRoot, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
     writeFileSync(join(entRoot, 'session.json'), JSON.stringify({ server: baseUrl, user: { id: 'u1', email: 'u@example.com', name: 'U' }, sealed: PLAIN_CODEC.seal('rt1') }))
     writeFileSync(join(entRoot, 'device.json'), JSON.stringify({
       server: baseUrl, deviceId: 'dev_1',
@@ -1319,12 +1319,12 @@ try {
       const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'))
       pkg.dsh.profile.bundles = []
       writeFileSync(pkgFile, JSON.stringify(pkg, null, 2))
-      rmSync(join(entRoot, 'dsh', 'skills', 'acme', '.dsh-desktop-pro-managed'), { force: true })
+      rmSync(join(entRoot, 'dsh', 'skills', 'acme', '.dsmatrix-managed'), { force: true })
 
       assert.equal(await ctrl.checkNow(), 'applied')
       assert.match(readFileSync(lockedOverlayFile, 'utf8'), /id: plugin-market/, 'same-revision sync restores deleted plugin-market index source in locked overlay')
       assert.ok(JSON.parse(readFileSync(pkgFile, 'utf8')).dsh.profile.bundles.includes('@deepseek-ai/dsh-experimental-plugin-market-bundle'), 'same-revision sync restores market bundle')
-      assert.equal(existsSync(join(entRoot, 'dsh', 'skills', 'acme', '.dsh-desktop-pro-managed')), true, 'same-revision sync restores managed skill marker')
+      assert.equal(existsSync(join(entRoot, 'dsh', 'skills', 'acme', '.dsmatrix-managed')), true, 'same-revision sync restores managed skill marker')
 
       // Give watchLoop a moment to connect, then signOut while server emits 403 device_revoked on watch.
       await new Promise(resolve => setTimeout(resolve, 60))
@@ -1374,7 +1374,7 @@ try {
   {
     // Stage 1 + Stage 2: locked rows write to dedicated read-only --patch-file overlay,
     // legacy dshHome/cordis.patch.yml managed blocks migrate away while keeping user rows,
-    // and Cordis applyEntryPatches composes dsh-desktop-workbench insert + enterprise config cleanly.
+    // and Cordis applyEntryPatches composes dsmatrix-workbench insert + enterprise config cleanly.
     const dir = home()
     const homePatchPath = join(dir, 'cordis.patch.yml')
     const legacyHomePatch = [
@@ -1388,7 +1388,7 @@ try {
       '    indexes:',
       '      - https://stale.example/index.json',
       '- insert:',
-      '    - id: dsh-desktop-pro-policy',
+      '    - id: dsmatrix-policy',
       '      name: /old/policy-plugin.mjs',
       '      config:',
       '        deny:',
@@ -1405,18 +1405,18 @@ try {
     const overlayText = readFileSync(overlayPath, 'utf8')
     const overlayRows = parseYaml(overlayText)
     assert.ok(Array.isArray(overlayRows))
-    assert.equal(overlayText.includes('dsh-desktop-pro-policy'), false, 'unified plugin replaces legacy dsh-desktop-pro-policy in overlay')
+    assert.equal(overlayText.includes('dsmatrix-policy'), false, 'unified plugin replaces legacy dsmatrix-policy in overlay')
     const workbenchPolicyRow = overlayRows.find(row => row?.id === WORKBENCH_PLUGIN_ID)
     assert.equal(workbenchPolicyRow?.disabled, false)
     assert.equal(workbenchPolicyRow?.config?.enterprise, true)
     assert.equal(overlayRows.find(row => row?.id === 'plugin-market')?.disabled, false)
     assert.ok(workbenchPolicyRow?.config?.lockedIds?.includes(WORKBENCH_PLUGIN_ID))
     assert.ok(workbenchPolicyRow?.config?.lockedIds?.includes('plugin-market'))
-    assert.deepEqual(workbenchPolicyRow?.config?.managedCredentials, ['DSH_ORG_KEY'])
+    assert.deepEqual(workbenchPolicyRow?.config?.managedCredentials, ['DSMATRIX_ORG_KEY'])
 
     const migratedHomePatch = readFileSync(homePatchPath, 'utf8')
     assert.equal(migratedHomePatch.includes(MANAGED_BLOCK_START), false, 'legacy managed block is stripped from dshHome/cordis.patch.yml')
-    assert.equal(migratedHomePatch.includes('dsh-desktop-pro-policy'), false)
+    assert.equal(migratedHomePatch.includes('dsmatrix-policy'), false)
     assert.match(migratedHomePatch, /id: user-home-plugin/, 'user rows in dshHome/cordis.patch.yml stay intact')
 
     // Real Cordis applyEntryPatches verification across desktop-plugins-overlay + enterprise-locked.patch.yml.
@@ -1436,7 +1436,7 @@ try {
     // Tampered overlay self-heals on next applyDesiredState.
     writeFileSync(overlayPath, '[]\n')
     assert.equal(applyDesiredState(state, { dshHome: dir, lockedOverlayPath: overlayPath, policyPluginAvailable: true }).changed, true)
-    assert.match(readFileSync(overlayPath, 'utf8'), /id: dsh-desktop-workbench/)
+    assert.match(readFileSync(overlayPath, 'utf8'), /id: dsmatrix-workbench/)
 
     // Removing managed config keeps overlay as valid empty YAML list `[]\n` so live Host HMR never sees ENOENT.
     assert.deepEqual(removeManagedConfiguration({ dshHome: dir, lockedOverlayPath: overlayPath }), { problems: [], changed: true })
@@ -1522,7 +1522,7 @@ try {
         '    enabled: true',
         MANAGED_BLOCK_START,
         '- insert:',
-        '    - id: dsh-desktop-pro-policy',
+        '    - id: dsmatrix-policy',
         '      name: /old/policy-plugin.mjs',
         MANAGED_BLOCK_END,
         '',

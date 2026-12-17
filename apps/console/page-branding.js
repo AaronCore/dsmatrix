@@ -162,7 +162,7 @@ export async function render(ctx) {
     maxLength: 60,
     autocomplete: 'off',
     disabled: !writable,
-    placeholder: t('留空则显示默认「DeepSeek Harness」'),
+    placeholder: t('留空则显示默认「DS矩阵」'),
     oninput: updateState,
   })
 
@@ -248,7 +248,7 @@ export async function render(ctx) {
     }
     if (resetLogoBtn) resetLogoBtn.disabled = currentLogo === ''
 
-    const nextAppName = appNameInput.value.trim() || 'DeepSeek Harness'
+    const nextAppName = appNameInput.value.trim() || t('DS矩阵')
     const nextWorkbench = workbenchTitleInput.value.trim() || t('企业工作台')
     mockBrandName.textContent = nextAppName
     mockWorkbenchLabel.textContent = nextWorkbench

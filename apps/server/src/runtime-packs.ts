@@ -2,7 +2,7 @@
  * Local disk-backed hosting for offline Agent runtime zip packages.
  * Enables console administrators to upload and manage Channel B packages so
  * clients download directly from the management server without an external file host.
- * @module @dsh-desktop-pro/server/runtime-packs
+ * @module @dsmatrix/server/runtime-packs
  */
 
 import { createHash, randomBytes } from 'node:crypto'
@@ -21,7 +21,7 @@ import {
   type AgentRuntimePlatform,
   type ProfileSpec,
   type PublicKeyRecord,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { retryTransaction, type Db } from './db.ts'
 import { HttpError } from './http.ts'
@@ -107,14 +107,9 @@ function parseZip64Extra(extra: Buffer, needUncomp: boolean, needComp: boolean, 
 }
 
 /** Extract and validate `runtime.json` from a ZIP file using bounded tail/header reads. */
-export async function readRuntimeManifestFromZip(
-  zipPath: string,
-  publicKeys: readonly PublicKeyRecord[] = AGENT_RUNTIME_PUBLIC_KEYS,
-): Promise<{
-  platform: AgentRuntimePlatform
-  runtimeVersion: string
-  pythonVersion: string
-  signed: boolean
+export async function readRuntimeManifestPayloadFromZip(zipPath: string): Promise<{
+  payload: Record<string, unknown>
+  parsedDoc: unknown
 }> {
   const fileStat = await stat(zipPath)
   const totalSize = fileStat.size
@@ -272,44 +267,58 @@ export async function readRuntimeManifestFromZip(
       throw new HttpError(400, 'invalid_runtime_pack', 'runtime.json is not valid JSON')
     }
 
-    let signed = false
     let payload: unknown = parsedDoc
     if (isSignedDocument(parsedDoc)) {
-      const verified = verifyDocument(parsedDoc, publicKeys)
-      if (verified.ok) {
-        signed = true
-        payload = verified.value
-      } else {
-        payload = parsedDoc.payload
-      }
+      payload = parsedDoc.payload
     }
     if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
       throw new HttpError(400, 'invalid_runtime_pack', 'invalid runtime manifest payload')
     }
-    const rec = payload as Record<string, unknown>
-    if (rec['schema'] !== 'dsh-desktop-pro/agent-runtime-manifest' || rec['version'] !== 1) {
-      throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime manifest schema or version')
-    }
-    const platform = rec['platform']
-    if (platform !== 'win-x64' && platform !== 'mac-arm64') {
-      throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime pack platform')
-    }
-    const runtimeVersion = rec['runtimeVersion']
-    const pythonVersion = rec['pythonVersion']
-    if (typeof runtimeVersion !== 'string' || !/^\d+\.\d+\.\d+-r\d+$/.test(runtimeVersion)) {
-      throw new HttpError(400, 'invalid_runtime_pack', 'invalid runtimeVersion')
-    }
-    if (typeof pythonVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(pythonVersion)) {
-      throw new HttpError(400, 'invalid_runtime_pack', 'invalid pythonVersion')
-    }
-    if (!Array.isArray(rec['entries']) || rec['entries'].length === 0 || rec['entries'].length > MAX_TOTAL_ENTRIES) {
-      throw new HttpError(400, 'invalid_runtime_pack', 'invalid manifest entries')
-    }
-
-    return { platform, runtimeVersion, pythonVersion, signed }
+    return { payload: payload as Record<string, unknown>, parsedDoc }
   } finally {
     await fh.close()
   }
+}
+
+export async function readRuntimeManifestFromZip(
+  zipPath: string,
+  publicKeys: readonly PublicKeyRecord[] = AGENT_RUNTIME_PUBLIC_KEYS,
+): Promise<{
+  platform: AgentRuntimePlatform
+  runtimeVersion: string
+  pythonVersion: string
+  signed: boolean
+}> {
+  const { payload: rec, parsedDoc } = await readRuntimeManifestPayloadFromZip(zipPath)
+  let signed = false
+  let verifiedRec = rec
+  if (isSignedDocument(parsedDoc)) {
+    const verified = verifyDocument(parsedDoc, publicKeys)
+    if (verified.ok) {
+      signed = true
+      verifiedRec = verified.value as Record<string, unknown>
+    }
+  }
+  if (verifiedRec['schema'] !== 'dsmatrix/agent-runtime-manifest' || verifiedRec['version'] !== 1) {
+    throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime manifest schema or version')
+  }
+  const platform = verifiedRec['platform']
+  if (platform !== 'win-x64' && platform !== 'mac-arm64') {
+    throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime pack platform')
+  }
+  const runtimeVersion = verifiedRec['runtimeVersion']
+  const pythonVersion = verifiedRec['pythonVersion']
+  if (typeof runtimeVersion !== 'string' || !/^\d+\.\d+\.\d+-r\d+$/.test(runtimeVersion)) {
+    throw new HttpError(400, 'invalid_runtime_pack', 'invalid runtimeVersion')
+  }
+  if (typeof pythonVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(pythonVersion)) {
+    throw new HttpError(400, 'invalid_runtime_pack', 'invalid pythonVersion')
+  }
+  if (!Array.isArray(verifiedRec['entries']) || verifiedRec['entries'].length === 0 || verifiedRec['entries'].length > MAX_TOTAL_ENTRIES) {
+    throw new HttpError(400, 'invalid_runtime_pack', 'invalid manifest entries')
+  }
+
+  return { platform, runtimeVersion, pythonVersion, signed }
 }
 
 export function createRuntimePackStore(db: Db, tenantId: string, config: ServerConfig) {
@@ -337,7 +346,7 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
       const stem = clean.slice(0, -4).slice(0, 116)
       return stem + '.zip'
     }
-    return `dsh-agent-runtime-${runtimeVersion}-${platform}.zip`
+    return `dsmatrix-agent-runtime-${runtimeVersion}-${platform}.zip`
   }
 
   // Best-effort cleanup of stale .tmp-*.zip left behind by an interrupted upload.

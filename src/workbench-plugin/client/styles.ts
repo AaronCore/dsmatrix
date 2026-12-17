@@ -1,6 +1,6 @@
 import { releaseNotesCss } from './shared/release-notes.ts'
 
-const STYLE_ID = 'dsh-desktop-workbench-style'
+const STYLE_ID = 'dsmatrix-workbench-style'
 
 const CSS = `
 .dsh_wb_page, .dsh_wb_page * {

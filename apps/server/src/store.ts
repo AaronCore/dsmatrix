@@ -4,10 +4,10 @@
  * what someone should receive bumps the tenant's configuration revision, which
  * is the `revision` of every desired-state document — monotonic by
  * construction, so a client never mistakes an older document for news.
- * @module @dsh-desktop-pro/server/store
+ * @module @dsmatrix/server/store
  */
 
-import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsh-desktop-pro/protocol'
+import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
 import { appendAudit, appendAuditInTransaction, type AuditInput } from './audit.ts'
 import { MAX_USER_ATTRIBUTES, normalizeUserAttributes, parseStoredAttributes } from './attributes.ts'
 import { newId, type Sealer } from './crypto.ts'

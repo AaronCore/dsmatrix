@@ -1,7 +1,7 @@
 {
-  "name": "@dsh-desktop-pro/console",
+  "name": "@dsmatrix/console",
   "version": "1.9.1",
-  "description": "DSH Desktop Pro management console: static SPA served by the management server",
+  "description": "DSMatrix management console: static SPA served by the management server",
   "private": true,
   "type": "module",
   "license": "Apache-2.0"

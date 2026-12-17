@@ -210,8 +210,11 @@ export function EnterpriseBrandName({
   const orgName = isEnterprise && typeof enterprise.organization === 'string'
     ? enterprise.organization.trim()
     : ''
+  const defaultBrand = (typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('zh'))
+    ? 'DS矩阵'
+    : 'DSMatrix'
   const name = customAppName !== ''
     ? customAppName
-    : (orgName !== '' ? orgName : 'DSH Desktop Pro')
+    : (orgName !== '' ? orgName : defaultBrand)
   return <span className="dsh_wb_brandName">{name}</span>
 }

@@ -1,4 +1,4 @@
-import type { ManagedMcpServer } from '@dsh-desktop-pro/protocol'
+import type { ManagedMcpServer } from '@dsmatrix/protocol'
 import { HttpError } from './http.ts'
 
 export const MCP_SECRET_MASK = '••••••'

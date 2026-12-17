@@ -4,7 +4,7 @@
  * 2. Profile-distributed Skills surfaced in client company Skills API (P0-2)
  * 3. Password-mode CSV bulk onboarding with generated initial passwords (P0-3)
  * 4. Audit search, custom date range, high-risk / tool.denied filters, and CSV/JSON export with hash chain (P1-5)
- * 5. Join address smart paste sanitization & dsh-pro://join deep-link parsing (P2-7)
+ * 5. Join address smart paste sanitization & dsmatrix://join deep-link parsing (P2-7)
  * 6. Employee Skill co-building submission -> admin review/approve/reject workflow (P2-9)
  * 7. Workbench plugin runtime checks for file-mode read-only Skills/MCPs, unified proxy/registry settings, and employee overview (P1-4, P1-6, P2-8, P2-9)
  */
@@ -23,18 +23,18 @@ const APP_DIR = join(import.meta.dirname, '..')
 const work = mkdtempSync(join(tmpdir(), 'dsh-role-workflows-'))
 
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1',
-  DSH_SERVER_SECRET: 'r'.repeat(40),
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+  DSMATRIX_SERVER_SECRET: 'r'.repeat(40),
   PORT: '0',
   HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme',
-  DSH_TENANT_NAME: 'Acme Corp',
-  DSH_DEV_LOGIN: '1',
-  DSH_BOOTSTRAP_TOKEN: 'boot-token-123',
-  DSH_GATEWAY: 'direct',
-  DSH_ACCESS_TOKEN_SECONDS: '60',
-  DSH_CLIENT_RELEASES_DIR: join(work, 'releases'),
-  DSH_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
+  DSMATRIX_TENANT_ID: 'acme',
+  DSMATRIX_TENANT_NAME: 'Acme Corp',
+  DSMATRIX_DEV_LOGIN: '1',
+  DSMATRIX_BOOTSTRAP_TOKEN: 'boot-token-123',
+  DSMATRIX_GATEWAY: 'direct',
+  DSMATRIX_ACCESS_TOKEN_SECONDS: '60',
+  DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'releases'),
+  DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
 })
 
 const app = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
@@ -75,7 +75,7 @@ function browserForDev(email) {
 }
 
 try {
-  // ---- P2-7: Join address sanitization & dsh-pro://join parsing ----
+  // ---- P2-7: Join address sanitization & dsmatrix://join parsing ----
   const fp1 = '0123456789ABCDEF0123456789ABCDEF'
   const fp2 = 'FEDCBA9876543210FEDCBA9876543210'
   const cleaned = parseJoinAddress(`请打开桌面端粘贴加入地址：「https://dsh.company.com/#key=${fp1}」。`)
@@ -83,14 +83,14 @@ try {
   assert.equal(cleaned.server, 'https://dsh.company.com')
   assert.equal(cleaned.fingerprint, '0123-4567-89AB-CDEF-0123-4567-89AB-CDEF')
 
-  const deepLinkUrl = 'dsh-pro://join?url=' + encodeURIComponent(`https://dsh.company.com/#key=${fp2}`)
+  const deepLinkUrl = 'dsmatrix://join?url=' + encodeURIComponent(`https://dsh.company.com/#key=${fp2}`)
   assert.equal(extractJoinAddressInput(deepLinkUrl), `https://dsh.company.com/#key=${fp2}`)
   const parsedDeep = parseJoinAddress(deepLinkUrl)
   assert.equal('problem' in parsedDeep, false)
   assert.equal(parsedDeep.server, 'https://dsh.company.com')
   assert.equal(parsedDeep.fingerprint, 'FEDC-BA98-7654-3210-FEDC-BA98-7654-3210')
 
-  assert.equal('problem' in parseJoinAddress('dsh-pro://join?url=javascript:alert(1)'), true)
+  assert.equal('problem' in parseJoinAddress('dsmatrix://join?url=javascript:alert(1)'), true)
   assert.equal(parseJoinAddress('   ').problem, 'empty')
 
   // IPv6 loopback must remain valid and not have brackets stripped
@@ -98,21 +98,21 @@ try {
   assert.equal('problem' in ipv6, false)
   assert.equal(ipv6.server, 'http://[::1]:3000')
 
-  // Unencoded #key= in dsh-pro://join?url=... must preserve the fingerprint check code
-  const unencodedDeep = parseJoinAddress(`dsh-pro://join?url=https://dsh.company.com/#key=${fp1}`)
+  // Unencoded #key= in dsmatrix://join?url=... must preserve the fingerprint check code
+  const unencodedDeep = parseJoinAddress(`dsmatrix://join?url=https://dsh.company.com/#key=${fp1}`)
   assert.equal('problem' in unencodedDeep, false)
   assert.equal(unencodedDeep.server, 'https://dsh.company.com')
   assert.equal(unencodedDeep.fingerprint, '0123-4567-89AB-CDEF-0123-4567-89AB-CDEF')
 
   // server + key query params form
-  const serverKeyDeep = parseJoinAddress(`dsh-pro://join?server=${encodeURIComponent('https://dsh.company.com')}&key=${fp2}`)
+  const serverKeyDeep = parseJoinAddress(`dsmatrix://join?server=${encodeURIComponent('https://dsh.company.com')}&key=${fp2}`)
   assert.equal('problem' in serverKeyDeep, false)
   assert.equal(serverKeyDeep.server, 'https://dsh.company.com')
   assert.equal(serverKeyDeep.fingerprint, 'FEDC-BA98-7654-3210-FEDC-BA98-7654-3210')
 
-  // Hostname prefix spoofing (dsh-pro://join-evil) must not unwrap
-  assert.equal('problem' in parseJoinAddress('dsh-pro://join-evil?url=https://dsh.company.com'), true)
-  console.log('✓ P2-7: join address smart-paste extraction, IPv6 & dsh-pro://join parsing verified')
+  // Hostname prefix spoofing (dsmatrix://join-evil) must not unwrap
+  assert.equal('problem' in parseJoinAddress('dsmatrix://join-evil?url=https://dsh.company.com'), true)
+  console.log('✓ P2-7: join address smart-paste extraction, IPv6 & dsmatrix://join parsing verified')
 
   // ---- Bootstrap login & organization setup ----
   const bootRes = await req('POST', '/admin/api/session', { token: 'boot-token-123' })
@@ -340,7 +340,7 @@ try {
     confirmPassword: 'AuditorPass2026',
   }, flowCookie)
   assert.equal(bobChanged.status, 200)
-  const bobCookie = (bobChanged.headers.getSetCookie?.() ?? []).map(c => c.split(';')[0]).find(c => c.startsWith('dsh_console='))
+  const bobCookie = (bobChanged.headers.getSetCookie?.() ?? []).map(c => c.split(';')[0]).find(c => c.startsWith('dsmatrix_console='))
   assert.ok(bobCookie)
 
   // Auditor can read submissions, cannot approve or reject
@@ -523,7 +523,7 @@ try {
   exported.apply({
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
     locale: { register: () => () => {}, bind: () => (k) => k, getSnapshot: () => ({ active: 'zh', revision: 1 }), subscribe: () => () => {} },
-    layout: { selectPanel: () => {}, panelInfo: { getSnapshot: () => ({ activePanel: 'dsh-desktop-workbench' }), subscribe: () => () => {} } },
+    layout: { selectPanel: () => {}, panelInfo: { getSnapshot: () => ({ activePanel: 'dsmatrix-workbench' }), subscribe: () => () => {} } },
     slots: { inject: (_k, cb) => cb(), register: (options, component) => { regs.push({ options, component }); return () => {} } },
   })
   await new Promise(resolve => setTimeout(resolve, 20))

@@ -1,8 +1,10 @@
 # 更新日志
 
-本文件记录 **DSH Desktop Pro 桌面客户端**（tag 前缀为 `v*`）各版本的主要特性变化。历史版本中的常规修复不再赘述，仅保留安全相关的加固记录。企业管理控制台与服务端的独立更新记录请见 [控制台与管理服务端更新日志](apps/console/CHANGELOG.md)（tag 前缀为 `console-v*`）。
+本文件记录 **DSMatrix（DS矩阵）桌面客户端**（tag 前缀为 `v*`）各版本的主要特性变化。历史版本（`0.14.0-rc.9` 及更早，原产品名 DSH Desktop Pro）中的常规修复不再赘述，仅保留安全相关的加固记录。企业管理控制台与服务端的独立更新记录请见 [控制台与管理服务端更新日志](apps/console/CHANGELOG.md)（tag 前缀为 `console-v*`）。
 
 ## [Unreleased]
+
+- **品牌升级与独立数据空间（破坏性变更，不向后兼容旧版）**：产品更名为 **DSMatrix（DS矩阵）**（域名 `dsmatrix.app`，App ID `app.dsmatrix.desktop`，自定义协议 `dsmatrix://`，更新清单 `dsmatrix-latest.json`，预置社区插件索引 `https://dsh-market-pro.com/index.json`）。客户端收敛为单一数据空间 `~/.dsmatrix`（`DSMATRIX_HOME`）并移除共享/独立数据环境切换；首次安装欢迎页及「桌面设置 → 个人数据」提供显式确认与备份保护的「从旧版导入」能力，可从旧版 DSH Desktop Pro（`~/.bruc3van-dsh-desktop` / `~/.dsh`）迁移个人会话、技能、插件与设置。服务端与管理控制台同步升级至 `@dsmatrix/server`、`@dsmatrix/console` 与 `DSMATRIX_*` 环境变量体系，不与旧版客户端或 `DSH_*` 配置互通；存量部署升级前需执行离线迁移脚本（`apps/server/src/migrate-legacy.ts`），详见[企业部署指南](docs/enterprise.zh.md)。
 
 ## [0.14.0-rc.9] - 2026-12-16
 

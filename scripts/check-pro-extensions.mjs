@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
-const scratch = mkdtempSync(join(tmpdir(), 'dsh-pro-ext-'))
+const scratch = mkdtempSync(join(tmpdir(), 'dsmatrix-pro-ext-'))
 
 async function bundleAndImport(relPath, outName) {
   const out = join(scratch, `${outName}.mjs`)
@@ -42,32 +42,21 @@ try {
   ])
   const { applyProBuilderOverlay } = await import('./pro-builder-overlay.mjs')
 
-  assert.equal(dataHomeMod.dshHomeForMode('shared', '/u/me', '/u/me/.dsh-desktop'), join('/u/me', '.dsh'))
-  assert.equal(dataHomeMod.dshHomeForMode('isolated', '/u/me', '/u/me/.dsh-desktop'), join('/u/me/.dsh-desktop', 'dsh'))
-
   const resolveRoot = join(scratch, 'resolve-home')
   mkdirSync(resolveRoot, { recursive: true })
   assert.equal(
-    dataHomeMod.resolveClientHome({ DSH_DESKTOP_HOME: '/custom/pro-home' }, resolveRoot),
+    dataHomeMod.resolveClientHome({ DSMATRIX_HOME: '/custom/pro-home' }, resolveRoot),
     '/custom/pro-home',
   )
-  assert.equal(
-    dataHomeMod.resolveClientHome({ DSH_DESKTOP_CLIENT_HOME: '/compat/pro-home' }, resolveRoot),
-    '/compat/pro-home',
-  )
-  const legacyClientHome = join(resolveRoot, '.dsh-desktop')
-  mkdirSync(legacyClientHome, { recursive: true })
-  writeFileSync(join(legacyClientHome, 'settings.json'), JSON.stringify({ connectionMode: 'smart', trayIconEnabled: false }), 'utf8')
   const resolvedDefaultHome = dataHomeMod.resolveClientHome({}, resolveRoot)
-  assert.equal(resolvedDefaultHome, join(resolveRoot, '.bruc3van-dsh-desktop'))
-  assert.equal(existsSync(join(resolvedDefaultHome, 'settings.json')), true)
+  assert.equal(resolvedDefaultHome, join(resolveRoot, '.dsmatrix'))
 
   const unavailableCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'darwin',
     isEncryptionAvailable: () => false,
     encryptString: (plain) => Buffer.from(plain),
     decryptString: (buf) => buf.toString(),
-    applicationName: 'DSH Desktop Pro',
+    applicationName: 'DSMatrix',
     chinese: () => true,
     openKeychain: () => { throw new Error('keychain locked') },
   })
@@ -78,7 +67,7 @@ try {
     isEncryptionAvailable: () => false,
     encryptString: (plain) => Buffer.from(plain),
     decryptString: (buf) => buf.toString(),
-    applicationName: 'DSH Desktop Pro',
+    applicationName: 'DSMatrix',
     chinese: () => false,
     openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => true }),
     confirmAuthorization: async () => 0,
@@ -90,7 +79,7 @@ try {
     isEncryptionAvailable: () => false,
     encryptString: (plain) => Buffer.from(plain),
     decryptString: (buf) => buf.toString(),
-    applicationName: 'DSH Desktop Pro',
+    applicationName: 'DSMatrix',
     chinese: () => false,
     openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => false }),
   })
@@ -102,11 +91,6 @@ try {
   writeFileSync(
     join(clientHome, 'settings.json'),
     JSON.stringify({
-      connectionMode: 'connect',
-      smartRuntimes: ['bundled', 'probe'],
-      serverUrl: 'http://127.0.0.1:3080',
-      localWebPort: 3080,
-      dshDataMode: 'isolated',
       trayIconEnabled: false,
       networkProxyMode: 'custom',
       networkProxyUrl: 'http://127.0.0.1:7890',
@@ -114,14 +98,13 @@ try {
     'utf8',
   )
   const store = settingsMod.createClientSettingsStore(clientHome)
-  const loaded = store.loadWithLegacyCheck()
-  assert.equal(loaded.migratedFromLegacyConnect, true)
-  assert.equal(loaded.settings.dshDataMode, 'isolated')
-  assert.equal(loaded.settings.trayIconEnabled, false)
-  const cleanedRaw = JSON.parse(readFileSync(join(clientHome, 'settings.json'), 'utf8'))
-  assert.equal('connectionMode' in cleanedRaw, false)
-  assert.equal('smartRuntimes' in cleanedRaw, false)
-  assert.equal('localWebPort' in cleanedRaw, false)
+  const loaded = store.loadSettings()
+  assert.equal(loaded.trayIconEnabled, false)
+  assert.equal(loaded.networkProxyMode, 'custom')
+  assert.equal(
+    settingsMod.shouldShowOnboarding({ hasSettingsFile: false, enterpriseActive: false, joinable: true }),
+    true,
+  )
 
   const overlayCfg = networkMod.buildPluginManagerOverlayConfig({
     enterpriseActive: false,
@@ -351,10 +334,10 @@ try {
   assert.equal(updaterMod.platformFeedKey('win32', 'x64'), 'win-x64')
   assert.equal(updaterMod.platformFeedKey('linux', 'x64'), 'linux-x64')
   assert.equal(updaterMod.platformFeedKey('linux', 'x64', debResDir), 'linux-deb-x64')
-  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'darwin', 'arm64'), 'dsh-desktop-pro-0.14.0-mac-arm64.dmg')
-  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'win32', 'x64'), 'dsh-desktop-pro-0.14.0-win-x64.exe')
-  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64'), 'dsh-desktop-pro-0.14.0-linux-x86_64.AppImage')
-  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64', debResDir), 'dsh-desktop-pro-0.14.0-linux-amd64.deb')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'darwin', 'arm64'), 'dsmatrix-0.14.0-mac-arm64.dmg')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'win32', 'x64'), 'dsmatrix-0.14.0-win-x64.exe')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64'), 'dsmatrix-0.14.0-linux-x86_64.AppImage')
+  assert.equal(updaterMod.fallbackReleaseAssetName('0.14.0', 'linux', 'x64', debResDir), 'dsmatrix-0.14.0-linux-amd64.deb')
 
   const overlayApplied = applyProBuilderOverlay(
     { files: ['lib/main.js'], extraResources: [{ from: 'upstream/tray.ico', to: 'tray.ico' }] },
@@ -363,9 +346,9 @@ try {
   const proLibEntry = overlayApplied.files.find((entry) => typeof entry === 'object' && entry.to === 'lib')
   assert.ok(proLibEntry && Array.isArray(proLibEntry.filter), 'pro-builder-overlay must package .build pro artifacts via directory + filter')
   assert.ok(proLibEntry.filter.includes('pro-extension.mjs') && proLibEntry.filter.includes('pro-shell-preload.cjs'))
-  assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSH Desktop Pro/resources/package-type')))
+  assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSMatrix/resources/package-type')))
   assert.ok(
-    overlayApplied.deb.fpm.some((rule) => rule.includes('dsh-desktop-deb.apparmor=/opt/DSH Desktop Pro/resources/apparmor-profile')),
+    overlayApplied.deb.fpm.some((rule) => rule.includes('dsmatrix-deb.apparmor=/opt/DSMatrix/resources/apparmor-profile')),
     'deb.fpm must stage apparmor-profile in resources for deb-after-install.sh ABI check',
   )
   assert.equal(
@@ -375,7 +358,7 @@ try {
   )
   assert.ok(Array.isArray(overlayApplied.deb.depends) && overlayApplied.deb.depends.includes('libsecret-1-0') && overlayApplied.deb.depends.includes('apparmor'))
   assert.deepEqual(overlayApplied.appImage.executableArgs, [])
-  assert.ok(overlayApplied.mac.extendInfo.NSMicrophoneUsageDescription.includes('DSH Desktop Pro'))
+  assert.ok(overlayApplied.mac.extendInfo.NSMicrophoneUsageDescription.includes('DSMatrix'))
   assert.ok(overlayApplied.extraResources.some((entry) => typeof entry === 'object' && entry.to === 'tray.ico' && entry.from.endsWith('tray-pro.ico')))
   assert.equal(overlayApplied.extraResources.some((entry) => typeof entry === 'object' && entry.to === 'policy-plugin.mjs'), false, 'unified plugin removes standalone policy-plugin.mjs resource')
   if (existsSync(join(process.cwd(), '.build', 'workbench-plugin'))) {
@@ -388,7 +371,7 @@ try {
     isEncryptionAvailable: () => false,
     encryptString: (plain) => Buffer.from(plain),
     decryptString: (buf) => buf.toString(),
-    applicationName: 'DSH Desktop Pro',
+    applicationName: 'DSMatrix',
     chinese: () => false,
     allowPlaintextFallback: false,
   })
@@ -399,7 +382,7 @@ try {
     isEncryptionAvailable: () => false,
     encryptString: (plain) => Buffer.from(plain),
     decryptString: (buf) => buf.toString(),
-    applicationName: 'DSH Desktop Pro',
+    applicationName: 'DSMatrix',
     chinese: () => false,
     allowPlaintextFallback: true,
   })
@@ -412,11 +395,11 @@ try {
   assert.equal(updaterMod.isValidSha256(validSha), true)
   assert.equal(updaterMod.isValidSha256('not-a-sha256'), false)
   assert.equal(
-    updaterMod.validateUpdateUrl('https://github.com/bruc3van/dsh-desktop-pro/releases/download/v0.15.0/app.dmg'),
-    'https://github.com/bruc3van/dsh-desktop-pro/releases/download/v0.15.0/app.dmg',
+    updaterMod.validateUpdateUrl('https://github.com/bruc3van/dsmatrix/releases/download/v0.15.0/app.dmg'),
+    'https://github.com/bruc3van/dsmatrix/releases/download/v0.15.0/app.dmg',
   )
   assert.throws(
-    () => updaterMod.validateUpdateUrl('http://github.com/bruc3van/dsh-desktop-pro/releases/download/v0.15.0/app.dmg'),
+    () => updaterMod.validateUpdateUrl('http://github.com/bruc3van/dsmatrix/releases/download/v0.15.0/app.dmg'),
     /HTTPS/i,
   )
   assert.throws(
@@ -662,7 +645,7 @@ try {
   assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingChoose))
   assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingJoin))
   assert.ok(onboardingHtml.includes('个人使用') && onboardingHtml.includes('加入组织'))
-  assert.ok(onboardingHtml.includes('data-theme="light"') && onboardingHtml.includes('quitBtn.disabled = true'))
+  assert.ok(onboardingHtml.includes('data-theme="light"') && onboardingHtml.includes('quitBtn.disabled = disabled') && onboardingHtml.includes('setDisabled(true)'))
   assert.ok(errorHtml.includes('data-theme="dark"'))
   assert.ok(errorHtml.includes(ipcChannelsMod.PRO_IPC.shellErrorAction))
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseConnect))
@@ -670,7 +653,7 @@ try {
   assert.equal(lockedEnterpriseHtml.includes('id="personal-btn"'), false, 'personalAllowed: false must hide Switch to Personal button')
   assert.equal(lockedEnterpriseHtml.includes('<input id="server-url"'), false, 'lockedServer: true must lock server input')
   assert.ok(lockedEnterpriseHtml.includes('https://dsh.acme.example'))
-  assert.ok(confirmHtml.includes('dsh-pro-confirm:0') && confirmHtml.includes('dsh-pro-confirm:1'))
+  assert.ok(confirmHtml.includes('dsmatrix-confirm:0') && confirmHtml.includes('dsmatrix-confirm:1'))
   assert.ok(confirmHtml.includes('--dsw-alias-button-primary-fill') && confirmHtml.includes('Acme &lt;Corp&gt;'))
   assert.ok(shellMod.renderConfirmDialogHtml({
     chinese: false,
@@ -690,11 +673,11 @@ try {
 
   assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('ui-cua'))
   assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('cua-runtime'))
-  assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('dsh-desktop-workbench'))
+  assert.ok(reconcileMod.LOCKED_PATCH_IDS.has('dsmatrix-workbench'))
   const entHome = join(scratch, 'ent-dsh-home')
   mkdirSync(join(entHome, 'profiles', 'desktop'), { recursive: true })
   const entState = {
-    schema: 'dsh-enterprise-desired-state',
+    schema: 'dsmatrix/desired-state',
     version: 1,
     revision: 7,
     issuedAt: '2026-01-01T00:00:00Z',
@@ -708,7 +691,7 @@ try {
   const overlayPatch = readFileSync(entOverlay, 'utf8')
   assert.ok(overlayPatch.includes('id: ui-cua') && overlayPatch.includes('disabled: true'))
   assert.ok(overlayPatch.includes('id: cua-runtime') && overlayPatch.includes('disabled: true'))
-  assert.ok(overlayPatch.includes('id: dsh-desktop-workbench') && overlayPatch.includes('enterprise: true'))
+  assert.ok(overlayPatch.includes('id: dsmatrix-workbench') && overlayPatch.includes('enterprise: true'))
   const serializedPolicy = policyCacheMod.serializeDesktopPluginPolicy(entState)
   const policyOutFile = policyCacheMod.writeDesktopPluginPolicyFile(join(scratch, 'plugin-policy.json'), serializedPolicy)
   const parsedPolicy = JSON.parse(readFileSync(policyOutFile, 'utf8'))

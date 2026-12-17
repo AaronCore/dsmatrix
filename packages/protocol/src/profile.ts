@@ -9,7 +9,7 @@
  * The merge is deliberately asymmetric: settings follow the most specific
  * profile, but restrictions only accumulate. A department can add a blocked
  * plugin or a denied tool; a personal profile cannot take either away.
- * @module @dsh-desktop-pro/protocol/profile
+ * @module @dsmatrix/protocol/profile
  */
 
 import { DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, MCP_NAME, SKILL_NAME, validateDesiredState, type DesiredState } from './desired-state.ts'

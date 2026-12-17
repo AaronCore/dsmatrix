@@ -16,7 +16,7 @@ function defaultAppBundle() {
   const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8'))
   const archDir = process.arch === 'arm64' ? 'mac-arm64' : 'mac'
   return {
-    appPath: join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', `mac-${process.arch}`, 'unsigned-artifacts', archDir, 'DSH Desktop Pro.app'),
+    appPath: join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', `mac-${process.arch}`, 'unsigned-artifacts', archDir, 'DSMatrix.app'),
     expectedVersion: process.env.DSH_PRO_APP_VERSION?.trim() || pkg.version,
   }
 }
@@ -68,7 +68,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
     "console.log('subprocess-env-ok');",
   ].join('\n')
 
-  const scratch = mkdtempSync(join(tmpdir(), 'dsh-pro-smoke-'))
+  const scratch = mkdtempSync(join(tmpdir(), 'dsmatrix-smoke-'))
   try {
     const probePath = join(scratch, 'probe.mjs')
     writeFileSync(probePath, probeScript, 'utf8')
@@ -101,7 +101,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
     const workbenchOverlay = join(scratch, 'workbench-overlay.patch.yml')
     writeFileSync(
       workbenchOverlay,
-      `- insert:\n    - id: dsh-desktop-workbench\n      name: ${JSON.stringify(workbenchEntryPath.replaceAll('\\', '/'))}\n`,
+      `- insert:\n    - id: dsmatrix-workbench\n      name: ${JSON.stringify(workbenchEntryPath.replaceAll('\\', '/'))}\n`,
       'utf8',
     )
     const secret = randomBytes(32).toString('base64url')
@@ -165,15 +165,15 @@ export async function runSmoke() {
 
   const contents = join(appPath, 'Contents')
   const resources = join(contents, 'Resources')
-  const electronBin = join(contents, 'MacOS', 'DSH Desktop Pro')
+  const electronBin = join(contents, 'MacOS', 'DSMatrix')
   assert(existsSync(electronBin), `missing executable at ${electronBin}`)
 
   const plist = readPlistJson(join(contents, 'Info.plist'))
-  assert(plist.CFBundleIdentifier === 'io.github.bruc3van.dsh-desktop', `unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`)
-  assert(plist.CFBundleName === 'DSH Desktop Pro', `unexpected CFBundleName: ${plist.CFBundleName}`)
+  assert(plist.CFBundleIdentifier === 'app.dsmatrix.desktop', `unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`)
+  assert(plist.CFBundleName === 'DSMatrix', `unexpected CFBundleName: ${plist.CFBundleName}`)
   assert(plist.CFBundleShortVersionString === expectedVersion, `unexpected CFBundleShortVersionString: ${plist.CFBundleShortVersionString} !== ${expectedVersion}`)
   const schemes = (plist.CFBundleURLTypes ?? []).flatMap((item) => item.CFBundleURLSchemes ?? [])
-  assert(schemes.includes('dsh-pro') && !schemes.includes('dsh'), `unexpected URL schemes: ${JSON.stringify(schemes)}`)
+  assert(schemes.includes('dsmatrix') && !schemes.includes('dsh'), `unexpected URL schemes: ${JSON.stringify(schemes)}`)
 
   const proOverlay = join(resources, 'pro-overlay.patch.yml')
   const primaryRuntime = join(resources, 'runtime', 'primary-runtime')

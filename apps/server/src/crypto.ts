@@ -2,8 +2,8 @@
  * Server-side secrets: opaque tokens stored only as hashes, and AES-256-GCM
  * sealing for values the server must read back (gateway keys, the
  * organisation signing key). The sealing key is derived from
- * `DSH_SERVER_SECRET`; losing that secret makes sealed values unreadable.
- * @module @dsh-desktop-pro/server/crypto
+ * `DSMATRIX_SERVER_SECRET`; losing that secret makes sealed values unreadable.
+ * @module @dsmatrix/server/crypto
  */
 
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -27,7 +27,7 @@ export function safeEqual(a: string, b: string): boolean {
 }
 
 export function createSealer(secret: string) {
-  const key = Buffer.from(hkdfSync('sha256', secret, 'dsh-desktop-pro-server', 'seal-v1', 32))
+  const key = Buffer.from(hkdfSync('sha256', secret, 'dsmatrix-server', 'seal-v1', 32))
   return {
     seal(plain: string): string {
       const iv = randomBytes(12)
@@ -38,6 +38,7 @@ export function createSealer(secret: string) {
     open(sealed: string): string {
       if (!sealed.startsWith('v1.')) throw new Error('unknown sealed value format')
       const raw = Buffer.from(sealed.slice(3), 'base64')
+      if (raw.length < 28) throw new Error('invalid sealed value')
       const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12))
       decipher.setAuthTag(raw.subarray(12, 28))
       return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8')

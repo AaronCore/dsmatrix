@@ -7,13 +7,13 @@
  * (`MIT` / `Apache-2.0`). They are read from the repository image rather than fetched
  * at runtime so intranet deployments work offline and server upgrades never silently
  * mutate instructions.
- * @module @dsh-desktop-pro/server/preset-skills-catalog
+ * @module @dsmatrix/server/preset-skills-catalog
  */
 
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateProfileSpec } from '@dsh-desktop-pro/protocol'
+import { validateProfileSpec } from '@dsmatrix/protocol'
 import type { SkillDistribution } from './market.ts'
 
 const ROOT = fileURLToPath(new URL('../preset-skills/', import.meta.url))
@@ -103,7 +103,7 @@ function collectFiles(dir: string, base: string = dir, out: Record<string, strin
 function loadManifest(): PresetManifest {
   const raw = utf8.decode(readFileSync(join(ROOT, 'manifest.json')))
   const parsed = JSON.parse(raw) as PresetManifest
-  if (parsed.schema !== 'dsh-desktop-pro/preset-skill-snapshot' || parsed.version !== 1) {
+  if (parsed.schema !== 'dsmatrix/preset-skill-snapshot' || parsed.version !== 1) {
     throw new Error('invalid preset-skills manifest schema or version')
   }
   return parsed

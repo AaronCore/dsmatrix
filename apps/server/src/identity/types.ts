@@ -2,7 +2,7 @@
  * Identity sources (ADR-0008): every way people sign in, and the one upstream
  * directory people come from, behind two small interfaces. The rest of the
  * server only sees the normalised shapes below.
- * @module @dsh-desktop-pro/server/identity/types
+ * @module @dsmatrix/server/identity/types
  */
 
 /** Who the provider says signed in. */

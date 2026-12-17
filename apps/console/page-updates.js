@@ -36,7 +36,7 @@ const FILENAME_MATCHERS = [
 export function parseInstallerFilename(filename) {
   const name = String(filename ?? '').trim().split(/[\\/]/).pop() ?? ''
   const lower = name.toLowerCase()
-  const prefix = ['dsh-desktop-pro-', 'dsh-desktop-'].find(item => lower.startsWith(item))
+  const prefix = ['dsmatrix-'].find(item => lower.startsWith(item))
   if (prefix) {
     for (const matcher of FILENAME_MATCHERS) {
       for (const suffix of matcher.suffixes) {
@@ -335,7 +335,7 @@ export async function render(ctx) {
   const releasePanels = data.releases.length === 0
     ? [panel({
       title: t('服务端托管客户端版本'),
-      description: t('上传自行打包或从 GitHub 下载的安装包，由服务端自动生成 latest.json 并校验 SHA-256'),
+      description: t('上传自行打包或从 GitHub 下载的安装包，由服务端自动生成 dsmatrix-latest.json 并校验 SHA-256'),
       actions: writable ? [button(t('上传安装包'), { kind: 'primary', iconName: 'upload', onclick: () => openUploadDialog() })] : [],
       body: empty({
         iconName: 'upload',
@@ -349,7 +349,7 @@ export async function render(ctx) {
         title: t('服务端托管客户端版本'),
         description: t('上传自行打包或从 GitHub 下载的安装包，按版本管理多平台包并一键发布或回滚'),
         actions: [
-          h('a', { class: 'btn small', href: '/v1/client-updates/latest.json', target: '_blank', rel: 'noreferrer' }, icon('book'), t('查看 latest.json')),
+          h('a', { class: 'btn small', href: '/v1/client-updates/dsmatrix-latest.json', target: '_blank', rel: 'noreferrer' }, icon('book'), t('查看 dsmatrix-latest.json')),
           ...(writable ? [button(t('上传安装包'), { kind: 'primary small', iconName: 'upload', onclick: () => openUploadDialog() })] : []),
         ],
         body: data.releases.map((release) => {
@@ -370,7 +370,7 @@ export async function render(ctx) {
                 title: tf('发布客户端 v{ver}？', { ver: release.version }),
                 text: warnings.length > 0
                   ? warnings.join(' ')
-                  : t('将把服务端托管更新源 latest.json 切换为此版本，并通知在线设备同步。'),
+                  : t('将把服务端托管更新源 dsmatrix-latest.json 切换为此版本，并通知在线设备同步。'),
                 confirmLabel: t('确认发布'),
                 danger: missing.length > 0,
               })) return
@@ -386,7 +386,7 @@ export async function render(ctx) {
             onclick: async () => {
               if (!await confirmAction({
                 title: tf('取消发布 v{ver}？', { ver: release.version }),
-                text: t('取消发布后，latest.json 将返回空清单，托管模式下的客户端将停止收到新版本升级提示。已上传的安装包会保留在列表中。'),
+                text: t('取消发布后，dsmatrix-latest.json 将返回空清单，托管模式下的客户端将停止收到新版本升级提示。已上传的安装包会保留在列表中。'),
                 confirmLabel: t('取消发布'),
               })) return
               await busy(unpublishBtn, async () => {

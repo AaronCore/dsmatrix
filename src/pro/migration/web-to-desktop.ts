@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { dirname, join } from 'node:path'
 import { parsePatch } from '../bundled-market/index.ts'
 
-export type WebToDesktopMigrationMode = 'personal-shared' | 'personal-isolated' | 'enterprise'
+export type WebToDesktopMigrationMode = 'personal-isolated' | 'enterprise'
 
 export interface WebToDesktopMigrationResult {
   readonly migrated: boolean
@@ -11,7 +11,7 @@ export interface WebToDesktopMigrationResult {
   readonly mergedDependencies: readonly string[]
 }
 
-const MARKER_FILE = '.dsh-desktop-migrated-from-web.json'
+const MARKER_FILE = '.dsmatrix-migrated-from-web.json'
 const SKIPPED_ENTRIES = new Set([
   'package.json',
   'node_modules',
@@ -139,7 +139,7 @@ export function migrateWebProfileToDesktop(options: {
   const webPkg = readJsonObject(join(webDir, 'package.json'))
   const desktopPkgPath = join(desktopDir, 'package.json')
   const desktopPkg: ProfilePackageJson = readJsonObject(desktopPkgPath) ?? {
-    name: 'dsh-desktop-profile',
+    name: 'dsmatrix-profile',
     private: true,
     version: '0.0.0',
     dsh: { profile: { bundles: [] } },

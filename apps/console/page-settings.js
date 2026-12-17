@@ -5,30 +5,30 @@ import { busy, button, callout, copyButton, h, icon, pageHead, panel, setFieldEr
 const PLATFORMS = {
   macos: {
     label: 'macOS',
-    dir: '/Library/Application Support/DSH Desktop Pro',
+    dir: '/Library/Application Support/DSMatrix',
     steps: [
       t('通过 MDM（Jamf、Kandji、Intune 等）将 enrollment.json 推送至以下目录，或在安装包的 postinstall 脚本中写入'),
       t('该目录仅管理员可写，员工无法修改；客户端下次启动时将自动进入企业模式'),
     ],
-    command: (file) => 'sudo mkdir -p "/Library/Application Support/DSH Desktop Pro" && sudo cp ' + file + ' "/Library/Application Support/DSH Desktop Pro/enrollment.json"',
+    command: (file) => 'sudo mkdir -p "/Library/Application Support/DSMatrix" && sudo cp ' + file + ' "/Library/Application Support/DSMatrix/enrollment.json"',
   },
   windows: {
     label: 'Windows',
-    dir: '%ProgramData%\\DSH Desktop Pro',
+    dir: '%ProgramData%\\DSMatrix',
     steps: [
       t('通过 Intune、SCCM 或组策略将 enrollment.json 复制到以下目录'),
       t('普通用户对该目录仅有只读权限；客户端下次启动时将自动进入企业模式'),
     ],
-    command: (file) => 'New-Item -ItemType Directory -Force "$env:ProgramData\\DSH Desktop Pro"; Copy-Item ' + file + ' "$env:ProgramData\\DSH Desktop Pro\\enrollment.json"',
+    command: (file) => 'New-Item -ItemType Directory -Force "$env:ProgramData\\DSMatrix"; Copy-Item ' + file + ' "$env:ProgramData\\DSMatrix\\enrollment.json"',
   },
   linux: {
     label: 'Linux',
-    dir: '/etc/dsh-desktop-pro',
+    dir: '/etc/dsmatrix',
     steps: [
       t('通过 Ansible、Salt 等配置管理工具，或在 DEB 安装后脚本中写入'),
       t('客户端下次启动时将自动进入企业模式'),
     ],
-    command: (file) => 'sudo install -D -m 0644 ' + file + ' /etc/dsh-desktop-pro/enrollment.json',
+    command: (file) => 'sudo install -D -m 0644 ' + file + ' /etc/dsmatrix/enrollment.json',
   },
 }
 
@@ -104,7 +104,7 @@ export async function renderDistribution(ctx) {
   if (identity.signIn.length === 0) gaps.push(h('a', { href: '#/identity' }, t('登录方式')))
   if (bindings.length === 0) gaps.push(h('a', { href: '#/profiles' }, t('已分配的场景包')))
 
-  const noticeText = tf('大家好：\n\n公司现已启用 DSH Desktop Pro 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 在电脑上安装并打开 DSH Desktop Pro。\n2. 首次启动在欢迎页直接点击「加入组织」（若已在使用个人模式，请打开左侧「桌面设置 → 企业组织」），粘贴以下加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑（日常可在「企业工作台」查看模型、Skill、MCP 和额度）。\n\n如有疑问，请联系 IT 支持。', { address: joining.address })
+  const noticeText = tf('大家好：\n\n公司现已启用 DS矩阵 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 在电脑上安装并打开 DS矩阵。\n2. 首次启动在欢迎页直接点击「加入组织」（若已在使用个人模式，请打开左侧「桌面设置 → 企业组织」），粘贴以下加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑（日常可在「企业工作台」查看模型、Skill、MCP 和额度）。\n\n如有疑问，请联系 IT 支持。', { address: joining.address })
 
   const modeSwitch = h('div', { class: 'filters' },
     h('div', { class: 'segmented', role: 'group', 'aria-label': t('接入方式') }, [
@@ -115,7 +115,7 @@ export async function renderDistribution(ctx) {
   const selfView = [
     panel({
       title: t('加入地址'),
-      description: t('新安装可在欢迎页直接点击「加入组织」；个人模式用户可在「桌面设置 → 企业组织」粘贴地址（支持整段通知消息或 dsh-pro://join 链接）'),
+      description: t('新安装可在欢迎页直接点击「加入组织」；个人模式用户可在「桌面设置 → 企业组织」粘贴地址（支持整段通知消息或 dsmatrix://join 链接）'),
       body: [
         h('div', { class: 'title-line' }, h('code', { class: 'mono' }, joining.address), copyButton(joining.address)),
         gaps.length > 0 && h('div', { class: 'notice warn' }, icon('alert'), h('div', {},

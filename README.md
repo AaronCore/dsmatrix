@@ -1,4 +1,4 @@
-# DSH Desktop Pro
+# DSMatrix（DS矩阵）
 
 中文 | [English](README_EN.md)
 
@@ -7,7 +7,7 @@
 > [!IMPORTANT]
 > **这是社区维护的非官方项目。** 本项目不是 DeepSeek 官方产品，也不代表 DeepSeek。`DeepSeek`、`DeepSeek Harness`、`dsh` 及相关名称和标识归各自权利人所有。
 
-![DSH Desktop Pro 企业管理控制台概览](docs/images/console-overview.png)
+![DSMatrix 企业管理控制台概览](docs/images/console-overview.png)
 
 ## 产品观点与企业真实场景
 
@@ -15,11 +15,11 @@
 
 - **增效是企业愿意试的理由，管得住是企业敢推广的条件。** 员工拿到适合本职工作的模型、工具和方法，登录就能开工；IT 负责人可以按岗位授权、按人或部门设额度、控制在线设备数与静默超时，并清晰看到经公司服务端代理的每一笔用量、费用与策略拦截。
 - **真正值得留下的是做事的方法。** 一个熟练运营摸索出来的品牌口径、写作步骤和审稿标准，可以直接沉淀进公司 Skill 库；同岗位同事一键复用，新员工接手时也有现成的起点，能力沉淀在组织而非个人电脑里。
-- **AI 沉淀下来的数据与方法，才是企业未来的核心资产。** 购买闭源 SaaS 工具，团队的业务提示词、工作流、调用明细与组织知识往往被锁在外部黑盒里，既带不走也留不住；DSH Desktop Pro 全栈开源、支持企业私有化部署，模型路由、技能库、用量数据与审计日志全部留在企业自己的服务器与数据库中。
+- **AI 沉淀下来的数据与方法，才是企业未来的核心资产。** 购买闭源 SaaS 工具，团队的业务提示词、工作流、调用明细与组织知识往往被锁在外部黑盒里，既带不走也留不住；DSMatrix 全栈开源、支持企业私有化部署，模型路由、技能库、用量数据与审计日志全部留在企业自己的服务器与数据库中。
 
 ### IT 负责人最关心的四个落地场景
 
-| 企业真实痛点 | DSH Desktop Pro 如何解决 |
+| 企业真实痛点 | DSMatrix 如何解决 |
 |---|---|
 | **担心普通员工无意中越权操作**<br>怕把强大的 Agent 发下去后，员工误引导 AI 执行命令行、内网扫描、渗透测试、高频爬虫或危险脚本，带来安全与合规事故 | 通过场景包按岗位精准收紧工具边界：非技术岗位分配 **「办公安全」**（禁用 `bash` 与终端，仅保留安全文档生成）或 **「严格管控」**（连代码执行一并禁用，仅保留阅读、写作与检索）。被禁用的工具不会提供给模型，拦截记录自动上报并写入防篡改链式审计日志。 |
 | **需要为管理层与核心团队配专属算力**<br>老板和重点岗位需要顶级推理/长文本模型与充裕额度，同时要防止全员无节制消耗预算 | 场景包支持按全员、部门与**指定个人**精细叠加；在统一模型库中对接多家上游或私有部署模型，为老板与核心团队单独绑定旗舰模型与更高个人额度覆盖，其余岗位按预算设定周期上限，超限自动降级至高性价比模型而不中断工作。 |
@@ -38,7 +38,7 @@
 | **Skill 与插件** | 19 套部门与办公 IM 场景包模板 + 70 个开源预置 Skill + 离线内置 Word/Excel/PPT/PDF 核心包 + 公司插件市场（支持**内网 npm 镜像源与 `.tgz` 插件包托管**）与 24h 短期令牌 | 内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.26.0` 与精选插件订阅 |
 | **运行环境与分发** | Windows x64 / macOS arm64 离线内置签名 **Python 3.12.16 与办公库运行时**，支持策略下发（`bundled` / `local-first`）、内网流式分发（`/v1/runtime-packs`）与状态上报；支持**服务端托管桌面安装包与强制升级（协议 v7）** | Windows x64 / macOS arm64 离线内置签名 **Python 3.12.16** 与常用办公/数据处理库，按需导入免装 Python |
 | **额度、安全与审计** | 模型 + MCP 统一四级周期额度、超限降级、财务 CSV 对账；**单人同时在线设备数量管控**、**静默超时自动退出**、**macOS 钥匙串防明文降级加固**、工具禁用拦截与防篡改链式审计 | 无服务端额度与集中审计 |
-| **数据隔离** | 独立企业数据目录，受组织「个人模式策略」控制，不读写个人 `~/.dsh` | 使用个人 `~/.dsh` 或客户端独立目录 |
+| **数据隔离** | 独立企业数据目录（`~/.dsmatrix/enterprise/dsh`），受组织「个人模式策略」控制，不读写 `~/.dsh` | 使用独立客户端数据目录（`~/.dsmatrix/dsh`），支持显式「从旧版导入」个人数据 |
 
 > [!NOTE]
 > 企业功能自 `0.7.0` 起正式提供；管理控制台与服务端采用独立版本号（`console-v*`）与独立更新日志发布，详见[控制台更新日志](apps/console/CHANGELOG.md)与[企业部署指南](docs/enterprise.zh.md)。
@@ -51,9 +51,9 @@
 
 ```mermaid
 flowchart LR
-  C["DSH Desktop Pro 客户端（企业工作台 · 品牌白标 · 离线 Python · 独立数据目录）"] -->|"IM / OIDC / 密码登录 · 签名配置与托管更新"| S["开源管理服务端 apps/server（场景包 · 安装包与运行时托管 · 并发与超时管控）"]
-  C -->|"个人设备网关密钥 (sk-dsh-...)"| LLM["模型服务端代理 /llm/v1/*"]
-  C -->|"个人设备网关密钥 (sk-dsh-...)"| MCP["远程 MCP 代理 /mcp/:id"]
+  C["DSMatrix 客户端（企业工作台 · 品牌白标 · 离线 Python · 独立数据目录）"] -->|"IM / OIDC / 密码登录 · 签名配置与托管更新"| S["开源管理服务端 apps/server（场景包 · 安装包与运行时托管 · 并发与超时管控）"]
+  C -->|"个人设备网关密钥 (sk-dsmatrix-...)"| LLM["模型服务端代理 /llm/v1/*"]
+  C -->|"个人设备网关密钥 (sk-dsmatrix-...)"| MCP["远程 MCP 代理 /mcp/:id"]
   LLM -->|"鉴权 · 限额降级 · 注入企业密钥"| UP1["OpenAI 兼容上游 / LiteLLM"]
   MCP -->|"实时权限 · tools/call 计数 · 身份头与 Token 注入"| UP2["远程 Streamable HTTP MCP"]
   IT["IT 管理员 / 审计员"] -->|"Web 管理控制台 /console/"| S
@@ -68,7 +68,7 @@ flowchart LR
   - **公司 Skill 库**：查看全员或部门自动下发的 Skill，一键安装 / 卸载组织开放员工自选的 Skill。
   - **公司 MCP 库**：查看企业下发与代理的 MCP 服务，一键订阅 / 取消自选 MCP。
   - **我的额度**（服务端模式）：实时查看当前周期内模型费用、Token、请求数与代理 MCP 调用次数的使用进度及重置时间。
-  - **客户端设置**：统一提供**连接与环境**、**Agent 运行环境**、**企业组织**（手动同步、诊断包导出、企业 / 个人模式切换与退出登录）与**客户端更新**入口。
+  - **客户端设置**：统一提供**连接与环境**、**智能体环境**、**企业组织**（手动同步、诊断包导出、企业 / 个人模式切换与退出登录）与**客户端更新**入口。
 - **底部状态智能提示条**：当设备处于离线宽限期、配置存在异常或阻断型额度耗尽时，界面底部自动提示并支持一键跳转对应页签处理。
 - **企业模式严格托管**：企业模式下仅提供组织下发模型，移除个人 API Key 引导、模型编辑与个人搜索凭据入口；管理员撤回模型后已打开的会话无需重启即同步更新列表。
 - **品牌白标与在线热同步**：控制台「品牌与个性化」（`#/branding`）支持自定义**组织名称**、**应用品牌名称**（替换客户端左上角侧边栏与窗口标题）、**工作台导航名称**及上传方形 **品牌 Logo**（支持 PNG / JPG / WebP / SVG，自动居中裁剪缩放为 128×128，SVG 经白名单安全清洗防 XSS）。控制台提供实时侧边栏预览，保存后所有在线客户端无需重启即可自动同步生效。
@@ -119,7 +119,7 @@ flowchart LR
 ![企业客户端托管更新与强制升级策略](docs/images/console-updates.png)
 
 - **内置离线 Agent Python 与办公库运行时**：Windows x64 与 macOS arm64 安装包内离线集成签名 `Python 3.12.16`（`agent-runtime-v3.12.16-r1`）及常用办公与数据处理库（Python `pandas`、`openpyxl`、`python-docx`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`matplotlib` 与 Node `docx`、`pptxgenjs`、`exceljs`、`pdf-lib`），支持按需导入，无需员工单独安装 Python 或 Xcode CLT；内置 Ed25519 签名校验、启动全量文件树完整性校验与自动修复，并支持管理员只读加固部署模式。
-- **企业运行时策略下发与内网分发（协议 v6）**：场景包支持配置终端 Python 运行时模式（`bundled` / `local-first`）与平台指定包 SHA-256；管理服务端提供 `/admin/api/runtime-packs` 上传管理与 `/v1/runtime-packs` 认证流式下载（带 SHA-256 校验）。客户端在统一的「Agent 运行环境」界面展示能力状态、来源与完整性，并向服务端上报终端运行时状态，在控制台「设备与接入 → 已接入设备」集中监控。
+- **企业运行时策略下发与内网分发（协议 v6）**：场景包支持配置终端 Python 运行时模式（`bundled` / `local-first`）与平台指定包 SHA-256；管理服务端提供 `/admin/api/runtime-packs` 上传管理与 `/v1/runtime-packs` 认证流式下载（带 SHA-256 校验）。客户端在统一的「智能体环境」界面展示能力状态、来源与完整性，并向服务端上报终端运行时状态，在控制台「设备与接入 → 已接入设备」集中监控。
 - **企业客户端版本托管与强制升级（协议 v7）**：控制台「设备与接入 → 客户端更新」支持录入更新说明、按平台上传安装包（支持 Windows / macOS / Linux，默认上传上限 `512 MiB`，可配置至 `2048 MiB`）、按 SHA-256 摘要存储去重、核对在用设备平台覆盖率并一键发布或撤回版本。组织升级策略支持切换 **「跟随服务端托管（纯内网不访问 GitHub）」** 与 **「官方 GitHub 更新源」**，并支持开启自动检查、**强制升级**与**最低客户端版本**限制——低于目标版本的在线客户端在启动或同步阶段将收到不可忽略的强制更新提示。
 
 ### 5. 身份认证、设备会话安全与企业级审计
@@ -135,7 +135,7 @@ flowchart LR
 - **静默超时自动退出**：支持组织级开关与 `15–1440` 分钟超时时长配置（预设 30 分钟 / 1 小时 / 2 小时 / 8 小时）；客户端综合操作系统空闲时间、锁屏/休眠状态与窗口交互及模型/MCP 业务请求上报活跃，后台轮询请求不续期，达到设定静默时长后客户端与控制台会话自动失效并要求重新登录。
 - **端侧安全隔离与防篡改链式审计**：
   - 每台已接入设备持有独立的设备访问密钥，员工离职或被停用后密钥立即失效，端侧自动清除企业配置并记录主动退出 / 被动驱逐 / 吊销状态。
-  - 企业模式使用独立数据目录，不读写个人 `~/.dsh`；管理员可通过组织级「个人模式策略」开关控制员工是否允许切回个人模式。
+  - 企业模式使用独立数据目录（`~/.dsmatrix/enterprise/dsh`），不读写个人数据或 `~/.dsh`；管理员可通过组织级「个人模式策略」开关控制员工是否允许切回个人模式。
   - **macOS 钥匙串安全加固**：客户端通过 `Security.framework` 静默探测钥匙串权限，仅在实际加解密企业凭据或运行时密钥时弹出前置引导确认框；若用户拒绝钥匙串访问，立即暂停企业登录并提示重启重试，阻止降级为明文存储。
   - 被场景包禁用的工具不会暴露给模型，拦截事件自动上报；服务端所有管理操作与安全事件写入 **防篡改链式审计日志**，支持逐条校验防删改。
 
@@ -150,10 +150,10 @@ flowchart LR
 | **文件模式** | 零服务端依赖，将签名的 `managed.json` 放置到系统目录即可下发模型地址、插件订阅、Skill 与工具策略 | 按 [企业部署指南](docs/enterprise.zh.md) 生成配置 |
 | **服务端模式** | 完整体验控制台、IM / OIDC / 账号密码登录、场景包、品牌白标、模型/MCP 代理、额度管控、客户端与运行时托管、设备与超时策略及链式审计（Docker Compose + PostgreSQL） | `docker compose -f deploy/docker-compose.yml up -d --build server` |
 
-部署前请在 [`deploy/`](deploy) 目录参照 [`deploy/.env.example`](deploy/.env.example) 配置环境变量（`DSH_PUBLIC_URL`、`DSH_SERVER_SECRET`、`POSTGRES_PASSWORD` 与首次初始化所需的 `DSH_BOOTSTRAP_TOKEN`；无需提前在 `.env` 填写 SSO，启动后可在控制台向导中完成企业 SSO 接入、连通性测试或切换账号密码三态策略）；[`deploy/docker-compose.yml`](deploy/docker-compose.yml) 已配置 `server-data` 持久卷用于保存服务端托管的桌面客户端安装包（`DSH_CLIENT_RELEASES_DIR=/data/client-releases`）与离线 Agent 运行时包（`DSH_RUNTIME_PACKS_DIR=/data/runtime-packs`）。也可以直接拉取独立发布的管理服务端容器镜像（对应 `console-v*` 标签）：
+部署前请在 [`deploy/`](deploy) 目录参照 [`deploy/.env.example`](deploy/.env.example) 配置环境变量（`DSMATRIX_PUBLIC_URL`、`DSMATRIX_SERVER_SECRET`、`POSTGRES_PASSWORD` 与首次初始化所需的 `DSMATRIX_BOOTSTRAP_TOKEN`；无需提前在 `.env` 填写 SSO，启动后可在控制台向导中完成企业 SSO 接入、连通性测试或切换账号密码三态策略）；[`deploy/docker-compose.yml`](deploy/docker-compose.yml) 已配置 `server-data` 持久卷用于保存服务端托管的桌面客户端安装包（`DSMATRIX_CLIENT_RELEASES_DIR=/data/client-releases`）与离线 Agent 运行时包（`DSMATRIX_RUNTIME_PACKS_DIR=/data/runtime-packs`）。也可以直接拉取独立发布的管理服务端容器镜像（对应 `console-v*` 标签）：
 
 ```bash
-docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
+docker pull ghcr.io/bruc3van/dsmatrix-server:latest
 ```
 
 ### 上线与使用流程
@@ -164,8 +164,8 @@ docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
 
 ### 独立版本与交付状态
 
-- **管理控制台与服务端（`console-v1.9.1`）**：采用独立版本号（`console-v*`）与容器镜像发布。`console-v1.9.1` 修复 `DSH_DEV_LOGIN=1` 高危横幅 `canWrite` 引用与概览页 `callout` 漏引问题；`console-v1.9.0` 交付零配置初始化向导与单页登录、三态账号密码策略与 SSO 可用性证明防锁死（迁移 21/22）、CSV 批量导入随机初始密码与一次性分发清单、员工 Skill 投稿审核流（迁移 23）、员工自助设备管理接口，以及审计员只读体验优化、审计日志高级筛选（关键词/来源/日期/高危/工具拦截）与防跨站 CSV/JSON（含哈希链）合规导出；`console-v1.8.2` 将场景包默认 Agent Python 运行时策略选项与说明文案对齐为自动本机优先（缺少时回退内置运行时）；`console-v1.8.1` 修复浏览器登录表单 `Referrer-Policy` 导致缺少 `Origin` 头的问题，并将评估登录与初始令牌关闭解耦；`console-v1.8.0` 新增单人同时在线设备数量管控（踢出最旧设备或拒绝新设备）、组织级静默超时自动退出（15–1440 分钟可配，后台轮询不续期）以及独立账号密码登录与完整密码策略（`scrypt` 哈希与恒定时间校验、8–128 位含字母与数字强校验、5 次连续失败锁定 15 分钟与管理员解锁、初始密码首次登录强制修改及自助改密，迁移 20）；`console-v1.7.0` 新增客户端安装包托管、更新策略与用量状态筛选（协议 v7）；`console-v1.6.0` 新增 Agent 离线 Python 运行时策略下发（`bundled` / `local-first`）、平台包 SHA-256 校验、内网 `/admin/api/runtime-packs` 与 `/v1/runtime-packs` 托管流式分发以及终端运行时状态上报（协议 v6）；`console-v1.5.1` 对齐 DSH 模型能力 schema（协议 v5）与 MCP 同步一致性；`console-v1.5.0` 交付场景包与 Skill 库单源互通、19 套场景模板、70 个预置开源 Skill、内网 npm 镜像与 `.tgz` 插件托管及 OIDC/MCP 身份头透传；`console-v1.4.0` 新增部门预置模板与品牌白标、`console-v1.3.0` 交付内置办公安全核心包、`console-v1.2.0` 交付软归档与乐观锁、`console-v1.1.0` 交付远程 MCP 代理与统一额度。详见[控制台更新日志](apps/console/CHANGELOG.md)。
-- **桌面客户端（`v0.13.1`）**：`v0.13.1` 支持 Windows 静默更新、原生重启状态窗与安装器移交期间窗口/托盘防重入加固（取消提权或失败时自动恢复）；`v0.13.0` 重构员工视角企业工作台概览并新增自助设备移除与本地密码修改、支持按场景包下发的 Skill 来源标识与员工投稿分享、补齐文件托管模式 Skill/MCP 只读浏览与统一桌面代理/插件源设置、支持粘贴整段通知智能提取加入地址与 `dsh-pro://join` 自定义协议唤起，并在桌面设置中展示版本更新日志；`v0.12.2` 优化离线 Agent 运行时体积与 Windows 预解压零拷贝激活、抽离独立子进程 Worker 模块、将企业默认 Python 策略对齐为自动本机优先、为企业请求接入 `net.fetch` 代理与流式回退保护，并修复窗口唤醒、多显示器恢复、托盘菜单签名及工作台提示关闭体验；`v0.12.1` 新增本地运行时网络代理（跟随系统 / 自定义 / 直连）与个人模式插件 npm 安装源配置（自动镜像与私有源保留、超时优化及凭据脱敏）；`v0.12.0` 对接设备并发驱逐与静默超时活跃心跳上报（感知系统空闲时间、锁屏与休眠状态），并加固 macOS 钥匙串静默探测与前置说明（拒绝访问时阻止降级明文存储凭据）；`v0.11.2` 新增企业托管更新与强制升级，统一 Agent 运行时管理界面，并内置 DSH Market Pro `1.26.0`；`v0.10.0` 在 Windows x64 / macOS arm64 安装包内离线集成签名 `Python 3.12.16` 及常用办公/数据处理库（支持按需导入、启动签名与树完整性校验、自动修复与只读加固部署），并适配协议 v6 企业运行时策略下发与状态上报；`v0.9.1` 收紧企业托管模型与插件策略并支持协议 v5 模型能力与组织更名实时同步；`v0.9.0` 新增原生 **「企业工作台」** 与 **组织品牌白标实时热同步**，`v0.8.2` 支持企业文件 / 服务端双模式。详见[客户端更新日志](CHANGELOG.md)。
+- **管理控制台与服务端（`console-v1.9.1`）**：采用独立版本号（`console-v*`）与容器镜像发布。`console-v1.9.1` 修复 `DSMATRIX_DEV_LOGIN=1`（原 `DSH_DEV_LOGIN=1`）高危横幅 `canWrite` 引用与概览页 `callout` 漏引问题；`console-v1.9.0` 交付零配置初始化向导与单页登录、三态账号密码策略与 SSO 可用性证明防锁死（迁移 21/22）、CSV 批量导入随机初始密码与一次性分发清单、员工 Skill 投稿审核流（迁移 23）、员工自助设备管理接口，以及审计员只读体验优化、审计日志高级筛选（关键词/来源/日期/高危/工具拦截）与防跨站 CSV/JSON（含哈希链）合规导出；`console-v1.8.2` 将场景包默认 Agent Python 运行时策略选项与说明文案对齐为自动本机优先（缺少时回退内置运行时）；`console-v1.8.1` 修复浏览器登录表单 `Referrer-Policy` 导致缺少 `Origin` 头的问题，并将评估登录与初始令牌关闭解耦；`console-v1.8.0` 新增单人同时在线设备数量管控（踢出最旧设备或拒绝新设备）、组织级静默超时自动退出（15–1440 分钟可配，后台轮询不续期）以及独立账号密码登录与完整密码策略（`scrypt` 哈希与恒定时间校验、8–128 位含字母与数字强校验、5 次连续失败锁定 15 分钟与管理员解锁、初始密码首次登录强制修改及自助改密，迁移 20）；`console-v1.7.0` 新增客户端安装包托管、更新策略与用量状态筛选（协议 v7）；`console-v1.6.0` 新增 Agent 离线 Python 运行时策略下发（`bundled` / `local-first`）、平台包 SHA-256 校验、内网 `/admin/api/runtime-packs` 与 `/v1/runtime-packs` 托管流式分发以及终端运行时状态上报（协议 v6）；`console-v1.5.1` 对齐 DSH 模型能力 schema（协议 v5）与 MCP 同步一致性；`console-v1.5.0` 交付场景包与 Skill 库单源互通、19 套场景模板、70 个预置开源 Skill、内网 npm 镜像与 `.tgz` 插件托管及 OIDC/MCP 身份头透传；`console-v1.4.0` 新增部门预置模板与品牌白标、`console-v1.3.0` 交付内置办公安全核心包、`console-v1.2.0` 交付软归档与乐观锁、`console-v1.1.0` 交付远程 MCP 代理与统一额度。详见[控制台更新日志](apps/console/CHANGELOG.md)。
+- **桌面客户端（`v0.13.1`）**：`v0.13.1` 支持 Windows 静默更新、原生重启状态窗与安装器移交期间窗口/托盘防重入加固（取消提权或失败时自动恢复）；`v0.13.0` 重构员工视角企业工作台概览并新增自助设备移除与本地密码修改、支持按场景包下发的 Skill 来源标识与员工投稿分享、补齐文件托管模式 Skill/MCP 只读浏览与统一桌面代理/插件源设置、支持粘贴整段通知智能提取加入地址与 `dsh-pro://join` 自定义协议唤起（自 DSMatrix 起为 `dsmatrix://join`），并在桌面设置中展示版本更新日志；`v0.12.2` 优化离线 Agent 运行时体积与 Windows 预解压零拷贝激活、抽离独立子进程 Worker 模块、将企业默认 Python 策略对齐为自动本机优先、为企业请求接入 `net.fetch` 代理与流式回退保护，并修复窗口唤醒、多显示器恢复、托盘菜单签名及工作台提示关闭体验；`v0.12.1` 新增本地运行时网络代理（跟随系统 / 自定义 / 直连）与个人模式插件 npm 安装源配置（自动镜像与私有源保留、超时优化及凭据脱敏）；`v0.12.0` 对接设备并发驱逐与静默超时活跃心跳上报（感知系统空闲时间、锁屏与休眠状态），并加固 macOS 钥匙串静默探测与前置说明（拒绝访问时阻止降级明文存储凭据）；`v0.11.2` 新增企业托管更新与强制升级，统一 Agent 运行时管理界面，并内置 DSH Market Pro `1.26.0`；`v0.10.0` 在 Windows x64 / macOS arm64 安装包内离线集成签名 `Python 3.12.16` 及常用办公/数据处理库（支持按需导入、启动签名与树完整性校验、自动修复与只读加固部署），并适配协议 v6 企业运行时策略下发与状态上报；`v0.9.1` 收紧企业托管模型与插件策略并支持协议 v5 模型能力与组织更名实时同步；`v0.9.0` 新增原生 **「企业工作台」** 与 **组织品牌白标实时热同步**，`v0.8.2` 支持企业文件 / 服务端双模式。详见[客户端更新日志](CHANGELOG.md)。
 - **后续方向**：详见[路线图](docs/roadmap.md)。
 
 ---
@@ -176,22 +176,27 @@ docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
 
 ### 下载安装包
 
-从 [GitHub Releases](https://github.com/bruc3van/dsh-desktop-pro/releases) 下载对应平台安装包（已内置固定版本官方 `@deepseek-ai/dsh` 运行时，首次启动不会运行 `npm install`）：
+从 [GitHub Releases](https://github.com/bruc3van/dsmatrix/releases) 下载对应平台安装包（已内置固定版本官方 `@deepseek-ai/dsh` 运行时，首次启动不会运行 `npm install`）：
 
 | 设备与系统 | 安装包后缀 | 首次打开提示 |
 |---|---|---|
-| macOS（Apple Silicon M 系列） | `mac-arm64.dmg` | 未完成公证签名：拖入「应用程序」打开后，在 **系统设置 → 隐私与安全性** 点击 **仍要打开**；若提示已损坏可运行 `xattr -dr com.apple.quarantine "/Applications/DSH Desktop Pro.app"` |
+| macOS（Apple Silicon M 系列） | `mac-arm64.dmg` | 未完成公证签名：拖入「应用程序」打开后，在 **系统设置 → 隐私与安全性** 点击 **仍要打开**；若提示已损坏可运行 `xattr -dr com.apple.quarantine "/Applications/DSMatrix.app"` |
 | macOS（Intel） | `mac-x64.dmg` | 同上 |
 | Windows（64 位 Intel/AMD） | `win-x64.exe` | 在 Microsoft Defender SmartScreen 点击 **更多信息 → 仍要运行** |
 | Linux（64 位 Intel/AMD） | `linux-x86_64.AppImage` | 详见[使用指南](docs/user-guide.zh.md#linux-x64-安装) |
 | Ubuntu 24.04（64 位安装版） | `linux-amd64.deb` | 详见[使用指南](docs/user-guide.zh.md#linux-x64-安装) |
 
+> [!NOTE]
+> **从旧版 DSH Desktop Pro 升级（破坏性变更）：** DSMatrix 使用独立应用标识与数据目录（`~/.dsmatrix`），与旧版并行安装、不自动覆盖。
+> - **个人用户**：安装并打开 DSMatrix 后，在欢迎页或「桌面设置 → 个人数据」点击 **从旧版导入** 迁移会话、设置、Skill 与插件；确认无误后再卸载旧版应用。
+> - **企业部署**：需按[企业部署指南](docs/enterprise.zh.md#存量部署升级从旧版-dsh-desktop-pro-迁移至-dsmatrix)更新环境变量、运行一次性迁移脚本 `node src/migrate-legacy.ts`，并在员工安装新版客户端后重新登录组织。
+
 ### 个人使用概览
 
-![DSH Desktop Pro 个人桌面客户端](docs/images/dsh-desktop-home.png)
+![DSMatrix 个人桌面客户端](docs/images/dsh-desktop-home.png)
 
 - **开箱即用**：首次启动填入自己的 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) API Key（或稍后在设置中配置），选择工作区目录即可开始会话；也可连接本机已有的官方 Web UI 或自定义地址。
-- **离线内置 Python 与办公库**：Windows x64 与 macOS arm64 安装包离线内置签名 `Python 3.12.16` 与常用办公/数据处理库，按需导入即可直接生成和解析 Word、Excel、PPT、PDF 与图表，无需自行安装 Python 或编译环境；可在「桌面设置 → Agent 运行环境」管理来源、重检或移除。
+- **离线内置 Python 与办公库**：Windows x64 与 macOS arm64 安装包离线内置签名 `Python 3.12.16` 与常用办公/数据处理库，按需导入即可直接生成和解析 Word、Excel、PPT、PDF 与图表，无需自行安装 Python 或编译环境；可在「桌面设置 → 智能体环境」管理来源、重检或移除。
 - **后台常驻与安全**：关闭窗口后在托盘 / 菜单栏持续运行，自动更新前校验 SHA-256；窗口启用沙箱与上下文隔离。
 - **插件与 MCP 生态**：首次启动默认订阅精选插件索引（仅添加订阅，不自动安装），并内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.26.0`（个人模式默认启用，可在「桌面设置」或官方「插件 → 已安装」管理），一站式管理插件、技能与 200 个精选 / 托管 MCP，支持版本降级、批量更新、npm 来源筛选、全局通知、安装后 AI 安全审查及对话内选型（`/dsh-market-pro`、`/dsh-mcp-pro`）。
 
@@ -207,18 +212,18 @@ docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
 
 ### 常见问题
 
-- **Q：没有飞书、钉钉、企业微信或 OIDC，能部署企业版吗？** 可以。仅配置 `DSH_BOOTSTRAP_TOKEN`（或设置 `DSH_PASSWORD_LOGIN=1`）即可启动服务端，并在控制台「成员与组织 → 登录与通讯录」切换「账号密码登录」策略（关闭 / 仅管理员应急 / 全员启用），实现纯离线或独立运行，具备强密码校验、5 次连续失败自动锁定 15 分钟与首次登录强制改密保护；接入企业 SSO 时也可保留「仅管理员应急」作为 IdP 故障时的 Break-glass 入口。
+- **Q：没有飞书、钉钉、企业微信或 OIDC，能部署企业版吗？** 可以。仅配置 `DSMATRIX_BOOTSTRAP_TOKEN`（或设置 `DSMATRIX_PASSWORD_LOGIN=1`）即可启动服务端，并在控制台「成员与组织 → 登录与通讯录」切换「账号密码登录」策略（关闭 / 仅管理员应急 / 全员启用），实现纯离线或独立运行，具备强密码校验、5 次连续失败自动锁定 15 分钟与首次登录强制改密保护；接入企业 SSO 时也可保留「仅管理员应急」作为 IdP 故障时的 Break-glass 入口。
 - **Q：个人用户能用吗？** 可以。没有企业配置时就是完整的个人桌面端，无需任何服务器。
-- **Q：企业模式会读取或改动我的个人数据吗？** 不会。企业模式使用独立数据目录，不读写个人 `~/.dsh`；在组织策略允许时切回个人模式，原有会话与插件仍完整保留。
+- **Q：企业模式会读取或改动我的个人数据吗？** 不会。企业模式使用独立数据目录（`~/.dsmatrix/enterprise/dsh`），不读写个人数据或 `~/.dsh`；在组织策略允许时切回个人模式，原有会话与插件仍完整保留。
 - **Q：纯内网环境可以使用内置与预置的开源 Skill 吗？** 可以。管理服务端已将 4 个 Anthropic 官方办公 Skill（Word / Excel / PPT / PDF）以及 70 个官方 IM（飞书 / 钉钉 / 企业微信）与 `skills.sh` 精选开源 Skill（共 74 个，全部 MIT / Apache-2.0 协议并附带 SHA-256 清单）随服务端镜像离线打包，启用与导入过程完全不访问外网或 GitHub。
 - **Q：桌面客户端只是网页套壳吗？** 客户端窗口加载官方 Web UI，同时负责内置官方运行时与离线 Python 环境管理、原生企业工作台注入、托盘常驻、通知、权限边界、SHA-256 更新、钥匙串保护与企业配置校验，不维护分叉产品界面。
 - **Q：如何咨询付费支持？** 如需部署协助、升级与故障响应、身份源/网关对接或定制集成，欢迎发邮件联系：[brucevan@foxmail.com](mailto:brucevan@foxmail.com)。功能全部开源，没有付费版；付费支持卖的是服务。价格与响应时限确定前不在此承诺。
 
 ### 交流群与联系
 
-欢迎微信扫码加入 **DSH 专业版交流群**，交流企业私有化部署、场景包配置、办公 IM 联动与使用反馈：
+欢迎微信扫码加入 **DSMatrix（DS矩阵）交流群**，交流企业私有化部署、场景包配置、办公 IM 联动与使用反馈：
 
-<img src="docs/images/wechat-group-qr.jpg" alt="DSH 专业版微信交流群" width="240" />
+<img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix 微信交流群" width="240" />
 
 > 微信群二维码 7 天内有效（12 月 16 日前）；如已过期，欢迎提交 Issue 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
 

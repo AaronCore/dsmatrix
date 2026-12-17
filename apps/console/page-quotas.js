@@ -91,7 +91,7 @@ export async function render(ctx) {
       actions: writable && rows.length > 0 ? [button(t('新建额度'), { kind: 'primary', iconName: 'plus', onclick: () => quotaDialog(ctx, { users, departments, catalog, mcps }) })] : [],
     }),
     usageNavTabs('quotas'),
-    ctx.me.gateway !== 'direct' && callout('warn', t('额度管控仅在内置托管模式下生效（DSH_GATEWAY=direct）')),
+    ctx.me.gateway !== 'direct' && callout('warn', t('额度管控仅在内置托管模式下生效（DSMATRIX_GATEWAY=direct）')),
     ctx.me.gateway === 'direct' && hasCostQuota && unpricedEnabled.length > 0 && callout('warn', h('span', {},
       tf('模型库中有 {n} 个已启用模型尚未设置单价，它们的调用不会计入费用额度', { n: unpricedEnabled.length }), ' ',
       h('a', { href: '#/models' }, t('前往设置单价')))),

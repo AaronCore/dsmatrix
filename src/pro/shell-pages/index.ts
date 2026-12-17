@@ -13,7 +13,13 @@ export interface ShellErrorPayload extends ShellPageOptions {
   readonly detail?: string
 }
 
-export interface ShellOnboardingPayload extends ShellPageOptions {}
+export interface ShellOnboardingPayload extends ShellPageOptions {
+  readonly legacyImport?: {
+    readonly sourceDataDir: string | null
+    readonly settingsPath: string
+    readonly estimatedBytes: number
+  } | null
+}
 
 export interface ShellEnterpriseLoginPayload extends ShellPageOptions {
   readonly serverUrl?: string
@@ -37,6 +43,7 @@ export interface ShellUpdatePayload extends ShellPageOptions {
 export interface ShellBootSplashPayload extends ShellPageOptions {
   readonly brandName: string
   readonly version: string
+  readonly statusText?: string
 }
 
 export interface ShellConfirmButton {
@@ -114,29 +121,70 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
   const zh = opts.chinese
   const h = (cn: string, en: string): string => (zh ? cn : en)
   const item = (cn: string, en: string): string => `<li>${CHECK_SVG}<span>${escapeHtml(h(cn, en))}</span></li>`
-  const title = h('欢迎使用 DSH Desktop Pro', 'Welcome to DSH Desktop Pro')
+  const title = h('欢迎使用 DS矩阵', 'Welcome to DSMatrix')
+  const legacy = opts.legacyImport ?? null
+  const formatBytes = (bytes: number): string => {
+    if (bytes <= 0) return zh ? '仅配置' : 'Settings only'
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  }
+  const legacyBanner = legacy
+    ? `<div class="legacy-banner" id="legacy-banner">
+        <div class="legacy-info">
+          <strong>${escapeHtml(h('检测到旧版客户端数据', 'Legacy client installation detected'))}</strong>
+          <span>${escapeHtml(h('可导入原有会话、技能、插件与桌面设置（原目录保持不变）', 'Import existing conversations, skills, plugins, and settings (original directory stays intact)'))}</span>
+        </div>
+        <button id="legacy-open-btn" class="secondary legacy-btn" type="button">${escapeHtml(h('从旧版导入', 'Import from legacy'))}</button>
+      </div>
+      <div class="legacy-confirm" id="legacy-confirm" hidden>
+        <div class="legacy-confirm-head"><strong>${escapeHtml(h('确认从旧版导入', 'Confirm Legacy Import'))}</strong></div>
+        <p class="desc">${escapeHtml(h(
+          '导入前请先退出旧版客户端及正在运行的 dsh CLI / Web。若当前目录已有个人数据，将被备份后替换。',
+          'Quit the legacy client and any running dsh CLI / Web first. Any existing personal data in the new directory will be backed up before replacement.',
+        ))}</p>
+        <div class="legacy-meta">
+          <div><span>${escapeHtml(h('数据来源', 'Source'))}:</span> <code>${escapeHtml(legacy.sourceDataDir ?? legacy.settingsPath)}</code></div>
+          <div><span>${escapeHtml(h('预计占用空间', 'Estimated size'))}:</span> <code>${escapeHtml(formatBytes(legacy.estimatedBytes))}</code></div>
+        </div>
+        <div class="row">
+          <button id="legacy-back-btn" class="secondary" type="button" style="flex:1">${escapeHtml(h('返回', 'Back'))}</button>
+          <button id="legacy-confirm-btn" class="primary" type="button" style="flex:1">${escapeHtml(h('确认导入并继续', 'Import & Continue'))}</button>
+        </div>
+      </div>`
+    : ''
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${hostTokensCss()}
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--dsw-font-family); }
     html, body { height: 100%; }
     body { display: flex; flex-direction: column; min-height: 100vh; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
-    main { flex: 1; display: grid; place-items: center; padding: 28px 24px 16px; }
+    main { flex: 1; display: grid; place-items: center; padding: 24px 24px 12px; }
     .shell { width: min(740px, 100%); }
-    .head { text-align: center; margin-bottom: 22px; }
+    .head { text-align: center; margin-bottom: 18px; }
     .mark { width: 42px; height: 42px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; margin: 0 auto 12px; box-shadow: var(--dsw-elevation-panel); }
     h1 { font-size: 20px; line-height: 28px; font-weight: 600; letter-spacing: -.01em; color: var(--dsw-alias-label-primary); }
     .lead { margin-top: 4px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
-    .card { display: flex; flex-direction: column; background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); padding: 22px 20px 18px; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    .card { display: flex; flex-direction: column; background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); padding: 20px 20px 18px; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     @media (hover: hover) { .card:hover { border-color: var(--dsw-alias-border-selected); } }
     .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
     .badge-icon { width: 34px; height: 34px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; flex: none; }
     .card h2 { font-size: 16px; line-height: 24px; font-weight: 600; color: var(--dsw-alias-label-primary); }
     .desc { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-    ul { list-style: none; margin: 14px 0 18px; display: grid; gap: 8px; flex: 1; }
+    ul { list-style: none; margin: 12px 0 16px; display: grid; gap: 8px; flex: 1; }
     li { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 18px; color: var(--dsw-alias-label-primary); }
     li svg { flex: none; margin-top: 1px; color: var(--dsw-alias-state-success-primary); }
     .card-foot { margin-top: auto; }
+    .legacy-banner { margin-top: 14px; padding: 12px 16px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .legacy-info { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; line-height: 18px; }
+    .legacy-info span { color: var(--dsw-alias-label-secondary); font-size: 12px; }
+    .legacy-btn { width: auto !important; flex: none; padding: 0 16px !important; }
+    .legacy-confirm { margin-top: 14px; padding: 16px 18px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-border-selected); display: flex; flex-direction: column; gap: 10px; }
+    .legacy-confirm[hidden] { display: none; }
+    .legacy-confirm-head { font-size: 14px; line-height: 20px; }
+    .legacy-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 8px 10px; word-break: break-all; }
+    .legacy-meta code { font-family: var(--ds-font-family-code); color: var(--dsw-alias-label-primary); }
+    .row { display: flex; gap: 10px; }
     button { font: inherit; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 20px; cursor: pointer; border-radius: var(--dsw-radius-md); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     button:disabled { opacity: .45; cursor: not-allowed; }
     .primary { display: flex; width: 100%; height: 36px; padding: 0 14px; border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; }
@@ -164,7 +212,7 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
       <h1>${escapeHtml(title)}</h1>
       <p class="lead">${escapeHtml(h('选择使用方式，随时可在桌面设置中切换', 'Choose how to start. Switch any time in Desktop settings.'))}</p>
     </div>
-    <div class="grid">
+    <div class="grid" id="onboarding-grid">
       <section class="card">
         <div class="card-head"><span class="badge-icon">${USER_SVG}</span><h2>${escapeHtml(h('个人使用', 'Personal use'))}</h2></div>
         <p class="desc">${escapeHtml(h('使用个人账号或 API Key，本地即开即用', 'Start locally with your own account or API key'))}</p>
@@ -181,17 +229,18 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
         <ul>
           ${item('自动配置企业模型、工具权限与托管 Python 运行时', 'Managed models, permissions, and Python runtime')}
           ${item('自动同步团队插件、公司 Skill 与 MCP 服务', 'Synced team plugins, company skills, and MCPs')}
-          ${item('与个人数据目录完全隔离，随时可离开', 'Isolated from personal ~/.dsh; leave any time')}
+          ${item('与个人数据目录完全隔离，随时可离开', 'Isolated from personal data; leave any time')}
         </ul>
         <div class="card-foot">
           <div class="join-form">
-            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="https://dsh.example.com" aria-label="${escapeHtml(h('加入地址', 'Join address'))}" />
+            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="https://dsmatrix.example.com" aria-label="${escapeHtml(h('加入地址', 'Join address'))}" />
             <button id="join-btn" class="secondary" type="button">${escapeHtml(h('登录并加入', 'Sign in and join'))}</button>
           </div>
           <p id="join-status" class="status" role="status" aria-live="polite"></p>
         </div>
       </section>
     </div>
+    ${legacyBanner}
   </div></main>
   <footer>
     <button id="quit-btn" class="link" type="button">${escapeHtml(h('退出', 'Quit'))}</button>
@@ -202,30 +251,59 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
     const joinInput = document.getElementById('join-url');
     const joinStatus = document.getElementById('join-status');
     const quitBtn = document.getElementById('quit-btn');
+    const legacyBanner = document.getElementById('legacy-banner');
+    const legacyConfirm = document.getElementById('legacy-confirm');
+    const legacyOpenBtn = document.getElementById('legacy-open-btn');
+    const legacyBackBtn = document.getElementById('legacy-back-btn');
+    const legacyConfirmBtn = document.getElementById('legacy-confirm-btn');
     let busy = false;
+    const setDisabled = (disabled) => {
+      personalBtn.disabled = disabled;
+      joinBtn.disabled = disabled;
+      quitBtn.disabled = disabled;
+      if (legacyOpenBtn) legacyOpenBtn.disabled = disabled;
+      if (legacyBackBtn) legacyBackBtn.disabled = disabled;
+      if (legacyConfirmBtn) legacyConfirmBtn.disabled = disabled;
+    };
     personalBtn.addEventListener('click', () => {
       if (busy) return;
       busy = true;
-      personalBtn.disabled = true;
-      joinBtn.disabled = true;
-      quitBtn.disabled = true;
-      window.dshProShell.invoke('pro-shell:onboarding-choose', 'personal');
+      setDisabled(true);
+      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'personal');
     });
     quitBtn.addEventListener('click', () => {
       if (busy) return;
-      window.dshProShell.invoke('pro-shell:onboarding-choose', 'quit');
+      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'quit');
     });
+    if (legacyOpenBtn && legacyConfirm && legacyBanner) {
+      legacyOpenBtn.addEventListener('click', () => {
+        legacyBanner.hidden = true;
+        legacyConfirm.hidden = false;
+      });
+    }
+    if (legacyBackBtn && legacyConfirm && legacyBanner) {
+      legacyBackBtn.addEventListener('click', () => {
+        legacyConfirm.hidden = true;
+        legacyBanner.hidden = false;
+      });
+    }
+    if (legacyConfirmBtn) {
+      legacyConfirmBtn.addEventListener('click', () => {
+        if (busy) return;
+        busy = true;
+        setDisabled(true);
+        window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'legacy-import');
+      });
+    }
     const submitJoin = async () => {
       if (busy) return;
       const address = joinInput.value.trim();
       busy = true;
-      personalBtn.disabled = true;
-      joinBtn.disabled = true;
-      quitBtn.disabled = true;
+      setDisabled(true);
       joinStatus.className = 'status';
       joinStatus.textContent = ${JSON.stringify(h('正在连接组织并准备登录…', 'Connecting to organisation…'))};
       try {
-        const res = await window.dshProShell.invoke('pro-shell:onboarding-join', address);
+        const res = await window.dsmatrixShell.invoke('pro-shell:onboarding-join', address);
         if (res && res.saved) return;
         if (res && res.cancelled) {
           joinStatus.className = 'status';
@@ -239,9 +317,7 @@ export function renderOnboardingHtml(opts: ShellOnboardingPayload): string {
         joinStatus.textContent = (err && err.message) ? err.message : String(err);
       } finally {
         busy = false;
-        personalBtn.disabled = false;
-        joinBtn.disabled = false;
-        quitBtn.disabled = false;
+        setDisabled(false);
       }
     };
     joinBtn.addEventListener('click', submitJoin);
@@ -264,9 +340,9 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
       </div>
     </div>
     <script>
-      document.getElementById('reset-proxy').addEventListener('click', () => window.dshProShell.invoke('pro-shell:error-action', 'reset-proxy'));
-      document.getElementById('disable-plugins').addEventListener('click', () => window.dshProShell.invoke('pro-shell:error-action', 'disable-plugins'));
-      document.getElementById('diag-or-switch').addEventListener('click', () => window.dshProShell.invoke('pro-shell:error-action', 'diagnostics-or-switch'));
+      document.getElementById('reset-proxy').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'reset-proxy'));
+      document.getElementById('disable-plugins').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'disable-plugins'));
+      document.getElementById('diag-or-switch').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'diagnostics-or-switch'));
     </script>
   </body></html>`
 }
@@ -282,12 +358,12 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
       <h1>${escapeHtml(opts.orgName || (zh ? '连接企业工作区' : 'Connect to Organisation'))}</h1>
       <p>${lockedServer
         ? (zh ? '需要使用组织账号在浏览器中完成登录，以同步企业配置与工作区权限。' : 'Sign in with your organisation account in the browser to sync configuration and workspace access.')
-        : (zh ? '输入企业服务端地址或企业加入链接（dsh-pro://join?...）：' : 'Enter your organisation server URL or join link (dsh-pro://join?...):')}</p>
+        : (zh ? '输入企业服务端地址或企业加入链接（dsmatrix://join?...）：' : 'Enter your organisation server URL or join link (dsmatrix://join?...):')}</p>
       ${opts.error ? `<div class="err">${escapeHtml(opts.error)}</div>` : ''}
       <div class="stack">
         ${lockedServer
           ? `<div class="server-box">${escapeHtml(opts.serverUrl ?? '')}</div>`
-          : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="https://dsh.example.com" />`}
+          : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="https://dsmatrix.example.com" />`}
         <div class="row">
           <button class="primary" style="flex:1" id="connect-btn">${lockedServer ? (zh ? '在浏览器中登录' : 'Sign In in Browser') : (zh ? '连接并登录' : 'Connect & Sign In')}</button>
           ${showPersonal ? `<button id="personal-btn">${zh ? '切换个人模式' : 'Switch to Personal'}</button>` : ''}
@@ -300,12 +376,12 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
       const connect = () => {
         connectBtn.disabled = true;
         const val = input ? input.value.trim() : ${JSON.stringify(opts.serverUrl ?? '')};
-        window.dshProShell.invoke('pro-shell:enterprise-connect', val).finally(() => { connectBtn.disabled = false; });
+        window.dsmatrixShell.invoke('pro-shell:enterprise-connect', val).finally(() => { connectBtn.disabled = false; });
       };
       connectBtn.addEventListener('click', connect);
       if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
       const personalBtn = document.getElementById('personal-btn');
-      if (personalBtn) personalBtn.addEventListener('click', () => window.dshProShell.invoke('pro-shell:enterprise-switch-personal'));
+      if (personalBtn) personalBtn.addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:enterprise-switch-personal'));
     </script>
   </body></html>`
 }
@@ -325,7 +401,7 @@ export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
         ? 'danger'
         : 'secondary'
     const idAttr = index === defaultId ? ' id="default-action"' : ''
-    return `<a role="button" href="dsh-pro-confirm:${String(index)}" class="${cls}"${idAttr}>${escapeHtml(button.label)}</a>`
+    return `<a role="button" href="dsmatrix-confirm:${String(index)}" class="${cls}"${idAttr}>${escapeHtml(button.label)}</a>`
   }).join('')
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -399,12 +475,12 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
       if (installBtn && !installBtn.disabled) {
         installBtn.addEventListener('click', () => {
           installBtn.disabled = true;
-          window.dshProShell.invoke('pro-shell:update-install');
+          window.dsmatrixShell.invoke('pro-shell:update-install');
         });
       }
       const later = document.getElementById('later-btn');
       if (later && !later.disabled) {
-        later.addEventListener('click', () => window.dshProShell.invoke('pro-shell:update-later'));
+        later.addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:update-later'));
       }
     </script>
   </body></html>`
@@ -440,6 +516,6 @@ export function renderBootSplashHtml(opts: ShellBootSplashPayload): string {
     <h1 class="title">${escapeHtml(opts.brandName)}</h1>
     <div class="ver">v${escapeHtml(opts.version)}</div>
     <div class="track"><div class="bar"></div></div>
-    <div class="status">${zh ? '正在启动，请稍候…' : 'Starting up…'}</div>
+    <div class="status">${escapeHtml(opts.statusText || (zh ? '正在启动，请稍候…' : 'Starting up…'))}</div>
   </body></html>`
 }

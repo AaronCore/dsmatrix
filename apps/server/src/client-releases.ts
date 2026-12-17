@@ -1,8 +1,8 @@
 /**
  * Local disk-backed hosting for desktop client installers and auto-generated
- * `latest.json` update feeds, enabling intranet / restricted enterprise
+ * `dsmatrix-latest.json` update feeds, enabling intranet / restricted enterprise
  * environments to keep client versions aligned with the management server.
- * @module @dsh-desktop-pro/server/client-releases
+ * @module @dsmatrix/server/client-releases
  */
 
 import { createHash, randomBytes } from 'node:crypto'
@@ -16,7 +16,7 @@ import {
   CLIENT_UPDATE_PLATFORMS,
   CLIENT_VERSION_RE,
   type ClientUpdatePlatform,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { retryTransaction, type Db } from './db.ts'
 import { HttpError } from './http.ts'
@@ -66,7 +66,7 @@ export function normalizeClientVersion(value: unknown): string {
 export function parseClientInstallerFilename(rawFilename: string): { version: string; platform: ClientUpdatePlatform } | undefined {
   const name = basename(rawFilename.trim())
   const lower = name.toLowerCase()
-  const prefixes = ['dsh-desktop-pro-', 'dsh-desktop-']
+  const prefixes = ['dsmatrix-']
   const prefix = prefixes.find(item => lower.startsWith(item))
   if (prefix === undefined) return undefined
   for (const matcher of FILENAME_PLATFORM_MATCHERS) {
@@ -138,7 +138,7 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
       const stem = clean.slice(0, -meta.ext.length).slice(0, 120)
       return stem + meta.ext
     }
-    return `dsh-desktop-pro-${version}-${meta.defaultSuffix}`
+    return `dsmatrix-${version}-${meta.defaultSuffix}`
   }
 
   function validateRequestedExtension(requested: string | undefined, platform: ClientUpdatePlatform): void {

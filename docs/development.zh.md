@@ -2,15 +2,15 @@
 
 [English](development.md)
 
-本文说明 `dsh-desktop-pro` 基于 `upstream/deepseek-harness` 子模块的源码初始化、构建与验证命令、平台打包及发布流程。桌面端架构与扩展边界见[桌面客户端架构](desktop-client-architecture.zh.md)。
+本文说明 `dsmatrix`（DS矩阵）基于 `upstream/deepseek-harness` 子模块的源码初始化、构建与验证命令、平台打包及发布流程。桌面端架构与扩展边界见[桌面客户端架构](desktop-client-architecture.zh.md)。
 
 ## 从源码初始化与构建
 
 源码开发需要 Node.js `^22.19.0 || >=24.0.0`、Corepack 管理的 [pnpm](https://pnpm.io/) 以及 Git 子模块支持。
 
 ```sh
-git clone --recurse-submodules https://github.com/bruc3van/dsh-desktop-pro.git
-cd dsh-desktop-pro
+git clone --recurse-submodules https://github.com/bruc3van/dsmatrix.git
+cd dsmatrix
 # 若已有仓库未初始化子模块：
 git submodule update --init --recursive
 
@@ -54,7 +54,8 @@ pnpm run check:mac-folder-access        # 验证 macOS 文件夹权限检查辅�
 
 pnpm run check:protocol                 # 协议与 CUA 策略测试
 pnpm run check:enterprise               # 企业对账器与插件策略缓存测试
-pnpm run check:server                   # 服务端集成测试（默认 SQLite，可设 DSH_CHECK_DATABASE_URL）
+pnpm run check:legacy-import            # 客户端旧版导入校验
+pnpm run check:server                   # 服务端集成测试（默认 SQLite，可设 DSMATRIX_CHECK_DATABASE_URL）
 pnpm run check:gateway                  # 模型网关代理测试
 pnpm run check:mcp-gateway              # 远程 MCP 网关测试
 pnpm run check:market                   # 私有插件市场测试
@@ -85,7 +86,7 @@ node scripts/smoke-upstream-desktop.mjs
 
 ### Linux x64
 
-Linux 构建目标为 x64 AppImage 与 DEB（以 Ubuntu 24.04 为基准）。Ubuntu 24.04 默认限制非特权用户命名空间；DEB 包会将 [resources/dsh-desktop-deb.apparmor](../resources/dsh-desktop-deb.apparmor) 打包到 `/opt/DSH Desktop Pro/resources/apparmor-profile`，并在宿主 AppArmor ABI 支持时由 `resources/deb-after-install.sh` 自动安装 `/etc/apparmor.d/dsh-desktop-deb`。
+Linux 构建目标为 x64 AppImage 与 DEB（以 Ubuntu 24.04 为基准）。Ubuntu 24.04 默认限制非特权用户命名空间；DEB 包会将 [resources/dsmatrix-deb.apparmor](../resources/dsmatrix-deb.apparmor) 打包到 `/opt/DSMatrix/resources/apparmor-profile`，并在宿主 AppArmor ABI 支持时由 `resources/deb-after-install.sh` 自动安装 `/etc/apparmor.d/dsmatrix-deb`。
 
 ### macOS 签名证书
 
@@ -97,4 +98,4 @@ pnpm run check:mac-signature
 
 ## 版本发布
 
-推送 `v*` 标签将触发 `.github/workflows/release.yml`：自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟、生成 `SHA256SUMS.txt` 与 `latest.json` 在线更新清单并发布 GitHub Release。
+推送 `v*` 标签将触发 `.github/workflows/release.yml`：自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。

@@ -9,12 +9,12 @@
  *   node scripts/org-key.mjs sign <managed.json> <organization-key.pem> [out]
  *     validates the document and writes it signed (in place unless [out])
  *
- * When organization-keys.json sits beside managed.json, DSH Desktop Pro accepts
+ * When organization-keys.json sits beside managed.json, DSMatrix accepts
  * only a managed.json signed by one of those keys.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { generateOrganizationKey, isSignedDocument, signDocument, validateDesiredState } from '@dsh-desktop-pro/protocol'
+import { generateOrganizationKey, isSignedDocument, signDocument, validateDesiredState } from '@dsmatrix/protocol'
 
 const [command, first, second, third] = process.argv.slice(2)
 const fail = (message) => { console.error(message); process.exit(1) }

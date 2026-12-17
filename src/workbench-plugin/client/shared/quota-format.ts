@@ -2,7 +2,7 @@
  * Pure formatting helpers for employee-facing quota limits and reset times.
  * Keep zero external imports so standalone Settings (`Function.toString()`) and
  * preload UI share the exact same wording without duplicating logic.
- * @module dsh-desktop-pro/quota-format
+ * @module dsmatrix/quota-format
  */
 
 export interface QuotaShape {

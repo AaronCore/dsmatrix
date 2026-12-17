@@ -6,10 +6,10 @@
  * stored event breaks verification from that point on. Events are appended
  * inside a transaction that reads the current tip, so concurrent writers
  * cannot fork the chain.
- * @module @dsh-desktop-pro/server/audit
+ * @module @dsmatrix/server/audit
  */
 
-import { canonicalJson } from '@dsh-desktop-pro/protocol'
+import { canonicalJson } from '@dsmatrix/protocol'
 import { sha256 } from './crypto.ts'
 import { retryTransaction, type Db } from './db.ts'
 

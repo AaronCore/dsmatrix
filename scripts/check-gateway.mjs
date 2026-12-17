@@ -1,5 +1,5 @@
 /**
- * The built-in model gateway (DSH_GATEWAY=direct), end to end: the real
+ * The built-in model gateway (DSMATRIX_GATEWAY=direct), end to end: the real
  * management server on SQLite, a fake OpenAI-compatible upstream, and the
  * desktop client's real ServerSession for sign-in.
  *
@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { validateDesiredState, validateEnrollment } from '@dsh-desktop-pro/protocol'
+import { validateDesiredState, validateEnrollment } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -93,12 +93,12 @@ await new Promise(resolve => vendor.listen(0, '127.0.0.1', resolve))
 const vendorUrl = 'http://127.0.0.1:' + String(vendor.address().port) + '/v1'
 
 const config = loadConfig({
-  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret',
-  DSH_GATEWAY: 'direct', DSH_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstream.address().port) + '/v1', DSH_UPSTREAM_KEY: 'sk-real-upstream',
+  DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_GATEWAY: 'direct', DSMATRIX_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstream.address().port) + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-real-upstream',
 })
-// DSH_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (an empty database).
-const app = await createApp({ config, db: await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
+// DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (an empty database).
+const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
 const base = await app.listen()
 config.publicUrl = base
 
@@ -131,7 +131,7 @@ try {
   await admin('PUT', '/admin/api/catalog/models/deepseek-chat', { name: 'DeepSeek Chat', upstreamId: 'default', upstreamModel: 'deepseek-chat', prices: { input: null, output: null } })
   await admin('PUT', '/admin/api/catalog/models/deepseek-reasoner', { name: 'DeepSeek Reasoner', upstreamId: 'default', upstreamModel: 'deepseek-reasoner', prices: { input: null, output: null } })
   const profile = (await admin('POST', '/admin/api/profiles', { name: 'Company', spec: {
-    models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } }, default: { provider: 'company', model: 'deepseek-chat' } },
+    models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } }, default: { provider: 'company', model: 'deepseek-chat' } },
   } })).body
   await admin('POST', '/admin/api/bindings', { profileId: profile.id, targetType: 'tenant' })
 
@@ -139,8 +139,8 @@ try {
   const session = new ServerSession({ enrollment, home: join(work, 'alice'), secrets: PLAIN_CODEC, openBrowser: browserFor('alice@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await session.signIn()
   const state = await session.fetchDesiredState()
-  const key = state.credentials.DSH_ORG_GATEWAY_KEY
-  assert.match(key, /^sk-dsh-/, 'a personal key of the built-in gateway is delivered')
+  const key = state.credentials.DSMATRIX_ORG_GATEWAY_KEY
+  assert.match(key, /^sk-dsmatrix-/, 'a personal key of the built-in gateway is delivered')
   assert.equal(JSON.stringify(state).includes('sk-real-upstream'), false, 'the upstream key never reaches the client')
   const stored = await app.store.db.all('SELECT key_hash FROM proxy_keys')
   assert.equal(stored.length, 1)
@@ -163,9 +163,9 @@ try {
   const refused = await llm(key, 'chat/completions', { model: 'gpt-secret', messages: [] })
   assert.equal(refused.status, 400)
   assert.equal((await refused.json()).error.type, 'model_not_allowed')
-  assert.equal((await llm('sk-dsh-forged', 'chat/completions', { model: 'deepseek-chat' })).status, 401)
+  assert.equal((await llm('sk-dsmatrix-forged', 'chat/completions', { model: 'deepseek-chat' })).status, 401)
   // A profile change applies to the next request, without reissuing keys.
-  await admin('PUT', '/admin/api/profiles/' + profile.id, { spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] } } } } })
+  await admin('PUT', '/admin/api/profiles/' + profile.id, { spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] } } } } })
   const reasoned = await llm(key, 'chat/completions', { model: 'deepseek-reasoner', messages: [] })
   assert.equal(reasoned.status, 200)
   // The gateway records a request before it ends the response, not before it
@@ -210,7 +210,7 @@ try {
   assert.deepEqual((await admin('POST', '/admin/api/catalog/upstreams/' + added.id + '/test')).body.models, ['vendor-model', 'vendor-mini'])
   await admin('PUT', '/admin/api/catalog/models/company-chat', { name: 'Company chat', upstreamId: added.id, upstreamModel: 'vendor-model', prices: { input: 2, output: 8, cacheRead: 0.5 } })
   await admin('PUT', '/admin/api/catalog/models/cheap', { name: 'Cheap', upstreamId: added.id, upstreamModel: 'vendor-mini', prices: { input: 1, output: 2 } })
-  await admin('PUT', '/admin/api/profiles/' + profile.id, { spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }] } } } } })
+  await admin('PUT', '/admin/api/profiles/' + profile.id, { spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }] } } } } })
   const routed = await llm(key, 'chat/completions', { model: 'company-chat', messages: [{ role: 'user', content: 'hi' }] })
   assert.equal(routed.status, 200)
   await routed.text()
@@ -250,7 +250,7 @@ try {
   const fell = await llm(key, 'chat/completions', { model: 'company-chat', messages: [] })
   assert.equal(fell.status, 200)
   await fell.text()
-  assert.equal(fell.headers.get('x-dsh-fallback-model'), 'cheap')
+  assert.equal(fell.headers.get('x-dsmatrix-fallback-model'), 'cheap')
   assert.equal(vendorSeen.at(-1).model, 'vendor-mini', 'a spent fallback limit sends the request to the cheaper model')
   assert.equal((await admin('GET', '/admin/api/usage/requests?limit=1')).body[0].fallback_from, 'company-chat')
   const own = (await admin('POST', '/admin/api/quotas', { scopeType: 'user', scopeId: person.id, period: 'day', metric: 'cost', amount: 0.001, action: 'block' })).body
@@ -453,7 +453,7 @@ try {
       spec: {
         models: {
           providers: {
-            company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }] },
+            company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }] },
             custom: { api: 'openai-completions', baseURL: vendorUrl, models: [{ id: 'custom-vision', name: 'Custom Vision', input: ['text', 'image'], reasoningEfforts: { off: null, low: 'low' } }] },
           },
         },
@@ -471,7 +471,7 @@ try {
     await admin('DELETE', '/admin/api/catalog/upstreams/' + dupUpstream.body.id)
     await admin('PATCH', '/admin/api/catalog/upstreams/' + added.id, { name: 'Vendor' })
     await admin('PUT', '/admin/api/profiles/' + profile.id, {
-      spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }] } } } },
+      spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }] } } } },
     })
 
     // Migration 17 backfills input_modalities and reasoning_efforts from legacy tags.
@@ -504,7 +504,7 @@ try {
   await admin('PATCH', '/admin/api/organization', { maxDevicesPerUser: 2 })
   const laptop = new ServerSession({ enrollment, home: join(work, 'alice-laptop'), secrets: PLAIN_CODEC, openBrowser: browserFor('alice@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await laptop.signIn()
-  const laptopKey = (await laptop.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+  const laptopKey = (await laptop.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
   assert.notEqual(laptopKey, key, 'a second device gets its own key')
   await admin('POST', '/admin/api/devices/' + session.deviceId() + '/revoke')
   assert.equal((await llm(key, 'chat/completions', { model: 'deepseek-chat', messages: [] })).status, 401, 'a revoked device key stops working at once')
@@ -523,7 +523,7 @@ try {
   assert.ok((await admin('GET', '/admin/api/me')).body.organization.revision > revBeforeDelete, 'deleting a catalog model bumps revision')
 
   // Uncatalogued model listed in profile must be refused cleanly rather than falling back unpriced.
-  await admin('PUT', '/admin/api/profiles/' + profile.id, { spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }, { id: 'ghost-model' }] } } } } })
+  await admin('PUT', '/admin/api/profiles/' + profile.id, { spec: { models: { providers: { company: { api: 'openai-completions', baseURL: me.gatewayUrl, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }, { id: 'company-chat' }, { id: 'ghost-model' }] } } } } })
   const listedIds = (await (await llm(laptopKey, 'models')).json()).data.map(m => m.id)
   assert.equal(listedIds.includes('ghost-model'), false, 'FIX-009: /llm/v1/models excludes models not in catalog')
   const ghostRes = await llm(laptopKey, 'chat/completions', { model: 'ghost-model', messages: [{ role: 'user', content: 'hi' }] })
@@ -570,12 +570,12 @@ try {
 
   // Gateway stream idle timeout: config validation, header timeout, mid-stream idle timeout, and per-chunk reset.
   {
-    assert.equal(config.gateway.streamIdleTimeoutMs, 300_000, 'default DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS aligns with llm-pi-ai (300000ms)')
+    assert.equal(config.gateway.streamIdleTimeoutMs, 300_000, 'default DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS aligns with llm-pi-ai (300000ms)')
     for (const invalidTimeout of ['0', '-1', 'abc', '2147483648']) {
       assert.throws(() => loadConfig({
-        DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40),
-        DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS: invalidTimeout,
-      }), /DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS/)
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40),
+        DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS: invalidTimeout,
+      }), /DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS/)
     }
 
     const idleUpstream = createServer((req, res) => {
@@ -621,10 +621,10 @@ try {
     })
     await new Promise(resolve => idleUpstream.listen(0, '127.0.0.1', resolve))
     const idleConfig = loadConfig({
-      DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-      DSH_TENANT_ID: 'idle-acme', DSH_TENANT_NAME: 'Idle Acme', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'idle-bootstrap',
-      DSH_GATEWAY: 'direct', DSH_GATEWAY_MAX_CONCURRENT: '1', DSH_GATEWAY_STREAM_IDLE_TIMEOUT_MS: '180',
-      DSH_UPSTREAM_URL: 'http://127.0.0.1:' + String(idleUpstream.address().port) + '/v1', DSH_UPSTREAM_KEY: 'sk-idle-upstream',
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+      DSMATRIX_TENANT_ID: 'idle-acme', DSMATRIX_TENANT_NAME: 'Idle Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'idle-bootstrap',
+      DSMATRIX_GATEWAY: 'direct', DSMATRIX_GATEWAY_MAX_CONCURRENT: '1', DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS: '180',
+      DSMATRIX_UPSTREAM_URL: 'http://127.0.0.1:' + String(idleUpstream.address().port) + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-idle-upstream',
     })
     const idleApp = await createApp({ config: idleConfig, db: await openDb('sqlite:' + join(work, 'idle-server.sqlite')) })
     try {
@@ -640,7 +640,7 @@ try {
       await idleAdmin('POST', '/admin/api/users', { name: 'Bob', email: 'bob@acme.example' })
       await idleAdmin('PUT', '/admin/api/catalog/models/deepseek-chat', { name: 'DeepSeek Chat', upstreamId: 'default', upstreamModel: 'deepseek-chat', prices: { input: null, output: null } })
       const idleProfile = (await idleAdmin('POST', '/admin/api/profiles', { name: 'Idle Profile', spec: {
-        models: { providers: { company: { api: 'openai-completions', baseURL: idleBase + '/llm/v1', credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } } },
+        models: { providers: { company: { api: 'openai-completions', baseURL: idleBase + '/llm/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } } },
       } })).body
       await idleAdmin('POST', '/admin/api/bindings', { profileId: idleProfile.id, targetType: 'tenant' })
       const idleEnrollment = validateEnrollment((await idleAdmin('GET', '/admin/api/enrollment')).body).value
@@ -654,7 +654,7 @@ try {
         },
       })
       await idleSession.signIn()
-      const bobKey = (await idleSession.fetchDesiredState()).credentials.DSH_ORG_GATEWAY_KEY
+      const bobKey = (await idleSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
       const bobLlm = (content) => fetch(idleBase + '/llm/v1/chat/completions', {
         method: 'POST',
         headers: { authorization: 'Bearer ' + bobKey, 'content-type': 'application/json' },

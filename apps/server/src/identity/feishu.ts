@@ -10,7 +10,7 @@
  *   organisation's own apps and needing no extra permission. Feishu documents
  *   e-mail and mobile as admin-entered and unverified, so they never identify
  *   anyone here.
- * @module @dsh-desktop-pro/server/identity/feishu
+ * @module @dsmatrix/server/identity/feishu
  */
 
 import { cachedToken, callJson, IdentityError, type DirectoryConnector, type DirectorySnapshot, type DirectoryUser, type SignInConnector } from './types.ts'

@@ -44,12 +44,12 @@ async function standIn(routes) {
 
 async function startServer(env, name) {
   const config = loadConfig({
-    DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-    DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_GATEWAY: 'none', DSH_BOOTSTRAP_TOKEN: 'boot',
-    DSH_DIRECTORY_MAX_DISABLE_PERCENT: '20', ...env,
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+    DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_GATEWAY: 'none', DSMATRIX_BOOTSTRAP_TOKEN: 'boot',
+    DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT: '20', ...env,
   })
-  // DSH_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (needs an empty database per platform; see CI).
-  const database = process.env.DSH_CHECK_DATABASE_URL === undefined ? 'sqlite:' + join(work, name + '.sqlite') : process.env.DSH_CHECK_DATABASE_URL.replace(/\/[^/]*$/, '/check_directory_' + name)
+  // DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (needs an empty database per platform; see CI).
+  const database = process.env.DSMATRIX_CHECK_DATABASE_URL === undefined ? 'sqlite:' + join(work, name + '.sqlite') : process.env.DSMATRIX_CHECK_DATABASE_URL.replace(/\/[^/]*$/, '/check_directory_' + name)
   const app = await createApp({ config, db: await openDb(database) })
   // The checks drive every run themselves.
   await app.directory.stop()
@@ -69,7 +69,7 @@ async function signIn(base) {
   const verifier = randomBytes(32).toString('base64url')
   const authorize = new URL(base + '/v1/auth/authorize')
   authorize.search = new URLSearchParams({
-    client_id: 'dsh-desktop-pro', response_type: 'code', code_challenge_method: 'S256', state: 'xyz',
+    client_id: 'dsmatrix', response_type: 'code', code_challenge_method: 'S256', state: 'xyz',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), redirect_uri: 'http://127.0.0.1:5599/callback',
   }).toString()
   let response = await fetch(authorize, { redirect: 'manual' })
@@ -199,7 +199,7 @@ try {
   })
   console.log('✓ wecom: visible-range failures are explained with the exact console action')
 
-  const fs1 = await startServer({ DSH_DIRECTORY: 'feishu', FEISHU_APP_ID: 'cli_test', FEISHU_APP_SECRET: 'feishu-secret', FEISHU_API_URL: feishuApi.url, FEISHU_ACCOUNTS_URL: feishuAccounts.url }, 'feishu')
+  const fs1 = await startServer({ DSMATRIX_DIRECTORY: 'feishu', FEISHU_APP_ID: 'cli_test', FEISHU_APP_SECRET: 'feishu-secret', FEISHU_API_URL: feishuApi.url, FEISHU_ACCOUNTS_URL: feishuAccounts.url }, 'feishu')
   servers.push(fs1.app)
   const { app } = fs1
 
@@ -353,7 +353,7 @@ try {
   })
   servers.push(dingApi.server, dingOapi.server, dingLogin.server)
   const dt = await startServer({
-    DSH_DIRECTORY: 'dingtalk', DINGTALK_CLIENT_ID: 'ding-client', DINGTALK_CLIENT_SECRET: 'ding-secret', DINGTALK_CORP_ID: 'ding-acme',
+    DSMATRIX_DIRECTORY: 'dingtalk', DINGTALK_CLIENT_ID: 'ding-client', DINGTALK_CLIENT_SECRET: 'ding-secret', DINGTALK_CORP_ID: 'ding-acme',
     DINGTALK_API_URL: dingApi.url, DINGTALK_OAPI_URL: dingOapi.url, DINGTALK_LOGIN_URL: dingLogin.url,
   }, 'dingtalk')
   servers.push(dt.app)
@@ -399,7 +399,7 @@ try {
     },
   })
   servers.push(wecomApi.server, wecomLogin.server)
-  const wc = await startServer({ DSH_DIRECTORY: 'wecom', WECOM_CORP_ID: 'ww-acme', WECOM_AGENT_ID: '1000002', WECOM_SECRET: 'wecom-secret', WECOM_API_URL: wecomApi.url, WECOM_LOGIN_URL: wecomLogin.url }, 'wecom')
+  const wc = await startServer({ DSMATRIX_DIRECTORY: 'wecom', WECOM_CORP_ID: 'ww-acme', WECOM_AGENT_ID: '1000002', WECOM_SECRET: 'wecom-secret', WECOM_API_URL: wecomApi.url, WECOM_LOGIN_URL: wecomLogin.url }, 'wecom')
   servers.push(wc.app)
   assert.equal((await wc.admin('POST', '/admin/api/identity/directory/sync', {})).body.status, 'applied')
   const wecomDepartments = await wc.app.store.departments()

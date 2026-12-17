@@ -7,19 +7,16 @@ import { BUNDLED_PLUGIN_NAME } from './bundled-market/index.ts'
 
 export const PRO_WELCOME_BRAND_SVG = `<svg width="472" height="40" viewBox="0 0 472 40" fill="none" xmlns="http://www.w3.org/2000/svg">
 <style>
-  :root { --pro-fg: #0f1115; --pro-inv: #ffffff; }
+  :root { --pro-fg: #0f1115; }
   @media (prefers-color-scheme: dark) {
-    :root { --pro-fg: #f9fafb; --pro-inv: #151517; }
+    :root { --pro-fg: #f9fafb; }
   }
   .pro-title { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", sans-serif; font-size: 20px; font-weight: 700; fill: var(--pro-fg); }
-  .pro-badge-text { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; fill: var(--pro-inv); }
 </style>
-<g transform="translate(132, 4) scale(0.64)">
+<g transform="translate(158, 4) scale(0.64)">
   <path d="${PRO_BRAND_MARK_PATH}" fill="var(--pro-fg)"/>
 </g>
-<text x="172" y="27" class="pro-title">DSH Desktop</text>
-<rect x="302" y="11" width="38" height="19" rx="4" fill="var(--pro-fg)"/>
-<text x="321" y="24.5" text-anchor="middle" class="pro-badge-text">PRO</text>
+<text x="198" y="27" class="pro-title">DSMatrix</text>
 </svg>
 `
 

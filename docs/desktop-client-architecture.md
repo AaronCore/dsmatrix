@@ -4,7 +4,7 @@
 
 ## Overview
 
-`dsh-desktop-pro` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app GitHub updater, and tray/dock controls live in a decoupled extension layer (`src/pro/` + `src/workbench-plugin/`) connected through seven minimal, audited upstream patches (`upstream-patches/`).
+`dsmatrix` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app GitHub updater, and tray/dock controls live in a decoupled extension layer (`src/pro/` + `src/workbench-plugin/`) connected through seven minimal, audited upstream patches (`upstream-patches/`).
 
 ```mermaid
 flowchart LR
@@ -35,10 +35,10 @@ flowchart LR
    - Bundled separately with `esbuild` into `.build/pro-extension.mjs`, `.build/pro-preload.cjs`, `.build/pro-shell-preload.cjs`, and `.build/policy-plugin.mjs`.
    - Must not import `upstream/deepseek-harness` or `@deepseek-ai/*` modules (`scripts/upstream-check.mjs` enforces this boundary).
    - Owns:
-     - `data-home.ts`, `client-settings.ts`, `tray-and-dock.ts`, `resources.ts`, `ipc-validation.ts`: Pro data directory defaults (`~/.bruc3van-dsh-desktop` or `DSH_DESKTOP_HOME`), tray toggle, dock/menu customization, IPC sender/payload validation, and legacy runtime cleanup.
-     - `migration/web-to-desktop.ts`: one-time idempotent migration from legacy `profiles/web` (preserving `.dsh-desktop-migrated-from-web` sentinel) to upstream's `profiles/desktop` layout, stripping stale pre-migration packages while preserving user workspace data and history.
+     - `data-home.ts`, `client-settings.ts`, `tray-and-dock.ts`, `resources.ts`, `ipc-validation.ts`: client data directory defaults (`~/.dsmatrix` or `DSMATRIX_HOME`), tray toggle, dock/menu customization, IPC sender/payload validation, and legacy runtime cleanup.
+     - `migration/`: `web-to-desktop.ts` (one-time idempotent migration from `profiles/web` using `.dsmatrix-migrated-from-web.json`) and `legacy-import.ts` (explicit manual import from legacy DSH Desktop Pro installs).
      - `enterprise/` + `security/`: file/server/SSO desired-state reconciliation targeting `profiles/desktop`, `LOCKED_PATCH_IDS` including optional `cua.disabled` policy (`ui-cua` / `cua-runtime`), HMAC-authenticated `DSH_DESKTOP_PLUGIN_POLICY` cache, fail-closed `secret-codec.ts` (`mac-keychain.ts` / `safeStorage`), and `mac-folder-access.ts`.
-     - `network/`, `agent-runtime/`, `bundled-market/`, `updater/`, `shell-pages/`: enterprise HTTP proxy/NO_PROXY injection, bundled Agent Python runtime setup, DSH Market Pro overlay, HTTPS + SHA-256 verified GitHub `latest.json` updater flow, and auxiliary shell pages.
+     - `network/`, `agent-runtime/`, `bundled-market/`, `updater/`, `shell-pages/`: enterprise HTTP proxy/NO_PROXY injection, bundled Agent Python runtime setup, DSH Market Pro overlay, HTTPS + SHA-256 verified GitHub `dsmatrix-latest.json` updater flow, and auxiliary shell pages.
 
 4. **Single Extended Runtime (`primary-runtime`)**
    - Packaging extends one `primary-runtime` tree with locked Python and Node office dependencies from `runtime-packs/agent/requirements.lock` and `runtime-packs/agent/pnpm-lock.yaml` via `scripts/extend-primary-runtime.mjs`; Pro resources (`policy-plugin.mjs`, `workbench-plugin`, `pro-overlay.patch.yml`, `bundled-plugins`) are bundled into the app resources directory by `scripts/pro-builder-overlay.mjs`.

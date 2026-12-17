@@ -26,7 +26,7 @@ const {
 const { EN } = await import('../apps/console/i18n-en.js')
 const {
   ALLOWED_SVG_ATTRS, ALLOWED_SVG_ELEMENTS, MAX_SVG_DEPTH, MODEL_INPUT_MODALITIES, MODEL_REASONING_LEVELS, validateProfileSpec,
-} = await import('@dsh-desktop-pro/protocol')
+} = await import('@dsmatrix/protocol')
 const { CATALOG_MODEL_ID: SERVER_CATALOG_MODEL_ID } = await import('../apps/server/src/metering.ts')
 const {
   ALLOWED_SVG_ATTRS: CONSOLE_SVG_ATTRS, ALLOWED_SVG_ELEMENTS: CONSOLE_SVG_ELEMENTS, MAX_SVG_DEPTH: CONSOLE_MAX_SVG_DEPTH,
@@ -142,7 +142,7 @@ const mockCatalogModels = [
   { id: 'disabled-model', name: 'Disabled', upstreamId: 'up_1', input: ['text'], reasoningEfforts: null, recommended: true, enabled: false },
 ]
 const mockCatalog = { upstreams: [{ id: 'up_1', name: 'DeepSeek' }, { id: 'up_2', name: 'Kimi' }], models: mockCatalogModels }
-const directCtx = { me: { gateway: 'direct', gatewayUrl: 'https://gw.example.com/llm/v1', gatewayCredential: 'DSH_ORG_GATEWAY_KEY' } }
+const directCtx = { me: { gateway: 'direct', gatewayUrl: 'https://gw.example.com/llm/v1', gatewayCredential: 'DSMATRIX_ORG_GATEWAY_KEY' } }
 
 const flashSpec = guessModelSpec('deepseek-flash')
 assert.deepEqual(flashSpec.input, ['text', 'image'])
@@ -172,7 +172,7 @@ assert.deepEqual(createdRoute.route.models.find(m => m.id === 'kimi-k2.5')?.reas
 assert.equal(companyModelRoute({ me: { gateway: 'litellm' } }, mockCatalog, []), undefined)
 assert.equal(companyModelRoute(directCtx, { upstreams: [{ id: 'up_1', name: 'DeepSeek' }], models: [] }, []), undefined)
 const existingKeyRoute = companyModelRoute(directCtx, mockCatalog, [
-  { spec: { models: { providers: { 'org-gateway-existing': { baseURL: 'https://gw.example.com/llm/v1/', credential: 'DSH_ORG_GATEWAY_KEY', models: [] } } } } },
+  { spec: { models: { providers: { 'org-gateway-existing': { baseURL: 'https://gw.example.com/llm/v1/', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [] } } } } },
 ])
 assert.equal(existingKeyRoute.key, 'org-gateway-existing')
 
@@ -279,7 +279,7 @@ assert.equal(safeHttpUrl('https://example.com'), 'https://example.com')
 console.log('✓ safeHttpUrl keeps http(s) hrefs and drops javascript/data/protocol-relative URLs')
 
 for (const key of [
-  'Agent 运行环境',
+  '智能体环境',
   '64 位十六进制 SHA-256（留空则使用客户端内置包）',
   '可选，例如 https://intranet.example.com/runtime.zip',
   'SHA-256 必须是 64 位十六进制字符',
@@ -317,11 +317,11 @@ assert.match(timestamp(Date.parse('2026-12-11T00:05:09Z'), 'Invalid/Zone'), /^\d
 console.log('✓ request detail timestamp formatter renders exact YYYY-MM-DD HH:mm:ss in server time zone')
 
 // Requirement 1: Client installer filename detection & fleet coverage check.
-assert.deepEqual(parseInstallerFilename('dsh-desktop-pro-0.11.0-win-x64.exe'), { version: '0.11.0', platform: 'win-x64' })
-assert.deepEqual(parseInstallerFilename('dsh-desktop-pro-0.11.0-mac-arm64.dmg'), { version: '0.11.0', platform: 'mac-arm64' })
-assert.deepEqual(parseInstallerFilename('dsh-desktop-pro-0.11.0-mac-x64.dmg'), { version: '0.11.0', platform: 'mac-x64' })
-assert.deepEqual(parseInstallerFilename('dsh-desktop-pro-0.11.0-linux-amd64.deb'), { version: '0.11.0', platform: 'linux-deb-x64' })
-assert.deepEqual(parseInstallerFilename('dsh-desktop-pro-0.11.0-linux-x86_64.AppImage'), { version: '0.11.0', platform: 'linux-x64' })
+assert.deepEqual(parseInstallerFilename('dsmatrix-0.11.0-win-x64.exe'), { version: '0.11.0', platform: 'win-x64' })
+assert.deepEqual(parseInstallerFilename('dsmatrix-0.11.0-mac-arm64.dmg'), { version: '0.11.0', platform: 'mac-arm64' })
+assert.deepEqual(parseInstallerFilename('dsmatrix-0.11.0-mac-x64.dmg'), { version: '0.11.0', platform: 'mac-x64' })
+assert.deepEqual(parseInstallerFilename('dsmatrix-0.11.0-linux-amd64.deb'), { version: '0.11.0', platform: 'linux-deb-x64' })
+assert.deepEqual(parseInstallerFilename('dsmatrix-0.11.0-linux-x86_64.AppImage'), { version: '0.11.0', platform: 'linux-x64' })
 assert.deepEqual(parseInstallerFilename('custom-company-build.exe'), { version: '', platform: 'win-x64' })
 assert.equal(parseInstallerFilename('notes.txt'), undefined)
 

@@ -1,6 +1,6 @@
 /**
  * The HTTP application: client API, sign-in pages, admin API and console.
- * @module @dsh-desktop-pro/server/app
+ * @module @dsmatrix/server/app
  */
 
 import { readFileSync } from 'node:fs'
@@ -10,9 +10,9 @@ import { extname, join, normalize, sep } from 'node:path'
 import { createPublicKey } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
-  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, keyFingerprint, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 import { appendAuditInTransaction, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
@@ -69,10 +69,10 @@ function normalizeOidcIssuer(value: string): string | undefined {
   return url.href.replace(/\/$/, '')
 }
 
-const CONSOLE_COOKIE = 'dsh_console'
-const AUTH_AUDIENCE_COOKIE = 'dsh_auth_aud'
-const AUTH_FLOW_COOKIE = 'dsh_auth_flow'
-const LANG_COOKIE = 'dsh_lang'
+const CONSOLE_COOKIE = 'dsmatrix_console'
+const AUTH_AUDIENCE_COOKIE = 'dsmatrix_auth_aud'
+const AUTH_FLOW_COOKIE = 'dsmatrix_auth_flow'
+const LANG_COOKIE = 'dsmatrix_lang'
 
 export const SERVER_VERSION: string = (() => {
   try {
@@ -104,7 +104,7 @@ export interface App {
   clientReleases: ClientReleaseStore
   auth: Auth
   composer: Composer
-  /** The upstream directory sync, when DSH_DIRECTORY is set. */
+  /** The upstream directory sync, when DSMATRIX_DIRECTORY is set. */
   directory: DirectorySync | undefined
   signInSummary(): Promise<StartupSignInSummary>
   listen(): Promise<string>
@@ -116,17 +116,17 @@ const EMAIL = /^[^@\s]+@[^@\s]+$/
 
 /** Chinese wording for the reasons a browser sign-in step can stop; other codes keep their own message. */
 const SIGN_IN_ERRORS_ZH: Record<string, string> = {
-  not_a_member: '你的账号还没有开通 DSH Desktop Pro，请联系公司 IT 管理员添加。',
-  user_disabled: '你的 DSH Desktop Pro 账号已被停用，请联系公司 IT 管理员。',
+  not_a_member: '你的账号还没有开通 DS矩阵，请联系公司 IT 管理员添加。',
+  user_disabled: '你的 DS矩阵 账号已被停用，请联系公司 IT 管理员。',
   not_an_administrator: '只有管理员和审计员可以打开控制台。',
-  login_expired: '这个登录链接已过期，请回到 DSH Desktop Pro 重新点击登录。',
-  login_state: '登录步骤不完整，请回到 DSH Desktop Pro 重新点击登录。',
+  login_expired: '这个登录链接已过期，请回到 DS矩阵 重新点击登录。',
+  login_state: '登录步骤不完整，请回到 DS矩阵 重新点击登录。',
   idp_error: '公司登录系统拒绝了这次登录，请重试，或联系公司 IT 管理员。',
   idp_token: '公司登录系统没有返回登录凭据，请稍后重试，或联系公司 IT 管理员。',
-  idp_nonce: '登录校验没有通过，请回到 DSH Desktop Pro 重新点击登录。',
+  idp_nonce: '登录校验没有通过，请回到 DS矩阵 重新点击登录。',
   oidc_disabled: '这台服务端没有配置公司登录，请联系公司 IT 管理员。',
   idp_disabled: '这台服务端没有开启这种登录方式，请联系公司 IT 管理员。',
-  idp_refused: '登录被取消或被拒绝，请回到 DSH Desktop Pro 重新点击登录。',
+  idp_refused: '登录被取消或被拒绝，请回到 DS矩阵 重新点击登录。',
   idp_unreachable: '暂时连不上公司的登录服务，请稍后重试。',
   not_in_directory: '你的账号不在这台服务端同步的公司通讯录里。如果刚入职，请等几分钟再试，或联系公司 IT 管理员。',
   wrong_organization: '你登录的不是本公司的账号，请切换到公司账号后重试。',
@@ -194,6 +194,41 @@ export async function createApp(options: AppOptions): Promise<App> {
   const fetchImpl = options.fetchImpl ?? fetch
   await migrate(db)
   const sealer = createSealer(config.secret)
+
+  // Verify existing org_keys BEFORE ensureTenant creates a fresh tenant or key.
+  const tenantOrgKeyRows = await db.all<{ private_key_sealed: string }>(
+    'SELECT private_key_sealed FROM org_keys WHERE tenant_id = $1 ORDER BY active DESC',
+    [config.tenant.id],
+  )
+  if (tenantOrgKeyRows.length > 0) {
+    for (const row of tenantOrgKeyRows) {
+      try {
+        sealer.open(row.private_key_sealed)
+      } catch {
+        throw new Error(
+          'Existing organisation signing key could not be decrypted with the current DSMATRIX_SERVER_SECRET. '
+          + 'If upgrading from a legacy database, run: docker compose run --rm server node src/migrate-legacy.ts',
+        )
+      }
+    }
+  } else {
+    const otherOrgKey = await db.get<{ tenant_id: string; private_key_sealed: string }>(
+      'SELECT tenant_id, private_key_sealed FROM org_keys LIMIT 1',
+    )
+    if (otherOrgKey !== undefined) {
+      try {
+        sealer.open(otherOrgKey.private_key_sealed)
+      } catch {
+        throw new Error(
+          `Database already contains an undecryptable organisation signing key for tenant "${otherOrgKey.tenant_id}" `
+          + `(configured DSMATRIX_TENANT_ID is "${config.tenant.id}"). `
+          + 'Verify DSMATRIX_TENANT_ID and DSMATRIX_SERVER_SECRET, or if upgrading from a legacy database run: '
+          + 'docker compose run --rm server node src/migrate-legacy.ts',
+        )
+      }
+    }
+  }
+
   const store = createStore(db, config.tenant.id, sealer)
   await store.ensureTenant(config.tenant.name, { passwordLoginEnabled: config.passwordLogin })
 
@@ -276,7 +311,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     && !config.devLogin
     && !initialBootstrapOpen
   ) {
-    throw new Error('configure a sign-in: DSH_DIRECTORY (feishu, dingtalk, wecom), OIDC_ISSUER, DSH_PASSWORD_LOGIN=1, DSH_BOOTSTRAP_TOKEN for first-time console setup, or DSH_DEV_LOGIN=1 for evaluation')
+    throw new Error('configure a sign-in: DSMATRIX_DIRECTORY (feishu, dingtalk, wecom), OIDC_ISSUER, DSMATRIX_PASSWORD_LOGIN=1, DSMATRIX_BOOTSTRAP_TOKEN for first-time console setup, or DSMATRIX_DEV_LOGIN=1 for evaluation')
   }
   const market = createMarket(db, store.tenantId, config, fetchImpl, sealer)
   const runtimePacks = createRuntimePackStore(db, store.tenantId, config)
@@ -416,14 +451,14 @@ export async function createApp(options: AppOptions): Promise<App> {
     const zh = lang === 'zh'
     setCookie(res, AUTH_AUDIENCE_COOKIE, 'client', { secure: secureCookies, maxAge: 600 })
     const redirectUri = url.searchParams.get('redirect_uri') ?? ''
-    if (url.searchParams.get('client_id') !== 'dsh-desktop-pro' || !isLoopbackRedirect(redirectUri)) {
+    if (url.searchParams.get('client_id') !== OAUTH_CLIENT_ID || !isLoopbackRedirect(redirectUri)) {
       // Never redirect to an unverified address: show the error here.
-      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '请回到 DSH Desktop Pro，从客户端里点击登录。' : 'Go back to DSH Desktop Pro and sign in from there.', host()))
+      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '请回到 DS矩阵，从客户端里点击登录。' : 'Go back to DSMatrix and sign in from there.', host()))
       return
     }
     if (url.searchParams.get('response_type') !== 'code' || url.searchParams.get('code_challenge_method') !== 'S256'
       || (url.searchParams.get('code_challenge') ?? '').length < 43) {
-      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '这个客户端版本发起的登录请求不完整（缺少 PKCE），请更新 DSH Desktop Pro 后重试。' : 'This client sent an incomplete request (PKCE is missing). Update DSH Desktop Pro and try again.', host()))
+      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '这个客户端版本发起的登录请求不完整（缺少 PKCE），请更新 DS矩阵 后重试。' : 'This client sent an incomplete request (PKCE is missing). Update DSMatrix and try again.', host()))
       return
     }
     const flow = await auth.startFlow('client', { redirect: redirectUri, state: url.searchParams.get('state') ?? '', challenge: url.searchParams.get('code_challenge') ?? '' })
@@ -2053,7 +2088,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       detail: { format, rows: allEvents.length },
     })
     if (format === 'json') {
-      const file = 'dsh-audit-' + dayTag + '.json'
+      const file = 'dsmatrix-audit-' + dayTag + '.json'
       const body = JSON.stringify({
         exportedAt: new Date().toISOString(),
         organization: { id: tenant.id, name: tenant.name },
@@ -2068,7 +2103,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       ctx.res.end(body)
       return
     }
-    const file = 'dsh-audit-' + dayTag + '.csv'
+    const file = 'dsmatrix-audit-' + dayTag + '.csv'
     const header = ['seq', 'time', 'actor_type', 'actor_id', 'actor_name', 'action', 'target', 'source', 'detail', 'hash']
     const lines = [
       '\ufeff' + header.join(','),
@@ -2557,7 +2592,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       : ['model', 'served_model', 'fallback_from', 'upstream', 'client', 'endpoint', 'stream', 'status', 'http_status', 'error', 'stop_reason',
           'input_tokens', 'cache_read_tokens', 'output_tokens', 'reasoning_tokens', 'cost_yuan', 'ttft_ms', 'duration_ms']
     const read = mcp ? metering.mcpRequests : metering.requests
-    const file = (mcp ? 'dsh-mcp-usage-' : 'dsh-usage-') + filter.from + '-' + filter.to + '.csv'
+    const file = (mcp ? 'dsmatrix-mcp-usage-' : 'dsmatrix-usage-') + filter.from + '-' + filter.to + '.csv'
     await sendCsv(ctx.res, file, ['time', 'member', 'email', 'department', ...fields], (size, cursor) => read(filter, size, undefined, cursor), row => {
       const person = people.get(String(row['user_id']))
       const common = [
@@ -3145,7 +3180,7 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   // ---------- server-hosted desktop client updates & releases ----------
 
-  router.get('/v1/client-updates/latest.json', async (ctx) => {
+  router.get('/v1/client-updates/dsmatrix-latest.json', async (ctx) => {
     ctx.res.setHeader('cache-control', 'no-cache')
     sendJson(ctx.res, 200, await clientReleases.publishedFeed())
   })
@@ -3222,7 +3257,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const base = config.publicUrl.replace(/\/$/, '')
     sendJson(ctx.res, 200, {
       policy: tenantClientUpdatePolicy(tenant),
-      hostedFeedUrl: base + '/v1/client-updates/latest.json',
+      hostedFeedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
       serverVersion: SERVER_VERSION,
       maxBytes: config.clientReleaseMaxBytes,
       releases,

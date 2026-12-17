@@ -7,13 +7,13 @@
  * Money is kept as integers: prices in micro-yuan per million tokens, costs in
  * micro-yuan. A model without a price is "unpriced": its calls add no cost and
  * are counted apart, never as free.
- * @module @dsh-desktop-pro/server/metering
+ * @module @dsmatrix/server/metering
  */
 
 import {
   DEFAULT_REASONING_EFFORTS, Invalid, parseModelInput, parseModelReasoningEfforts,
   type ModelInputModality, type ModelReasoningEfforts,
-} from '@dsh-desktop-pro/protocol'
+} from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, sha256, type Sealer } from './crypto.ts'
 import type { Db, Param } from './db.ts'
@@ -280,7 +280,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
     const counts = new Map((await db.all<{ upstream_id: string; n: number }>(
       'SELECT upstream_id, COUNT(*) AS n FROM catalog_models WHERE tenant_id = $1 GROUP BY upstream_id', [tenantId])).map(row => [row.upstream_id, Number(row.n)]))
     return [
-      ...builtin !== undefined ? [{ id: 'default', name: 'DSH_UPSTREAM_URL', baseUrl: builtin, hasKey: config.gateway.upstreamKey !== undefined, builtin: true, models: counts.get('default') ?? 0 }] : [],
+      ...builtin !== undefined ? [{ id: 'default', name: 'DSMATRIX_UPSTREAM_URL', baseUrl: builtin, hasKey: config.gateway.upstreamKey !== undefined, builtin: true, models: counts.get('default') ?? 0 }] : [],
       ...rows.map(row => ({ id: row.id, name: row.name, baseUrl: row.base_url, hasKey: row.key_sealed !== null, builtin: false, models: counts.get(row.id) ?? 0 })),
     ]
   }

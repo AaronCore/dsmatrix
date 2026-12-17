@@ -6,7 +6,7 @@
  * device proof: an Ed25519 signature, by the key generated at enrollment,
  * over the method, path and a timestamp — so a token copied off one machine
  * does not work from another.
- * @module @dsh-desktop-pro/protocol/api
+ * @module @dsmatrix/protocol/api
  */
 
 import { createHash, sign, verify, type KeyObject } from 'node:crypto'
@@ -46,9 +46,10 @@ export const API = {
   quotas: '/v1/quotas',
 } as const
 
-export const DEVICE_ID_HEADER = 'x-dsh-device-id'
-export const DEVICE_PROOF_HEADER = 'x-dsh-device-proof'
-export const PROTOCOL_HEADER = 'x-dsh-protocol'
+export const DEVICE_ID_HEADER = 'x-dsmatrix-device-id'
+export const DEVICE_PROOF_HEADER = 'x-dsmatrix-device-proof'
+export const PROTOCOL_HEADER = 'x-dsmatrix-protocol'
+export const OAUTH_CLIENT_ID = 'dsmatrix'
 
 /** Maximum clock skew accepted on a device proof. */
 export const DEVICE_PROOF_WINDOW_MS = 5 * 60 * 1000

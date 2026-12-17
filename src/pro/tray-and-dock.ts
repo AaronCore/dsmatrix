@@ -218,7 +218,7 @@ export class ProTrayAndDockController {
     if (!this.tray) {
       const icon = loadTrayIcon(state.iconsDir, this.taskbarPrefersDarkCache ?? true)
       this.tray = new Tray(icon)
-      this.tray.setToolTip('DSH Desktop Pro')
+      this.tray.setToolTip(state.chinese ? 'DS矩阵' : 'DSMatrix')
       this.tray.on('click', () => {
         if (process.platform !== 'darwin') this.currentActions?.showWindow()
       })
@@ -228,8 +228,9 @@ export class ProTrayAndDockController {
         this.listenersBound = true
       }
       this.refreshTaskbarThemeAsync()
-    } else if (state.iconsDir !== prevIconsDir) {
-      this.applyIcon()
+    } else {
+      this.tray.setToolTip(state.chinese ? 'DS矩阵' : 'DSMatrix')
+      if (state.iconsDir !== prevIconsDir) this.applyIcon()
     }
     const template = buildTrayTemplate(state)
     const signature = JSON.stringify(template.map((item) => [item.type, item.label]))

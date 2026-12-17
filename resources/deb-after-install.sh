@@ -2,12 +2,12 @@
 set -eu
 
 # This hook runs as root; the application itself always runs as the desktop user.
-update-alternatives --install /usr/bin/dsh-desktop dsh-desktop '/opt/DSH Desktop Pro/dsh-desktop' 100
+update-alternatives --install /usr/bin/dsmatrix dsmatrix '/opt/DSMatrix/dsmatrix' 100
 # Ubuntu 24.04 uses user namespaces with the application-scoped AppArmor grant.
-chmod 0755 '/opt/DSH Desktop Pro/chrome-sandbox'
+chmod 0755 '/opt/DSMatrix/chrome-sandbox'
 
-profile_source='/opt/DSH Desktop Pro/resources/apparmor-profile'
-profile_target='/etc/apparmor.d/dsh-desktop-deb'
+profile_source='/opt/DSMatrix/resources/apparmor-profile'
+profile_target='/etc/apparmor.d/dsmatrix-deb'
 # Keep the profile on disk even when installing into an offline image. On older
 # AppArmor versions, do not install a profile using an unsupported ABI.
 if [ -f "$profile_source" ] && command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug "$profile_source" >/dev/null 2>&1; then

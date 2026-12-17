@@ -1,4 +1,4 @@
-# DSH Desktop Pro
+# DSMatrix
 
 [中文](README.md) | English
 
@@ -7,7 +7,7 @@
 > [!IMPORTANT]
 > **This is an unofficial community project.** It is not developed, published, endorsed, or supported by DeepSeek. `DeepSeek`, `DeepSeek Harness`, `dsh`, and related names and marks belong to their respective owners.
 
-![DSH Desktop Pro management console overview](docs/images/console-overview-en.png)
+![DSMatrix management console overview](docs/images/console-overview-en.png)
 
 ## Product Philosophy & Real-World IT Scenarios
 
@@ -15,11 +15,11 @@
 
 - **Productivity earns the pilot; governance earns the rollout.** Employees receive the models, tools, and proven workflows tailored to their role and start working on sign-in. Meanwhile, IT admins authorize tools by role, cap quotas per person or department, enforce concurrent device limits and idle timeouts, and gain full visibility into every request, cost, and policy block routed through the company server.
 - **What endures is how the work gets done.** When a seasoned operations specialist refines a brand voice, writing SOP, or editorial checklist, it goes straight into the Company Skill Library—so teammates reuse it in one click and new hires start with institutional know-how instead of a blank prompt.
-- **AI-accumulated data and workflows are your core future asset.** Buying closed SaaS locks your prompts, workflows, usage telemetry, and organizational knowledge inside an external black box you can never truly own. DSH Desktop Pro is open-source and self-hostable end to end: your model routes, skill library, metering records, and audit trail stay on your own servers and databases.
+- **AI-accumulated data and workflows are your core future asset.** Buying closed SaaS locks your prompts, workflows, usage telemetry, and organizational knowledge inside an external black box you can never truly own. DSMatrix is open-source and self-hostable end to end: your model routes, skill library, metering records, and audit trail stay on your own servers and databases.
 
 ### Four Scenarios IT Leaders Care About Most
 
-| Real-World Pain Point | How DSH Desktop Pro Solves It |
+| Real-World Pain Point | How DSMatrix Solves It |
 |---|---|
 | **Preventing unintended risky operations by non-technical staff**<br>Fear that giving a powerful Agent to everyone could accidentally trigger shell commands, internal network scans, penetration tests, aggressive scraping, or unsafe scripts | Lock down workstation capabilities by role via Scene Packs: assign **Office Safe** (blocks `bash` & terminal tools while keeping safe document generation) or **Strict** (also blocks `run_code`, leaving only reading, writing, and search). Disabled tools are hidden from the model, and blocked attempts feed the tamper-evident audit log. |
 | **Dedicated compute & flagship models for executives and key teams**<br>Leadership and priority teams need top-tier reasoning/long-context models and higher limits, while broader rollout requires strict budget guardrails | Scene Packs layer cleanly across **everyone → department → specific individual**. Connect multiple upstreams or self-hosted models in the Model Library, assign flagship models and higher quota overrides to executives/key teams, and set periodic caps with automatic downgrade to cost-efficient models for everyone else. |
@@ -38,7 +38,7 @@ The client renders the official Web UI and bundles a pinned version of the offic
 | **Skills & Plugins** | 19 department & office IM scene-pack templates + 70 curated open-source preset skills + offline bundled Word/Excel/PPT/PDF safe office core + company plugin market (**intranet npm mirrors & hosted `.tgz` packages**) with 24h rotating tokens | Bundled [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.26.0` and curated plugin index |
 | **Runtime & Distribution** | Offline signed **Python 3.12.16 & office libraries** on Windows x64 / macOS arm64 with policy control (`bundled` / `local-first`), intranet streaming (`/v1/runtime-packs`), & telemetry; **server-hosted desktop installers & mandatory upgrades (protocol v7)** | Offline signed **Python 3.12.16** & office/data libraries on Windows x64 / macOS arm64, imported on demand without installing Python |
 | **Quotas, Security & Audit** | Unified 4-tier periodic quotas across LLMs and MCPs, auto-downgrade on limit, finance CSV export; **per-user concurrent device limits**, **idle session timeout**, **macOS keychain hardening (no plaintext fallback)**, tool-denial reporting, & tamper-evident audit chain | No server quotas or central audit |
-| **Data Isolation** | Dedicated organisation data directory governed by org-wide Personal Mode Policy; personal `~/.dsh` is never touched | Personal `~/.dsh` or isolated client data directory |
+| **Data Isolation** | Dedicated organisation data directory (`~/.dsmatrix/enterprise/dsh`) governed by org-wide Personal Mode Policy; `~/.dsh` is never touched | Isolated client data directory (`~/.dsmatrix/dsh`) with manual **Import from Legacy** support |
 
 > [!NOTE]
 > Organisation features shipped in `0.7.0`. The management console & server are versioned and released independently (`console-v*`) from the desktop client (`v*`); see the [Console CHANGELOG](apps/console/CHANGELOG.md) (in Chinese) and [Enterprise Deployment Guide](docs/enterprise.md).
@@ -51,9 +51,9 @@ The client renders the official Web UI and bundles a pinned version of the offic
 
 ```mermaid
 flowchart LR
-  C["DSH Desktop Pro Client (Enterprise Workbench · Branding · Offline Python · Isolated Data)"] -->|"IM / OIDC / Password Sign-in · Signed Config & Hosted Updates"| S["Management Server apps/server (Profiles · Hosted Installers & Runtimes · Device & Idle Controls)"]
-  C -->|"Per-device Gateway Key (sk-dsh-...)"| LLM["Model Server Proxy /llm/v1/*"]
-  C -->|"Per-device Gateway Key (sk-dsh-...)"| MCP["Remote MCP Proxy /mcp/:id"]
+  C["DSMatrix Client (Enterprise Workbench · Branding · Offline Python · Isolated Data)"] -->|"IM / OIDC / Password Sign-in · Signed Config & Hosted Updates"| S["Management Server apps/server (Profiles · Hosted Installers & Runtimes · Device & Idle Controls)"]
+  C -->|"Per-device Gateway Key (sk-dsmatrix-...)"| LLM["Model Server Proxy /llm/v1/*"]
+  C -->|"Per-device Gateway Key (sk-dsmatrix-...)"| MCP["Remote MCP Proxy /mcp/:id"]
   LLM -->|"Auth · Quotas & Downgrade · Inject Org Key"| UP1["OpenAI-compatible Upstreams / LiteLLM"]
   MCP -->|"Live AuthZ · tools/call Metering · Identity Headers & Token"| UP2["Remote Streamable HTTP MCP"]
   IT["IT Admin / Auditor"] -->|"Web Console /console/"| S
@@ -135,7 +135,7 @@ flowchart LR
 - **Idle Session Timeout**: Configure an org-wide toggle and timeout window from `15` to `1440` minutes (presets for 30 min, 1 h, 2 h, 8 h). The client reports presence based on OS idle duration, screen-lock/sleep state, window interaction, and active LLM/MCP requests—background polling never extends sessions—and invalidates both client and console sessions once idle past the threshold.
 - **Endpoint Isolation & Tamper-Evident Audit**:
   - Every enrolled device receives a unique gateway key. Disabling a member immediately invalidates their key and wipes the organisation config from their machine, while explicit device departures, evictions, and revocations are tracked.
-  - Organisation mode uses an isolated data directory and never touches `~/.dsh`; an org-wide **Personal Mode Policy** lets IT decide whether enrolled devices may switch back to personal mode.
+  - Organisation mode uses an isolated data directory (`~/.dsmatrix/enterprise/dsh`) and never touches personal data or `~/.dsh`; an org-wide **Personal Mode Policy** lets IT decide whether enrolled devices may switch back to personal mode.
   - **macOS Keychain Hardening**: The client probes keychain access silently via `Security.framework` and displays a full confirmation dialog ahead of the system prompt only when sealing or reading credentials; if keychain access is denied, enterprise sign-in pauses with restart-to-retry instead of falling back to plaintext storage.
   - Disabled tools are withheld from the model and blocked invocations are logged; server actions and security events feed a **tamper-evident chained audit log** where edits or deletions are detectable.
 
@@ -150,10 +150,10 @@ flowchart LR
 | **File Mode** | Zero server footprint: drop one signed `managed.json` into the system directory to apply model gateway routes, plugin indexes, skills, and tool bans | See the [Enterprise Deployment Guide](docs/enterprise.md) |
 | **Server Mode** | Full console, IM / OIDC / password login, scene packs, live branding, model/MCP proxy, unified quotas, hosted installers & runtimes, device/idle policies, and chained audit (Docker Compose + PostgreSQL) | `docker compose -f deploy/docker-compose.yml up -d --build server` |
 
-Before deploying, configure environment variables in [`deploy/`](deploy) based on [`deploy/.env.example`](deploy/.env.example) (`DSH_PUBLIC_URL`, `DSH_SERVER_SECRET`, `POSTGRES_PASSWORD`, and `DSH_BOOTSTRAP_TOKEN` for first-time setup — you can start with zero pre-configured SSO and complete company SSO, connection testing, or three-state password policy setup inside the console wizard). [`deploy/docker-compose.yml`](deploy/docker-compose.yml) mounts a `server-data` persistent volume to retain hosted desktop installers (`DSH_CLIENT_RELEASES_DIR=/data/client-releases`) and offline Agent runtime packs (`DSH_RUNTIME_PACKS_DIR=/data/runtime-packs`). You can also pull the independently published server container image (`console-v*` tags):
+Before deploying, configure environment variables in [`deploy/`](deploy) based on [`deploy/.env.example`](deploy/.env.example) (`DSMATRIX_PUBLIC_URL`, `DSMATRIX_SERVER_SECRET`, `POSTGRES_PASSWORD`, and `DSMATRIX_BOOTSTRAP_TOKEN` for first-time setup — you can start with zero pre-configured SSO and complete company SSO, connection testing, or three-state password policy setup inside the console wizard). [`deploy/docker-compose.yml`](deploy/docker-compose.yml) mounts a `server-data` persistent volume to retain hosted desktop installers (`DSMATRIX_CLIENT_RELEASES_DIR=/data/client-releases`) and offline Agent runtime packs (`DSMATRIX_RUNTIME_PACKS_DIR=/data/runtime-packs`). You can also pull the independently published server container image (`console-v*` tags):
 
 ```bash
-docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
+docker pull ghcr.io/bruc3van/dsmatrix-server:latest
 ```
 
 ### Rollout Workflow
@@ -164,8 +164,8 @@ docker pull ghcr.io/bruc3van/dsh-desktop-pro-server:latest
 
 ### Release Status & Roadmap
 
-- **Management Console & Server (`console-v1.9.1`)**: Independently versioned (`console-v*`) and shipped as container images. `console-v1.9.1` fixes `ctx.canWrite()` in the `DSH_DEV_LOGIN=1` banner and a missing `callout` import on the Overview page; `console-v1.9.0` delivers the zero-config setup wizard and single-page console sign-in, 3-state password login policy & SSO sign-in proof anti-lockout protection (migrations 21/22), CSV bulk import with one-time random initial password generation, employee Skill submission review workflow (migration 23), employee self-service overview/device revocation APIs, auditor read-only UX polish, and advanced audit filtering with CSRF-protected CSV & hash-chained JSON compliance exports; `console-v1.8.2` aligns the default Agent Python runtime policy options and copy in profiles to Auto (local Python first, built-in fallback); `console-v1.8.1` fixes browser auth form POST `Origin` handling via `same-origin` `Referrer-Policy` and keeps the bootstrap token open during evaluation (`dev`) sign-in; `console-v1.8.0` adds per-user concurrent device limits (`kick_oldest` / `reject`), org-wide idle session timeout (15–1440 min; background polling excluded from activity), and standalone password authentication with `scrypt` hashing, strength validation, 5-attempt 15-minute lockout/unlock, forced initial password change, and self-service updates (migration 20); `console-v1.7.0` adds hosted desktop installers, organisation update policies (protocol v7), and usage status filters; `console-v1.6.0` adds Agent offline Python runtime policy distribution (`bundled` / `local-first`), per-platform package SHA-256 verification, intranet `/admin/api/runtime-packs` and `/v1/runtime-packs` streaming hosting, and device runtime telemetry (protocol v6); `console-v1.5.1` aligns model capabilities with DSH `llm-pi-ai` (protocol v5) and fixes `mcpLibrary` merging; `console-v1.5.0` delivers single-source Scene Pack ↔ Skill Library linkage, 19 templates with official Feishu/DingTalk/WeCom CLI suites, 70 curated open-source preset skills, intranet npm mirrors & hosted `.tgz` plugins, and OIDC claim-to-MCP header forwarding (building on `console-v1.4.0` branding, `console-v1.3.0` Safe Office Core, `console-v1.2.0` soft archiving/locking, and `console-v1.1.0` MCP server proxy & unified quotas). See the [Console CHANGELOG](apps/console/CHANGELOG.md) (in Chinese).
-- **Desktop Client (`v0.13.1`)**: `v0.13.1` adds silent Windows NSIS updates with a native restart-status window and hides windows/tray controls during installer handoff with clean recovery on UAC cancel or failure; `v0.13.0` redesigns the Enterprise Workbench overview for employees with self-service device revocation and local password change, surfaces profile-distributed Skills with source badges and employee Skill submission, adds read-only file-mode Skill/MCP browsing and unified proxy/plugin-registry settings, adds smart join-address extraction & `dsh-pro://join` deep-link handling, and shows in-app release notes in Desktop Settings; `v0.12.2` adds pre-unpacked win-x64 Agent runtime activation, build-time runtime pruning, an extracted subprocess worker (`agent-runtime-worker.mjs`), Auto local-first default enterprise Python mode, `net.fetch` proxy transport with stream-safe fallback, and fixes for window reveal/display-change recovery, tray menu signatures, and dismissible workbench banners; `v0.12.1` adds outbound network proxy settings (System / Custom / Direct) and personal-mode plugin npm registry preferences with private registry/patch preservation, timeouts, and credential redaction; `v0.12.0` adds device eviction handling and idle-timeout activity heartbeats (tracking OS idle time, screen lock, and sleep state) plus silent macOS keychain probing with pre-prompt explanation and strict block against plaintext fallback; `v0.11.2` supports hosted enterprise updates and mandatory upgrades, unifies Agent runtime controls, and bundles DSH Market Pro `1.26.0`; `v0.10.0` bundles the signed offline `Python 3.12.16` and office libraries pack (`agent-runtime-v3.12.16-r1`) on Windows x64 / macOS arm64 with on-demand import, Ed25519 signature & full-tree integrity verification, auto-repair, and hardened read-only deployment, plus protocol v6 enterprise runtime policy & telemetry support; `v0.9.1` enforces enterprise-managed model and plugin policies and adds protocol v5 model capability and org-name live sync; `v0.9.0` adds the native **Enterprise Workbench** and **live organization branding hot-sync**, building on `v0.8.2` file/server enterprise modes. See [CHANGELOG.md](CHANGELOG.md).
+- **Management Console & Server (`console-v1.9.1`)**: Independently versioned (`console-v*`) and shipped as container images. `console-v1.9.1` fixes `ctx.canWrite()` in the `DSMATRIX_DEV_LOGIN=1` (previously `DSH_DEV_LOGIN=1`) banner and a missing `callout` import on the Overview page; `console-v1.9.0` delivers the zero-config setup wizard and single-page console sign-in, 3-state password login policy & SSO sign-in proof anti-lockout protection (migrations 21/22), CSV bulk import with one-time random initial password generation, employee Skill submission review workflow (migration 23), employee self-service overview/device revocation APIs, auditor read-only UX polish, and advanced audit filtering with CSRF-protected CSV & hash-chained JSON compliance exports; `console-v1.8.2` aligns the default Agent Python runtime policy options and copy in profiles to Auto (local Python first, built-in fallback); `console-v1.8.1` fixes browser auth form POST `Origin` handling via `same-origin` `Referrer-Policy` and keeps the bootstrap token open during evaluation (`dev`) sign-in; `console-v1.8.0` adds per-user concurrent device limits (`kick_oldest` / `reject`), org-wide idle session timeout (15–1440 min; background polling excluded from activity), and standalone password authentication with `scrypt` hashing, strength validation, 5-attempt 15-minute lockout/unlock, forced initial password change, and self-service updates (migration 20); `console-v1.7.0` adds hosted desktop installers, organisation update policies (protocol v7), and usage status filters; `console-v1.6.0` adds Agent offline Python runtime policy distribution (`bundled` / `local-first`), per-platform package SHA-256 verification, intranet `/admin/api/runtime-packs` and `/v1/runtime-packs` streaming hosting, and device runtime telemetry (protocol v6); `console-v1.5.1` aligns model capabilities with DSH `llm-pi-ai` (protocol v5) and fixes `mcpLibrary` merging; `console-v1.5.0` delivers single-source Scene Pack ↔ Skill Library linkage, 19 templates with official Feishu/DingTalk/WeCom CLI suites, 70 curated open-source preset skills, intranet npm mirrors & hosted `.tgz` plugins, and OIDC claim-to-MCP header forwarding (building on `console-v1.4.0` branding, `console-v1.3.0` Safe Office Core, `console-v1.2.0` soft archiving/locking, and `console-v1.1.0` MCP server proxy & unified quotas). See the [Console CHANGELOG](apps/console/CHANGELOG.md) (in Chinese).
+- **Desktop Client (`v0.13.1`)**: `v0.13.1` adds silent Windows NSIS updates with a native restart-status window and hides windows/tray controls during installer handoff with clean recovery on UAC cancel or failure; `v0.13.0` redesigns the Enterprise Workbench overview for employees with self-service device revocation and local password change, surfaces profile-distributed Skills with source badges and employee Skill submission, adds read-only file-mode Skill/MCP browsing and unified proxy/plugin-registry settings, adds smart join-address extraction & `dsh-pro://join` deep-link handling (renamed to `dsmatrix://join` in DSMatrix), and shows in-app release notes in Desktop Settings; `v0.12.2` adds pre-unpacked win-x64 Agent runtime activation, build-time runtime pruning, an extracted subprocess worker (`agent-runtime-worker.mjs`), Auto local-first default enterprise Python mode, `net.fetch` proxy transport with stream-safe fallback, and fixes for window reveal/display-change recovery, tray menu signatures, and dismissible workbench banners; `v0.12.1` adds outbound network proxy settings (System / Custom / Direct) and personal-mode plugin npm registry preferences with private registry/patch preservation, timeouts, and credential redaction; `v0.12.0` adds device eviction handling and idle-timeout activity heartbeats (tracking OS idle time, screen lock, and sleep state) plus silent macOS keychain probing with pre-prompt explanation and strict block against plaintext fallback; `v0.11.2` supports hosted enterprise updates and mandatory upgrades, unifies Agent runtime controls, and bundles DSH Market Pro `1.26.0`; `v0.10.0` bundles the signed offline `Python 3.12.16` and office libraries pack (`agent-runtime-v3.12.16-r1`) on Windows x64 / macOS arm64 with on-demand import, Ed25519 signature & full-tree integrity verification, auto-repair, and hardened read-only deployment, plus protocol v6 enterprise runtime policy & telemetry support; `v0.9.1` enforces enterprise-managed model and plugin policies and adds protocol v5 model capability and org-name live sync; `v0.9.0` adds the native **Enterprise Workbench** and **live organization branding hot-sync**, building on `v0.8.2` file/server enterprise modes. See [CHANGELOG.md](CHANGELOG.md).
 - **Next Up**: See the [Roadmap](docs/roadmap.md) (in Chinese).
 
 ---
@@ -176,19 +176,24 @@ One installer serves both enterprise employees and individual users. On any mach
 
 ### Download
 
-Grab the installer for your OS from [GitHub Releases](https://github.com/bruc3van/dsh-desktop-pro/releases) (includes the pinned `@deepseek-ai/dsh` runtime—no `npm install` on first launch):
+Grab the installer for your OS from [GitHub Releases](https://github.com/bruc3van/dsmatrix/releases) (includes the pinned `@deepseek-ai/dsh` runtime—no `npm install` on first launch):
 
 | Platform | Package Suffix | First-Launch Note |
 |---|---|---|
-| macOS (Apple Silicon) | `mac-arm64.dmg` | Unsigned/unnotarized: move to Applications, open, then allow via **System Settings → Privacy & Security → Open Anyway** (or run `xattr -dr com.apple.quarantine "/Applications/DSH Desktop Pro.app"`) |
+| macOS (Apple Silicon) | `mac-arm64.dmg` | Unsigned/unnotarized: move to Applications, open, then allow via **System Settings → Privacy & Security → Open Anyway** (or run `xattr -dr com.apple.quarantine "/Applications/DSMatrix.app"`) |
 | macOS (Intel) | `mac-x64.dmg` | Same as above |
 | Windows (64-bit) | `win-x64.exe` | In Microsoft Defender SmartScreen, click **More info → Run anyway** |
 | Linux (64-bit) | `linux-x86_64.AppImage` | See [User Guide](docs/user-guide.md#install-on-linux-x64) |
 | Ubuntu 24.04 (64-bit) | `linux-amd64.deb` | See [User Guide](docs/user-guide.md#install-on-linux-x64) |
 
+> [!NOTE]
+> **Upgrading from legacy DSH Desktop Pro (breaking change):** DSMatrix uses a separate app identity and data directory (`~/.dsmatrix`), installing side-by-side without overwriting legacy installs.
+> - **Personal users**: launch DSMatrix and click **Import from legacy** on the welcome screen or under **Desktop settings → Personal data** to migrate conversations, settings, skills, and plugins, then uninstall the legacy app.
+> - **Enterprise deployments**: follow the [Enterprise Deployment Guide](docs/enterprise.md#upgrading-from-legacy-dsh-desktop-pro) to rename environment variables, run `node src/migrate-legacy.ts`, and have employees sign in again on the new client.
+
 ### Personal Mode at a Glance
 
-![DSH Desktop Pro personal home](docs/images/dsh-desktop-home.png)
+![DSMatrix personal home](docs/images/dsh-desktop-home.png)
 
 - **Ready in Seconds**: Enter your [DeepSeek Open Platform](https://platform.deepseek.com/api_keys) API key on first launch (or configure later), pick a project folder, and start chatting; can also attach to an existing local Web UI or custom URL.
 - **Offline Bundled Python & Office Libraries**: Windows x64 and macOS arm64 installers bundle a signed `Python 3.12.16` pack with office and data libraries, imported on demand so you can generate and parse Word, Excel, PPT, PDF, and charts without installing Python separately; manage sources, re-verify, or remove from **Desktop Settings → Agent Runtime**.
@@ -207,18 +212,18 @@ Grab the installer for your OS from [GitHub Releases](https://github.com/bruc3va
 
 ### FAQ
 
-- **Q: Can we deploy the enterprise edition without Feishu, DingTalk, WeCom, or OIDC?** Yes. Start with `DSH_BOOTSTRAP_TOKEN` (or `DSH_PASSWORD_LOGIN=1`) and configure the three-state password policy (**Off / Admins only / Everyone**) under **People & Org → Sign-in & Directory**. It supports standalone or air-gapped deployments with strong password validation, 5-attempt lockout for 15 minutes, forced initial password changes, and an admins-only break-glass mode alongside company SSO.
+- **Q: Can we deploy the enterprise edition without Feishu, DingTalk, WeCom, or OIDC?** Yes. Start with `DSMATRIX_BOOTSTRAP_TOKEN` (or `DSMATRIX_PASSWORD_LOGIN=1`) and configure the three-state password policy (**Off / Admins only / Everyone**) under **People & Org → Sign-in & Directory**. It supports standalone or air-gapped deployments with strong password validation, 5-attempt lockout for 15 minutes, forced initial password changes, and an admins-only break-glass mode alongside company SSO.
 - **Q: Can individuals use it without a server?** Yes. Without an organisation config it works as a standalone personal desktop client.
-- **Q: Does organisation mode touch my personal `~/.dsh` data?** No. Organisation mode uses a separate data directory; if your org allows switching back to personal mode, your sessions and plugins remain intact.
+- **Q: Does organisation mode touch my personal `~/.dsh` data?** No. Organisation mode uses a separate data directory (`~/.dsmatrix/enterprise/dsh`); if your org allows switching back to personal mode, your sessions and plugins remain intact.
 - **Q: Can the bundled Office Core and preset open-source skills be used in air-gapped intranets?** Yes. The management server image bundles all 4 official Anthropic Office skills (`docx`, `xlsx`, `pptx`, `pdf`) and 70 curated open-source skills from official Feishu/DingTalk/WeCom CLI repos and `skills.sh` canonical repos (74 skills total, MIT / Apache-2.0, SHA-256 verified) offline inside the image, requiring zero Internet or GitHub access when enabling or importing.
 - **Q: Is this just a browser wrapper?** The window renders the official Web UI while the desktop client manages the pinned official and offline Python runtimes, native Enterprise Workbench injection, tray/notifications, permission boundaries, SHA-256 updates, keychain protection, and organisation config verification without forking the core UI.
 - **Q: How do I inquire about paid support?** For deployment assistance, upgrade and incident response, identity/gateway integration, or custom integrations, please email [brucevan@foxmail.com](mailto:brucevan@foxmail.com). All features are open source; there is no paid edition. Paid support is a service. Prices and response times will be published once they are set.
 
 ### Community & Contact
 
-Scan the QR code in WeChat to join the **DSH Desktop Pro Community Group** for self-hosting tips, scene-pack setups, office IM integrations, and feedback:
+Scan the QR code in WeChat to join the **DSMatrix Community Group** for self-hosting tips, scene-pack setups, office IM integrations, and feedback:
 
-<img src="docs/images/wechat-group-qr.jpg" alt="DSH Desktop Pro WeChat Group" width="240" />
+<img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix WeChat Group" width="240" />
 
 > WeChat group QR codes are valid for 7 days (until Dec 16). If expired, please open a GitHub Issue or email [brucevan@foxmail.com](mailto:brucevan@foxmail.com) for a fresh invite.
 

@@ -3,7 +3,7 @@
  * Every table carries `tenant_id` from the first version, even though a
  * deployment serves one organisation today: adding it later would mean
  * rewriting every query and every unique key.
- * @module @dsh-desktop-pro/server/migrations
+ * @module @dsmatrix/server/migrations
  */
 
 import type { Db } from './db.ts'
@@ -78,7 +78,7 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
     id: 3,
     statements: [
       // Upstream model services the built-in gateway forwards to. The key is
-      // sealed with the server secret; `default` is DSH_UPSTREAM_URL and lives
+      // sealed with the server secret; `default` is DSMATRIX_UPSTREAM_URL and lives
       // in the environment, not here.
       `CREATE TABLE IF NOT EXISTS upstreams (
         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, key_sealed TEXT,
