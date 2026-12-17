@@ -125,17 +125,17 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
   const proExtendInfo = {
     CFBundleLocalizations: ['en', 'zh_CN'],
     NSMicrophoneUsageDescription:
-      'DS矩阵需要访问麦克风以进行语音转文字输入。/ DSMatrix uses your microphone to transcribe speech into message drafts.',
+      'DSMatrix 需要访问麦克风以进行语音转文字输入。/ DSMatrix uses your microphone to transcribe speech into message drafts.',
     NSDesktopFolderUsageDescription:
-      'DS矩阵需要访问桌面上的文件来完成你交给它的任务。/ DSMatrix needs Desktop files to carry out the tasks you give it.',
+      'DSMatrix 需要访问桌面上的文件来完成你交给它的任务。/ DSMatrix needs Desktop files to carry out the tasks you give it.',
     NSDocumentsFolderUsageDescription:
-      'DS矩阵需要访问「文稿」中的文件来完成你交给它的任务。/ DSMatrix needs Documents files to carry out the tasks you give it.',
+      'DSMatrix 需要访问「文稿」中的文件来完成你交给它的任务。/ DSMatrix needs Documents files to carry out the tasks you give it.',
     NSDownloadsFolderUsageDescription:
-      'DS矩阵需要访问「下载」中的文件来完成你交给它的任务。/ DSMatrix needs Downloads files to carry out the tasks you give it.',
+      'DSMatrix 需要访问「下载」中的文件来完成你交给它的任务。/ DSMatrix needs Downloads files to carry out the tasks you give it.',
     NSRemovableVolumesUsageDescription:
-      'DS矩阵需要访问可移动磁盘上的项目文件。/ DSMatrix needs project files stored on removable volumes.',
+      'DSMatrix 需要访问可移动磁盘上的项目文件。/ DSMatrix needs project files stored on removable volumes.',
     NSNetworkVolumesUsageDescription:
-      'DS矩阵需要访问网络位置上的项目文件。/ DSMatrix needs project files stored on network volumes.',
+      'DSMatrix 需要访问网络位置上的项目文件。/ DSMatrix needs project files stored on network volumes.',
   }
 
   return {

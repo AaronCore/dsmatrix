@@ -117,17 +117,17 @@ const EMAIL = /^[^@\s]+@[^@\s]+$/
 
 /** Chinese wording for the reasons a browser sign-in step can stop; other codes keep their own message. */
 const SIGN_IN_ERRORS_ZH: Record<string, string> = {
-  not_a_member: '你的账号还没有开通 DS矩阵，请联系公司 IT 管理员添加。',
-  user_disabled: '你的 DS矩阵 账号已被停用，请联系公司 IT 管理员。',
+  not_a_member: '你的账号还没有开通 DSMatrix，请联系公司 IT 管理员添加。',
+  user_disabled: '你的 DSMatrix 账号已被停用，请联系公司 IT 管理员。',
   not_an_administrator: '只有管理员和审计员可以打开控制台。',
-  login_expired: '这个登录链接已过期，请回到 DS矩阵 重新点击登录。',
-  login_state: '登录步骤不完整，请回到 DS矩阵 重新点击登录。',
+  login_expired: '这个登录链接已过期，请回到 DSMatrix 重新点击登录。',
+  login_state: '登录步骤不完整，请回到 DSMatrix 重新点击登录。',
   idp_error: '公司登录系统拒绝了这次登录，请重试，或联系公司 IT 管理员。',
   idp_token: '公司登录系统没有返回登录凭据，请稍后重试，或联系公司 IT 管理员。',
-  idp_nonce: '登录校验没有通过，请回到 DS矩阵 重新点击登录。',
+  idp_nonce: '登录校验没有通过，请回到 DSMatrix 重新点击登录。',
   oidc_disabled: '这台服务端没有配置公司登录，请联系公司 IT 管理员。',
   idp_disabled: '这台服务端没有开启这种登录方式，请联系公司 IT 管理员。',
-  idp_refused: '登录被取消或被拒绝，请回到 DS矩阵 重新点击登录。',
+  idp_refused: '登录被取消或被拒绝，请回到 DSMatrix 重新点击登录。',
   idp_unreachable: '暂时连不上公司的登录服务，请稍后重试。',
   not_in_directory: '你的账号不在这台服务端同步的公司通讯录里。如果刚入职，请等几分钟再试，或联系公司 IT 管理员。',
   wrong_organization: '你登录的不是本公司的账号，请切换到公司账号后重试。',
@@ -454,12 +454,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     const redirectUri = url.searchParams.get('redirect_uri') ?? ''
     if (url.searchParams.get('client_id') !== OAUTH_CLIENT_ID || !isLoopbackRedirect(redirectUri)) {
       // Never redirect to an unverified address: show the error here.
-      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '请回到 DS矩阵，从客户端里点击登录。' : 'Go back to DSMatrix and sign in from there.', host()))
+      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '请回到 DSMatrix，从客户端里点击登录。' : 'Go back to DSMatrix and sign in from there.', host()))
       return
     }
     if (url.searchParams.get('response_type') !== 'code' || url.searchParams.get('code_challenge_method') !== 'S256'
       || (url.searchParams.get('code_challenge') ?? '').length < 43) {
-      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '这个客户端版本发起的登录请求不完整（缺少 PKCE），请更新 DS矩阵 后重试。' : 'This client sent an incomplete request (PKCE is missing). Update DSMatrix and try again.', host()))
+      sendHtml(res, 400, messagePage(lang, zh ? '无法开始登录' : 'This sign-in link is not valid', zh ? '这个客户端版本发起的登录请求不完整（缺少 PKCE），请更新 DSMatrix 后重试。' : 'This client sent an incomplete request (PKCE is missing). Update DSMatrix and try again.', host()))
       return
     }
     const flow = await auth.startFlow('client', { redirect: redirectUri, state: url.searchParams.get('state') ?? '', challenge: url.searchParams.get('code_challenge') ?? '' })

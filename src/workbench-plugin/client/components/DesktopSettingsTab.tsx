@@ -356,14 +356,14 @@ function PluginRegistrySection({
 
 const PRO_REPOSITORY_URL = 'https://github.com/bruc3van/dsmatrix'
 
-function AboutProSection({ t, chinese }: { t: TranslateFn; chinese: boolean }) {
+function AboutProSection({ t }: { t: TranslateFn }) {
   return (
     <div className="dsh_wb_group">
       <h2 className="dsh_wb_groupTitle">{t('set.about.title')}</h2>
       <div className="dsh_wb_groupCard">
         <div className="dsh_wb_groupRow is-col">
           <div className="dsh_wb_groupMain">
-            <div className="dsh_wb_groupLabel">{chinese ? 'DS矩阵 (DSMatrix)' : 'DSMatrix'}</div>
+            <div className="dsh_wb_groupLabel">DSMatrix</div>
             <div className="dsh_wb_groupHint">{t('set.about.summary')}</div>
           </div>
         </div>
@@ -521,7 +521,7 @@ export function EnterpriseClientSettingsTab({
         </div>
       </div>
 
-      <AboutProSection t={t} chinese={chinese} />
+      <AboutProSection t={t} />
 
       {ent?.mode === 'server' && (
         <div className="dsh_wb_group">
@@ -1110,7 +1110,7 @@ export function PersonalDesktopPage({
                   <div className="dsh_wb_groupRow is-col">
                     <div className="dsh_wb_groupRowInner">
                       <div className="dsh_wb_groupMain">
-                        <div className="dsh_wb_groupLabel">{chinese ? 'DS矩阵' : 'DSMatrix'}</div>
+                        <div className="dsh_wb_groupLabel">DSMatrix</div>
                         <div className="dsh_wb_groupHint">{versionLine}</div>
                       </div>
                       <div className="dsh_wb_groupControl">
@@ -1169,7 +1169,7 @@ export function PersonalDesktopPage({
                 </div>
               </div>
 
-              <AboutProSection t={t} chinese={chinese} />
+              <AboutProSection t={t} />
             </>
           )}
             </div>

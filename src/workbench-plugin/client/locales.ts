@@ -355,7 +355,7 @@ export const zh: Record<string, string> = {
   'set.data.modeLabel': '数据目录模式',
   'set.org.joinBtnFull': '登录并加入',
   'set.client.subtitle': '管理账号模式、智能体环境与桌面客户端版本更新',
-  'set.about.title': '关于 DS矩阵',
+  'set.about.title': '关于 DSMatrix',
   'set.about.summary': '面向 DeepSeek Harness 的独立开源社区桌面客户端，保留官方完整 Web UI 与运行时，提供系统托盘常驻、精选插件市场、离线办公运行时与企业管控能力。',
   'set.about.licenseTitle': '开源协议与独立声明',
   'set.about.licenseHint': '基于 Apache-2.0 协议发布；本项目为独立开源社区发行版，非 DeepSeek 官方产品。内置官方 @deepseek-ai/dsh 运行时及第三方组件遵循各自开源协议（详见安装包内 NOTICE 文件）。',

@@ -588,9 +588,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function callbackPage() {
     return {
       done: zh('登录成功', 'Signed in'),
-      doneDetail: zh('DS矩阵 已回到前台，可以关闭这个页面了。', 'DSMatrix is back in front. You can close this tab.'),
+      doneDetail: zh('DSMatrix 已回到前台，可以关闭这个页面了。', 'DSMatrix is back in front. You can close this tab.'),
       failed: zh('登录没有完成', 'Sign-in did not complete'),
-      failedDetail: zh('请回到 DS矩阵 重新登录。', 'Return to DSMatrix and sign in again.'),
+      failedDetail: zh('请回到 DSMatrix 重新登录。', 'Return to DSMatrix and sign in again.'),
       working: zh('正在完成登录…', 'Finishing sign-in…'),
       workingDetail: zh('正在确认账号并登记这台设备，请稍候。', 'Confirming your account and enrolling this device…'),
       lang: zh('zh-CN', 'en'),

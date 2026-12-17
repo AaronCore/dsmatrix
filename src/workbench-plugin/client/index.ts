@@ -308,7 +308,7 @@ export function apply(ctx: CordisClientContext): void {
     const isEnterprise = ent !== undefined && ent.mode !== 'personal'
     const customAppName = isEnterprise ? ent.branding?.appName?.trim() : undefined
     const brandName = (customAppName !== undefined && customAppName !== '' ? customAppName : undefined)
-      ?? (isChineseLocale(ctx) ? 'DS矩阵' : 'DSMatrix')
+      ?? 'DSMatrix'
     const current = document.title || ''
     if (current === '') {
       lastAppliedBrandName = brandName

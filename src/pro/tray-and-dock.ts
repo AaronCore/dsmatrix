@@ -218,7 +218,7 @@ export class ProTrayAndDockController {
     if (!this.tray) {
       const icon = loadTrayIcon(state.iconsDir, this.taskbarPrefersDarkCache ?? true)
       this.tray = new Tray(icon)
-      this.tray.setToolTip(state.chinese ? 'DS矩阵' : 'DSMatrix')
+      this.tray.setToolTip('DSMatrix')
       this.tray.on('click', () => {
         if (process.platform !== 'darwin') this.currentActions?.showWindow()
       })
@@ -229,7 +229,7 @@ export class ProTrayAndDockController {
       }
       this.refreshTaskbarThemeAsync()
     } else {
-      this.tray.setToolTip(state.chinese ? 'DS矩阵' : 'DSMatrix')
+      this.tray.setToolTip('DSMatrix')
       if (state.iconsDir !== prevIconsDir) this.applyIcon()
     }
     const template = buildTrayTemplate(state)

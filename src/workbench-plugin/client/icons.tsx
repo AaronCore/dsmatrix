@@ -207,14 +207,6 @@ export function EnterpriseBrandName({
   const customAppName = isEnterprise && typeof enterprise.branding?.appName === 'string'
     ? enterprise.branding.appName.trim()
     : ''
-  const orgName = isEnterprise && typeof enterprise.organization === 'string'
-    ? enterprise.organization.trim()
-    : ''
-  const defaultBrand = (typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('zh'))
-    ? 'DS矩阵'
-    : 'DSMatrix'
-  const name = customAppName !== ''
-    ? customAppName
-    : (orgName !== '' ? orgName : defaultBrand)
+  const name = customAppName !== '' ? customAppName : 'DSMatrix'
   return <span className="dsh_wb_brandName">{name}</span>
 }

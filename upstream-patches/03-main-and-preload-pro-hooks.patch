@@ -386,7 +386,7 @@ index cf03e38c36..831c02d4e2 100644
 +  if (!existsSync(fileURLToPath(url))) return undefined
 +  const mod = await import(url.href) as { createProExtension?: () => ProExtensionHooks }
 +  const hooks = mod.createProExtension?.()
-+  if (hooks) setDesktopBrandResolver((id) => hooks.brandName?.(id) ?? (id === 'zh-CN' ? 'DS矩阵' : 'DSMatrix'))
++  if (hooks) setDesktopBrandResolver((id) => hooks.brandName?.(id) ?? 'DSMatrix')
 +  return hooks
 +}
 diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts

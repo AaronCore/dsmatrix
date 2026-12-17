@@ -115,7 +115,7 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
   const zh = opts.chinese
   const h = (cn: string, en: string): string => (zh ? cn : en)
   const item = (cn: string, en: string): string => `<li>${CHECK_SVG}<span>${escapeHtml(h(cn, en))}</span></li>`
-  const title = h('欢迎使用 DS矩阵', 'Welcome to DSMatrix')
+  const title = h('欢迎使用 DSMatrix', 'Welcome to DSMatrix')
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${hostTokensCss()}
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--dsw-font-family); }

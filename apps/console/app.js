@@ -94,7 +94,7 @@ function clearReturnHash() {
 const DOCS_ENTERPRISE_URL = () => 'https://github.com/bruc3van/dsmatrix/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
 
 function shell(crumbs, content) {
-  const baseTitle = t('DS矩阵控制台')
+  const baseTitle = t('DSMatrix 控制台')
   const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
   document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
   const hash = (location.hash || '#/overview').split('?')[0]
@@ -362,7 +362,7 @@ window.addEventListener('beforeunload', (event) => { if (dirty) event.preventDef
 async function login(prefetchedInfo) {
   dirty = false
   dirtyScope = ''
-  document.title = t('DS矩阵控制台')
+  document.title = t('DSMatrix 控制台')
   closeAllDialogs({ includeLeaveGuard: true })
   rememberReturnHash()
   // Ask the server for first-run setup state and configured sign-in methods
@@ -653,13 +653,13 @@ async function login(prefetchedInfo) {
 
   root.replaceChildren(h('main', { class: 'login' }, h('div', { class: 'login-card' },
     h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }), languageSwitch()),
-    h('h1', {}, orgName || t('DS矩阵控制台')),
+    h('h1', {}, orgName || t('DSMatrix 控制台')),
     h('p', {}, subtitle),
     ...body)))
   focusTarget?.focus()
 }
 
-document.title = t('DS矩阵控制台')
+document.title = t('DSMatrix 控制台')
 setUnauthorizedHandler((_, code) => {
   if (me === null) return
   me = null

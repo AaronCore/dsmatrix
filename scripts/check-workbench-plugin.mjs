@@ -482,6 +482,22 @@ try {
   assert.ok(enterpriseBrandMarkJson.includes('dsh_wb_brandMarkBadge') && enterpriseBrandMarkJson.includes('"children":"A"'), 'enterprise custom appName without logoSvg should render monogram badge')
   assert.ok(enterpriseBrandNameJson.includes('Acme AI'), 'enterprise custom appName should render in sidebar brand name')
 
+  // Verify enterprise mode without branding.appName falls back to DSMatrix consistently in sidebar and window title.
+  statusListener({
+    ...enterpriseStatus,
+    enterprise: {
+      ...enterpriseStatus.enterprise,
+      organization: 'Acme Corp',
+      branding: undefined,
+    },
+  })
+  const defaultEnterpriseBrandNameJson = JSON.stringify(renderDeep(brandNameReg.component({ ...brandNameReg.options.inject(), useWorkbench: useEnterpriseWorkbench })))
+  assert.ok(defaultEnterpriseBrandNameJson.includes('DSMatrix'), 'enterprise mode without appName should fall back to DSMatrix')
+  assert.ok(!defaultEnterpriseBrandNameJson.includes('Acme Corp'), 'enterprise mode without appName must not fall back to organization name')
+  fakeDocument.title = 'DeepSeek Harness'
+  assert.equal(fakeDocTitle, 'DSMatrix', 'enterprise window title without appName should fall back to DSMatrix')
+  statusListener(enterpriseStatus)
+
   // Verify enterprise custom logoSvg renders as sanitized <img>.
   statusListener({
     ...enterpriseStatus,
@@ -756,13 +772,13 @@ try {
   })
   const shellPages = await import(pathToFileURL(shellPagesOut).href)
   const onboarding = shellPages.renderOnboardingHtml({ chinese: true, dark: false })
-  assert.ok(onboarding.includes('DS矩阵'))
+  assert.ok(onboarding.includes('欢迎使用 DSMatrix'))
   assert.doesNotMatch(onboarding, /legacy-|旧版导入|同步旧版/)
   await checkLegacyWorkbench(APP_DIR, tempDir)
   const splashHtml = shellPages.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '0.13.1' })
   assert.ok(splashHtml.includes('正在启动，请稍候…'))
   assert.ok(splashHtml.includes('viewBox="0 0 50 50"'), 'boot splash SVG must use 50x50 viewBox')
-  assert.ok(splashHtml.includes('48.367 10.785 47.829 11.423 47.210 11.954Z'), 'boot splash SVG must use the complete Pro brand path')
+  assert.ok(splashHtml.includes('48.367 15.785 47.829 16.423 47.210 16.954Z'), 'boot splash SVG must use the complete Pro brand path')
   assert.ok(shellPages.renderErrorHtml({ chinese: false, dark: true, message: 'boom' }).includes('boom'))
 
   const marketCopyOut = join(tempDir, 'market-status-copy.mjs')

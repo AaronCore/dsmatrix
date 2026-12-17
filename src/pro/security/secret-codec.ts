@@ -70,7 +70,7 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
 
     if (needsAuthorization && deps.confirmAuthorization) {
       const answer = await deps.confirmAuthorization({
-        title: zh ? 'DS矩阵' : 'DSMatrix',
+        title: 'DSMatrix',
         message: zh ? '允许访问钥匙串' : 'Allow Keychain access',
         detail: zh
           ? '为了安全保存你的登录信息，macOS 会弹出一个钥匙串授权提示。这是本应用的正常操作，请点击「允许」。'

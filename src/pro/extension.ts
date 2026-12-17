@@ -636,7 +636,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const resolveBrandName = (): string => {
     const appName = enterprise.active() ? enterprise.status().branding?.appName : undefined
-    return appName?.trim() || (isChineseLocale() ? 'DS矩阵' : 'DSMatrix')
+    return appName?.trim() || 'DSMatrix'
   }
 
   const buildAboutInfo = (): { readonly productName: string; readonly detail: string; readonly copyright: string } => {
@@ -2285,7 +2285,7 @@ export function createProExtension(): ProExtensionHooks {
   return {
     version: desktopVersion,
     currentDshHome: () => activeDshHome,
-    brandName: (localeId) => (localeId === 'zh-CN' ? 'DS矩阵' : 'DSMatrix'),
+    brandName: () => 'DSMatrix',
     singleInstance: {
       registerProtocol(focusPrimaryWindow, initialUrls) {
         if (initialUrls) {
