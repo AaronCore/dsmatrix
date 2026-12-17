@@ -116,7 +116,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
             ELECTRON_RUN_AS_NODE: '1',
             DSH_HOME: dshHome,
             HOME: scratch,
-            DSH_CLIENT_VERSION: '0.3.0-rc.2',
+            DSH_CLIENT_VERSION: '0.3.0-rc.3',
           },
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         },

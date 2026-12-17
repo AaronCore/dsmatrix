@@ -553,7 +553,7 @@ try {
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(runtimeDshDir, { recursive: true })
   const runtimeAnchor = join(runtimeDshDir, 'package.json')
-  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.2' }), 'utf8')
+  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.3' }), 'utf8')
 
   const pluginFixtureDir = join(scratch, 'dsh-market-pro-src')
   mkdirSync(pluginFixtureDir, { recursive: true })
