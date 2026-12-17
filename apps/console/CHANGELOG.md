@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2.0.0-rc.2] - 2026-12-17
+
+- **发布流水线与预发布基线同步**：修复 `release-console` 校验工作流检出仓库时缺失子模块（`submodules: true`）导致协议与桌面相关校验缺少依赖的问题；配套客户端 `v0.14.0-rc.12` 预发布基线，支持企业客户端同步旧版个人/企业历史数据后按组织策略与托管镜像源重新对齐。
+
 ## [2.0.0-rc.1] - 2026-12-17
 
 - **DSMatrix 品牌升级与离线迁移（破坏性变更，不向后兼容 1.x）**：服务端与控制台包名升级至 `@dsmatrix/server` / `@dsmatrix/console`，容器镜像切换为 `ghcr.io/bruc3van/dsmatrix-server`，环境变量切换为 `DSMATRIX_*`，加密盐轮换为 `dsmatrix-server` 并新增启动解密校验（检测到未迁移旧库密文时拒绝启动）；新增离线迁移工具 `apps/server/src/migrate-legacy.ts`（单事务重加密凭据与签名私钥、改写旧引用、吊销旧设备会话与网关 Key、清理旧版安装包与运行时包，并在 SQLite 模式下自动重命名 `dsh-server.sqlite` 为 `dsmatrix-server.sqlite`）。
