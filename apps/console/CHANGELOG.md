@@ -6,8 +6,13 @@
 
 ## [2.0.0] - 2026-12-18
 
-- **管理控制台与服务端 2.0.0 正式版发布**：`@dsmatrix/server` 与 `@dsmatrix/console` 正式发布 `2.0.0`（同步推送 `ghcr.io/bruc3van/dsmatrix-server:2.0.0` 与 `:latest`），完整包含 `DSMATRIX_*` 配置与离线迁移工具、场景包插件分发策略与托管源精确匹配（协议 v8）、Skill 文件夹批量导入、按场景包隔离的远程 MCP 代理与流式网关加固。
-- **控制台 Logo 升级与品牌文案统一**：更新控制台矢量 Logo 为新版 `3×3` 点阵鲸鱼图标；控制台标题、加入引导与服务端登录/错误页面文案统一使用 `DSMatrix`。
+本版本为从 `console-v1.9.1` 演进至今的 `2.0.0` 正式发布（整合 `2.0.0-rc.1`–`2.0.0-rc.2` 全部能力），并与桌面客户端同步进入 `2.0.0` 版本线。
+
+- **DSMatrix 品牌升级、Logo 焕新与离线迁移（破坏性变更，不向后兼容 1.x）**：服务端与控制台包名升级至 `@dsmatrix/server` / `@dsmatrix/console`，容器镜像切换为 `ghcr.io/bruc3van/dsmatrix-server`（发布 `2.0.0` 与 `latest` 标签），环境变量切换为 `DSMATRIX_*`，加密盐轮换为 `dsmatrix-server` 并新增启动解密校验（检测到未迁移旧库密文时拒绝启动）；控制台更新为新版 `3×3` 圆角点阵鲸鱼矢量 Logo，控制台标题、加入引导与服务端登录/错误页面文案统一使用 `DSMatrix`。新增离线迁移工具 `apps/server/src/migrate-legacy.ts`，支持单事务重加密凭据与签名私钥、改写旧引用、吊销旧设备会话与网关 Key、清理旧版安装包与运行时包，并在 SQLite 模式下自动重命名 `dsh-server.sqlite` 为 `dsmatrix-server.sqlite`。
+- **场景包插件分发策略与内置托管源精确匹配（协议 v8）**：支持 `exact`（锁定版本必装）、`min`（最低版本必装）、`seed`（首次预装）与 `manual`（工作台按需安装）四种插件策略；服务端新增 `GET /v1/plugins` 下发接口与 `GET /admin/api/market` 托管版本清单（`hostedVersions`），市场目录写操作即时失效缓存并在场景包下发编排中按精确版本匹配托管源；控制台场景包插件页支持策略切换、非托管私有源精确版本告警与 Git/Tarball 规范展示，并配套客户端 `2.0.0` 同步旧版数据后按组织策略与托管镜像源重新对齐。
+- **Skill 文件夹批量导入与 YAML 块级解析**：新增 `POST /admin/api/skills/batch` 接口；控制台 Skill 库支持本地文件夹批量扫描导入，自动过滤 `.git`、`node_modules` 等目录，支持多行 YAML frontmatter 块级标量解析、同名冲突提示与分片上传。
+- **MCP 按场景包隔离下发与并发创建加固**：MCP 库新增 `profile`（仅场景包绑定）分发模式，同步接口、MCP 代理鉴权与管理后台补齐来源场景包标识与筛选；`PUT /admin/api/mcps/:id` 新增 `createOnly` 原子创建选项，避免 PostgreSQL `SERIALIZABLE` 并发 upsert 冲突。
+- **流式网关、CSP 安全与控制台主题加固**：模型网关流式代理增加空闲超时、迭代器清理与背压中断处理并与 HTTP `requestTimeout` 解耦；控制台清除全部内联样式以满足零内联样式 CSP 约束并同步 `tokens.css` 暗色主题选择器；`signInSummary` 新增 `bootstrapOpen` 字段以准确区分初始令牌激活状态。
 
 ## [2.0.0-rc.2] - 2026-12-17
 
