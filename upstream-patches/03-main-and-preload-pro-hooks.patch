@@ -286,7 +286,7 @@ index ede9ee2cb1..cf09f5e784 100644
  if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
    const message = error instanceof Error ? error.message : String(error)
 diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
-index cf03e38c36..831c02d4e2 100644
+index cf03e38c36..f61bc976d3 100644
 --- a/apps/desktop/src/paths.ts
 +++ b/apps/desktop/src/paths.ts
 @@ -1,7 +1,13 @@
@@ -448,6 +448,22 @@ index 89f2b18c16..7ed9bf5dd8 100644
  
  if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
    contextBridge.exposeInMainWorld('__DSH_LOCALE__', {
+diff --git a/apps/desktop/src/preload-welcome.ts b/apps/desktop/src/preload-welcome.ts
+index 6748367e81..4c44076a64 100644
+--- a/apps/desktop/src/preload-welcome.ts
++++ b/apps/desktop/src/preload-welcome.ts
+@@ -2,9 +2,10 @@ import type { AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-acc
+ /** Localized welcome copy and write-only credential actions. */
+
+ import { contextBridge, ipcRenderer } from 'electron'
+-import { resolveDesktopLocale } from './locale.ts'
++import { resolveDesktopLocale, setDesktopBrandResolver } from './locale.ts'
+ import { WELCOME_IPC, type WelcomeApi, type WelcomeNotice, type WelcomeSaveResult } from './welcome-api.ts'
+
++setDesktopBrandResolver(() => 'DSMatrix')
+ const prefix = '--dsh-welcome-locale='
+ const locale = process.argv.find(argument => argument.startsWith(prefix))?.slice(prefix.length)
+ if (locale === undefined) throw new Error('desktop welcome: missing window locale')
 diff --git a/apps/desktop/src/single-instance.ts b/apps/desktop/src/single-instance.ts
 index 7911b46c5b..9e6c871491 100644
 --- a/apps/desktop/src/single-instance.ts

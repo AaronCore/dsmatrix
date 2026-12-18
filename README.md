@@ -2,10 +2,7 @@
 
 中文 | [English](README_EN.md)
 
-**让 AI 在企业里“既能提效、又管得住”的 DeepSeek Harness（`dsh`）桌面客户端与开源管理平台。IT 一次配置好模型算力、MCP 服务、插件、Skill 方法论、工具安全边界、离线 Python 运行时与品牌标识，员工登录即可安全开工；没有企业配置的个人电脑上，同一安装包也可作为个人桌面客户端开箱即用。**
-
-> [!IMPORTANT]
-> **这是社区维护的非官方项目。** 本项目不是 DeepSeek 官方产品，也不代表 DeepSeek。`DeepSeek`、`DeepSeek Harness`、`dsh` 及相关名称和标识归各自权利人所有。
+**基于 DeepSeek Harness (`dsh`) 的开源企业级桌面客户端与私有化管理平台。支持飞书/钉钉/企微/OIDC 接入、模型与 MCP 服务端代理、统一额度、场景包分发（插件/Skill/工具权限）、离线 Python、内网更新托管与防篡改审计；无企业配置时同一安装包可直接作为个人桌面端使用。**
 
 ![DSMatrix 企业管理控制台概览](docs/images/console-overview.png)
 
@@ -237,4 +234,4 @@ docker pull ghcr.io/bruc3van/dsmatrix-server:latest
 - [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro)：随客户端内置的插件、Skill 与 200 个精选 / 托管 MCP 一站式市场。
 - [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)：官方 `dsh` 运行时与 Web UI 上游项目。
 
-本项目以 [Apache-2.0](LICENSE) 许可证开源（`0.6.0` 起改用 Apache License 2.0；`0.5.29` 及更早版本沿用 MIT 许可证）。许可证仅适用于本仓库维护的代码与素材；官方 `@deepseek-ai/dsh` 及内置第三方组件分别适用各自许可证。“DSH”仅用于说明兼容对象，不代表官方关系。
+本项目以 [Apache-2.0](LICENSE) 许可证开源（`0.6.0` 起改用 Apache License 2.0；`0.5.29` 及更早版本沿用 MIT 许可证）。许可证适用于本仓库维护的代码与素材；内置 `@deepseek-ai/dsh` 运行时及第三方组件遵循各自许可证，相关名称和标识归各自权利人所有。

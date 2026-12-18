@@ -201,7 +201,7 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
       ...(baseConfig.deb ?? {}),
       packageName: 'dsmatrix',
       maintainer: 'bruc3van',
-      synopsis: 'DSMatrix desktop client',
+      synopsis: 'Open-source enterprise desktop client based on DeepSeek Harness (dsh)',
       packageCategory: 'devel',
       recommends: ['libayatana-appindicator3-1'],
       depends: [

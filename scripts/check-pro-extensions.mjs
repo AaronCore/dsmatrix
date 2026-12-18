@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 
@@ -559,7 +559,7 @@ try {
   mkdirSync(pluginFixtureDir, { recursive: true })
   writeFileSync(
     join(pluginFixtureDir, 'package.json'),
-    JSON.stringify({ name: 'dsh-market-pro', version: '0.4.3', peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.3.0' } }),
+    JSON.stringify({ name: 'dsh-market-pro', version: '0.4.3', type: 'module', main: 'index.js', peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.3.0' } }),
     'utf8',
   )
   writeFileSync(join(pluginFixtureDir, 'index.js'), 'export const name = "dsh-market-pro";\n', 'utf8')
@@ -583,6 +583,84 @@ try {
   assert.equal(inspected.state, 'registered')
   assert.equal(inspected.owned, true)
   assert.equal(inspected.disabledInProfile, false)
+  const desktopMarket = join(desktopProfile, 'node_modules', 'dsh-market-pro')
+  const relativeOptions = { dshHome: relative(process.cwd(), dshHome), pluginDir: pluginFixtureDir, runtimeAnchor }
+  rmSync(join(desktopMarket, 'index.js'))
+  assert.equal(marketMod.inspectBundledMarketInstallation(relativeOptions).state, 'incomplete')
+  assert.equal(marketMod.withdrawBundledPlugin(relativeOptions.dshHome), true)
+  marketMod.clearBundledMarketUninstallRecord(relativeOptions.dshHome)
+  assert.equal(marketMod.seatBundledMarketForDesktop(relativeOptions).owned, true)
+  assert.equal((await import(pathToFileURL(join(desktopMarket, 'index.js')).href)).name, 'dsh-market-pro')
+  const relocated = join(scratch, 'relocated')
+  renameSync(dshHome, relocated)
+  const moved = { ...relativeOptions, dshHome: relative(process.cwd(), relocated) }
+  assert.equal(marketMod.seatBundledMarketForDesktop(moved).owned, true)
+  assert.equal(marketMod.inspectBundledMarketInstallation(moved).state, 'registered')
+  assert.equal(realpathSync(join(relocated, 'profiles', 'desktop', 'node_modules', 'dsh-market-pro')), realpathSync(join(relocated, 'profiles', 'desktop', '.dsmatrix-market')))
+  renameSync(relocated, dshHome)
+  assert.equal(marketMod.seatBundledMarketForDesktop(relativeOptions).owned, true)
+  rmSync(desktopMarket, { recursive: true })
+  assert.equal(marketMod.inspectBundledMarketInstallation({ dshHome }).state, 'missing')
+  const restored = marketMod.seatBundledMarketForDesktop({ dshHome, pluginDir: pluginFixtureDir, runtimeAnchor })
+  assert.equal(restored.seated, true)
+  assert.equal(restored.added, false)
+  assert.ok(existsSync(join(desktopMarket, 'index.js')))
+  assert.equal(marketMod.withdrawBundledPlugin(dshHome), true)
+  assert.equal(existsSync(desktopMarket), false)
+  assert.equal(existsSync(join(desktopProfile, '.dsmatrix-market')), false)
+
+  // Unmanaged .dsmatrix-market directory returns an error outcome instead of throwing or wiping existing files.
+  marketMod.clearBundledMarketUninstallRecord(dshHome)
+  const unmanagedCacheDir = join(desktopProfile, '.dsmatrix-market')
+  mkdirSync(unmanagedCacheDir, { recursive: true })
+  const sentinelFile = join(unmanagedCacheDir, 'keep.txt')
+  writeFileSync(sentinelFile, 'user-data', 'utf8')
+  const unmanagedOutcome = marketMod.seatBundledMarketForDesktop({ dshHome, pluginDir: pluginFixtureDir, runtimeAnchor })
+  assert.equal(unmanagedOutcome.seated, false)
+  assert.ok(typeof unmanagedOutcome.error === 'string' && unmanagedOutcome.error.includes('Unmanaged market directory'))
+  assert.equal(readFileSync(sentinelFile, 'utf8'), 'user-data')
+  rmSync(unmanagedCacheDir, { recursive: true, force: true })
+
+  // Dangling owned link when disabled in profile reports consistent owned=true, uninstalled=false, disabledInProfile=true.
+  const danglingReseated = marketMod.seatBundledMarketForDesktop({ dshHome, pluginDir: pluginFixtureDir, runtimeAnchor })
+  assert.equal(danglingReseated.seated, true)
+  const manifestBeforeDangling = JSON.parse(readFileSync(join(desktopProfile, 'package.json'), 'utf8'))
+  manifestBeforeDangling.dsh.profile.bundles = []
+  writeFileSync(join(desktopProfile, 'package.json'), `${JSON.stringify(manifestBeforeDangling, null, 2)}\n`, 'utf8')
+  rmSync(desktopMarket, { recursive: true, force: true })
+  rmSync(join(desktopProfile, '.dsmatrix-market'), { recursive: true, force: true })
+  const tempLinkTarget = join(scratch, 'gone-target', '.dsmatrix-market')
+  mkdirSync(tempLinkTarget, { recursive: true })
+  symlinkSync(tempLinkTarget, desktopMarket, process.platform === 'win32' ? 'junction' : 'dir')
+  rmSync(join(scratch, 'gone-target'), { recursive: true, force: true })
+  mkdirSync(join(desktopProfile, '.dsmatrix-market'), { recursive: true })
+  writeFileSync(join(desktopProfile, '.dsmatrix-market', '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix' }))
+  const crossPlatformDangling = marketMod.inspectBundledMarketInstallation({ dshHome })
+  assert.equal(crossPlatformDangling.state, 'missing')
+  assert.equal(crossPlatformDangling.owned, true)
+  assert.equal(crossPlatformDangling.uninstalled, false)
+  assert.equal(crossPlatformDangling.disabledInProfile, true)
+  assert.equal(marketMod.withdrawBundledPlugin(dshHome), true)
+  assert.equal(existsSync(join(desktopProfile, '.dsmatrix-market')), false)
+
+  if (process.platform === 'win32') {
+    const flippedHome = dshHome[0] === dshHome[0].toLowerCase()
+      ? dshHome[0].toUpperCase() + dshHome.slice(1)
+      : dshHome[0].toLowerCase() + dshHome.slice(1)
+    marketMod.clearBundledMarketUninstallRecord(dshHome)
+    assert.equal(marketMod.seatBundledMarketForDesktop({ dshHome, pluginDir: pluginFixtureDir, runtimeAnchor }).seated, true)
+    assert.equal(marketMod.inspectBundledMarketInstallation({ dshHome: flippedHome }).owned, true)
+    assert.equal(marketMod.seatBundledMarketForDesktop({ dshHome: flippedHome, pluginDir: pluginFixtureDir, runtimeAnchor }).owned, true)
+    assert.equal(marketMod.withdrawBundledPlugin(flippedHome), true)
+    assert.equal(existsSync(join(desktopProfile, '.dsmatrix-market')), false)
+  }
+  const externalMarket = join(scratch, 'user-market')
+  cpSync(pluginFixtureDir, externalMarket, { recursive: true })
+  writeFileSync(join(externalMarket, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix' }))
+  symlinkSync(externalMarket, desktopMarket, process.platform === 'win32' ? 'junction' : 'dir')
+  assert.equal(marketMod.inspectBundledMarketInstallation({ dshHome }).owned, false)
+  assert.equal(marketMod.withdrawBundledPlugin(dshHome), false)
+  assert.ok(existsSync(join(desktopMarket, 'index.js')))
 
   // Simulate user disabling an installed market plugin in Plugins (removed from bundles, kept in dependencies).
   writeFileSync(
@@ -636,7 +714,7 @@ try {
   )
   writeFileSync(join(pmSeatSrc, 'cordis.patch.yml'), '- id: market-pro-tab\n  name: ./plugin.mjs\n', 'utf8')
   writeFileSync(join(pmSeatSrc, 'plugin.mjs'), 'export function apply() {}\n', 'utf8')
-  const pmCoreDir = join(pmProfileDir, 'node_modules', 'core')
+  const pmCoreDir = join(pmHome, 'node_modules', 'core')
   mkdirSync(pmCoreDir, { recursive: true })
   writeFileSync(join(pmCoreDir, 'package.json'), JSON.stringify({ name: 'core', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } }), 'utf8')
   writeFileSync(join(pmCoreDir, 'cordis.patch.yml'), '[]\n', 'utf8')
@@ -646,6 +724,10 @@ try {
     'utf8',
   )
   writeFileSync(join(pmProfileDir, 'cordis.yml'), '[]\n', 'utf8')
+  writeFileSync(join(pmProfileDir, 'pnpm-workspace.yaml'), 'packages: [.]\nnodeLinker: hoisted\nautoInstallPeers: false\n')
+  const pmMarket = join(pmProfileDir, 'node_modules', 'dsh-market-pro')
+  cpSync(pmSeatSrc, pmMarket, { recursive: true })
+  writeFileSync(join(pmMarket, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.28.3' }))
   const pmSeatOutcome = marketMod.seatBundledMarketForDesktop({
     dshHome: pmHome,
     profileName: 'desktop',
@@ -653,6 +735,7 @@ try {
     runtimeAnchor,
   })
   assert.equal(pmSeatOutcome.seated, true, pmSeatOutcome.error ?? 'pm seat failed')
+  assert.ok(lstatSync(pmMarket).isSymbolicLink(), 'migrate the previous same-version directory before pnpm runs')
   const [appBootMod, pmMod] = await Promise.all([
     import(pathToFileURL(join(ROOT_DIR, 'upstream', 'deepseek-harness', 'packages', 'boot', 'app-boot', 'lib', 'index.js')).href),
     import(pathToFileURL(join(ROOT_DIR, 'upstream', 'deepseek-harness', 'packages', 'boot', 'plugin-manager', 'lib', 'index.js')).href),
@@ -665,6 +748,9 @@ try {
     installAnchor: pmInstallAnchor,
     cwd: pmHome,
     home: pmHome,
+    packageManager: process.env.DSMATRIX_TEST_PNPM
+      ? { command: process.execPath, args: [process.env.DSMATRIX_TEST_PNPM] }
+      : { command: 'pnpm' },
     overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
@@ -674,7 +760,7 @@ try {
     ctx.loader.builtins.manager = pmMod.default
   })
   try {
-    await pmCtx.plugin(pmMod.default, { pnpmCommand: 'nonexistent-pnpm-command' })
+    await pmCtx.plugin(pmMod.default, {})
     const pmInstance = pmCtx.get('pluginManager')
     assert.ok(pmInstance, 'pluginManager service is registered')
     const listedSeated = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
@@ -686,6 +772,26 @@ try {
     assert.equal(listedSeated[0].source, undefined)
     assert.equal(listedSeated[0].removable, true)
     assert.equal(listedSeated[0].update, undefined)
+
+    const other = join(pmHome, 'other')
+    mkdirSync(other)
+    writeFileSync(join(other, 'cordis.patch.yml'), '[]\n')
+    for (const version of ['1.0.0', '1.0.1']) {
+      writeFileSync(join(other, 'package.json'), JSON.stringify({
+        name: 'other', version, dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }))
+      const installed = await pmInstance.installBundle('file:./other', { enabled: false })
+      assert.equal(installed.packageResult?.exitCode, 0, JSON.stringify(installed))
+      assert.ok(existsSync(join(pmMarket, 'plugin.mjs')))
+      const removed = await pmInstance.removeBundle('other')
+      assert.equal(removed.packageResult?.exitCode, 0, JSON.stringify(removed))
+      const [market] = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
+      assert.equal(market.installed, true)
+      assert.equal(market.enabled, true)
+      assert.equal(market.error, undefined)
+      assert.equal(market.version, '1.28.3')
+      assert.equal(appBootMod.resolveBundleDir('dsh', market.name, pmInstallAnchor, pmProfileDir), pmMarket)
+    }
 
     await pmInstance.setBundleEnabled('dsh-market-pro', false)
     const disabledInspect = marketMod.inspectBundledMarketInstallation({ dshHome: pmHome, profileName: 'desktop' })
@@ -729,7 +835,11 @@ try {
     const listedRemoved = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
     assert.deepEqual(listedRemoved, [], 'removeBundle removes bundled-seat directory without invoking pnpm remove')
     assert.equal(existsSync(join(pmProfileDir, 'node_modules', 'dsh-market-pro')), false)
+    assert.equal(existsSync(join(pmProfileDir, '.dsmatrix-market')), false)
     assert.equal(existsSync(join(pmProfileDir, '.dsmatrix-market.json')), true, 'seed record remains so restart does not force-reinstall')
+    const restarted = marketMod.seatBundledMarketForDesktop({ dshHome: pmHome, pluginDir: pmSeatSrc, runtimeAnchor })
+    assert.equal(restarted.seated, false)
+    assert.equal(existsSync(pmMarket), false)
   } finally {
     await pmCtx.fiber.dispose()
   }
@@ -737,6 +847,14 @@ try {
   const onboardingHtml = shellMod.renderOnboardingHtml({ chinese: true, dark: false })
   const errorHtml = shellMod.renderErrorHtml({ chinese: true, dark: true, message: 'boom' })
   const enterpriseHtml = shellMod.renderEnterpriseLoginHtml({ chinese: true, dark: false })
+  for (const chinese of [true, false]) {
+    const options = { chinese, dark: false }
+    const prompt = chinese ? '请输入组织管理员提供的加入地址' : 'Enter the join address from your admin'
+    for (const html of [shellMod.renderOnboardingHtml(options), shellMod.renderEnterpriseLoginHtml(options)]) {
+      assert.ok(html.includes('placeholder="' + prompt + '"'))
+      assert.doesNotMatch(html, /placeholder="https?:/)
+    }
+  }
   const lockedEnterpriseHtml = shellMod.renderEnterpriseLoginHtml({
     chinese: true,
     dark: false,

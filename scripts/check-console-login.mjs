@@ -93,6 +93,17 @@ app.whenReady().then(() => {
   await newPasswords.nth(1).fill('FinalPass123')
   await page.getByRole('button', { name: /保存并继续登录|Save and continue/ }).click()
   await page.locator('.shell').waitFor()
+  const trigger = page.locator('.menu-trigger')
+  for (const key of ['Escape', 'Enter']) {
+    await trigger.press('Enter')
+    await page.getByRole('menuitem', { name: /关于 DSMatrix|About DSMatrix/ }).press('Enter')
+    const about = page.getByRole('dialog', { name: /关于 DSMatrix|About DSMatrix/ })
+    await about.waitFor()
+    if (key === 'Escape') await page.keyboard.press(key)
+    else await about.locator('footer button').press(key)
+    await about.waitFor({ state: 'detached' })
+    assert.equal(await trigger.evaluate(element => element === document.activeElement), true)
+  }
   assert.equal(await server.auth.bootstrapOpen(), false, 'the successful formal administrator login closes bootstrap')
   assert.equal(await page.locator('.bootstrap-wizard').count(), 0, 'the bootstrap wizard is gone for the formal administrator')
   console.log('✓ forced password change completes in-browser, enters the console, and closes bootstrap')

@@ -1739,7 +1739,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if ('problem' in address) {
       const messages: Record<JoinAddressProblem, string> = {
         'empty': zh('请先填写加入地址', 'Enter the join address first'),
-        'invalid': zh('加入地址格式不对。请向管理员/IT 索取完整的加入地址，例如 https://dsh.example.com', 'That is not a valid join address. Ask your administrator/IT for the complete join address, such as https://dsh.example.com'),
+        'invalid': zh('加入地址格式不正确。请粘贴组织管理员提供的完整加入地址。', 'Invalid join address. Paste the full join address from your administrator.'),
         'bad-code': zh('加入地址末尾的校验码不完整。请向管理员/IT 索取完整的加入地址。', 'The check code at the end of the address is incomplete. Ask your administrator/IT for the complete join address.'),
         'needs-code': zh('这是 HTTP 地址：请向管理员/IT 索取完整的加入地址（末尾带 #key= 校验码）。', 'This is an HTTP address: ask your administrator/IT for the complete join address (it ends with #key= and a check code).'),
       }

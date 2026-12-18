@@ -111,6 +111,10 @@ function baseStyle(): string {
   `
 }
 
+function joinAddressPlaceholder(chinese: boolean): string {
+  return chinese ? '请输入组织管理员提供的加入地址' : 'Enter the join address from your admin'
+}
+
 export function renderOnboardingHtml(opts: ShellPageOptions): string {
   const zh = opts.chinese
   const h = (cn: string, en: string): string => (zh ? cn : en)
@@ -188,7 +192,7 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
         </ul>
         <div class="card-foot">
           <div class="join-form">
-            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="https://dsmatrix.example.com" aria-label="${escapeHtml(h('加入地址', 'Join address'))}" />
+            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" aria-label="${escapeHtml(h('加入地址', 'Join address'))}" />
             <button id="join-btn" class="secondary" type="button">${escapeHtml(h('登录并加入', 'Sign in and join'))}</button>
           </div>
           <p id="join-status" class="status" role="status" aria-live="polite"></p>
@@ -289,7 +293,7 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
       <div class="stack">
         ${lockedServer
           ? `<div class="server-box">${escapeHtml(opts.serverUrl ?? '')}</div>`
-          : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="https://dsmatrix.example.com" />`}
+          : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" aria-label="${zh ? '加入地址' : 'Join address'}" />`}
         <div class="row">
           <button class="primary" style="flex:1" id="connect-btn">${lockedServer ? (zh ? '在浏览器中登录' : 'Sign In in Browser') : (zh ? '连接并登录' : 'Connect & Sign In')}</button>
           ${showPersonal ? `<button id="personal-btn">${zh ? '切换个人模式' : 'Switch to Personal'}</button>` : ''}

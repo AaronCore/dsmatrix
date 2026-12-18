@@ -15,6 +15,7 @@
  * @module desktop/scripts/check-identity
  */
 
+import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -259,9 +260,13 @@ function textForLegacyScan(rel, raw) {
 export function assertNoLegacyBrandResidues() {
   const files = []
   for (const root of LEGACY_SCAN_ROOTS) collectScanFiles(root, files)
+  const ignored = spawnSync('git', ['check-ignore', '-z', '--stdin'], {
+    cwd: APP_DIR, input: files.join('\0') + '\0', encoding: 'utf8',
+  })
+  const localFiles = new Set(ignored.status === 0 ? ignored.stdout.split('\0').filter(Boolean) : [])
   const failures = []
   for (const rel of files) {
-    if (LEGACY_SCAN_ALLOWLIST.has(rel)) continue
+    if (LEGACY_SCAN_ALLOWLIST.has(rel) || localFiles.has(rel)) continue
     const text = textForLegacyScan(rel, readFileSync(join(APP_DIR, rel), 'utf8'))
     for (const needle of LEGACY_PATTERNS) {
       if (text.includes(needle)) failures.push(`${rel} still contains legacy identifier: ${needle}`)
@@ -271,7 +276,7 @@ export function assertNoLegacyBrandResidues() {
     for (const failure of failures) console.log('✗ legacy residue: ' + failure)
     process.exit(1)
   }
-  console.log('✓ identity: no unexpected legacy brand residues across ' + files.length + ' files')
+  console.log('✓ identity: no unexpected legacy brand residues across ' + (files.length - localFiles.size) + ' files')
 }
 
 // Only when run as the script, so importing it costs nothing. pathToFileURL,

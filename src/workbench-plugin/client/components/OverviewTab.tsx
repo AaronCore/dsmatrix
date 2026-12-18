@@ -200,7 +200,7 @@ export function OverviewTab({
           <span className="dsh_wb_kpiSub">
             {policy?.defaultModel !== undefined
               ? t('wb.kpi.modelsSub', { model: policy.defaultModel })
-              : t('wb.overview.noModels')}
+              : t(models.length > 0 ? 'wb.kpi.noDefaultModel' : 'wb.overview.noModels')}
           </span>
         </div>
 

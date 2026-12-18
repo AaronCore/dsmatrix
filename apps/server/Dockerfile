@@ -5,6 +5,10 @@
 # The workspace layout is kept on purpose: Node refuses to strip types inside
 # node_modules, and the protocol package must resolve to its real path.
 FROM node:24-alpine
+LABEL org.opencontainers.image.title="DSMatrix Management Server" \
+  org.opencontainers.image.description="Open-source self-hosted management server and console for DeepSeek Harness (dsh): SSO, LLM & MCP proxies, unified quotas, scene-pack distribution, hosted updates, and tamper-evident audit." \
+  org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
+  org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /repo
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./

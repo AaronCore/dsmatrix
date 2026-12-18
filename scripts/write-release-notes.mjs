@@ -34,15 +34,13 @@ const downloadRows = RELEASE_TARGETS
 const windowsTarget = targetForKey('win-x64')
 if (windowsTarget === undefined) throw new Error('release targets no longer include win-x64')
 const windowsInstaller = artifactName(version, windowsTarget)
-const body = `> **非官方项目 / Unofficial project：** 此桌面客户端由社区独立维护，并非 DeepSeek 官方产品，也不由 DeepSeek 背书或提供支持。
-
-## 版本变更
+const body = `## 版本变更
 
 ${changes}
 
 ## 选择安装包
 
-安装包已内置官方 \`dsh\` 运行时，不需要另装 Node.js、pnpm 或 dsh CLI。
+DSMatrix 基于 DeepSeek Harness (\`dsh\`) 构建，安装包已内置固定版本 \`@deepseek-ai/dsh\` 运行时，不需要另装 Node.js、pnpm 或 dsh CLI。
 
 | 你的设备 | 下载文件 |
 |---|---|

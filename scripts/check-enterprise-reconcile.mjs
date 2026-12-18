@@ -1409,8 +1409,69 @@ try {
     const overlayText = readFileSync(overlayPath, 'utf8')
     const overlayRows = parseYaml(overlayText)
     assert.ok(Array.isArray(overlayRows))
+    assert.equal(overlayRows.some(row => row.id === 'agent-default-model'), false)
+    const modelConfig = file => parseYaml(readFileSync(file, 'utf8')).findLast(row => row.id === 'agent-default-model')?.config
+    assert.deepEqual(modelConfig(join(dir, 'profiles', 'desktop', 'cordis.patch.yml')), { provider: 'gw', model: 'm' })
+    assert.equal(state.models.default, undefined)
+    const routes = { ...state.models.providers, second: { ...state.models.providers.gw, models: [{ id: 'alt' }] } }
+    const selected = { provider: 'second', model: 'alt' }
+    const explicitRows = managedPatchEntries({ ...state, models: { providers: routes, default: selected } })
+    assert.deepEqual(explicitRows.find(row => row.id === 'agent-default-model')?.config, selected)
+    for (const layer of ['profile', 'home']) {
+      const dshHome = home()
+      const pref = join(layer === 'profile' ? join(dshHome, 'profiles', 'desktop') : dshHome, 'cordis.patch.yml')
+      const lockedOverlayPath = join(dshHome, 'locked.yml')
+      const sync = models => applyDesiredState({ ...state, models }, { dshHome, lockedOverlayPath, policyPluginAvailable: true })
+      writeFileSync(pref, '- id: agent-default-model\n  config: { provider: second, model: alt }\n')
+      assert.deepEqual(sync({ providers: routes }).problems, [])
+      assert.deepEqual(modelConfig(pref), selected)
+      assert.equal(modelConfig(lockedOverlayPath), undefined)
+      const forced = { provider: 'gw', model: 'm' }
+      sync({ providers: routes, default: forced })
+      assert.deepEqual(modelConfig(lockedOverlayPath), forced)
+      sync({ providers: routes })
+      assert.deepEqual(modelConfig(pref), selected)
+      sync(state.models)
+      assert.deepEqual(modelConfig(pref), forced)
+      assert.equal(sync(state.models).changed, false)
+    }
+    for (const layer of ['profile', 'home']) {
+      const dshHome = home()
+      const homePatch = join(dshHome, 'cordis.patch.yml')
+      const profilePatch = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml')
+      const pref = layer === 'profile' ? profilePatch : homePatch
+      const syncFallback = models => applyDesiredState({ ...state, models }, { dshHome, policyPluginAvailable: true })
+      writeFileSync(pref, '- id: agent-default-model\n  config: { provider: second, model: alt }\n')
+      assert.deepEqual(syncFallback({ providers: routes }).problems, [])
+      assert.deepEqual(modelConfig(pref), selected)
+      const forced = { provider: 'gw', model: 'm' }
+      syncFallback({ providers: routes, default: forced })
+      const homeText = readFileSync(homePatch, 'utf8')
+      const homeRows = parseYaml(homeText)
+      const managedBlockRows = parseYaml(homeText.slice(homeText.indexOf(MANAGED_BLOCK_START)))
+      assert.equal(managedBlockRows.filter(row => row.id === 'agent-default-model').length, 1, 'fallback managed block must not duplicate agent-default-model')
+      assert.equal(homeRows.filter(row => row.id === 'agent-default-model').length, layer === 'profile' ? 1 : 2)
+      assert.deepEqual(modelConfig(homePatch), forced)
+      syncFallback({ providers: routes })
+      assert.deepEqual(modelConfig(pref), selected)
+      if (layer === 'profile') {
+        assert.equal(modelConfig(homePatch), undefined, 'clearing models.default must not leave forced model in homePatch')
+      }
+    }
+    {
+      const dshHome = home()
+      const homePatch = join(dshHome, 'cordis.patch.yml')
+      const profilePatch = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml')
+      const lockedOverlayPath = join(dshHome, 'locked.yml')
+      writeFileSync(profilePatch, '- id: agent-default-model\n  config: { provider: second, model: alt }\n')
+      writeFileSync(homePatch, '- id: agent-default-model\n  disabled: true\n  config: { provider: gw, model: m }\n- id: agent-default-model\n  config: {}\n')
+      assert.deepEqual(applyDesiredState({ ...state, models: { providers: routes } }, { dshHome, lockedOverlayPath, policyPluginAvailable: true }).problems, [])
+      assert.deepEqual(modelConfig(profilePatch), selected)
+    }
+    assert.equal(managedPatchEntries(base).some(row => row.id === 'agent-default-model'), false)
     assert.equal(overlayText.includes('dsmatrix-policy'), false, 'unified plugin replaces legacy dsmatrix-policy in overlay')
     const workbenchPolicyRow = overlayRows.find(row => row?.id === WORKBENCH_PLUGIN_ID)
+    assert.equal(workbenchPolicyRow.config.lockedIds.includes('agent-default-model'), false)
     assert.equal(workbenchPolicyRow?.disabled, false)
     assert.equal(workbenchPolicyRow?.config?.enterprise, true)
     assert.equal(overlayRows.find(row => row?.id === 'plugin-market')?.disabled, false)
@@ -1491,6 +1552,9 @@ try {
     try {
       const emptyRes = await previewCtrl.previewJoinOrganisation('')
       assert.equal(emptyRes.ok, false)
+      const invalidRes = await previewCtrl.previewJoinOrganisation('https://')
+      assert.equal(invalidRes.ok, false)
+      assert.equal(invalidRes.error, '加入地址格式不正确。请粘贴组织管理员提供的完整加入地址。')
       const remoteHttpNoCode = await previewCtrl.previewJoinOrganisation('http://intranet.example.com')
       assert.equal(remoteHttpNoCode.ok, false)
       assert.match(remoteHttpNoCode.error, /#key=/)

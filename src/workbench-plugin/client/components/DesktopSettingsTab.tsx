@@ -354,7 +354,10 @@ function PluginRegistrySection({
   )
 }
 
-const PRO_REPOSITORY_URL = 'https://github.com/bruc3van/dsmatrix'
+const ABOUT_LINKS = [
+  { url: 'https://dsmatrix.app', title: 'set.about.siteTitle', label: 'set.about.siteLink' },
+  { url: 'https://github.com/bruc3van/dsmatrix', title: 'set.about.repoTitle', label: 'set.about.repoLink' },
+]
 
 function AboutProSection({ t }: { t: TranslateFn }) {
   return (
@@ -373,21 +376,23 @@ function AboutProSection({ t }: { t: TranslateFn }) {
             <div className="dsh_wb_groupHint">{t('set.about.licenseHint')}</div>
           </div>
         </div>
-        <div className="dsh_wb_groupRow">
-          <div className="dsh_wb_groupMain">
-            <div className="dsh_wb_groupLabel">{t('set.about.repoTitle')}</div>
-            <div className="dsh_wb_groupHint">{PRO_REPOSITORY_URL}</div>
+        {ABOUT_LINKS.map(({ url, title, label }) => (
+          <div key={url} className="dsh_wb_groupRow">
+            <div className="dsh_wb_groupMain">
+              <div className="dsh_wb_groupLabel">{t(title)}</div>
+              <div className="dsh_wb_groupHint">{url}</div>
+            </div>
+            <div className="dsh_wb_groupControl">
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                onClick={() => { window.open(url, '_blank', 'noopener,noreferrer') }}
+              >
+                {t(label)}
+              </button>
+            </div>
           </div>
-          <div className="dsh_wb_groupControl">
-            <button
-              type="button"
-              className="dsh_wb_btn"
-              onClick={() => { window.open(PRO_REPOSITORY_URL, '_blank', 'noopener,noreferrer') }}
-            >
-              {t('set.about.repoLink')}
-            </button>
-          </div>
-        </div>
+        ))}
       </div>
     </div>
   )

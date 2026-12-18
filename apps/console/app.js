@@ -91,7 +91,8 @@ function clearReturnHash() {
   try { sessionStorage.removeItem(RETURN_HASH_KEY) } catch { /* storage unavailable */ }
 }
 
-const DOCS_ENTERPRISE_URL = () => 'https://github.com/bruc3van/dsmatrix/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
+const REPO_URL = 'https://github.com/bruc3van/dsmatrix'
+const DOCS_ENTERPRISE_URL = () => REPO_URL + '/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
 
 function shell(crumbs, content) {
   const baseTitle = t('DSMatrix 控制台')
@@ -119,6 +120,7 @@ function shell(crumbs, content) {
       ctx.canWrite() && h('button', { role: 'menuitem', onclick: () => { dismissMenu(false); location.hash = '#/branding' } }, icon('branding'), t('品牌与个性化')),
       me.hasPassword === true && h('button', { role: 'menuitem', onclick: () => { dismissMenu(false); changeOwnPasswordDialog() } }, icon('key'), t('修改密码')),
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer', role: 'menuitem', onclick: () => dismissMenu(false) }, icon('book'), t('部署指南')),
+      h('button', { role: 'menuitem', onclick: () => { dismissMenu(true); void aboutDialog() } }, icon('info'), t('关于 DSMatrix')),
       h('button', { role: 'menuitem', onclick: async () => { clearReturnHash(); await api('POST', '/admin/api/logout'); history.replaceState(null, '', location.pathname); location.reload() } }, icon('logout'), t('退出登录')))
     menuHost.replaceChildren(menu)
     triggerBtn?.setAttribute('aria-expanded', 'true')
@@ -200,6 +202,24 @@ function shell(crumbs, content) {
 /** The bootstrap session has no person behind it; name it in the console's language. */
 function displayName() {
   return me.role === 'bootstrap' ? t('初始管理员') : me.name
+}
+
+function aboutDialog() {
+  return openDialog({
+    title: t('关于 DSMatrix'),
+    compact: true,
+    build: (close) => ({
+      body: [
+        me?.serverVersion && h('p', { class: 'help mono' }, 'DSMatrix Console & Server v' + me.serverVersion),
+        h('p', {}, t('基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台。支持飞书/钉钉/企微/OIDC 接入、模型与 MCP 服务端代理、统一额度、场景包分发（插件/Skill/工具权限）、离线 Python、内网更新托管与防篡改审计；无企业配置时同一安装包可直接作为个人桌面端使用。')),
+        h('p', { class: 'help' }, t('基于 Apache-2.0 协议开源。')),
+      ],
+      actions: [
+        h('a', { class: 'btn', href: REPO_URL, target: '_blank', rel: 'noreferrer' }, t('查看 GitHub 仓库')),
+        button(t('关闭'), { kind: 'primary', onclick: () => close() }),
+      ],
+    }),
+  })
 }
 
 function changeOwnPasswordDialog() {

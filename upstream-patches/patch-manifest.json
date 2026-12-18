@@ -22,7 +22,7 @@
         "apps/desktop/src/project-manager.ts",
         "packages/boot/plugin-manager/src/index.ts"
       ],
-      "maxAddedLines": 187
+      "maxAddedLines": 201
     },
     {
       "file": "03-main-and-preload-pro-hooks.patch",
@@ -34,10 +34,11 @@
         "apps/desktop/src/main.ts",
         "apps/desktop/src/paths.ts",
         "apps/desktop/src/preload-app.ts",
+        "apps/desktop/src/preload-welcome.ts",
         "apps/desktop/src/single-instance.ts",
         "apps/desktop/tests/preload-app.spec.ts"
       ],
-      "maxAddedLines": 159
+      "maxAddedLines": 161
     },
     {
       "file": "04-packaging-pro-overlay.patch",

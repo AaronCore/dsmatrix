@@ -4,7 +4,7 @@
 
 这份指南写给 IT 管理员：怎样让公司员工装好 **DSMatrix（DS矩阵）** 就能直接用，模型、插件、Skill 和工具权限都由 IT 统一配置。
 
-DSMatrix 是社区项目，不是 DeepSeek 官方产品。企业功能全部开源（Apache-2.0），没有付费版，也不限人数。
+DSMatrix 基于 DeepSeek Harness（`dsh`）构建，企业功能全部开源（Apache-2.0），没有付费版，也不限人数。
 
 ## 两种管理方式
 

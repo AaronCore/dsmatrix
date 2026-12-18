@@ -251,9 +251,7 @@ export function managedPatchEntries(
       }
     }
     entries.push({ id: 'llm-pi-ai', disabled: false, config: { providers } })
-    if (state.models.default !== undefined) {
-      entries.push({ id: 'agent-default-model', config: { provider: state.models.default.provider, model: state.models.default.model } })
-    }
+    if (state.models.default) entries.push({ id: 'agent-default-model', disabled: false, config: { ...state.models.default } })
   } else {
     // Do not revive locally configured routes when the organisation removes its last model.
     entries.push({ id: 'llm-pi-ai', disabled: true })
@@ -524,6 +522,46 @@ export function patchWithManagedBlock(
   return next
 }
 
+function savedModel(source: string): { provider: string; model: string; reasoningEffort?: string } | undefined {
+  try {
+    const rows = parsePatch(source)
+    if (!Array.isArray(rows)) return undefined
+    for (let index = rows.length - 1; index >= 0; index--) {
+      const row = rows[index] as { id?: unknown; disabled?: unknown; config?: unknown } | null
+      if (row?.id !== 'agent-default-model' || row.disabled === true) continue
+      if (row.config === null || typeof row.config !== 'object' || Array.isArray(row.config)) continue
+      const config = row.config as { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
+      if (typeof config.provider !== 'string' || typeof config.model !== 'string') continue
+      return {
+        provider: config.provider,
+        model: config.model,
+        ...typeof config.reasoningEffort === 'string' && { reasoningEffort: config.reasoningEffort },
+      }
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function writableModelRow(models: DesiredState['models'], saved: ReturnType<typeof savedModel>) {
+  if (!models) return undefined
+  const id = 'agent-default-model'
+  if (typeof saved?.provider === 'string' && typeof saved.model === 'string'
+    && Object.hasOwn(models.providers, saved.provider)
+    && models.providers[saved.provider]?.models.some(entry => entry.id === saved.model)) {
+    return { id, disabled: false, config: {
+      provider: saved.provider, model: saved.model,
+      ...typeof saved.reasoningEffort === 'string' && { reasoningEffort: saved.reasoningEffort },
+    } }
+  }
+  if (models.default) return undefined
+  for (const [provider, route] of Object.entries(models.providers)) {
+    const first = route.models[0]
+    if (first) return { id, disabled: false, config: { provider, model: first.id } }
+  }
+  return undefined
+}
+
 function reconcilePatch(
   dshHome: string,
   state: DesiredState | undefined,
@@ -544,8 +582,19 @@ function reconcilePatch(
         inheritedMcpServers: personalMcps.effective,
       })
   const homePatch = join(dshHome, 'cordis.patch.yml')
+  let homeSource = ''
+  try { homeSource = readFileSync(homePatch, 'utf8') } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
   const locked = rows.filter(row => isManagedPatchEntry(row, LOCKED_PATCH_IDS))
   const entries = rows.filter(row => !locked.includes(row))
+  // 只有组织指定的默认值进入只读覆盖层，用户选择留在上游配置编辑器使用的可写层。
+  const lockedHasDefaultModel = locked.some(row => isManagedPatchEntry(row, new Set(['agent-default-model'])))
+  const homeModelSource = options.lockedOverlayPath !== undefined ? homeSource : withoutManagedBlock(homeSource)
+  const homeSelection = savedModel(homeModelSource)
+  const preference = writableModelRow(state?.models, homeSelection ?? savedModel(source))
+  const homeEntries = preference && homeSelection && !(options.lockedOverlayPath === undefined && lockedHasDefaultModel) ? [preference] : []
+  if (preference && !homeSelection) entries.push(preference)
   const hasManagedMcpRow = entries.some(row => isManagedPatchEntry(row, new Set(['mcp-manager'])))
   const rescuedMcpRows: string[] = []
   if (!hasManagedMcpRow && personalMcps.hasManagedBlockMcp && !sameMcpServerMap(personalMcps.outside, personalMcps.effective)) {
@@ -560,16 +609,11 @@ function reconcilePatch(
     if (options.lockedOverlayPath === undefined) return
   }
 
-  let homeSource = ''
-  try { homeSource = readFileSync(homePatch, 'utf8') } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-
   if (options.lockedOverlayPath !== undefined) {
-    const cleanLegacyHome = homeSource.includes(MANAGED_BLOCK_START)
+    const editHome = homeEntries.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
     const homePatchExists = existsSync(homePatch)
     const validatedHomePatch = homePatchExists && homeSource.trim() !== ''
-      ? patchWithManagedBlock(homeSource, [], LOCKED_PATCH_IDS)
+      ? patchWithManagedBlock(homeSource, homeEntries, LOCKED_PATCH_IDS)
       : homeSource
     let resetCorruptedHome = false
     if (validatedHomePatch === undefined) {
@@ -591,14 +635,14 @@ function reconcilePatch(
     if (!Array.isArray(parsedOverlay)) throw new Error('the enterprise overlay layer is not a YAML list')
 
     if (editOverlay && writeAtomic(options.lockedOverlayPath, nextOverlay)) result.changed = true
-    if (!resetCorruptedHome && cleanLegacyHome && validatedHomePatch !== undefined && writeAtomic(homePatch, validatedHomePatch)) {
+    if (!resetCorruptedHome && editHome && validatedHomePatch !== undefined && writeAtomic(homePatch, validatedHomePatch)) {
       result.changed = true
     }
     if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true
   } else {
     // Fallback path when no external --patch-file overlay is configured.
-    const editHome = locked.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
-    const nextHomePatch = editHome ? patchWithManagedBlock(homeSource, locked, LOCKED_PATCH_IDS) : homeSource
+    const editHome = locked.length > 0 || homeEntries.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
+    const nextHomePatch = editHome ? patchWithManagedBlock(homeSource, [...homeEntries, ...locked], LOCKED_PATCH_IDS) : homeSource
     if (nextHomePatch === undefined) throw new Error('the home patch layer is not a YAML list')
     if (editHome && writeAtomic(homePatch, nextHomePatch)) result.changed = true
     if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true

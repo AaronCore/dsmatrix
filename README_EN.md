@@ -2,10 +2,7 @@
 
 [中文](README.md) | English
 
-**An enterprise-ready desktop client and open-source management platform for DeepSeek Harness (`dsh`)—delivering productivity employees want and governance IT can trust. IT configures models, MCP servers, plugins, reusable Skill workflows, tool security boundaries, offline Python runtime policies, and organization branding once, and employees sign in to work safely. Without an organization config, the exact same installer works out of the box as a personal desktop client.**
-
-> [!IMPORTANT]
-> **This is an unofficial community project.** It is not developed, published, endorsed, or supported by DeepSeek. `DeepSeek`, `DeepSeek Harness`, `dsh`, and related names and marks belong to their respective owners.
+**Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (`dsh`). Supports Feishu/DingTalk/WeCom/OIDC SSO, server-side LLM and MCP proxies, unified quotas, scene-pack distribution (plugins/skills/tool policies), offline Python runtime, hosted intranet updates, and tamper-evident audit; without an organisation config, the same installer works out of the box as a personal desktop client.**
 
 ![DSMatrix management console overview](docs/images/console-overview-en.png)
 
@@ -237,4 +234,4 @@ Scan the QR code in WeChat to join the **DSMatrix Community Group** for self-hos
 - [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro): Bundled agent-native marketplace for plugins, skills, and 200 curated/managed MCP servers.
 - [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness): Upstream project for the official `dsh` runtime and Web UI.
 
-Licensed under [Apache-2.0](LICENSE) (repositories from `0.6.0` onward use Apache License 2.0; `0.5.29` and earlier remain under MIT). The license covers only code and assets maintained in this repository; official `@deepseek-ai/dsh` and third-party dependencies carry their own licenses. “DSH” indicates compatibility only and implies no official endorsement.
+Licensed under [Apache-2.0](LICENSE) (repositories from `0.6.0` onward use Apache License 2.0; `0.5.29` and earlier remain under MIT). The license covers code and assets maintained in this repository; the bundled `@deepseek-ai/dsh` runtime and third-party components follow their respective licenses, and related names and marks belong to their respective owners.

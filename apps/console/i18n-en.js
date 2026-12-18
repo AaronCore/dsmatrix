@@ -3459,4 +3459,8 @@ export const EN = {
   '分发插件': 'Plugins',
   '已上传 {done} 个 Skill，后续分片失败：{error}': 'Uploaded {done} skill(s), but a subsequent batch failed: {error}',
   '读取失败': 'Read failed',
+  '关于 DSMatrix': 'About DSMatrix',
+  '基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台。支持飞书/钉钉/企微/OIDC 接入、模型与 MCP 服务端代理、统一额度、场景包分发（插件/Skill/工具权限）、离线 Python、内网更新托管与防篡改审计；无企业配置时同一安装包可直接作为个人桌面端使用。': 'Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (dsh). Supports Feishu/DingTalk/WeCom/OIDC SSO, server-side LLM & MCP proxies, unified quotas, scene-pack distribution (plugins/skills/tool policies), offline Python runtime, hosted intranet updates, and tamper-evident audit; without an organisation config, the same installer works out of the box as a personal desktop client.',
+  '基于 Apache-2.0 协议开源。': 'Open source under the Apache-2.0 license.',
+  '查看 GitHub 仓库': 'View GitHub repository',
 }

@@ -5,13 +5,15 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { DEFAULT_SCHEMA, load, Type } from 'js-yaml'
 import gt from 'semver/functions/gt.js'
 import parseVersion from 'semver/functions/parse.js'
@@ -28,14 +30,17 @@ const MARKET_ROW_NAME = '@deepseek-ai/dsh-plugin-market'
 const SEAT_MARKER = '.dsmatrix-seat.json'
 const SEAT_OWNER = 'dsmatrix'
 const SEAT_STATE_FILE = '.dsmatrix-market.json'
+const MARKET_CACHE = '.dsmatrix-market'
 
 interface ProfileManifest {
   version?: string
+  main?: string
+  exports?: { './client'?: { default?: string } }
+  dsh?: { profile?: { bundles?: string[] }; bundle?: { patch?: string } }
   dependencies?: Record<string, string>
   optionalDependencies?: Record<string, string>
   devDependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
-  dsh?: { profile?: { bundles?: string[] } }
 }
 
 interface PackageManifest {
@@ -90,21 +95,14 @@ export function inspectBundledMarketInstallation(options: {
   const registered = inBundles
   const seatDir = join(dir, 'node_modules', BUNDLED_PLUGIN_NAME)
   const seatExists = existsSync(seatDir)
-  let owned = false
-  if (seatExists) {
-    try {
-      owned = !lstatSync(seatDir).isSymbolicLink() && readSeatMarker(seatDir) !== undefined
-    } catch {
-      owned = false
-    }
-  }
+  const owned = ownsMarketSeat(dir, seatDir)
   const disabledInProfile = !inBundles && (hasDependency || owned)
-  const uninstalled = hasSeededRecord(dir) && !inBundles && !hasDependency && !seatExists
+  const uninstalled = hasSeededRecord(dir) && !inBundles && !hasDependency && !seatExists && !owned
   if (!seatExists) {
-    return { state: 'missing', owned: false, uninstalled, disabledInProfile }
+    return { state: 'missing', owned, uninstalled, disabledInProfile }
   }
-  const pkg = readManifest(join(realpathSync(seatDir), 'package.json')) as PackageManifest | undefined
-  if (!pkg || typeof pkg.version !== 'string') {
+  const pkg = readManifest(join(seatDir, 'package.json'))
+  if (!pkg || typeof pkg.version !== 'string' || (owned && !marketFilesPresent(seatDir, pkg))) {
     return { state: 'incomplete', owned, uninstalled, disabledInProfile }
   }
   return {
@@ -117,7 +115,13 @@ export function inspectBundledMarketInstallation(options: {
 }
 
 function profileDir(dshHome: string, profileName = 'desktop'): string {
-  return join(dshHome, 'profiles', profileName)
+  return join(resolve(dshHome), 'profiles', profileName)
+}
+
+function samePath(a: string, b: string): boolean {
+  const left = resolve(a)
+  const right = resolve(b)
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
 }
 
 function writeAtomic(file: string, content: string): void {
@@ -182,18 +186,66 @@ function hasSeededRecord(dir: string): boolean {
   }
 }
 
+function ownsMarketSeat(dir: string, seatDir: string): boolean {
+  const seat = lstatSync(seatDir, { throwIfNoEntry: false })
+  if (!seat) return false
+  if (!seat.isSymbolicLink()) return seat.isDirectory() && readSeatMarker(seatDir) !== undefined
+  const target = resolve(dirname(seatDir), readlinkSync(seatDir))
+  const expectedCache = join(dir, MARKET_CACHE)
+  if (!samePath(target, expectedCache)) {
+    return basename(target) === MARKET_CACHE && !existsSync(seatDir) && hasSeededRecord(dir)
+      && lstatSync(expectedCache, { throwIfNoEntry: false })?.isDirectory() === true && readSeatMarker(expectedCache) !== undefined
+  }
+  const cache = lstatSync(target, { throwIfNoEntry: false })
+  return cache ? cache.isDirectory() && readSeatMarker(target) !== undefined : hasSeededRecord(dir)
+}
+
+function marketFilesPresent(dir: string, pkg: ProfileManifest): boolean {
+  return [pkg.main, pkg.exports?.['./client']?.default, pkg.dsh?.bundle?.patch]
+    .every(file => file === undefined || (typeof file === 'string' && existsSync(join(dir, file))))
+}
+
 function copyMarketSeat(pluginDir: string, targetDir: string, version: string): void {
-  const staging = `${targetDir}.staging-${String(process.pid)}`
-  rmSync(staging, { recursive: true, force: true })
-  mkdirSync(dirname(targetDir), { recursive: true })
-  cpSync(pluginDir, staging, { recursive: true, dereference: true })
-  writeFileSync(
-    join(staging, SEAT_MARKER),
-    `${JSON.stringify({ owner: SEAT_OWNER, version }, null, 2)}\n`,
-    { mode: 0o600 },
-  )
-  rmSync(targetDir, { recursive: true, force: true })
-  renameSync(staging, targetDir)
+  const staging = `${targetDir}.staging-${randomUUID()}`
+  try {
+    cpSync(pluginDir, staging, { recursive: true, dereference: true })
+    writeFileSync(
+      join(staging, SEAT_MARKER),
+      `${JSON.stringify({ owner: SEAT_OWNER, version }, null, 2)}\n`,
+      { mode: 0o600 },
+    )
+    rmSync(targetDir, { recursive: true, force: true })
+    renameSync(staging, targetDir)
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true })
+    throw error
+  }
+}
+
+// pnpm 的 hoisted 模式会把依赖树之外的普通包目录移到 .ignored。
+function ensureMarketSeat(dir: string, seatDir: string, pluginDir: string, version: string): string | undefined {
+  const target = join(dir, MARKET_CACHE)
+  const cache = lstatSync(target, { throwIfNoEntry: false })
+  const marker = cache?.isDirectory() ? readSeatMarker(target) : undefined
+  if (cache && !marker) return `Unmanaged market directory: ${target}`
+  const current = lstatSync(seatDir, { throwIfNoEntry: false })
+  const linked = current?.isSymbolicLink() && samePath(resolve(dirname(seatDir), readlinkSync(seatDir)), target)
+  const cached = readManifest(join(target, 'package.json'))
+  if (!linked || !hasSeededRecord(dir) || marker?.version !== version || cached?.version !== version || !marketFilesPresent(target, cached)) {
+    copyMarketSeat(pluginDir, target, version)
+  }
+  if (linked) return undefined
+  mkdirSync(dirname(seatDir), { recursive: true })
+  const pending = `${seatDir}.link-${randomUUID()}`
+  if (process.platform === 'win32') symlinkSync(target, pending, 'junction')
+  else symlinkSync(relative(dirname(seatDir), target), pending, 'dir')
+  try {
+    if (current) rmSync(seatDir, { recursive: true })
+    renameSync(pending, seatDir)
+  } finally {
+    rmSync(pending, { force: true })
+  }
+  return undefined
 }
 
 function readManifest(manifestPath: string): ProfileManifest | undefined {
@@ -219,8 +271,8 @@ export function withdrawBundledPlugin(dshHome: string, profileName = 'desktop'):
   const manifestPath = join(dir, 'package.json')
   const manifest = readManifest(manifestPath)
   const seatDir = join(dir, 'node_modules', BUNDLED_PLUGIN_NAME)
-  const seatExists = existsSync(seatDir)
-  const ownedSeat = seatExists && readSeatMarker(seatDir) !== undefined
+  const seatExists = lstatSync(seatDir, { throwIfNoEntry: false }) !== undefined
+  const ownedSeat = ownsMarketSeat(dir, seatDir)
   const userManaged = (manifest !== undefined && declaresMarketDependency(manifest)) || (seatExists && !ownedSeat)
   if (userManaged) return false
 
@@ -232,6 +284,10 @@ export function withdrawBundledPlugin(dshHome: string, profileName = 'desktop'):
   }
   if (ownedSeat) {
     rmSync(seatDir, { recursive: true, force: true })
+    const cacheDir = join(dir, MARKET_CACHE)
+    if (lstatSync(cacheDir, { throwIfNoEntry: false })?.isDirectory() && readSeatMarker(cacheDir) !== undefined) {
+      rmSync(cacheDir, { recursive: true, force: true })
+    }
     changed = true
   }
   return changed
@@ -373,8 +429,8 @@ export function seatBundledMarketForDesktop(options: {
     return { seated: false, added: false, owned: false, error: 'missing desktop profile manifest' }
   }
 
-  const market = JSON.parse(readFileSync(join(options.pluginDir, 'package.json'), 'utf8')) as PackageManifest
-  if (market.name !== BUNDLED_PLUGIN_NAME || !valid(market.version)) {
+  const market = JSON.parse(readFileSync(join(options.pluginDir, 'package.json'), 'utf8')) as PackageManifest & ProfileManifest
+  if (market.name !== BUNDLED_PLUGIN_NAME || !valid(market.version) || !marketFilesPresent(options.pluginDir, market)) {
     return { seated: false, added: false, owned: false, error: 'invalid bundled market manifest' }
   }
 
@@ -394,13 +450,9 @@ export function seatBundledMarketForDesktop(options: {
   const bundles = manifest.dsh?.profile?.bundles ?? []
   const seatDir = join(dir, 'node_modules', BUNDLED_PLUGIN_NAME)
   const seatExists = existsSync(seatDir)
-  let ownedSeat = false
-  if (seatExists) {
-    try {
-      ownedSeat = !lstatSync(seatDir).isSymbolicLink() && readSeatMarker(seatDir) !== undefined
-    } catch {
-      ownedSeat = false
-    }
+  const ownedSeat = ownsMarketSeat(dir, seatDir)
+  if (!ownedSeat && !seatExists && lstatSync(seatDir, { throwIfNoEntry: false })) {
+    return { seated: false, added: false, owned: false, error: 'unresolved user market link' }
   }
 
   if (declaresMarketDependency(manifest) || (seatExists && !ownedSeat)) {
@@ -419,16 +471,15 @@ export function seatBundledMarketForDesktop(options: {
   }
 
   if (hasSeededRecord(dir) && !bundles.includes(BUNDLED_PLUGIN_NAME) && !declaresMarketDependency(manifest)) {
-    if (ownedSeat && readSeatMarker(seatDir)?.version !== market.version) {
-      copyMarketSeat(options.pluginDir, seatDir, market.version)
+    if (ownedSeat) {
+      const error = ensureMarketSeat(dir, seatDir, options.pluginDir, market.version)
+      if (error !== undefined) return { seated: false, added: false, owned: ownedSeat, error }
     }
     return { seated: false, added: false, owned: ownedSeat }
   }
 
-  const marker = ownedSeat ? readSeatMarker(seatDir) : undefined
-  if (!ownedSeat || marker?.version !== market.version) {
-    copyMarketSeat(options.pluginDir, seatDir, market.version)
-  }
+  const error = ensureMarketSeat(dir, seatDir, options.pluginDir, market.version)
+  if (error !== undefined) return { seated: false, added: false, owned: false, error }
 
   let added = false
   if (!bundles.includes(BUNDLED_PLUGIN_NAME)) {

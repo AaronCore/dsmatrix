@@ -4,7 +4,7 @@ English | [中文](enterprise.zh.md)
 
 For IT administrators: make **DSMatrix** work the moment it is installed, with models, plugins, skills and tool permissions set centrally.
 
-DSMatrix is a community project, not a DeepSeek product. All enterprise features are open source (Apache-2.0); there is no paid edition and no seat limit.
+DSMatrix is built on DeepSeek Harness (`dsh`). All enterprise features are open source (Apache-2.0); there is no paid edition and no seat limit.
 
 ## Two ways to manage
 

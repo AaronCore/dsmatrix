@@ -472,6 +472,8 @@ try {
   // Verify Enterprise Client Settings tab renders AgentRuntimeSection with managed lock & no remove button.
   mainProps.hooks.workbench.patch({ activeTab: 'client' })
   const enterpriseClientJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(enterpriseClientJson.includes('https://dsmatrix.app'))
+  assert.ok(enterpriseClientJson.includes('https://github.com/bruc3van/dsmatrix'))
   assert.ok(enterpriseClientJson.includes('set.runtime.title'), 'enterprise client tab must render Agent runtime section')
   assert.ok(enterpriseClientJson.includes('set.runtime.importBtn'), 'enterprise client tab must expose runtime import action')
   assert.ok(enterpriseClientJson.includes('Managed'), 'enterprise client tab must show Managed badge')
@@ -694,6 +696,17 @@ try {
   assert.ok(pluginsTabJson.includes('wb.plugins.statusDisabled') && pluginsTabJson.includes('wb.plugins.enableBtn'), 'disabled plugin renders statusDisabled and enableBtn')
   assert.ok(pluginsTabJson.includes('wb.plugins.statusNeedsUpdate'), 'active outdated plugin renders statusNeedsUpdate')
   mainProps.hooks.workbench.patch({ activeTab: 'overview', plugins: [], pluginsLoaded: false })
+  for (const [policy, expected] of [
+    [{ models: [] }, 'wb.overview.noModels'],
+    [{ models: ['Chat'] }, 'wb.kpi.noDefaultModel'],
+    [{ models: ['Chat'], defaultModel: 'Chat' }, 'wb.kpi.modelsSub'],
+  ]) {
+    statusListener({ ...enterpriseStatus, enterprise: { ...enterpriseStatus.enterprise, policy: { ...policy, deniedTools: [] } } })
+    const overview = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: k => k })))
+    assert.ok(overview.includes(expected), expected)
+    assert.equal(overview.includes('wb.overview.noModels'), policy.models.length === 0)
+  }
+  statusListener(enterpriseStatus)
 
   // Verify pure Agent runtime copy helpers formatAgentRuntimeError & describeAgentRuntime.
   const copyOut = join(tempDir, 'agent-runtime-copy.mjs')

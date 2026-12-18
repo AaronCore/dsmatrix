@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
@@ -293,7 +293,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const readDshEnvOverride = (): string | undefined => {
     const raw = process.env.DSH_HOME?.trim()
-    return raw ? raw : undefined
+    return raw ? resolve(raw) : undefined
   }
 
   const secretCodec = createPlatformSecretCodecManager({
@@ -643,8 +643,8 @@ export function createProExtension(): ProExtensionHooks {
     const productName = resolveBrandName()
     const zh = isChineseLocale()
     const copyright = zh
-      ? '独立开源社区桌面客户端（Apache-2.0），非 DeepSeek 官方发行版本。'
-      : 'Independent open-source community client (Apache-2.0), not affiliated with DeepSeek.'
+      ? '基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台（Apache-2.0）。'
+      : 'Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (dsh) (Apache-2.0).'
     const versionLine = zh
       ? `版本 v${desktopVersion}（内置 DeepSeek Harness v${activeBundledDshVersion}）`
       : `Version v${desktopVersion} (Bundled DeepSeek Harness v${activeBundledDshVersion})`
