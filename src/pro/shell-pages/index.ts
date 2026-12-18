@@ -1,5 +1,5 @@
 import { PRO_BRAND_MARK_PATH } from '../brand-mark.ts'
-import { renderReleaseNotes } from '../../workbench-plugin/client/shared/release-notes.ts'
+import { releaseNotesCss, renderReleaseNotes } from '../../workbench-plugin/client/shared/release-notes.ts'
 import { hostTokensCss } from './tokens.ts'
 
 export interface ShellPageOptions {
@@ -72,42 +72,30 @@ function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;')
 }
 
-function baseStyle(): string {
+function shellModalBaseCss(): string {
   return `
     ${hostTokensCss()}
     * { box-sizing: border-box; font-family: var(--dsw-font-family); }
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
-    body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-    .card { width: 100%; max-width: 520px; background: var(--dsw-alias-bg-layer-2); border: 0; border-radius: var(--dsw-radius-panel); padding: 24px; box-shadow: var(--dsw-elevation-prominent); --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
-    h1 { margin: 0 0 8px; font-size: 20px; line-height: 28px; font-weight: 500; color: var(--dsw-alias-label-primary); }
-    p { margin: 0 0 16px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
-    .stack { display: flex; flex-direction: column; gap: 10px; }
-    .row { display: flex; gap: 10px; }
-    button { font: inherit; appearance: none; -webkit-appearance: none; display: inline-flex; align-items: center; justify-content: center; height: 36px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); background: transparent; color: var(--dsw-alias-label-primary); border-radius: var(--dsw-radius-md); padding: 0 14px; font-size: 14px; line-height: 22px; font-weight: 400; cursor: pointer; text-align: center; transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+    main { height: 100vh; display: flex; flex-direction: column; overflow-y: auto; }
+    .header { flex-shrink: 0; padding: 22px 24px 16px; }
+    h1 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+    .subtitle { margin: 4px 0 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+    .footer { flex-shrink: 0; margin-top: auto; padding: 16px 24px 20px; display: flex; flex-direction: column; gap: 12px; }
+    .actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .stack { display: flex; flex-direction: column; gap: 8px; }
+    button { font: inherit; appearance: none; -webkit-appearance: none; display: inline-flex; align-items: center; justify-content: center; min-width: 88px; height: 36px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); background: transparent; color: var(--dsw-alias-label-primary); border-radius: var(--dsw-radius-md); padding: 0 14px; font-size: 14px; line-height: 22px; font-weight: 400; cursor: pointer; text-align: center; transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     @media (hover: hover) { button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); } }
     button:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
-    button.primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; box-shadow: none; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.primary { min-width: 108px; padding: 0 16px; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; box-shadow: none; }
     @media (hover: hover) { button.primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); } }
     button.primary:active:not(:disabled) { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
-    button.danger { color: var(--dsw-alias-state-error-primary); box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent); }
-    @media (hover: hover) { button.danger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); } }
     input { font: inherit; width: 100%; height: 36px; padding: 0 12px; border-radius: var(--dsw-radius-md); border: .5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     input:focus { border-color: var(--dsw-alias-state-business-primary); }
     input::placeholder { color: var(--dsw-alias-label-tertiary); }
     @media (pointer: coarse) { input { font-size: 16px; } }
-    pre { background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 0 0 16px; font-family: var(--ds-font-family-code); }
-    .notes { background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); padding: 12px 14px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); max-height: 200px; overflow: auto; margin: 0 0 16px; }
-    .notes h3, .notes h4, .notes h5, .notes h6 { margin: 8px 0 4px; font-size: 13px; line-height: 20px; font-weight: 500; }
-    .notes h3:first-child, .notes h4:first-child, .notes h5:first-child, .notes h6:first-child { margin-top: 0; }
-    .notes strong { font-weight: 500; }
-    .notes p { margin: 4px 0 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); }
-    .notes ul { margin: 4px 0 8px; padding-left: 18px; }
-    .notes li { margin: 3px 0; }
-    .notes code { font-family: var(--ds-font-family-code); font-size: 12px; }
-    .progress { width: 100%; height: 6px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-border-l2); overflow: hidden; margin: 0 0 14px; }
-    .progress > div { height: 100%; border-radius: inherit; corner-shape: round; background: var(--dsw-alias-button-primary-fill); transition: width var(--ds-transition-duration) var(--ds-ease-in-out); }
-    button:disabled { opacity: 0.4; cursor: not-allowed; }
-    .err { color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-interactive-bg-hover-danger); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent); border-radius: var(--dsw-radius-md); padding: 8px 12px; font-size: 12px; line-height: 18px; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .err { color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-interactive-bg-hover-danger); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent); border-radius: var(--dsw-radius-md); padding: 8px 12px; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
   `
 }
 
@@ -128,12 +116,11 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
     main { flex: 1; display: grid; place-items: center; padding: 24px 24px 12px; }
     .shell { width: min(740px, 100%); }
     .head { text-align: center; margin-bottom: 18px; }
-    .mark { width: 42px; height: 42px; border: 0; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; margin: 0 auto 12px; box-shadow: var(--dsw-elevation-panel); }
+    .mark { width: 42px; height: 42px; border: .5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; margin: 0 auto 12px; }
     h1 { font-size: 20px; line-height: 28px; font-weight: 500; color: var(--dsw-alias-label-primary); }
     .lead { margin-top: 4px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
-    .card { display: flex; flex-direction: column; background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); padding: 20px 20px 18px; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
-    @media (hover: hover) { .card:hover { border-color: var(--dsw-alias-border-selected); } }
+    .card { display: flex; flex-direction: column; background: var(--dsw-alias-settings-card-fill); border: .5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); padding: 20px 20px 18px; }
     .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
     .badge-icon { width: 34px; height: 34px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; flex: none; }
     .card h2 { font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); }
@@ -156,7 +143,7 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
     input:focus { border-color: var(--dsw-alias-state-business-primary); }
     input::placeholder { color: var(--dsw-alias-label-tertiary); }
     @media (pointer: coarse) { input { font-size: 16px; } }
-    .status { margin-top: 8px; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+    .status { margin-top: 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
     .status.error { color: var(--dsw-alias-state-error-primary); }
     .status:empty { display: none; }
     footer { display: flex; justify-content: center; gap: 8px; padding: 4px 20px 18px; }
@@ -257,18 +244,29 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
 
 export function renderErrorHtml(opts: ShellErrorPayload): string {
   const zh = opts.chinese
-  const title = opts.title || (zh ? '启动失败' : 'Failed to Start')
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>${baseStyle()}</style></head><body>
-    <div class="card">
-      <h1>${escapeHtml(title)}</h1>
-      <p>${escapeHtml(opts.message)}</p>
-      ${opts.detail ? `<pre>${escapeHtml(opts.detail)}</pre>` : ''}
-      <div class="stack">
-        <button id="reset-proxy">${zh ? '重置代理为系统默认' : 'Reset Proxy to System Default'}</button>
-        <button id="disable-plugins">${zh ? '禁用第三方插件并重启' : 'Disable Third-Party Plugins and Restart'}</button>
-        <button id="diag-or-switch">${zh ? '导出诊断包 / 切换个人或企业模式' : 'Export Diagnostics / Switch Personal or Organisation Mode'}</button>
-      </div>
-    </div>
+  const title = opts.title || (zh ? '启动失败' : 'Failed to start')
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
+    ${shellModalBaseCss()}
+    .eyebrow { font-size: 11px; line-height: 17px; font-weight: 500; color: var(--dsw-alias-state-error-primary); margin-bottom: 6px; }
+    .detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px 24px; border-top: .5px solid var(--dsw-alias-border-l2); border-bottom: .5px solid var(--dsw-alias-border-l2); scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
+    .detail { margin: 0; font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .stack button { width: 100%; }
+  </style></head><body>
+    <main>
+      <header class="header">
+        <div class="eyebrow">${zh ? '启动异常' : 'Startup error'}</div>
+        <h1>${escapeHtml(title)}</h1>
+        <p class="subtitle">${escapeHtml(opts.message)}</p>
+      </header>
+      ${opts.detail ? `<section class="detail-scroll"><pre class="detail">${escapeHtml(opts.detail)}</pre></section>` : ''}
+      <footer class="footer">
+        <div class="stack">
+          <button type="button" id="reset-proxy">${zh ? '重置代理为系统默认' : 'Reset proxy to system default'}</button>
+          <button type="button" id="disable-plugins">${zh ? '禁用第三方插件并重启' : 'Disable third-party plugins and restart'}</button>
+          <button type="button" id="diag-or-switch">${zh ? '导出诊断包 / 切换个人或企业模式' : 'Export diagnostics / switch mode'}</button>
+        </div>
+      </footer>
+    </main>
     <script>
       document.getElementById('reset-proxy').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'reset-proxy'));
       document.getElementById('disable-plugins').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'disable-plugins'));
@@ -281,25 +279,32 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
   const zh = opts.chinese
   const lockedServer = opts.lockedServer === true && typeof opts.serverUrl === 'string' && opts.serverUrl !== ''
   const showPersonal = opts.personalAllowed !== false
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>${baseStyle()}
-    .server-box { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); padding: 9px 12px; word-break: break-all; }
+  const title = opts.orgName || (zh ? '连接企业工作区' : 'Connect to organisation')
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
+    ${shellModalBaseCss()}
+    .body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 24px; display: flex; flex-direction: column; gap: 10px; }
+    .server-box { font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border-radius: var(--dsw-radius-md); padding: 9px 12px; word-break: break-all; }
   </style></head><body>
-    <div class="card">
-      <h1>${escapeHtml(opts.orgName || (zh ? '连接企业工作区' : 'Connect to Organisation'))}</h1>
-      <p>${lockedServer
-        ? (zh ? '需要使用组织账号在浏览器中完成登录，以同步企业配置与工作区权限。' : 'Sign in with your organisation account in the browser to sync configuration and workspace access.')
-        : (zh ? '输入企业服务端地址或企业加入链接（dsmatrix://join?...）：' : 'Enter your organisation server URL or join link (dsmatrix://join?...):')}</p>
-      ${opts.error ? `<div class="err">${escapeHtml(opts.error)}</div>` : ''}
-      <div class="stack">
+    <main>
+      <header class="header">
+        <h1>${escapeHtml(title)}</h1>
+        <p class="subtitle">${lockedServer
+          ? (zh ? '需要使用组织账号在浏览器中完成登录，以同步企业配置与工作区权限' : 'Sign in with your organisation account in the browser to sync configuration and workspace access.')
+          : (zh ? '输入企业服务端地址或企业加入链接（dsmatrix://join?...）' : 'Enter your organisation server URL or join link (dsmatrix://join?...)')}</p>
+      </header>
+      <div class="body">
+        ${opts.error ? `<div class="err" role="alert">${escapeHtml(opts.error)}</div>` : ''}
         ${lockedServer
           ? `<div class="server-box">${escapeHtml(opts.serverUrl ?? '')}</div>`
           : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" aria-label="${zh ? '加入地址' : 'Join address'}" />`}
-        <div class="row">
-          <button class="primary" style="flex:1" id="connect-btn">${lockedServer ? (zh ? '在浏览器中登录' : 'Sign In in Browser') : (zh ? '连接并登录' : 'Connect & Sign In')}</button>
-          ${showPersonal ? `<button id="personal-btn">${zh ? '切换个人模式' : 'Switch to Personal'}</button>` : ''}
-        </div>
       </div>
-    </div>
+      <footer class="footer">
+        <div class="actions">
+          ${showPersonal ? `<button type="button" id="personal-btn">${zh ? '切换个人模式' : 'Switch to personal'}</button>` : ''}
+          <button type="button" class="primary" id="connect-btn">${lockedServer ? (zh ? '在浏览器中登录' : 'Sign in in browser') : (zh ? '连接并登录' : 'Connect and sign in')}</button>
+        </div>
+      </footer>
+    </main>
     <script>
       const input = document.getElementById('server-url');
       const connectBtn = document.getElementById('connect-btn');
@@ -375,31 +380,60 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   const busy = opts.phase === 'downloading' || opts.phase === 'installing'
   const percent = Math.max(0, Math.min(100, Math.round(opts.percent ?? 0)))
   const manualInstall = opts.phase === 'restartRequired'
+  const titleText = zh
+    ? `发现新版本 v${opts.availableVersion}`
+    : `Update available: v${opts.availableVersion}`
   const installLabel = opts.phase === 'downloading'
     ? (zh ? `正在下载 ${String(percent)}%…` : `Downloading ${String(percent)}%…`)
     : opts.phase === 'installing'
       ? (zh ? '正在安装更新…' : 'Installing update…')
       : manualInstall
-        ? (zh ? '在文件夹中查看安装包' : 'Show Installer in Folder')
+        ? (zh ? '在文件夹中查看安装包' : 'Show installer in folder')
         : opts.phase === 'downloaded'
-          ? (zh ? '重启并安装' : 'Restart & Install')
-          : (zh ? '立即下载并安装' : 'Download & Install')
+          ? (zh ? '重启并安装' : 'Restart and install')
+          : (zh ? '立即下载并安装' : 'Download and install')
+  const laterLabel = manualInstall ? (zh ? '关闭' : 'Close') : (zh ? '稍后提醒' : 'Later')
   const manualHint = manualInstall
-    ? `<p>${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端。' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
+    ? `<p class="hint">${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
     : ''
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><style>${baseStyle()}</style></head><body>
-    <div class="card">
-      <h1>${zh ? `发现新版本 v${escapeHtml(opts.availableVersion)}` : `Update Available: v${escapeHtml(opts.availableVersion)}`}</h1>
-      <p>${zh ? `当前版本 v${escapeHtml(opts.currentVersion)}。` : `Current version: v${escapeHtml(opts.currentVersion)}.`}${opts.mandatory ? (zh ? ' 组织策略要求升级到此版本后方可继续使用。' : ' Organisation policy requires this update before continuing.') : ''}</p>
-      ${manualHint}
-      ${notesHtml ? `<div class="notes">${notesHtml}</div>` : ''}
-      ${opts.error ? `<div class="err">${escapeHtml(opts.error)}</div>` : ''}
-      ${opts.phase === 'downloading' ? `<div class="progress"><div id="progress-fill" style="width:${String(Math.max(4, percent))}%"></div></div>` : ''}
-      <div class="row">
-        <button class="primary" style="flex:1" id="install-btn"${busy ? ' disabled' : ''}>${installLabel}</button>
-        ${opts.mandatory && !manualInstall ? '' : `<button id="later-btn"${busy ? ' disabled' : ''}>${manualInstall ? (zh ? '关闭' : 'Close') : (zh ? '稍后提醒' : 'Later')}</button>`}
-      </div>
-    </div>
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(titleText)}</title><style>
+    ${shellModalBaseCss()}
+    .title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .tag-warn { display: inline-flex; align-items: center; font-size: 11px; line-height: 17px; font-weight: 500; padding: 1px 8px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }
+    .subtitle { font-variant-numeric: tabular-nums; }
+    .policy-note { margin: 6px 0 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+    .notes-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 24px; border-top: .5px solid var(--dsw-alias-border-l2); border-bottom: .5px solid var(--dsw-alias-border-l2); scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
+    ${releaseNotesCss('.notes', {
+      text: 'var(--dsw-alias-label-secondary)',
+      strong: 'var(--dsw-alias-label-primary)',
+      border: 'var(--dsw-alias-border-l2)',
+      surface: 'var(--dsw-alias-bg-module-platform)',
+    })}
+    .notes { margin: 0; max-height: none; overflow: visible; overflow-wrap: anywhere; }
+    .hint { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+    .progress { width: 100%; height: 4px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-border-l2); overflow: hidden; }
+    .progress > div { height: 100%; border-radius: inherit; corner-shape: round; background: var(--dsw-alias-button-primary-fill); transition: width var(--ds-transition-duration) var(--ds-ease-in-out); }
+  </style></head><body>
+    <main>
+      <header class="header">
+        <div class="title-row">
+          <h1>${escapeHtml(titleText)}</h1>
+          ${opts.mandatory ? `<span class="tag-warn">${zh ? '必需更新' : 'Required'}</span>` : ''}
+        </div>
+        <p class="subtitle">${zh ? `当前版本 v${escapeHtml(opts.currentVersion)}` : `Current version v${escapeHtml(opts.currentVersion)}`}</p>
+        ${opts.mandatory ? `<p class="policy-note">${zh ? '组织策略要求升级到此版本后方可继续使用' : 'Organisation policy requires this update before continuing.'}</p>` : ''}
+      </header>
+      ${notesHtml ? `<section class="notes-scroll"><div class="notes">${notesHtml}</div></section>` : ''}
+      <footer class="footer">
+        ${manualHint}
+        ${opts.error ? `<div class="err" role="alert">${escapeHtml(opts.error)}</div>` : ''}
+        ${opts.phase === 'downloading' ? `<div class="progress"><div id="progress-fill" style="width:${String(Math.max(4, percent))}%"></div></div>` : ''}
+        <div class="actions">
+          ${opts.mandatory && !manualInstall ? '' : `<button type="button" id="later-btn"${busy ? ' disabled' : ''}>${laterLabel}</button>`}
+          <button type="button" class="primary" id="install-btn"${busy ? ' disabled' : ''}>${installLabel}</button>
+        </div>
+      </footer>
+    </main>
     <script>
       const installBtn = document.getElementById('install-btn');
       if (installBtn && !installBtn.disabled) {
@@ -422,7 +456,7 @@ export function renderBootSplashHtml(opts: ShellBootSplashPayload): string {
     ${hostTokensCss()}
     * { box-sizing: border-box; font-family: var(--dsw-font-family); }
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); overflow: hidden; user-select: none; -webkit-app-region: drag; }
-    body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; border: .5px solid var(--dsw-alias-border-l2); padding: 28px; text-align: center; }
+    body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 28px; text-align: center; }
     .mark { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; }
     .title { margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
     .ver { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }

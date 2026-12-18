@@ -878,15 +878,46 @@ try {
     ],
     defaultId: 1,
   })
-  const updateHtml = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '0.13.1', availableVersion: '0.14.0', phase: 'available' })
+  const updateHtml = shellMod.renderUpdateDialogHtml({
+    chinese: true,
+    dark: false,
+    currentVersion: '0.13.1',
+    availableVersion: '0.14.0',
+    notes: '- **功能改进**：优化更新弹窗布局\n- 支持 `releaseNotesCss`',
+    mandatory: true,
+    phase: 'available',
+  })
+  assert.equal(updateHtml.includes('<div class="card">'), false, 'update modal must not wrap content in a nested card')
+  assert.ok(updateHtml.includes('class="notes-scroll"'), 'update modal with notes must render .notes-scroll region')
+  assert.ok(updateHtml.includes('.notes a{') || updateHtml.includes('.notes h3,.notes h4'), 'update modal must include shared releaseNotesCss rules')
+  assert.equal(updateHtml.includes('当前版本 v0.13.1。'), false, 'update modal subtitle must not end with a Chinese period')
+  assert.ok(updateHtml.includes('class="tag-warn"') && updateHtml.includes('必需更新'), 'mandatory update modal must show .tag-warn badge')
+  assert.ok(updateHtml.includes('id="install-btn"'), 'update modal must expose #install-btn')
+  const optionalUpdateHtml = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '0.13.1', availableVersion: '0.14.0', phase: 'available' })
+  assert.ok(optionalUpdateHtml.includes('id="later-btn"'), 'optional update modal must expose #later-btn')
+  assert.ok(optionalUpdateHtml.includes(ipcChannelsMod.PRO_IPC.shellUpdateInstall))
+  assert.ok(optionalUpdateHtml.includes(ipcChannelsMod.PRO_IPC.shellUpdateLater))
   assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingChoose))
   assert.ok(onboardingHtml.includes(ipcChannelsMod.PRO_IPC.shellOnboardingJoin))
   assert.ok(onboardingHtml.includes('个人使用') && onboardingHtml.includes('加入组织'))
   assert.ok(onboardingHtml.includes('data-theme="light"') && onboardingHtml.includes('quitBtn.disabled = disabled') && onboardingHtml.includes('setDisabled(true)'))
   assert.ok(errorHtml.includes('data-theme="dark"'))
+  assert.equal(errorHtml.includes('<div class="card">'), false, 'error modal must not wrap content in a nested card')
+  const detailedErrorHtml = shellMod.renderErrorHtml({ chinese: true, dark: false, message: 'boom', detail: 'Error: ECONNREFUSED' })
+  assert.ok(detailedErrorHtml.includes('class="detail-scroll"'), 'error modal with detail must render .detail-scroll region')
   assert.ok(errorHtml.includes(ipcChannelsMod.PRO_IPC.shellErrorAction))
+  assert.equal(enterpriseHtml.includes('<div class="card">'), false, 'enterprise login modal must not wrap content in a nested card')
+  assert.ok(enterpriseHtml.includes('class="actions"'), 'enterprise login modal must use right-aligned .actions bar')
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseConnect))
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseSwitchPersonal))
+  const bootSplashHtml = shellMod.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '2.0.1' })
+  assert.equal(bootSplashHtml.includes('border: .5px solid var(--dsw-alias-border-l2)'), false, 'boot splash must not add square border on frameless window')
+  assert.ok(updateHtml.includes('overflow-y: auto;'), 'shell modal main container must allow vertical scroll fallback on compact heights')
+  const extSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8')
+  assert.ok(extSource.includes('useContentSize: true') && extSource.includes('win.setContentSize('), 'shell modals must use content sizing and resize on route reload')
+  assert.match(extSource, /PRO_IPC\.updateInstall[\s\S]{0,400}restoreWindowsAfterUpdateFailure\(\)/, 'settings update install failure path must restore hidden main window')
+  const updaterSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'updater', 'index.ts'), 'utf8')
+  assert.ok(updaterSource.includes('activeAtLock && !activeAtInspect'), 'updater must re-confirm if tasks started during macOS staging before stopping host')
   assert.equal(lockedEnterpriseHtml.includes('id="personal-btn"'), false, 'personalAllowed: false must hide Switch to Personal button')
   assert.equal(lockedEnterpriseHtml.includes('<input id="server-url"'), false, 'lockedServer: true must lock server input')
   assert.ok(lockedEnterpriseHtml.includes('https://dsh.acme.example'))

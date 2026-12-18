@@ -34,7 +34,7 @@ interface FloatingToastItem {
 function ToastGlyph({ tone }: { tone: ToastTone }) {
   if (tone === 'err') {
     return (
-      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M10 3.2L17.4 16a1 1 0 0 1-.86 1.5H3.46A1 1 0 0 1 2.6 16L10 3.2z" />
         <path d="M10 8.2v3.6M10 14.3h.01" />
       </svg>
@@ -42,7 +42,7 @@ function ToastGlyph({ tone }: { tone: ToastTone }) {
   }
   if (tone === 'warn') {
     return (
-      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <circle cx="10" cy="10" r="7.5" />
         <path d="M10 6.5v4.2M10 13.5h.01" />
       </svg>
@@ -50,14 +50,14 @@ function ToastGlyph({ tone }: { tone: ToastTone }) {
   }
   if (tone === 'ok') {
     return (
-      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <circle cx="10" cy="10" r="7.5" />
         <path d="M6.8 10.2l2.2 2.2 4.3-4.6" />
       </svg>
     )
   }
   return (
-    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <circle cx="10" cy="10" r="7.5" />
       <path d="M10 6.5v5M7.6 9.5L10 11.9l2.4-2.4" />
     </svg>
@@ -66,7 +66,7 @@ function ToastGlyph({ tone }: { tone: ToastTone }) {
 
 function CloseGlyph() {
   return (
-    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
       <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
     </svg>
   )

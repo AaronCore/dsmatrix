@@ -923,11 +923,41 @@ try {
     }
     const buttons = collectButtons(openTree)
     assert.equal(buttons.length, 2)
+    assert.equal(buttons[1].props.className, 'dsh_wb_btn is-dangerSolid', 'danger ConfirmModal must render solid danger confirm button')
+    assert.equal(openTree.props.children.props.tabIndex, -1, 'ConfirmModal dialog container must support programmatic focus')
     buttons[0].props.ref.current = { focus: () => { modalFocusCount += 1 } }
     buttons[0].props.onClick()
     buttons[1].props.onClick()
     assert.equal(modalCancelled, 1)
     assert.equal(modalConfirmed, 1)
+
+    // Verify radio-group filtering and Tab / Shift+Tab focus trap cycling.
+    let radio2Focused = 0
+    let confirmFocused = 0
+    const radio1 = { tagName: 'INPUT', type: 'radio', name: 'legacySource', checked: false, focus: () => { throw new Error('unchecked radio1 should not receive Tab wrap focus') } }
+    const radio2 = { tagName: 'INPUT', type: 'radio', name: 'legacySource', checked: true, focus: () => { radio2Focused += 1 } }
+    const radio3 = { tagName: 'INPUT', type: 'radio', name: 'legacySource', checked: false, focus: () => { throw new Error('unchecked radio3 should not receive Tab wrap focus') } }
+    const confirmEl = { tagName: 'BUTTON', focus: () => { confirmFocused += 1 } }
+    assert.deepEqual(
+      confirmModalMod.filterTabbableElements([radio1, radio2, radio3, confirmEl]),
+      [radio2, confirmEl],
+      'radio group must keep only the checked radio in Tab cycle',
+    )
+    openTree.props.children.props.ref.current = {
+      focus: () => {},
+      querySelectorAll: () => [radio1, radio2, radio3, confirmEl],
+    }
+    let shiftPrevented = false
+    globalThis.document.activeElement = radio2
+    keyListeners.get('keydown')?.({ key: 'Tab', shiftKey: true, preventDefault: () => { shiftPrevented = true } })
+    assert.equal(shiftPrevented, true, 'Shift+Tab on checked non-first radio must trap focus')
+    assert.equal(confirmFocused, 1, 'Shift+Tab from active radio wraps to last button')
+
+    let forwardPrevented = false
+    globalThis.document.activeElement = confirmEl
+    keyListeners.get('keydown')?.({ key: 'Tab', shiftKey: false, preventDefault: () => { forwardPrevented = true } })
+    assert.equal(forwardPrevented, true, 'Tab on last button must wrap to checked radio')
+    assert.equal(radio2Focused, 1, 'Tab wrap focuses the checked radio, not unchecked radio1')
 
     // Verify Escape closes when busy=false, and both Escape & backdrop are ignored when busy=true.
     keyListeners.get('keydown')?.({ key: 'Escape' })
@@ -945,10 +975,25 @@ try {
       onConfirm: () => {},
       onCancel: () => { modalCancelled += 1 },
     })
+    let busyContainerFocused = 0
+    let busyTabPrevented = false
+    busyTree.props.children.props.ref.current = {
+      focus: () => { busyContainerFocused += 1 },
+      querySelectorAll: () => [],
+    }
+    keyListeners.get('keydown')?.({ key: 'Tab', preventDefault: () => { busyTabPrevented = true } })
+    assert.equal(busyTabPrevented, true, 'Tab while busy=true with zero focusables must preventDefault')
+    assert.equal(busyContainerFocused, 1, 'Tab while busy=true keeps focus inside modal container')
     keyListeners.get('keydown')?.({ key: 'Escape' })
     busyTree.props.onClick()
     assert.equal(modalCancelled, 2, 'Escape and backdrop click do nothing while busy=true')
     for (const cleanup of globalThis.__modalCleanups.splice(0)) cleanup()
+    const stylesSource = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'styles.ts'), 'utf8')
+    assert.match(
+      stylesSource,
+      /\.dsh_wb_btn\.is-dangerSolid:active:not\(:disabled\)\s*\{[^}]*background:\s*var\(--dsw-alias-state-error-primary\)/,
+      'is-dangerSolid active state must re-declare solid error background to prevent generic :active override',
+    )
   } finally {
     delete globalThis.__modalCleanups
     globalThis.window = prevWindow

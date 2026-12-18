@@ -346,7 +346,7 @@ export function AgentRuntimeSection({
 
           {model.progressActive && (
             <div>
-              <div className="dsh_wb_groupHint" style={{ marginBottom: 6 }}>{model.progressText}</div>
+              <div className="dsh_wb_groupHint dsh_wb_progressLabel">{model.progressText}</div>
               <div className={`dsh_wb_progressTrack ${model.progressPercent <= 0 ? 'is-indeterminate' : ''}`}>
                 <div
                   className="dsh_wb_progressFill"

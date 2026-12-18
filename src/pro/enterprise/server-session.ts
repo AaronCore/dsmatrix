@@ -189,9 +189,9 @@ async function drainResponse(response: Response): Promise<void> {
   }
 }
 
-const CALLBACK_TICK = '<path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
-const CALLBACK_CROSS = '<path d="M8.5 8.5l7 7m0-7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>'
-const CALLBACK_WAIT = '<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" opacity=".25"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+const CALLBACK_TICK = '<path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'
+const CALLBACK_CROSS = '<path d="M8.5 8.5l7 7m0-7-7 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>'
+const CALLBACK_WAIT = '<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".25"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'
 
 function callbackDocument(tone: 'progress' | 'success' | 'error', title: string, detail: string, lang: string, close: boolean): string {
   const text = (value: string): string => value.replace(/[<>&"]/g, '')
@@ -202,7 +202,7 @@ function callbackDocument(tone: 'progress' | 'success' | 'error', title: string,
     + '*{box-sizing:border-box;margin:0}body{min-height:100vh;display:grid;place-items:center;padding:24px}'
     + 'main{width:min(380px,100%);background:var(--dsw-alias-settings-card-fill);border:0;border-radius:var(--dsw-radius-panel);box-shadow:var(--dsw-elevation-prominent);padding:32px 24px 24px;text-align:center}'
     + '.mark{width:48px;height:48px;border-radius:50%;corner-shape:round;margin:0 auto 16px;display:grid;place-items:center;color:' + color + ';background:color-mix(in srgb,' + color + ' 12%,transparent)}.mark svg{width:24px;height:24px}'
-    + 'h1{font-size:20px;line-height:28px;font-weight:500;color:var(--dsw-alias-label-primary)}p{margin-top:8px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary)}'
+    + 'h1{font-size:16px;line-height:24px;font-weight:500;color:var(--dsw-alias-label-primary)}p{margin-top:8px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}'
     + 'footer{margin-top:24px;padding-top:16px;border-top:.5px solid var(--dsw-alias-border-l2);font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}</style>'
     + '<main><div class="mark" id="callback-mark"><svg viewBox="0 0 24 24" aria-hidden="true" id="callback-icon">' + icon + '</svg></div>'
     + '<h1 id="callback-title">' + text(title) + '</h1><p id="callback-detail"' + (detail === '' ? ' hidden' : '') + '>' + text(detail) + '</p><footer>DSMatrix</footer></main>'

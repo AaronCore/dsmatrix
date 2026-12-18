@@ -515,6 +515,16 @@ export function createProExtension(): ProExtensionHooks {
     app.quit()
   }
 
+  const restoreWindowsAfterUpdateFailure = (modalWin?: BrowserWindow): void => {
+    const mainWin = bridgeContext?.getMainWindow()
+    if (mainWin && !mainWin.isDestroyed() && !mainWin.isVisible()) {
+      mainWin.show()
+    }
+    if (modalWin && !modalWin.isDestroyed() && !modalWin.isVisible()) {
+      modalWin.show()
+    }
+  }
+
   let lastUpdaterPhase: string | undefined
   let lastUpdaterVersion: string | undefined
 
@@ -534,6 +544,10 @@ export function createProExtension(): ProExtensionHooks {
     managedPolicy: () => enterprise.managedUpdates(),
     hostControl: () => bridgeContext?.setHostUpdateControl,
     stopRuntimeForUpdate: async () => {
+      const mainWin = bridgeContext?.getMainWindow()
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.hide()
+      }
       await bridgeContext?.stopHost()
     },
     quitForUpdate: quitClient,
@@ -1217,8 +1231,33 @@ export function createProExtension(): ProExtensionHooks {
       if (code === 'ERR_ABORTED') return
       console.warn(`[pro] shell modal ${route} load failed:`, error)
     }
+    const computeContentSize = (): { readonly width: number; readonly height: number } => {
+      if (route === 'onboarding') return { width: 820, height: 560 }
+      if (route === 'update') {
+        const state = updater.getState()
+        const hasNotes = Boolean(state.info?.notes?.trim())
+        if (hasNotes) {
+          const extra = (state.mandatory ? 24 : 0) + (state.error ? 44 : 0)
+          return { width: 520, height: 480 + extra }
+        }
+        const height = 220
+          + (state.mandatory ? 36 : 0)
+          + (state.error ? 56 : 0)
+          + (state.phase === 'restartRequired' ? 52 : 0)
+          + (state.phase === 'downloading' ? 20 : 0)
+        return { width: 520, height }
+      }
+      if (route === 'error') {
+        const hasDetail = Boolean(activeShellError.detail?.trim())
+        return { width: 520, height: hasDetail ? 460 : 340 }
+      }
+      const hasEnterpriseError = Boolean(activeShellEnterprise.error?.trim())
+      return { width: 480, height: hasEnterpriseError ? 340 : 270 }
+    }
     const loadCurrentRoute = (win: BrowserWindow): void => {
       if (win.isDestroyed()) return
+      const nextSize = computeContentSize()
+      win.setContentSize(nextSize.width, nextSize.height)
       if (useCustomProtocol) {
         void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
         return
@@ -1232,16 +1271,16 @@ export function createProExtension(): ProExtensionHooks {
       creatingInternalWindow = true
       let win: BrowserWindow
       try {
-        const width = route === 'onboarding' ? 820 : 560
-        const height = route === 'onboarding' ? 560 : route === 'update' ? 500 : 460
+        const { width, height } = computeContentSize()
         win = new BrowserWindow({
           width,
           height,
+          useContentSize: true,
           resizable: false,
           show: false,
           autoHideMenuBar: true,
           title: resolveBrandName(),
-          backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#f5f6f7',
+          backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#ffffff',
           modal: parent !== undefined && !parent.isDestroyed(),
           ...(parent !== undefined && !parent.isDestroyed() ? { parent } : {}),
           webPreferences: {
@@ -1450,6 +1489,7 @@ export function createProExtension(): ProExtensionHooks {
           if (!win.isDestroyed()) win.close()
           return { ok: true }
         } catch (error) {
+          restoreWindowsAfterUpdateFailure(win)
           loadCurrentRoute(win)
           return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
@@ -1980,6 +2020,7 @@ export function createProExtension(): ProExtensionHooks {
         await updater.downloadAndInstall()
         return { started: true }
       } catch (error) {
+        restoreWindowsAfterUpdateFailure()
         return { started: false, error: error instanceof Error ? error.message : String(error) }
       }
     })

@@ -10,6 +10,7 @@ import {
   mkdirSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -379,10 +380,17 @@ export class ProUpdater {
 
   private async handoffInstall(installerFile: string, version: string): Promise<void> {
     const chinese = this.options.chinese()
+    if (process.platform === 'linux') {
+      shell.showItemInFolder(installerFile)
+      this.setPhase('restartRequired')
+      return
+    }
+
     const host = this.options.hostControl?.()
+    let activeAtInspect = false
     if (host?.updateTasks) {
-      const active = await host.updateTasks('inspect').catch(() => false)
-      if (active) {
+      activeAtInspect = await host.updateTasks('inspect').catch(() => false)
+      if (activeAtInspect) {
         const { response } = await dialog.showMessageBox({
           type: 'warning',
           title: chinese ? '确认安装更新' : 'Confirm Update Installation',
@@ -397,17 +405,47 @@ export class ProUpdater {
           return
         }
       }
-      await host.updateTasks('lock').catch(() => false)
     }
 
     this.setPhase('installing')
+    let locked = false
+    let stopped = false
+    let macStaged: { readonly stageDir: string; readonly scriptPath: string; readonly targetApp: string } | undefined
     try {
-      await this.options.stopRuntimeForUpdate()
-      if (process.platform === 'linux') {
-        shell.showItemInFolder(installerFile)
-        this.setPhase('restartRequired')
-        return
+      if (process.platform === 'darwin') {
+        macStaged = await this.stageMacDmg(installerFile, version, chinese)
       }
+      if (host?.updateTasks) {
+        const activeAtLock = await host.updateTasks('lock').catch(() => false)
+        locked = true
+        if (activeAtLock && !activeAtInspect) {
+          await host.updateTasks('unlock').catch(() => false)
+          locked = false
+          const { response } = await dialog.showMessageBox({
+            type: 'warning',
+            title: chinese ? '确认安装更新' : 'Confirm Update Installation',
+            message: chinese ? '有新任务开始运行' : 'New tasks have started',
+            detail: chinese
+              ? '准备安装期间检测到新启动的 Agent 任务。安装更新会终止当前任务并重启客户端。'
+              : 'New Agent tasks started while preparing the update. Installing will stop running tasks and restart the app.',
+            buttons: [chinese ? '停止任务并安装' : 'Stop Tasks & Install', chinese ? '稍后' : 'Later'],
+            defaultId: 1,
+            cancelId: 1,
+          })
+          if (response !== 0) {
+            if (macStaged !== undefined) {
+              try { rmSync(macStaged.stageDir, { recursive: true, force: true }) } catch { /* noop */ }
+              macStaged = undefined
+            }
+            this.setPhase('downloaded')
+            return
+          }
+          await host.updateTasks('lock').catch(() => false)
+          locked = true
+        }
+      }
+      await this.options.stopRuntimeForUpdate()
+      stopped = true
       if (process.platform === 'win32') {
         const child = spawn(installerFile, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
         child.unref()
@@ -415,20 +453,30 @@ export class ProUpdater {
         else app.quit()
         return
       }
-      if (process.platform === 'darwin') {
-        await this.installMacDmg(installerFile, version, chinese)
+      if (process.platform === 'darwin' && macStaged !== undefined) {
+        const child = spawn('/bin/sh', [macStaged.scriptPath, macStaged.stageDir, macStaged.targetApp, String(process.pid)], { detached: true, stdio: 'ignore' })
+        child.unref()
         if (this.options.quitForUpdate) this.options.quitForUpdate()
         else app.quit()
       }
     } catch (err) {
-      await host?.updateTasks?.('unlock').catch(() => false)
+      if (macStaged !== undefined) {
+        try { rmSync(macStaged.stageDir, { recursive: true, force: true }) } catch { /* noop */ }
+      }
+      if (locked && !stopped) {
+        await host?.updateTasks?.('unlock').catch(() => false)
+      }
       this.error = err instanceof Error ? err.message : String(err)
       this.setPhase('error')
       throw err
     }
   }
 
-  private async installMacDmg(image: string, version: string, chinese: boolean): Promise<void> {
+  private async stageMacDmg(image: string, version: string, chinese: boolean): Promise<{
+    readonly stageDir: string
+    readonly scriptPath: string
+    readonly targetApp: string
+  }> {
     const targetApp = dirname(dirname(dirname(process.execPath)))
     if (!targetApp.endsWith('.app') || targetApp.startsWith('/Volumes/')) {
       throw new Error(chinese ? '请先将应用移至可写的应用程序目录后再更新' : 'Move the app to a writable Applications folder before updating.')
@@ -472,12 +520,14 @@ export class ProUpdater {
       const script = buildMacInstallScript()
       writeFileSync(scriptPath, `${script}\n`, { mode: 0o700 })
       chmodSync(scriptPath, 0o700)
-      const child = spawn('/bin/sh', [scriptPath, stageDir, targetApp, String(process.pid)], { detached: true, stdio: 'ignore' })
-      child.unref()
-    } finally {
+      return { stageDir, scriptPath, targetApp }
+    } catch (err) {
       if (mounted) {
         await runExec('/usr/bin/hdiutil', ['detach', mountDir], { timeout: 30_000 }).catch(() => undefined)
+        mounted = false
       }
+      try { rmSync(stageDir, { recursive: true, force: true }) } catch { /* noop */ }
+      throw err
     }
   }
 

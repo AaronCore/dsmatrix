@@ -182,7 +182,7 @@ function NetworkProxySection({
       <h3 className="dsh_wb_groupTitle">{t('set.proxy.title')}</h3>
       <div className="dsh_wb_groupCard">
         <div className="dsh_wb_cardSection">
-          <p className="dsh_wb_caption" style={{ marginBottom: 10 }}>{t('set.proxy.hint')}</p>
+          <p className="dsh_wb_caption dsh_wb_captionLead">{t('set.proxy.hint')}</p>
           <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.proxy.title')}>
             {([
               ['system', 'set.proxy.system'],
@@ -206,14 +206,14 @@ function NetworkProxySection({
             ))}
           </div>
           {mode === 'system' && (
-            <p className="dsh_wb_caption" style={{ marginTop: 8 }}>
+            <p className="dsh_wb_caption">
               {status.resolvedSystemProxy !== undefined && status.resolvedSystemProxy !== ''
                 ? t('set.proxy.systemDetected', { url: status.resolvedSystemProxy })
                 : t('set.proxy.systemDirect')}
             </p>
           )}
           {mode === 'custom' && (
-            <div className="dsh_wb_fieldRow" style={{ marginTop: 10 }}>
+            <div className="dsh_wb_fieldRow">
               <input
                 type="text"
                 spellCheck={false}
@@ -233,7 +233,7 @@ function NetworkProxySection({
             </div>
           )}
           {note !== null && (
-            <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} style={{ marginTop: 8 }} role="status">
+            <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} role="status">
               {note.text}
             </p>
           )}
@@ -301,7 +301,7 @@ function PluginRegistrySection({
     <>
       <div className="dsh_wb_sectionDivider" />
       <div className="dsh_wb_subhead">{t('set.registry.title')}</div>
-      <p className="dsh_wb_caption" style={{ marginBottom: 8 }}>{t('set.registry.hint')}</p>
+      <p className="dsh_wb_caption dsh_wb_captionLeadSm">{t('set.registry.hint')}</p>
       <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.registry.title')}>
         {([
           ['auto', 'set.registry.auto'],
@@ -326,7 +326,7 @@ function PluginRegistrySection({
         ))}
       </div>
       {mode === 'custom' && (
-        <div className="dsh_wb_fieldRow" style={{ marginTop: 10 }}>
+        <div className="dsh_wb_fieldRow">
           <input
             type="text"
             spellCheck={false}
@@ -346,7 +346,7 @@ function PluginRegistrySection({
         </div>
       )}
       {note !== null && (
-        <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} style={{ marginTop: 8 }} role="status">
+        <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} role="status">
           {note.text}
         </p>
       )}
@@ -692,7 +692,7 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
         <>
           {detection && <div className="dsh_wb_sectionDivider" />}
           <div className="dsh_wb_subhead">{t('set.legacy.backupsTitle')}</div>
-          {backups.map(dir => <div key={dir} className="dsh_wb_mono" style={{ marginTop: 6 }}>{dir}</div>)}
+          {backups.map(dir => <div key={dir} className="dsh_wb_mono dsh_wb_monoItem">{dir}</div>)}
         </>
       )}
       {removed.length > 0 && (
@@ -716,7 +716,7 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
             <div className="dsh_wb_groupMain">
               <div className="dsh_wb_groupLabel">{t('set.legacy.pendingTitle')}</div>
               <div className="dsh_wb_groupHint">{t('set.legacy.pendingHint')}</div>
-              <div className="dsh_wb_mono" style={{ marginTop: 6 }}>{pendingPlugins.join(', ')}</div>
+              <div className="dsh_wb_mono dsh_wb_monoItem">{pendingPlugins.join(', ')}</div>
             </div>
           </div>
         </>
@@ -970,7 +970,7 @@ export function PersonalDesktopPage({
                     {status.dshDataHome !== undefined && (
                       <div className="dsh_wb_mono">{status.dshDataHome}</div>
                     )}
-                    <p className="dsh_wb_caption" style={{ marginTop: status.dshDataHome !== undefined ? 8 : 0 }} aria-live="polite">
+                    <p className={`dsh_wb_caption ${status.dshDataHome === undefined ? 'dsh_wb_captionFlat' : ''}`} aria-live="polite">
                       {dataDescription}
                     </p>
 
@@ -1079,7 +1079,7 @@ export function PersonalDesktopPage({
                       <div className="dsh_wb_groupLabel">{t('set.org.title')}</div>
                       <div className="dsh_wb_groupHint">{t('set.org.joinDesc')}</div>
                     </div>
-                    <div className="dsh_wb_fieldRow" style={{ maxWidth: '100%', marginTop: 4 }}>
+                    <div className="dsh_wb_fieldRow dsh_wb_fieldRowFull">
                       <input
                         type="text"
                         spellCheck={false}
