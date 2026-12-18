@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-18
+
+- **管理控制台新增「关于 DSMatrix」弹窗**：顶部用户菜单新增「关于 DSMatrix」入口，展示当前服务端版本、产品简介、Apache-2.0 开源声明及 GitHub 仓库链接，并同步补齐英文词典与页面元描述。
+- **服务端与镜像元数据更新**：更新 `@dsmatrix/server`、`@dsmatrix/console` 包描述信息，并为 `apps/server/Dockerfile` 补充标准 OCI 镜像标签（`org.opencontainers.image.*`）。
+
 ## [2.0.0] - 2026-12-18
 
 本版本为从 `console-v1.9.1` 演进至今的 `2.0.0` 正式发布（整合 `2.0.0-rc.1`–`2.0.0-rc.2` 全部能力），并与桌面客户端同步进入 `2.0.0` 版本线。
