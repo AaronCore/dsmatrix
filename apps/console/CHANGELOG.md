@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-19
+
+- **设备认证与重放防护性能优化**：`usedProofs` 改为按插入顺序从队头清理，配合 10 秒周期清理与 `200_000` 上限满容返回 HTTP `429`；缓存设备公钥并按 30 秒节流更新 `devices.last_seen_at`；设备证明同时兼容新版带 nonce 三段式与旧版两段式格式（企业部署须先升级服务端，再升级桌面客户端）；`signDocument` 支持复用缓存的 `KeyObject` 与 `keyId`。
+- **并发写入冲突消除与优雅停机**：`device_keys` 签发改为单飞去重与原子 `ON CONFLICT DO UPDATE`；审计哈希链引入 PostgreSQL 租户级 `pg_advisory_xact_lock` 与 `READ COMMITTED` 批处理队列（支持入队预序列化与单条故障隔离），停机流程依次等待 `retention`、`metering` 与 `audit` 队列排空后关闭数据库连接；`recoverAdmin` 改用 `retryTransaction`。
+- **流式网关热路径与数据库连接池优化**：静态路由改用 `Map` $O(1)$ 查找；新增 2 秒 TTL 低频元数据缓存（`tenant`、`departments`、`profileSnapshot`、`models`、有界非空 `upstreamTargets`、`quotas`、`allowedModels`）与写路径即时失效；合并网关鉴权为单次 3 表 JOIN，优化惰性空闲定时器、`Buffer[]` 滑动尾缓冲、`readReply` 提前终止及 `localDay` 边界缓存；`gateway_requests` 与 `gateway_usage` 接入微批合并提交队列与单条故障隔离；新增 `DSMATRIX_DB_POOL_MAX`（默认 `25`）并经 Migration 24 删除冗余的 `gateway_requests_time` 与 `mcp_requests_time` 索引。
+- **OIDC 未验证邮箱审计修复**：仅在拒绝未关联用户时记录 `login.email_unverified` 并返回专用错误文案。
+
 ## [2.0.2] - 2026-12-19
 
 - **服务端登录与改密页面品牌与样式对齐**：将服务端浏览器登录、改密与提示页面的品牌图标切换为 DSMatrix `3×3` 点阵鲸鱼标识，统一按钮、字号、圆角、边框与错误提示色彩 Token，并移除表单布局中的内联 `style` 属性。
