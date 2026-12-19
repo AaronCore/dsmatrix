@@ -109,6 +109,7 @@ jobs:
         run: |
           pnpm run check:pro
           pnpm run check:legacy-import
+          pnpm run check:legacy-update-feed
           pnpm run check:web-to-desktop-migration
           pnpm run check:workbench-plugin
           pnpm run check:runtime-network
@@ -352,6 +353,7 @@ jobs:
           sparse-checkout: |
             CHANGELOG.md
             scripts/release-artifacts.mjs
+            scripts/write-legacy-update-feed.mjs
             scripts/write-release-notes.mjs
             scripts/write-update-feed.mjs
 
@@ -367,8 +369,8 @@ jobs:
         run: |
           set -euo pipefail
           cd assets
-          rm -f SHA256SUMS.txt dsmatrix-latest.json
-          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name dsmatrix-latest.json ! -name release-notes.md -printf '%P\0' \
+          rm -f SHA256SUMS.txt dsmatrix-latest.json latest.json
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name dsmatrix-latest.json ! -name latest.json ! -name release-notes.md -printf '%P\0' \
             | sort -z \
             | xargs -0 -r sha256sum > SHA256SUMS.txt
           gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber
@@ -391,6 +393,13 @@ jobs:
             --notes-file assets/release-changes.md \
             --out assets/dsmatrix-latest.json
           gh release upload "$RELEASE_TAG" assets/dsmatrix-latest.json --clobber
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            node scripts/write-legacy-update-feed.mjs \
+              --changelog CHANGELOG.md \
+              --repo "$GH_REPO" \
+              --out assets/latest.json
+            gh release upload "$RELEASE_TAG" assets/latest.json --clobber
+          fi
 
       - name: 将草稿转为正式发布 / Publish completed release
         shell: bash

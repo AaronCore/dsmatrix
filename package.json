@@ -34,6 +34,7 @@
     "check:architecture": "node scripts/check-architecture-boundaries.mjs",
     "check:web-to-desktop-migration": "node scripts/check-web-to-desktop-migration.mjs",
     "check:legacy-import": "node scripts/check-legacy-import.mjs",
+    "check:legacy-update-feed": "node scripts/check-legacy-update-feed.mjs",
     "check:workbench-plugin": "node scripts/check-workbench-plugin.mjs",
     "check:identity": "node scripts/check-identity.mjs",
     "check:dco": "node scripts/check-dco.mjs",

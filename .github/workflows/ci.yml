@@ -98,6 +98,7 @@ jobs:
           pnpm run check:architecture &&
           pnpm run check:pro &&
           pnpm run check:legacy-import &&
+          pnpm run check:legacy-update-feed &&
           pnpm run check:web-to-desktop-migration &&
           pnpm run check:workbench-plugin &&
           pnpm run check:runtime-network &&
