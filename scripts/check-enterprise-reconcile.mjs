@@ -1828,6 +1828,90 @@ try {
     )
     assert.equal(multiRegReport.failures[0]?.retryable, true, 'fallback 404 must not mask primary network timeout retryability')
 
+    // Incompatibility or build-script refusal stops immediately without querying fallback registries.
+    const incompatRegistries = []
+    const incompatReport = await syncManagedPluginsDetailed(
+      {
+        ...base,
+        revision: 1,
+        plugins: {
+          registry: 'https://hosted.example/v1/market/tok/registry/',
+          fallbackRegistries: ['https://registry.npmjs.org/', 'https://registry.npmmirror.com/'],
+          required: [{ name: 'incompat-pkg', spec: 'incompat-pkg@1.0.0', policy: 'exact' }],
+        },
+      },
+      home(),
+      async (args) => {
+        incompatRegistries.push(args.find(a => a.startsWith('--registry=')))
+        if (args.includes('--registry=https://hosted.example/v1/market/tok/registry/')) {
+          return { ok: false, output: 'installation rejected: incompatible with runtime' }
+        }
+        return { ok: false, output: 'ERR_PNPM_FETCH_404 not found in npmmirror' }
+      },
+    )
+    assert.deepEqual(incompatRegistries, ['--registry=https://hosted.example/v1/market/tok/registry/'], 'incompatible failure must not fall back to public registries')
+    assert.equal(incompatReport.failures[0]?.kind, 'incompatible')
+
+    // When every registry returns 404, preserve the primary registry diagnostic instead of the last fallback.
+    const all404Report = await syncManagedPluginsDetailed(
+      {
+        ...base,
+        revision: 1,
+        plugins: {
+          registry: 'https://hosted.example/v1/market/tok/registry/',
+          fallbackRegistries: ['https://registry.npmjs.org/', 'https://registry.npmmirror.com/'],
+          required: [{ name: 'missing-pkg', spec: 'missing-pkg@1.0.0', policy: 'exact' }],
+        },
+      },
+      home(),
+      async (args) => {
+        const reg = args.find(a => a.startsWith('--registry=')) ?? ''
+        return { ok: false, output: `ERR_PNPM_FETCH_404 Not Found (${reg})` }
+      },
+    )
+    assert.match(all404Report.failures[0]?.message ?? '', /hosted\.example/, 'all-404 failure must report primary registry rather than last fallback')
+
+    // Per-plugin registry override isolates hosted packages while preserving global fallbacks for non-hosted ones.
+    const overrideCalls = []
+    await syncManagedPluginsDetailed(
+      {
+        ...base,
+        revision: 1,
+        plugins: {
+          registry: 'https://hosted.example/v1/market/tok/registry/',
+          fallbackRegistries: ['https://registry.npmjs.org/', 'https://registry.npmmirror.com/'],
+          required: [
+            { name: 'hosted-pkg', spec: 'hosted-pkg@1.0.0', policy: 'exact' },
+            { name: 'public-pkg', spec: 'public-pkg@1.0.0', policy: 'exact' },
+          ],
+        },
+      },
+      home(),
+      async (args) => {
+        overrideCalls.push({ pkg: args[4], reg: args.find(a => a.startsWith('--registry=')) })
+        return { ok: false, output: 'ERR_PNPM_FETCH_404 Not Found' }
+      },
+      {
+        registriesForPlugin: (name) => name === 'hosted-pkg'
+          ? ['https://hosted.example/v1/market/tok/registry/']
+          : undefined,
+      },
+    )
+    assert.deepEqual(
+      overrideCalls.filter(c => c.pkg === 'hosted-pkg@1.0.0').map(c => c.reg),
+      ['--registry=https://hosted.example/v1/market/tok/registry/'],
+      'hosted package must only query hosted registry via registriesForPlugin',
+    )
+    assert.deepEqual(
+      overrideCalls.filter(c => c.pkg === 'public-pkg@1.0.0').map(c => c.reg),
+      [
+        '--registry=https://hosted.example/v1/market/tok/registry/',
+        '--registry=https://registry.npmjs.org/',
+        '--registry=https://registry.npmmirror.com/',
+      ],
+      'non-hosted package keeps global fallback registries',
+    )
+
     const blockedSeatDir = home()
     const seatPkgDir = join(blockedSeatDir, 'profiles', 'desktop', 'node_modules', 'dsh-market-pro')
     mkdirSync(seatPkgDir, { recursive: true })
@@ -2047,13 +2131,15 @@ try {
       assert.equal(listBefore.find(p => p.name === 'dsh-compact-manager')?.satisfied, false)
       assert.equal(listBefore.find(p => p.name === 'dsh-compact-manager')?.actionRequired, true)
       assert.equal(listBefore.find(p => p.name === 'dsh-manual-tool')?.actionRequired, false, 'manual plugin never marks actionRequired')
+      const seenBeforeBatch = registryArgsSeen.length
       const batchRes = await ctrl.installAllPendingPlugins()
       assert.deepEqual([batchRes.attempted, batchRes.succeeded, batchRes.failed], [1, 1, 0])
       assert.equal(batchRes.plugins.every(p => !('registry' in p)), true)
-      assert.equal(
-        registryArgsSeen.some(r => r.pkgName === 'dsh-compact-manager' && r.regArg === '--registry=http://127.0.0.1:9999/v1/market/secret-token/registry/'),
-        true,
-        'batch install still passes server-supplied registry to plugin runner',
+      const batchRegs = registryArgsSeen.slice(seenBeforeBatch).filter(r => r.pkgName === 'dsh-compact-manager')
+      assert.deepEqual(
+        batchRegs.map(r => r.regArg),
+        ['--registry=http://127.0.0.1:9999/v1/market/secret-token/registry/'],
+        'batch install for hosted plugin must only query the hosted registry',
       )
       assert.equal(ctrl.status().problems.length, 0, 'successful workbench install clears plugin problem')
 
@@ -2179,6 +2265,138 @@ try {
       ctrl.stop()
       mockSrv.closeAllConnections()
       await new Promise(resolve => mockSrv.close(resolve))
+    }
+  }
+
+  // Controller integration: background sync isolates hosted required plugins AND concurrent forced sync never short-circuits on applied old revision.
+  {
+    const org = generateOrganizationKey()
+    let rev = 1
+    let releaseRev1
+    let rev1InFlight = false
+    const rev1Entered = new Promise(resolve => { releaseRev1 = resolve })
+    let releaseRev1Continue
+    const rev1Gate = new Promise(resolve => { releaseRev1Continue = resolve })
+    const fetchedRevisions = []
+    const bgRegistryCalls = []
+    const hostedRegUrl = 'http://127.0.0.1:19999/v1/market/bg-tok/registry/'
+
+    const srv = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (path === '/v1/auth/token') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ access_token: 'at-bg', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt-bg', user: { id: 'u1', name: 'U' } }))
+        return
+      }
+      if (path === API.desiredState) {
+        const currentRev = rev
+        fetchedRevisions.push(currentRev)
+        const doc = signDocument({
+          ...base,
+          revision: currentRev,
+          plugins: {
+            registry: hostedRegUrl,
+            fallbackRegistries: ['https://registry.npmjs.org/', 'https://registry.npmmirror.com/'],
+            required: [{ name: 'bg-hosted-pkg', spec: 'bg-hosted-pkg@1.0.0', policy: 'exact' }],
+          },
+        }, org.privateKeyPem)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(doc))
+        return
+      }
+      if (path === API.watch) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ revision: rev, changed: false }))
+        return
+      }
+      if (path === API.plugins) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          plugins: [{
+            name: 'bg-hosted-pkg',
+            title: 'BG Hosted',
+            spec: 'bg-hosted-pkg@1.0.0',
+            version: '1.0.0',
+            distribution: 'exact',
+            sourceType: 'hosted',
+            registry: hostedRegUrl,
+          }],
+        }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const srvUrl = 'http://127.0.0.1:' + String(srv.address().port)
+    const cRoot = join(work, 'bg-iso-client')
+    const cManaged = join(work, 'bg-iso-managed')
+    mkdirSync(join(cRoot, 'enterprise', 'dsh', 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(cManaged, { recursive: true })
+    writeFileSync(join(cManaged, 'enrollment.json'), JSON.stringify({
+      schema: 'dsmatrix/enrollment', version: 1, server: srvUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record],
+    }))
+    const { generateKeyPairSync: genKp } = await import('node:crypto')
+    const devKp = genKp('ed25519')
+    writeFileSync(join(cRoot, 'enterprise', 'device.json'), JSON.stringify({
+      server: srvUrl,
+      deviceId: 'dev-bg',
+      publicKey: devKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: PLAIN_CODEC.seal(devKp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
+    }))
+    writeFileSync(join(cRoot, 'enterprise', 'session.json'), JSON.stringify({
+      server: srvUrl,
+      user: { id: 'u1', email: 'u@example.com', name: 'U' },
+      sealed: PLAIN_CODEC.seal('rt-bg'),
+    }))
+    const bgDshHome = join(cRoot, 'enterprise', 'dsh')
+    writeFileSync(join(bgDshHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dependencies: {}, dsh: { profile: { bundles: [] } } }))
+    writeFileSync(join(bgDshHome, 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE)
+
+    const bgCtrl = createEnterpriseController({
+      clientHome: cRoot,
+      managedDir: cManaged,
+      clientVersion: '1.0.0',
+      chinese: () => true,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      pollIntervalMs: 30,
+      runPluginCommand: async (args) => {
+        if (args[3] === 'add') {
+          bgRegistryCalls.push(args.find(a => a.startsWith('--registry=')))
+          if (!rev1InFlight) {
+            rev1InFlight = true
+            releaseRev1()
+            await rev1Gate
+            installPluginPkg(bgDshHome, 'bg-hosted-pkg', '1.0.0')
+            return { ok: true, output: 'ok' }
+          }
+          return { ok: false, output: 'ERR_PNPM_FETCH_404 Not Found' }
+        }
+        return { ok: true, output: '' }
+      },
+      dshVersion: () => '0.3.0',
+      log: () => {},
+    })
+    try {
+      await bgCtrl.prepare(false)
+      // Hold the first background sync (revision 1), then install package and bump to revision 2 so rev 1 completes cleanly as 'applied'.
+      const firstRun = bgCtrl.startPolling(() => {})
+      void firstRun
+      await rev1Entered
+      assert.deepEqual(bgRegistryCalls, [`--registry=${hostedRegUrl}`], 'background sync must isolate hosted plugin from public fallback registries')
+      rev = 2
+      const forcedPromise = bgCtrl.checkNow()
+      releaseRev1Continue()
+      await forcedPromise
+      assert.ok(fetchedRevisions.includes(2), 'concurrent checkNow must fetch revision 2 even when in-flight poll finished applied')
+      assert.equal(bgCtrl.status().revision, 2, 'controller must advance to revision 2 after coalesced forced sync')
+      console.log('✓ background hosted plugin isolation and concurrent forced sync verified')
+    } finally {
+      bgCtrl.stop()
+      srv.closeAllConnections()
+      await new Promise(resolve => srv.close(resolve))
     }
   }
 } finally {

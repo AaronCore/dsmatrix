@@ -459,7 +459,9 @@ export class ServerSession {
             const errorCode = url.searchParams.get('error_description') ?? callbackError
             const detail = errorCode === 'user_disabled'
               ? zh(this.options.chinese, '你的账号已被管理员停用，请联系 IT 管理员。', 'Your account has been disabled by your administrator. Please contact IT.')
-              : errorCode === 'not_a_member' || errorCode === 'not_in_directory'
+              : errorCode === 'email_unverified'
+                ? zh(this.options.chinese, '身份提供商未返回已验证的邮箱地址，无法完成账号匹配。请先完成邮箱验证，或联系 IT 管理员。', 'Your identity provider did not return a verified email address. Verify your email or contact IT.')
+                : errorCode === 'not_a_member' || errorCode === 'not_in_directory'
                 ? zh(this.options.chinese, '你的账号尚未开通本组织权限，请联系 IT 管理员。', 'Your account is not enabled for this organisation. Please contact IT.')
                 : errorCode === 'wrong_organization'
                   ? zh(this.options.chinese, '请使用公司指定的组织账号登录。', 'Please sign in with your organisation account.')

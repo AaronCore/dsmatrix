@@ -266,6 +266,14 @@ const CSS = `
   flex-direction: column;
   gap: 32px;
 }
+.dsh_wb_settingsSection {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+.dsh_wb_settingsSection[hidden] {
+  display: none;
+}
 .dsh_wb_kpiGrid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -1012,6 +1020,7 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
 /* DSH SegmentedControl & monochrome Checkbox styling matching src/main/choice-controls.ts */
 .dsh_wb_seg {
   display: inline-flex;
+  flex-wrap: wrap;
   max-width: 100%;
   gap: 2px;
   padding: 4px;

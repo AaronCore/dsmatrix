@@ -11,16 +11,29 @@ export interface WebToDesktopMigrationResult {
   readonly mergedDependencies: readonly string[]
 }
 
+export const DEFAULT_DESKTOP_CORE_BUNDLES = [
+  '@deepseek-ai/dsh-base',
+  '@deepseek-ai/dsh-web-app',
+  '@deepseek-ai/dsh-desktop-host',
+] as const
+
 const MARKER_FILE = '.dsmatrix-migrated-from-web.json'
 const SKIPPED_ENTRIES = new Set([
   'package.json',
   'node_modules',
   'pnpm-workspace.yaml',
   'pnpm-lock.yaml',
+  'package-lock.json',
+  'yarn.lock',
   'lock',
   '.pnpm-store',
+  '.plugin-manager',
   '.DS_Store',
 ])
+
+function shouldSkipEntry(name: string): boolean {
+  return SKIPPED_ENTRIES.has(name) || name.endsWith('.lock')
+}
 
 interface ProfilePackageJson {
   name?: string
@@ -108,7 +121,7 @@ export function migrateWebProfileToDesktop(options: {
   mkdirSync(desktopDir, { recursive: true, mode: 0o700 })
   const copiedEntries: string[] = []
   for (const entry of readdirSync(webDir, { withFileTypes: true })) {
-    if (SKIPPED_ENTRIES.has(entry.name)) continue
+    if (shouldSkipEntry(entry.name)) continue
     const sourcePath = join(webDir, entry.name)
     const target = join(desktopDir, entry.name)
     if (entry.name === 'cordis.patch.yml') {
@@ -142,7 +155,7 @@ export function migrateWebProfileToDesktop(options: {
     name: 'dsmatrix-profile',
     private: true,
     version: '0.0.0',
-    dsh: { profile: { bundles: [] } },
+    dsh: { profile: { bundles: [...DEFAULT_DESKTOP_CORE_BUNDLES] } },
   }
 
   const mergedDependencies: string[] = []
@@ -160,15 +173,21 @@ export function migrateWebProfileToDesktop(options: {
     }
   }
 
+  const existingBundles = desktopPkg.dsh?.profile?.bundles ?? []
   const webBundles = webPkg?.dsh?.profile?.bundles ?? []
-  if (webBundles.length > 0) {
-    const existingBundles = desktopPkg.dsh?.profile?.bundles ?? []
-    const combined = [...existingBundles]
-    for (const bundle of webBundles) {
-      if (!bundle.startsWith('@deepseek-ai/') && !combined.includes(bundle)) {
-        combined.push(bundle)
-      }
+  const coreSet = new Set<string>(DEFAULT_DESKTOP_CORE_BUNDLES)
+  const combined: string[] = [
+    ...DEFAULT_DESKTOP_CORE_BUNDLES,
+    ...existingBundles.filter(name => !coreSet.has(name)),
+  ]
+  for (const bundle of webBundles) {
+    if (!bundle.startsWith('@deepseek-ai/') && !combined.includes(bundle)) {
+      combined.push(bundle)
     }
+  }
+  const orderChanged = combined.length !== existingBundles.length
+    || combined.some((name, index) => existingBundles[index] !== name)
+  if (orderChanged) {
     desktopPkg.dsh = { ...desktopPkg.dsh, profile: { ...desktopPkg.dsh?.profile, bundles: combined } }
   }
 

@@ -308,18 +308,58 @@ export function detectLocalPython(options: {
   return sawPlaceholder ? { kind: 'placeholder' } : { kind: 'none' }
 }
 
-export function probeLocalOfficeLibraries(pythonPath: string, env?: NodeJS.ProcessEnv): boolean {
+export interface LocalOfficeCapabilities {
+  readonly word: boolean
+  readonly excel: boolean
+  readonly ppt: boolean
+  readonly pdf: boolean
+  readonly data: boolean
+}
+
+const EMPTY_OFFICE_CAPABILITIES: LocalOfficeCapabilities = {
+  word: false,
+  excel: false,
+  ppt: false,
+  pdf: false,
+  data: false,
+}
+
+export function probeLocalOfficeCapabilities(pythonPath: string, env?: NodeJS.ProcessEnv): LocalOfficeCapabilities {
   try {
-    const res = spawnSync(pythonPath, ['-c', 'import openpyxl, docx, pptx'], {
-      ...(env !== undefined ? { env } : {}),
-      encoding: 'utf8',
-      timeout: 3_000,
-      windowsHide: true,
-    })
-    return res.status === 0 && res.error === undefined
+    const res = spawnSync(
+      pythonPath,
+      ['-c', "import importlib.util as u; print('DSMATRIX_CAPS:' + ','.join('1' if u.find_spec(m) else '0' for m in ('docx','openpyxl','pptx','pdfplumber','pandas')))"],
+      {
+        ...(env !== undefined ? { env } : {}),
+        encoding: 'utf8',
+        timeout: 3_000,
+        windowsHide: true,
+      },
+    )
+    if (res.status !== 0 || res.error !== undefined) return EMPTY_OFFICE_CAPABILITIES
+    const lines = res.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).reverse()
+    const prefixed = lines.find(line => line.startsWith('DSMATRIX_CAPS:'))
+    const payload = prefixed !== undefined
+      ? prefixed.slice('DSMATRIX_CAPS:'.length)
+      : lines.find(line => /^[01],[01],[01],[01],[01]$/u.test(line))
+    if (payload === undefined) return EMPTY_OFFICE_CAPABILITIES
+    const parts = payload.split(',')
+    if (parts.length !== 5) return EMPTY_OFFICE_CAPABILITIES
+    return {
+      word: parts[0] === '1',
+      excel: parts[1] === '1',
+      ppt: parts[2] === '1',
+      pdf: parts[3] === '1',
+      data: parts[4] === '1',
+    }
   } catch {
-    return false
+    return EMPTY_OFFICE_CAPABILITIES
   }
+}
+
+export function probeLocalOfficeLibraries(pythonPath: string, env?: NodeJS.ProcessEnv): boolean {
+  const caps = probeLocalOfficeCapabilities(pythonPath, env)
+  return caps.word && caps.excel && caps.ppt
 }
 
 export function buildAgentRuntimeLaunchEnv(options: {
@@ -556,6 +596,7 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   policy?: AgentRuntimePolicy
   localPython?: LocalPythonProbe
   localOfficeReady?: boolean
+  localOfficeCapabilities?: LocalOfficeCapabilities
   restartRequired?: boolean
   platform?: NodeJS.Platform
   arch?: string
@@ -583,7 +624,13 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   }
 
   const capabilities = facts.foundLocal !== undefined
-    ? { word: localOfficeReady, excel: localOfficeReady, ppt: localOfficeReady, pdf: false, data: false }
+    ? (options.localOfficeCapabilities ?? {
+      word: localOfficeReady,
+      excel: localOfficeReady,
+      ppt: localOfficeReady,
+      pdf: false,
+      data: false,
+    })
     : {
       word: facts.ready && Object.hasOwn(state.packages, 'python-docx'),
       excel: facts.ready && Object.hasOwn(state.packages, 'openpyxl'),

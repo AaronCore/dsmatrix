@@ -544,9 +544,10 @@ try {
   })).body
   const reqBinding = (await admin('POST', '/admin/api/bindings', { profileId: reqProfile.id, targetType: 'tenant' })).body
   state = await session.fetchDesiredState()
-  assert.equal(state.plugins.registry, undefined)
-  assert.equal(state.plugins.fallbackRegistries[0], regBase)
+  assert.equal(state.plugins.registry, regBase)
+  assert.ok(state.plugins.fallbackRegistries.includes('https://registry.npmjs.org/'))
   assert.ok(state.plugins.fallbackRegistries.includes('https://registry.npmmirror.com/'))
+  assert.equal(state.plugins.fallbackRegistries.includes(regBase), false)
 
   // Unknown package returns 404 before org mirror is set, then 302 redirect once org mirror is configured (never for invalid names like ..).
   assert.equal((await fetch(regBase + 'lodash', { redirect: 'manual' })).status, 404)

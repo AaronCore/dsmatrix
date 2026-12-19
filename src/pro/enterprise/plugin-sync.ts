@@ -281,6 +281,8 @@ export interface PluginSyncCopy {
   chinese?(): boolean
   /** Ordered npm registries to try (`registry` followed by `fallbackRegistries`). */
   registries?: readonly string[]
+  /** Optional per-plugin registry override (used to isolate self-hosted packages from public fallbacks). */
+  registriesForPlugin?: (name: string) => readonly string[] | undefined
   /** When set, allows orphan `dsh.profile.bundles` cleanup without invoking `pnpm remove`. */
   dshHome?: string
   /** Package names removed because they are blocked (others are withdrawn required plugins). */
@@ -420,16 +422,23 @@ async function runInstallCommand(
   if (registries.length === 0) {
     return run(['plugin', '--profile', DESKTOP_PROFILE, 'add', spec], runTarget)
   }
+  let firstFailure: { ok: boolean; output: string } | undefined
   let firstRetryableFailure: { ok: boolean; output: string } | undefined
   let lastResult: { ok: boolean; output: string } = { ok: false, output: '' }
   for (const registry of registries) {
     lastResult = await run(['plugin', '--profile', DESKTOP_PROFILE, 'add', spec, '--registry=' + registry], runTarget)
     if (lastResult.ok) return lastResult
-    if (firstRetryableFailure === undefined && explainPluginInstallFailure(spec, lastResult.output, copy).retryable) {
+    if (firstFailure === undefined) firstFailure = lastResult
+    const explained = explainPluginInstallFailure(spec, lastResult.output, copy)
+    if (explained.kind === 'incompatible' || explained.kind === 'build_blocked') {
+      // Switching registries cannot resolve compatibility or build-script refusals.
+      return lastResult
+    }
+    if (firstRetryableFailure === undefined && explained.retryable) {
       firstRetryableFailure = lastResult
     }
   }
-  return firstRetryableFailure ?? lastResult
+  return firstRetryableFailure ?? firstFailure ?? lastResult
 }
 
 async function executePluginSync(plan: PluginPlan, run: PluginCommandRunner, copy: PluginSyncCopy = {}): Promise<PluginSyncOutcome> {
@@ -512,7 +521,9 @@ async function executePluginSync(plan: PluginPlan, run: PluginCommandRunner, cop
     }
   }
   for (const plugin of plan.install) {
-    const result = await runInstallCommand(plugin.spec, run, copy)
+    const itemRegistries = copy.registriesForPlugin?.(plugin.name)
+    const installCopy = itemRegistries !== undefined ? { ...copy, registries: itemRegistries } : copy
+    const result = await runInstallCommand(plugin.spec, run, installCopy)
     if (!result.ok) {
       failedInstalls.add(plugin.name)
       const explained = explainPluginInstallFailure(plugin.spec, result.output, copy)

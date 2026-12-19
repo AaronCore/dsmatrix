@@ -64,6 +64,8 @@ const TOP_LEVEL_SKIPS = new Set([
   'node_modules',
   '.pnpm-store',
   'pnpm-lock.yaml',
+  'package-lock.json',
+  'yarn.lock',
   'enrollment.json',
   'state.json',
   'session',
@@ -80,6 +82,8 @@ const PROFILES_SKIPS = new Set([
   'node_modules',
   '.pnpm-store',
   'pnpm-lock.yaml',
+  'package-lock.json',
+  'yarn.lock',
   '.plugin-manager',
   'lock',
   '.DS_Store',
@@ -247,7 +251,7 @@ async function checkDirLockFiles(dir: string, errorMessage: string): Promise<voi
   }
 
   for (const name of entries) {
-    if (name !== 'lock' && !name.endsWith('.lock')) continue
+    if (name === 'yarn.lock' || (name !== 'lock' && !name.endsWith('.lock'))) continue
     let raw: string
     try {
       raw = (await readFile(join(dir, name), 'utf8')).trim()

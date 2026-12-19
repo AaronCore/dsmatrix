@@ -242,9 +242,12 @@ export function createComposer(
       if (needsHostedForRequired && hostedUrl !== undefined) {
         merged.plugins ??= {}
         if (merged.plugins.registry === undefined) {
-          merged.plugins.fallbackRegistries = merged.plugins.fallbackRegistries === undefined
-            ? dedupeStrings([hostedUrl, ...requiredCustomRegistries, ...PUBLIC_FALLBACK_REGISTRIES])
-            : dedupeStrings([hostedUrl, ...merged.plugins.fallbackRegistries, ...requiredCustomRegistries])
+          merged.plugins.registry = hostedUrl
+          merged.plugins.fallbackRegistries = (
+            merged.plugins.fallbackRegistries === undefined
+              ? dedupeStrings([...requiredCustomRegistries, ...PUBLIC_FALLBACK_REGISTRIES])
+              : dedupeStrings([...merged.plugins.fallbackRegistries, ...requiredCustomRegistries])
+          ).filter(url => url !== hostedUrl)
         } else if (merged.plugins.registry === orgPluginSettings.registry) {
           const prevRegistry = merged.plugins.registry
           merged.plugins.registry = hostedUrl

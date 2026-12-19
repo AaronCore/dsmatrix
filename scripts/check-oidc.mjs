@@ -130,7 +130,7 @@ try {
 
   const spoofed = await signIn({ sub: 'attacker-1', email: 'alice@acme.example', email_verified: false })
   assert.equal(spoofed.signedIn, false, 'an unverified e-mail does not sign anyone in as Alice')
-  assert.deepEqual([spoofed.error, spoofed.errorDescription], ['access_denied', 'not_a_member'])
+  assert.deepEqual([spoofed.error, spoofed.errorDescription], ['access_denied', 'email_unverified'])
   const unverified = await app.store.db.get("SELECT detail FROM audit_events WHERE action = 'login.email_unverified'")
   assert.match(unverified.detail, /alice@acme\.example/, 'the attempt is audited')
   const silent = await signIn({ sub: 'attacker-2', email: 'alice@acme.example' })
@@ -151,6 +151,8 @@ try {
   assert.equal(verification?.config_hash, initialOidcFingerprint, 'a successful OIDC sign-in records proof for the exact configuration used')
   const relinked = await signIn({ sub: 'alice-at-idp', email: 'changed@elsewhere.example', email_verified: false })
   assert.equal(relinked.signedIn, true, 'once linked, the provider subject identifies the member whatever the e-mail says')
+  const spuriousAudit = await app.store.db.get("SELECT COUNT(*) AS n FROM audit_events WHERE action = 'login.email_unverified' AND detail LIKE '%changed@elsewhere.example%'")
+  assert.equal(Number(spuriousAudit?.n ?? 0), 0, 'linked user signing in with unverified email must not emit login.email_unverified')
   const secondSub = await signIn({ sub: 'alice-other-sub', email: 'alice@acme.example', email_verified: true })
   assert.equal(secondSub.signedIn, false, 'a second verified subject cannot attach to a member already linked at this provider')
   assert.deepEqual([secondSub.error, secondSub.errorDescription], ['access_denied', 'identity_conflict'])
@@ -242,7 +244,7 @@ try {
     userInfoClaims: { email: 'other@attacker.example', email_verified: true },
   })
   assert.equal(crossEmailSpoof.signedIn, false, 'unverified id_token email cannot borrow email_verified from a different userinfo email')
-  assert.deepEqual([crossEmailSpoof.error, crossEmailSpoof.errorDescription], ['access_denied', 'not_a_member'])
+  assert.deepEqual([crossEmailSpoof.error, crossEmailSpoof.errorDescription], ['access_denied', 'email_unverified'])
   config.oidc.claimMappings = savedMappings
   config.oidc.captureExtraClaims = savedCapture
   config.oidc.trustEmail = savedTrust

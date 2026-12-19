@@ -149,6 +149,7 @@ export function SkillsTab({
             <button
               key={key}
               type="button"
+              aria-pressed={filter === key ? 'true' : 'false'}
               className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
               onClick={() => { setFilter(key) }}
             >

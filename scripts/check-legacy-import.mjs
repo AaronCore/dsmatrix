@@ -1360,6 +1360,11 @@ try {
     const webDir = join(sharedDsh, 'profiles', 'web')
     mkdirSync(join(webDir, 'node_modules', 'web-third-party-plugin'), { recursive: true })
     writeFileSync(join(webDir, 'node_modules', 'web-third-party-plugin', 'index.js'), 'skip', 'utf8')
+    mkdirSync(join(webDir, 'plugin-data'), { recursive: true })
+    writeFileSync(join(webDir, 'plugin-data', 'state.lock'), 'keep\n', 'utf8')
+    writeFileSync(join(webDir, 'runtime.lock'), '2147483647\n', 'utf8')
+    writeFileSync(join(webDir, 'package-lock.json'), '{"lockfileVersion":3}\n', 'utf8')
+    writeFileSync(join(webDir, 'yarn.lock'), '# yarn\n', 'utf8')
     writeFileSync(join(webDir, 'package.json'), JSON.stringify({
       name: 'web-profile',
       dependencies: {
@@ -1382,9 +1387,17 @@ try {
 
     const desktopDir = join(clientHome, 'dsh', 'profiles', 'desktop')
     assert.equal(existsSync(join(desktopDir, '.dsmatrix-migrated-from-web.json')), true)
+    assert.equal(existsSync(join(desktopDir, 'runtime.lock')), false)
+    assert.equal(existsSync(join(desktopDir, 'package-lock.json')), false)
+    assert.equal(existsSync(join(desktopDir, 'yarn.lock')), false)
+    assert.equal(existsSync(join(desktopDir, 'plugin-data', 'state.lock')), true, 'nested plugin-data *.lock must be preserved')
     const desktopPkg = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8'))
     assert.equal(desktopPkg.dependencies['web-third-party-plugin'], '^1.0.0')
     assert.equal(desktopPkg.dependencies['dsh-market-pro'], undefined)
+    assert.equal(desktopPkg.dsh.profile.bundles.includes('@deepseek-ai/dsh-base'), true)
+    assert.equal(desktopPkg.dsh.profile.bundles.includes('@deepseek-ai/dsh-web-app'), true)
+    assert.equal(desktopPkg.dsh.profile.bundles.includes('@deepseek-ai/dsh-desktop-host'), true)
+    assert.equal(desktopPkg.dsh.profile.bundles.includes('web-third-party-plugin'), true)
     assert.equal(desktopPkg.dsh.profile.bundles.includes('dsh-market-pro'), false)
   }
 

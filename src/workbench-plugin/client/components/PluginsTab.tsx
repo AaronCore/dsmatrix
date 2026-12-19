@@ -168,6 +168,7 @@ export function PluginsTab({
             <button
               key={key}
               type="button"
+              aria-pressed={effectiveFilter === key ? 'true' : 'false'}
               className={`dsh_wb_filterPill ${effectiveFilter === key ? 'is-active' : ''}`}
               onClick={() => { setFilter(key) }}
             >

@@ -283,6 +283,29 @@ try {
   const localReportReadyOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstState, localHitLaunch.localPython, true)
   assert.equal(localReportReadyOffice.officeLibraries, 'ready')
 
+  // Verify probeLocalOfficeCapabilities parses all 5 capability flags (including noisy multi-line stdout).
+  if (process.platform !== 'win32') {
+    const stubCapsPy = join(scratch, 'stub-caps-python.sh')
+    writeFileSync(stubCapsPy, '#!/bin/sh\necho "sitecustomize banner"\necho "DSMATRIX_CAPS:1,1,1,0,1"\n', { mode: 0o755 })
+    const caps = runtimeMod.probeLocalOfficeCapabilities(stubCapsPy)
+    assert.deepEqual(caps, { word: true, excel: true, ppt: true, pdf: false, data: true })
+    assert.equal(runtimeMod.probeLocalOfficeLibraries(stubCapsPy), true)
+    const stubPlainPy = join(scratch, 'stub-caps-plain.sh')
+    writeFileSync(stubPlainPy, '#!/bin/sh\necho "1,1,1,0,1"\n', { mode: 0o755 })
+    assert.deepEqual(runtimeMod.probeLocalOfficeCapabilities(stubPlainPy), caps)
+    const partialDiag = runtimeMod.buildAgentRuntimeDiagnosticsView({
+      state: localFirstState,
+      enterpriseActive: false,
+      enterpriseEnforced: false,
+      personalPythonSource: 'auto',
+      autoImportDisabled: false,
+      localPython: localHitLaunch.localPython,
+      localOfficeReady: true,
+      localOfficeCapabilities: caps,
+    })
+    assert.deepEqual(partialDiag.capabilities, caps)
+  }
+
   const emptyBinDir = join(scratch, 'empty-bin')
   mkdirSync(emptyBinDir, { recursive: true })
   const localMissLaunch = runtimeMod.buildAgentRuntimeLaunchEnv({
@@ -375,7 +398,41 @@ try {
     chinese: () => false,
     allowPlaintextFallback: false,
   })
-  await assert.rejects(async () => await linuxLockedCodec(), secretCodecMod.CredentialEncryptionError)
+  await assert.rejects(
+    async () => await linuxLockedCodec(),
+    (error) => error instanceof secretCodecMod.CredentialEncryptionError
+      && /GNOME Keyring/.test(error.message)
+      && /KWallet/.test(error.message)
+      && /libsecret-1-0/.test(error.message),
+  )
+  const linuxLockedCodecZh = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'linux',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSMatrix',
+    chinese: () => true,
+    allowPlaintextFallback: false,
+  })
+  await assert.rejects(
+    async () => await linuxLockedCodecZh(),
+    (error) => error instanceof secretCodecMod.CredentialEncryptionError
+      && /GNOME Keyring/.test(error.message)
+      && /libsecret-1-0/.test(error.message),
+  )
+  const winLockedCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'win32',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSMatrix',
+    chinese: () => false,
+    allowPlaintextFallback: false,
+  })
+  await assert.rejects(
+    async () => await winLockedCodec(),
+    (error) => error instanceof secretCodecMod.CredentialEncryptionError && /DPAPI/.test(error.message),
+  )
 
   const linuxOptInCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'linux',

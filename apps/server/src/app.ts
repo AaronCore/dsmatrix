@@ -118,6 +118,7 @@ const EMAIL = /^[^@\s]+@[^@\s]+$/
 /** Chinese wording for the reasons a browser sign-in step can stop; other codes keep their own message. */
 const SIGN_IN_ERRORS_ZH: Record<string, string> = {
   not_a_member: '你的账号还没有开通 DSMatrix，请联系公司 IT 管理员添加。',
+  email_unverified: '身份提供商未返回已验证的邮箱地址，无法完成账号匹配。请先完成邮箱验证，或联系公司 IT 管理员核对身份源配置。',
   user_disabled: '你的 DSMatrix 账号已被停用，请联系公司 IT 管理员。',
   not_an_administrator: '只有管理员和审计员可以打开控制台。',
   login_expired: '这个登录链接已过期，请回到 DSMatrix 重新点击登录。',
@@ -139,6 +140,7 @@ const SIGN_IN_ERRORS_ZH: Record<string, string> = {
 
 const SIGN_IN_ERRORS_CONSOLE_ZH: Record<string, string> = {
   not_an_administrator: '你的账号当前是普通成员，只有管理员和审计员可以打开控制台。请联系公司 IT 管理员调整角色。',
+  email_unverified: '身份提供商未返回已验证的邮箱地址，无法完成账号匹配。请先完成邮箱验证，或联系公司 IT 管理员核对身份源配置。',
   login_expired: '这个登录链接已过期，请重新登录控制台。',
   login_state: '登录步骤不完整，请重新登录控制台。',
   idp_nonce: '登录校验没有通过，请重新登录控制台。',
@@ -151,6 +153,7 @@ const SIGN_IN_ERRORS_CONSOLE_ZH: Record<string, string> = {
 
 const SIGN_IN_ERRORS_CONSOLE_EN: Record<string, string> = {
   not_an_administrator: 'Your account is a regular member. Only administrators and auditors can open the console. Ask an administrator to update your role.',
+  email_unverified: 'Your identity provider did not return a verified email address. Verify your email or ask your IT administrator to check the identity source configuration.',
   login_expired: 'This sign-in link expired. Please try signing in to the console again.',
   login_state: 'The sign-in flow was incomplete. Please try signing in again.',
   idp_nonce: 'Sign-in verification failed. Please try signing in again.',
@@ -3885,7 +3888,7 @@ export async function createApp(options: AppOptions): Promise<App> {
                 { label: zh ? '重新登录' : 'Try again', href: '/admin/login' },
               )
             } else {
-              const retryLabel = error.code === 'not_an_administrator' || error.code === 'not_a_member'
+              const retryLabel = error.code === 'not_an_administrator' || error.code === 'not_a_member' || error.code === 'email_unverified'
                 ? (zh ? '换其他账号登录' : 'Sign in with another account')
                 : (zh ? '重新登录' : 'Try again')
               actions.push(

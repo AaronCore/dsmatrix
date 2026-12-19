@@ -838,6 +838,21 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     })
   }
 
+  async function resolveHostedPluginRegistries(state: DesiredState): Promise<ReadonlyMap<string, string>> {
+    if (!active() || state.plugins?.registry?.includes('/v1/market/') !== true) return new Map()
+    const current = serverSession()
+    if (current === undefined || !current.isSignedIn()) return new Map()
+    const items = await current.listPlugins().catch(() => undefined)
+    if (!items) return new Map()
+    const out = new Map<string, string>()
+    for (const item of items) {
+      if (item.sourceType === 'hosted' && typeof item.registry === 'string' && item.registry !== '') {
+        out.set(item.name, item.registry)
+      }
+    }
+    return out
+  }
+
   /** Apply a document to the serving runtime's files, then its plugin packages (caller must hold `runSerialized`). */
   async function applyLiveUnlocked(state: DesiredState): Promise<'applied' | 'partial' | 'unavailable'> {
     if (stopped) return 'unavailable'
@@ -864,9 +879,20 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       const skipRemoveNames = new Set(
         plan.remove.filter(name => isRetryBlocked('remove', name, name, now)).map(name => name),
       )
+      const hostedMap = plan.install.some(item => !skipInstallNames.has(item.name))
+        ? await resolveHostedPluginRegistries(state)
+        : new Map<string, string>()
       const reportResult = await syncManagedPluginsDetailed(state, dshHome(), options.runPluginCommand, {
         chinese: options.chinese,
         registries: pluginRegistries(state),
+        ...(hostedMap.size > 0
+          ? {
+            registriesForPlugin: (name: string) => {
+              const url = hostedMap.get(name)
+              return url !== undefined ? [url] : undefined
+            },
+          }
+          : {}),
         skipInstallNames,
         skipRemoveNames,
       })
@@ -1004,9 +1030,20 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     onProgress(plan.install.length > 0
       ? zh('正在安装组织要求的插件…', 'Installing plugins your organisation requires…')
       : zh('正在同步组织插件…', 'Syncing plugins for your organisation…'))
+    const hostedMap = plan.install.length > 0
+      ? await resolveHostedPluginRegistries(cached.state)
+      : new Map<string, string>()
     const reportResult = await syncManagedPluginsDetailed(cached.state, dshHome(), options.runPluginCommand, {
       chinese: options.chinese,
       registries: pluginRegistries(cached.state),
+      ...(hostedMap.size > 0
+        ? {
+          registriesForPlugin: (name: string) => {
+            const url = hostedMap.get(name)
+            return url !== undefined ? [url] : undefined
+          },
+        }
+        : {}),
     })
     beforeLaunchPluginSnapshot = {
       fingerprint: pluginPolicyFingerprint(cached.state),
@@ -1028,6 +1065,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (source.kind !== 'server' || !active() || pollTimer !== undefined) return
     const { enrollment } = source
     let activeTick: Promise<SyncOutcome> | undefined
+    let queuedForcedTick: Promise<SyncOutcome> | undefined
     let activeTickForced = false
     let retired = false
     let retiringPromise: Promise<void> | undefined
@@ -1123,7 +1161,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const tick = (forceReconcile = false): Promise<SyncOutcome> => {
       if (activeTick !== undefined) {
         if (!forceReconcile || activeTickForced) return activeTick
-        return activeTick.then(() => tick(true))
+        queuedForcedTick ??= activeTick.then(() => {
+          queuedForcedTick = undefined
+          return tick(true)
+        })
+        return queuedForcedTick
       }
       activeTickForced = forceReconcile
       activeTick = runTick(forceReconcile).finally(() => {
@@ -1533,6 +1575,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   }
 
   function allowedRegistriesForItem(item: CompanyPluginItem, state: DesiredState | undefined): string[] {
+    if (item.sourceType === 'hosted' && typeof item.registry === 'string' && item.registry !== '') {
+      // Self-hosted packages must never fall back to public registries to prevent dependency confusion and misleading 404s.
+      return [item.registry]
+    }
     const out: string[] = []
     if (typeof item.registry === 'string' && item.registry !== '') out.push(item.registry)
     if (state !== undefined) {

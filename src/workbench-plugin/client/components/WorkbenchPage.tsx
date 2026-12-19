@@ -59,8 +59,20 @@ export function WorkbenchPage({
 }: WorkbenchPageProps) {
   const state = useWorkbench(s => s)
   const chinese = isChinese()
-  const [actionBusy, setActionBusy] = useState(false)
+  const [busyAction, setBusyAction] = useState<'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
+  const mountedRef = useRef(true)
+  const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (syncTimeoutRef.current !== null) {
+        clearTimeout(syncTimeoutRef.current)
+        syncTimeoutRef.current = null
+      }
+    }
+  }, [])
   const onLoadQuotasRef = useRef<(() => Promise<void>) | null>(onLoadQuotas)
   onLoadQuotasRef.current = onLoadQuotas
   const activeTabRef = useRef<WorkbenchTabId>(state.activeTab)
@@ -136,31 +148,62 @@ export function WorkbenchPage({
           : t('wb.status.online')
 
   const handleAction = async (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed'): Promise<void> => {
-    setActionBusy(true)
+    if (busyAction !== null) return
+    setBusyAction(action)
     if (action === 'sync') setBanner({ text: t('wb.syncing'), isError: false })
     try {
-      const result = await onEnterpriseAction(action)
+      const actionPromise = onEnterpriseAction(action)
+      let result: { ok: boolean; error?: string }
+      if (action === 'sync') {
+        let timedOut = false
+        const safeActionPromise = actionPromise.catch((err: unknown) => {
+          if (timedOut) return { ok: false as const, error: '' }
+          throw err
+        })
+        const timeoutPromise = new Promise<{ ok: false; error: string }>((resolve) => {
+          syncTimeoutRef.current = setTimeout(() => {
+            timedOut = true
+            syncTimeoutRef.current = null
+            resolve({
+              ok: false,
+              error: chinese ? '同步超时，后台可能仍在处理，请稍后刷新查看状态。' : 'Sync timed out. Background processing may still be running; refresh later to check status.',
+            })
+          }, 60_000)
+        })
+        result = await Promise.race([safeActionPromise, timeoutPromise])
+        if (syncTimeoutRef.current !== null) {
+          clearTimeout(syncTimeoutRef.current)
+          syncTimeoutRef.current = null
+        }
+      } else {
+        result = await actionPromise
+      }
+      if (!mountedRef.current) return
       if (!result.ok) {
         if (action === 'sync') {
           await onRefreshStatus()
           await Promise.all([onLoadSkills(), onLoadMcps(), onLoadPlugins?.(), onLoadQuotas(), onLoadAccount?.()])
         }
-        setBanner({ text: result.error ?? 'Operation failed', isError: true })
+        if (mountedRef.current) setBanner({ text: result.error ?? 'Operation failed', isError: true })
         return
       }
       if (action === 'sync') {
         await onRefreshStatus()
         await Promise.all([onLoadSkills(), onLoadMcps(), onLoadPlugins?.(), onLoadQuotas(), onLoadAccount?.()])
-        setBanner({ text: t('wb.syncDone'), isError: false })
+        if (mountedRef.current) setBanner({ text: t('wb.syncDone'), isError: false })
       } else if (action === 'diagnostics') {
         setBanner({ text: t('wb.exportDone'), isError: false })
       } else {
         setBanner(null)
       }
     } catch (err) {
-      setBanner({ text: err instanceof Error ? err.message : String(err), isError: true })
+      if (mountedRef.current) setBanner({ text: err instanceof Error ? err.message : String(err), isError: true })
     } finally {
-      setActionBusy(false)
+      if (syncTimeoutRef.current !== null) {
+        clearTimeout(syncTimeoutRef.current)
+        syncTimeoutRef.current = null
+      }
+      if (mountedRef.current) setBusyAction(null)
     }
   }
 
@@ -215,16 +258,16 @@ export function WorkbenchPage({
                 <button
                   type="button"
                   className="dsh_wb_btn is-primary"
-                  disabled={actionBusy}
+                  disabled={busyAction !== null}
                   onClick={() => { void handleAction('sync') }}
                 >
-                  {actionBusy ? t('wb.syncing') : t('wb.syncNow')}
+                  {busyAction === 'sync' ? t('wb.syncing') : t('wb.syncNow')}
                 </button>
               )}
               <button
                 type="button"
                 className="dsh_wb_btn"
-                disabled={actionBusy}
+                disabled={busyAction !== null}
                 onClick={() => { void handleAction('diagnostics') }}
               >
                 {t('wb.exportDiag')}
@@ -334,7 +377,7 @@ export function WorkbenchPage({
                 isChinese={isChinese}
                 onAction={action => handleAction(action)}
                 onRefreshStatus={onRefreshStatus}
-                actionBusy={actionBusy}
+                actionBusy={busyAction !== null}
                 bridge={bridge}
               />
             )}

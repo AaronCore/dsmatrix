@@ -31,13 +31,14 @@ import {
   detectLocalPython,
   inspectLegacyAgentRuntime,
   installEnterpriseCustomRuntime,
-  probeLocalOfficeLibraries,
+  probeLocalOfficeCapabilities,
   readPathEnv,
   removePathEntries,
   resolveEffectiveAgentRuntime,
   resolvePythonBinDirs,
   syncAgentRuntimeOverlayPatch,
   type AgentRuntimeState,
+  type LocalOfficeCapabilities,
   type LocalPythonProbe,
 } from './agent-runtime/index.ts'
 import {
@@ -165,7 +166,7 @@ export function createProExtension(): ProExtensionHooks {
   let agentRuntimeRestartPending = false
   let liveAgentRuntimeSyncChain: Promise<void> = Promise.resolve()
   let lastHostBaseEnv: NodeJS.ProcessEnv | undefined
-  let cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean } | undefined
+  let cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities } | undefined
   let resolvedSystemProxy: string | undefined
   let bridgeContext: ProBrandingBridgeContext | undefined
   let ipcRegistered = false
@@ -264,7 +265,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const getLocalPythonObservation = (
     state: AgentRuntimeState | undefined,
-  ): { readonly probe?: LocalPythonProbe; readonly officeReady?: boolean } => {
+  ): { readonly probe?: LocalPythonProbe; readonly officeReady?: boolean; readonly officeCapabilities?: LocalOfficeCapabilities } => {
     if (state?.mode !== 'local-first') return {}
     const runtimeDir = state.effectivePrimaryRuntime
     const baseEnv = lastHostBaseEnv ?? process.env
@@ -273,21 +274,27 @@ export function createProExtension(): ProExtensionHooks {
       return {
         probe: cachedLocalPython.probe,
         ...(cachedLocalPython.officeReady !== undefined ? { officeReady: cachedLocalPython.officeReady } : {}),
+        ...(cachedLocalPython.officeCapabilities !== undefined ? { officeCapabilities: cachedLocalPython.officeCapabilities } : {}),
       }
     }
     const excludeDirs = resolvePythonBinDirs(runtimeDir)
     const probe = detectLocalPython({ env: baseEnv, excludeDirs })
     const probeEnv = removePathEntries(baseEnv, excludeDirs)
-    const officeReady = probe.kind === 'found' ? probeLocalOfficeLibraries(probe.path, probeEnv) : undefined
+    const officeCapabilities = probe.kind === 'found' ? probeLocalOfficeCapabilities(probe.path, probeEnv) : undefined
+    const officeReady = officeCapabilities !== undefined
+      ? officeCapabilities.word && officeCapabilities.excel && officeCapabilities.ppt
+      : undefined
     cachedLocalPython = {
       pathKey,
       runtimeDir,
       probe,
       ...(officeReady !== undefined ? { officeReady } : {}),
+      ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
     }
     return {
       probe,
       ...(officeReady !== undefined ? { officeReady } : {}),
+      ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
     }
   }
 
@@ -599,6 +606,7 @@ export function createProExtension(): ProExtensionHooks {
         policy: runtimePolicy,
         ...(localObservation.probe !== undefined ? { localPython: localObservation.probe } : {}),
         ...(localObservation.officeReady !== undefined ? { localOfficeReady: localObservation.officeReady } : {}),
+        ...(localObservation.officeCapabilities !== undefined ? { localOfficeCapabilities: localObservation.officeCapabilities } : {}),
         ...(agentRuntimeRestartPending ? { restartRequired: true } : {}),
       })
       : undefined
@@ -2531,7 +2539,7 @@ export function createProExtension(): ProExtensionHooks {
         showBootSplash(isChineseLocale() ? '正在重新安装插件…' : 'Reinstalling plugins…')
         const profileDir = join(options.dshHome, 'profiles', 'desktop')
         const overlay = buildPluginManagerOverlayConfig({
-          enterpriseActive: false,
+          enterpriseActive: managed,
           chinese: isChineseLocale(),
           registryMode: settings.pluginRegistryMode ?? 'auto',
           registryUrl: settings.pluginRegistryUrl,
@@ -2664,16 +2672,20 @@ export function createProExtension(): ProExtensionHooks {
             && cachedLocalPython.probe.kind === 'found'
             && runtimeEnv.localPython.kind === 'found'
             && cachedLocalPython.probe.path === runtimeEnv.localPython.path
-          const existingReady = canReuseOffice ? cachedLocalPython?.officeReady : undefined
+          const existingCaps = canReuseOffice ? cachedLocalPython?.officeCapabilities : undefined
           const probeEnv = removePathEntries(env, resolvePythonBinDirs(effectiveDir))
-          const officeReady = existingReady ?? (runtimeEnv.localPython.kind === 'found'
-            ? probeLocalOfficeLibraries(runtimeEnv.localPython.path, probeEnv)
+          const officeCapabilities = existingCaps ?? (runtimeEnv.localPython.kind === 'found'
+            ? probeLocalOfficeCapabilities(runtimeEnv.localPython.path, probeEnv)
             : undefined)
+          const officeReady = officeCapabilities !== undefined
+            ? officeCapabilities.word && officeCapabilities.excel && officeCapabilities.ppt
+            : undefined
           cachedLocalPython = {
             pathKey,
             runtimeDir: effectiveDir,
             probe: runtimeEnv.localPython,
             ...(officeReady !== undefined ? { officeReady } : {}),
+            ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
           }
         }
       } else {

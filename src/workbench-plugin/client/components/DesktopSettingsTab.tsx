@@ -411,6 +411,7 @@ export function EnterpriseClientSettingsTab({
   const update = useWorkbench(s => s.update)
   const [updateBusy, setUpdateBusy] = useState(false)
   const [signOutModalOpen, setSignOutModalOpen] = useState(false)
+  const [section, setSection] = useState<'all' | 'general' | 'runtime' | 'updates'>('all')
   const chinese = isChinese()
 
   if (status === null) {
@@ -420,141 +421,170 @@ export function EnterpriseClientSettingsTab({
   const ent = status.enterprise
   const updateText = updateSummaryText(update, t)
   const canInstallUpdate = update?.phase === 'available' || update?.phase === 'downloaded'
+  const showGeneral = section === 'all' || section === 'general'
+  const showRuntime = section === 'all' || section === 'runtime'
+  const showUpdates = section === 'all' || section === 'updates'
 
   return (
     <div className="dsh_wb_settingsInner">
       <p className="dsh_wb_cardDesc">{t('set.client.subtitle')}</p>
 
-      {ent?.personalAllowed === true && (
-        <div className="dsh_wb_group">
-          <h3 className="dsh_wb_groupTitle">{t('wb.overview.actionsCard')}</h3>
-          <div className="dsh_wb_groupCard">
-            <div className="dsh_wb_groupRow">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">{t('wb.account.personalTitle')}</div>
-                <div className="dsh_wb_groupHint">{t('wb.account.personalHint')}</div>
-              </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  disabled={actionBusy}
-                  onClick={() => { void onAction('use-personal') }}
-                >
-                  {t('wb.overview.usePersonal')}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-
-      <div className="dsh_wb_group">
-        <div className="dsh_wb_groupCard">
-          <div className="dsh_wb_cardSection">
-            <TrayIconRow status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-          </div>
-        </div>
+      <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.client.sectionNav')}>
+        {([
+          ['all', 'set.client.sectionAll'],
+          ['general', 'set.client.sectionGeneral'],
+          ['runtime', 'set.client.sectionRuntime'],
+          ['updates', 'set.client.sectionUpdates'],
+        ] as const).map(([value, labelKey]) => (
+          <button
+            key={value}
+            type="button"
+            role="radio"
+            aria-checked={section === value ? 'true' : 'false'}
+            className={`dsh_wb_segBtn ${section === value ? 'is-selected' : ''}`}
+            onClick={() => { setSection(value) }}
+          >
+            {t(labelKey)}
+          </button>
+        ))}
       </div>
 
-      <AgentRuntimeSection
-        agentRuntime={status.agentRuntime}
-        connectionMode={status.mode}
-        legacyRuntimePresent={status.legacyAgentRuntimePresent}
-        legacyRuntimeDir={status.legacyAgentRuntimeDir}
-        chinese={chinese}
-        t={t}
-        bridge={bridge}
-        onRefreshStatus={onRefreshStatus}
-      />
-
-      {(ent?.mode === 'file' || ent?.mode === 'server') && (
-        <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-      )}
-
-      <div className="dsh_wb_group">
-        <h3 className="dsh_wb_groupTitle">{t('set.update.title')}</h3>
-        <div className="dsh_wb_groupCard">
-          <div className="dsh_wb_groupRow is-col">
-            <div className="dsh_wb_groupRowInner">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">{t('set.update.current', { ver: update?.currentVersion ?? status.desktopVersion })}</div>
-                {ent?.updates?.feedManaged === true && (
-                  <div className="dsh_wb_groupHint">{t('set.update.managedNote')}</div>
-                )}
-                {ent?.updates?.force === true && (
-                  <div className="dsh_wb_groupHint">
-                    {ent.updates.minVersion
-                      ? t('set.update.forceMinNote', { ver: ent.updates.minVersion })
-                      : t('set.update.forceNote')}
-                  </div>
-                )}
-              </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading'}
-                  onClick={() => {
-                    setUpdateBusy(true)
-                    void bridge.update.check().finally(() => { setUpdateBusy(false) })
-                  }}
-                >
-                  {t('set.update.check')}
-                </button>
-                {canInstallUpdate && (
+      <div className="dsh_wb_settingsSection" hidden={!showGeneral}>
+        {ent?.personalAllowed === true && (
+          <div className="dsh_wb_group">
+            <h3 className="dsh_wb_groupTitle">{t('wb.overview.actionsCard')}</h3>
+            <div className="dsh_wb_groupCard">
+              <div className="dsh_wb_groupRow">
+                <div className="dsh_wb_groupMain">
+                  <div className="dsh_wb_groupLabel">{t('wb.account.personalTitle')}</div>
+                  <div className="dsh_wb_groupHint">{t('wb.account.personalHint')}</div>
+                </div>
+                <div className="dsh_wb_groupControl">
                   <button
                     type="button"
-                    className="dsh_wb_btn is-primary"
-                    disabled={updateBusy}
-                    onClick={() => {
-                      setUpdateBusy(true)
-                      void bridge.update.install().finally(() => { setUpdateBusy(false) })
-                    }}
+                    className="dsh_wb_btn"
+                    disabled={actionBusy}
+                    onClick={() => { void onAction('use-personal') }}
                   >
-                    {update?.phase === 'downloaded' ? t('set.update.restartInstall') : t('set.update.install')}
+                    {t('wb.overview.usePersonal')}
                   </button>
-                )}
+                </div>
               </div>
             </div>
-            {updateText !== '' && (
-              <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
-            )}
+          </div>
+        )}
+
+        <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
+        <div className="dsh_wb_group">
+          <div className="dsh_wb_groupCard">
+            <div className="dsh_wb_cardSection">
+              <TrayIconRow status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+            </div>
           </div>
         </div>
+
+        {(ent?.mode === 'file' || ent?.mode === 'server') && (
+          <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+        )}
       </div>
 
-      <AboutProSection t={t} />
+      <div className="dsh_wb_settingsSection" hidden={!showRuntime}>
+        <AgentRuntimeSection
+          agentRuntime={status.agentRuntime}
+          connectionMode={status.mode}
+          legacyRuntimePresent={status.legacyAgentRuntimePresent}
+          legacyRuntimeDir={status.legacyAgentRuntimeDir}
+          chinese={chinese}
+          t={t}
+          bridge={bridge}
+          onRefreshStatus={onRefreshStatus}
+        />
+      </div>
 
-      {ent?.mode === 'server' && (
+      <div className="dsh_wb_settingsSection" hidden={!showUpdates}>
         <div className="dsh_wb_group">
-          <h3 className="dsh_wb_groupTitle">{t('wb.overview.dangerCard')}</h3>
+          <h3 className="dsh_wb_groupTitle">{t('set.update.title')}</h3>
           <div className="dsh_wb_groupCard">
-            <div className="dsh_wb_groupRow">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">
-                  {ent.joined === true ? t('wb.account.leaveTitle') : t('wb.account.signOutTitle')}
+            <div className="dsh_wb_groupRow is-col">
+              <div className="dsh_wb_groupRowInner">
+                <div className="dsh_wb_groupMain">
+                  <div className="dsh_wb_groupLabel">{t('set.update.current', { ver: update?.currentVersion ?? status.desktopVersion })}</div>
+                  {ent?.updates?.feedManaged === true && (
+                    <div className="dsh_wb_groupHint">{t('set.update.managedNote')}</div>
+                  )}
+                  {ent?.updates?.force === true && (
+                    <div className="dsh_wb_groupHint">
+                      {ent.updates.minVersion
+                        ? t('set.update.forceMinNote', { ver: ent.updates.minVersion })
+                        : t('set.update.forceNote')}
+                    </div>
+                  )}
                 </div>
-                <div className="dsh_wb_groupHint">
-                  {ent.joined === true ? t('wb.account.leaveHint') : t('wb.account.signOutHint')}
+                <div className="dsh_wb_groupControl">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading'}
+                    onClick={() => {
+                      setUpdateBusy(true)
+                      void bridge.update.check().finally(() => { setUpdateBusy(false) })
+                    }}
+                  >
+                    {t('set.update.check')}
+                  </button>
+                  {canInstallUpdate && (
+                    <button
+                      type="button"
+                      className="dsh_wb_btn is-primary"
+                      disabled={updateBusy}
+                      onClick={() => {
+                        setUpdateBusy(true)
+                        void bridge.update.install().finally(() => { setUpdateBusy(false) })
+                      }}
+                    >
+                      {update?.phase === 'downloaded' ? t('set.update.restartInstall') : t('set.update.install')}
+                    </button>
+                  )}
                 </div>
               </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn is-danger"
-                  disabled={actionBusy}
-                  onClick={() => { setSignOutModalOpen(true) }}
-                >
-                  {ent.joined === true ? t('wb.overview.leaveOrg') : t('wb.overview.signOut')}
-                </button>
-              </div>
+              {updateText !== '' && (
+                <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
+              )}
             </div>
           </div>
         </div>
-      )}
+
+        <AboutProSection t={t} />
+
+        {ent?.mode === 'server' && (
+          <div className="dsh_wb_group">
+            <h3 className="dsh_wb_groupTitle">{t('wb.overview.dangerCard')}</h3>
+            <div className="dsh_wb_groupCard">
+              <div className="dsh_wb_groupRow">
+                <div className="dsh_wb_groupMain">
+                  <div className="dsh_wb_groupLabel">
+                    {ent.joined === true ? t('wb.account.leaveTitle') : t('wb.account.signOutTitle')}
+                  </div>
+                  <div className="dsh_wb_groupHint">
+                    {ent.joined === true ? t('wb.account.leaveHint') : t('wb.account.signOutHint')}
+                  </div>
+                </div>
+                <div className="dsh_wb_groupControl">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn is-danger"
+                    disabled={actionBusy}
+                    onClick={() => { setSignOutModalOpen(true) }}
+                  >
+                    {ent.joined === true ? t('wb.overview.leaveOrg') : t('wb.overview.signOut')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       {ent?.mode === 'server' && (
         <ConfirmModal

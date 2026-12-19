@@ -271,10 +271,8 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'not_in_directory' } })
       throw new HttpError(403, 'not_in_directory', 'Your account is not in the organisation directory this server syncs. Ask your IT administrator.')
     }
+    const hasUnverifiedEmail = identity.email !== undefined && !identity.emailVerified
     const email = identity.email !== undefined && identity.emailVerified ? identity.email : undefined
-    if (identity.email !== undefined && !identity.emailVerified) {
-      await store.audit({ actorType: 'system', action: 'login.email_unverified', detail: { provider, email: identity.email } })
-    }
     async function claimIfUnlinked(candidate: User, detail: Record<string, string>): Promise<User> {
       if (await store.hasIdentity(candidate.id, provider)) {
         await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, ...detail } })
@@ -304,6 +302,11 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       await store.audit({ actorType: 'system', action: 'user.provisioned', target: person.id, detail: { provider } })
     }
     if (person === undefined) {
+      if (hasUnverifiedEmail) {
+        await store.audit({ actorType: 'system', action: 'login.email_unverified', detail: { provider, email: identity.email } })
+        await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'email_unverified', email: identity.email } })
+        throw new HttpError(403, 'email_unverified', 'Your identity provider did not return a verified email address. Verify your email or ask your IT administrator.')
+      }
       await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'unknown', email: email ?? '' } })
       throw new HttpError(403, 'not_a_member', 'Your account is not set up for DSMatrix yet. Ask your IT administrator to add you.')
     }

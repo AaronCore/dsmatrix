@@ -98,9 +98,19 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
       if (deps.isEncryptionAvailable()) return encryptedCodec
       if (deps.allowPlaintextFallback === true) return plainCodec
       const zh = deps.chinese()
+      if (deps.platform === 'linux') {
+        throw new CredentialEncryptionError(zh
+          ? '当前 Linux 会话未启用或未解锁系统密钥环（GNOME Keyring 或 KWallet），已拒绝明文保存企业凭据。请安装并启动 gnome-keyring（含 libsecret-1-0）或 KWallet，并在桌面会话中解锁默认登录密钥环后重试。'
+          : 'System keyring encryption (GNOME Keyring or KWallet) is unavailable or locked in this Linux session; refusing to store enterprise credentials in plaintext. Install and start gnome-keyring (with libsecret-1-0) or KWallet, unlock the login keyring in your desktop session, and try again.')
+      }
+      if (deps.platform === 'win32') {
+        throw new CredentialEncryptionError(zh
+          ? '当前 Windows 凭据加密服务（DPAPI）不可用，已拒绝明文保存企业凭据。请检查 Windows 用户凭据保护服务状态后重试。'
+          : 'Windows credential encryption (DPAPI) is unavailable; refusing to store enterprise credentials in plaintext. Check the Windows user credential service and try again.')
+      }
       throw new CredentialEncryptionError(zh
-        ? '当前系统未启用安全凭据加密服务（如 Windows DPAPI、GNOME Keyring 或 KWallet），已拒绝明文保存企业凭据。请解锁或安装系统密钥环后重试。'
-        : 'System credential encryption (Windows DPAPI, GNOME Keyring, or KWallet) is unavailable; refusing to store enterprise credentials in plaintext. Unlock or install a system keyring and try again.')
+        ? '当前系统未启用安全凭据加密服务，已拒绝明文保存企业凭据。请启用并解锁系统密钥环后重试。'
+        : 'System credential encryption is unavailable; refusing to store enterprise credentials in plaintext. Enable and unlock a system keyring and try again.')
     }
     inFlight ??= authorizeMacKeychain().catch((error: unknown) => {
       inFlight = undefined

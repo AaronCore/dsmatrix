@@ -1058,6 +1058,61 @@ try {
   const linuxAutoModel = helpers.describeAgentRuntime(linuxAutoLocalView, true)
   assert.equal(linuxAutoModel.primaryCta, 'none', 'Linux without bundled office libs does not offer enable-builtin CTA')
 
+  // Local Python with officeLibraries=ready but missing PDF & Data must warn and offer switch/guidance when bundled has office libs.
+  const partialLocalBase = {
+    platform: 'win-x64',
+    supportedPlatform: true,
+    hasBuiltinPack: true,
+    bundledHasOfficeLibraries: true,
+    managedByUnifiedRuntime: true,
+    mode: 'local-first',
+    enterpriseEnforced: false,
+    autoImportDisabled: false,
+    python: { kind: 'local', version: '3.13.5', path: 'C:\\Python313\\python.exe' },
+    officeLibraries: 'ready',
+    capabilities: { word: true, excel: true, ppt: true, pdf: false, data: false },
+    bundledVersion: '3.12.14',
+    integrity: 'ok',
+    repairing: false,
+  }
+  const partialPersonal = helpers.describeAgentRuntime({ ...partialLocalBase, enterpriseActive: false, personalPythonSource: 'auto' }, true)
+  assert.equal(partialPersonal.heroTone, 'warn')
+  assert.equal(partialPersonal.officeTone, 'warn')
+  assert.equal(partialPersonal.officeLabel, '部分就绪')
+  assert.equal(partialPersonal.attention, true)
+  assert.equal(partialPersonal.primaryCta, 'enable-builtin')
+  assert.ok(partialPersonal.heroSummary.includes('PDF') && partialPersonal.heroSummary.includes('数据分析'))
+
+  const partialPersonalEn = helpers.describeAgentRuntime({ ...partialLocalBase, enterpriseActive: false, personalPythonSource: 'auto' }, false)
+  assert.equal(partialPersonalEn.officeTone, 'warn')
+  assert.equal(partialPersonalEn.officeLabel, 'Partial')
+
+  const legacyLocalView = { ...partialLocalBase, enterpriseActive: false, personalPythonSource: 'auto' }
+  delete legacyLocalView.capabilities
+  const legacyLocalModel = helpers.describeAgentRuntime(legacyLocalView, true)
+  assert.equal(legacyLocalModel.heroTone, 'ok')
+  assert.equal(legacyLocalModel.officeTone, 'ok')
+  assert.equal(legacyLocalModel.attention, false)
+  assert.equal(legacyLocalModel.primaryCta, 'none')
+
+  const partialEnterprise = helpers.describeAgentRuntime({ ...partialLocalBase, enterpriseActive: true, personalPythonSource: 'auto' }, true)
+  assert.equal(partialEnterprise.heroTone, 'warn')
+  assert.equal(partialEnterprise.officeTone, 'warn')
+  assert.equal(partialEnterprise.attention, true)
+  assert.equal(partialEnterprise.primaryCta, 'none')
+  assert.ok(partialEnterprise.heroSummary.includes('IT'))
+
+  const fullLocal = helpers.describeAgentRuntime({
+    ...partialLocalBase,
+    enterpriseActive: false,
+    personalPythonSource: 'auto',
+    capabilities: { word: true, excel: true, ppt: true, pdf: true, data: true },
+  }, true)
+  assert.equal(fullLocal.heroTone, 'ok')
+  assert.equal(fullLocal.officeTone, 'ok')
+  assert.equal(fullLocal.attention, false)
+  assert.equal(fullLocal.primaryCta, 'none')
+
   // Enterprise-locked Linux bundled runtime must not suggest switching back to Auto.
   const linuxEntView = agentRuntimeMod.buildAgentRuntimeDiagnosticsView({
     state: linuxBundledState,
