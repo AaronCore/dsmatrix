@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { crc32 } from 'node:zlib'
 import { API, keyFingerprint, normalizeKeyFingerprint, validateEnrollment, verifyDocument } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
+import { verifyAudit } from '../apps/server/src/audit.ts'
 import { assertNoLegacyEnvVars, loadConfig } from '../apps/server/src/config.ts'
 import { createSealer } from '../apps/server/src/crypto.ts'
 import { describePostgresTarget, isRetryable, openDb } from '../apps/server/src/db.ts'
@@ -586,8 +587,18 @@ try {
 
   // ---- the audit chain ----
   await Promise.all(['one', 'two'].map(target => app.store.audit({ actorType: 'system', action: 'audit.concurrent-check', target })))
+  const auditBatchResults = await Promise.allSettled([
+    app.store.audit({ actorType: 'system', action: 'perf.bad_audit', detail: { bad: 1n } }),
+    ...Array.from({ length: 20 }, (_, i) => app.store.audit({
+      actorType: 'system', action: 'perf.concurrent_audit', detail: { index: i },
+    })),
+  ])
+  assert.equal(auditBatchResults[0]?.status, 'rejected', 'unserializable audit event fails on its own')
+  assert.ok(auditBatchResults.slice(1).every(item => item.status === 'fulfilled'), 'healthy audit events in the same concurrent burst still succeed')
+  assert.equal((await admin('GET', '/admin/api/audit?action=perf.concurrent_audit&limit=50')).body.length, 20, 'all concurrent batched audit writes are persisted')
   const verified = (await admin('GET', '/admin/api/audit/verify')).body
   assert.equal(verified.ok, true)
+  assert.equal((await verifyAudit(app.store.db, app.store.tenantId)).ok, true, 'concurrent batched audit writes preserve hash chain')
   const actions = (await admin('GET', '/admin/api/audit?limit=1000')).body.map(event => event.action)
   for (const action of ['users.imported', 'login.succeeded', 'device.enrolled', 'gateway.key.issued', 'desired-state.served', 'desired-state.partial', 'client.tool.denied', 'profile.rolled-back', 'login.refused', 'device.revoked', 'gateway.key.revoked']) {
     assert.ok(actions.includes(action), 'audited: ' + action)
@@ -1314,6 +1325,7 @@ try {
   // Legacy mode strings stored in pre-cleanup databases fail closed to hosted mode instead of public GitHub.
   for (const legacyMode of ['disabled', 'custom']) {
     await app.store.db.run('UPDATE tenants SET client_update_mode = $1, config_revision = config_revision + 1 WHERE id = $2', [legacyMode, app.store.tenantId])
+    app.store.invalidateCache()
     const legacyPolicy = (await admin('GET', '/admin/api/client-updates', undefined, adaCookie)).body.policy
     assert.equal(legacyPolicy.mode, 'hosted', `legacy mode ${legacyMode} maps defensively to hosted`)
     assert.deepEqual((await app.composer.compose(joUser, undefined, { forceUpdates: true })).updates, {
@@ -1385,6 +1397,26 @@ try {
     },
   })
   assert.equal(currentDeviceRes.status, 200, 'same token + proof with x-dsmatrix-* headers succeeds with 200')
+
+  // Same-millisecond concurrent first-time desired-state pulls share one singleflight gateway.issue() call and store one key.
+  await app.store.db.run('DELETE FROM device_keys WHERE tenant_id = $1 AND device_id = $2', [app.store.tenantId, protoSession.deviceId()])
+  const issuedBefore = litellm.issued.length
+  const sameMs = Date.now()
+  const concurrentPulls = await Promise.all(Array.from({ length: 8 }, () => fetch(base + API.desiredState, {
+    headers: {
+      authorization: 'Bearer ' + protoAccess,
+      'x-dsmatrix-device-id': protoSession.deviceId(),
+      'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'GET', API.desiredState, sameMs, ''),
+      'x-dsmatrix-protocol': '8',
+    },
+  })))
+  assert.ok(concurrentPulls.every(res => res.status === 200), 'concurrent same-ms desired-state pulls all return 200')
+  assert.equal(litellm.issued.length - issuedBefore, 1, 'singleflight issues exactly one gateway key under concurrent first pulls')
+  assert.equal(
+    (await app.store.db.get('SELECT COUNT(*) AS n FROM device_keys WHERE tenant_id = $1 AND device_id = $2', [app.store.tenantId, protoSession.deviceId()])).n,
+    1,
+    'singleflight UPSERT stores exactly one key per device',
+  )
 
   console.log('✓ server-hosted client releases, JSON/mode validation, single-asset delete, HTTP protocol gating, and audit chain verified')
 } finally {

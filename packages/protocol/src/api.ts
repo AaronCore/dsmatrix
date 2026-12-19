@@ -9,7 +9,7 @@
  * @module @dsmatrix/protocol/api
  */
 
-import { createHash, sign, verify, type KeyObject } from 'node:crypto'
+import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { EnterpriseBranding, PluginInstallPolicy } from './desired-state.ts'
 
 /** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. */
@@ -260,24 +260,33 @@ export function pkceChallenge(verifier: string): string {
   return createHash('sha256').update(verifier).digest('base64url')
 }
 
-/** Method, path, time and a hash of the exact body bytes: a proof cannot be moved to another request. */
-function proofMessage(method: string, path: string, timestamp: string, body: string): Buffer {
-  return Buffer.from(method.toUpperCase() + '\n' + path + '\n' + timestamp + '\n' + createHash('sha256').update(body, 'utf8').digest('hex'), 'utf8')
+/** Method, path, time, optional nonce and a hash of the exact body bytes: a proof cannot be moved to another request. */
+function proofMessage(method: string, path: string, timestamp: string, body: string, nonce = ''): Buffer {
+  const bodyHash = createHash('sha256').update(body, 'utf8').digest('hex')
+  const parts = nonce === ''
+    ? method.toUpperCase() + '\n' + path + '\n' + timestamp + '\n' + bodyHash
+    : method.toUpperCase() + '\n' + path + '\n' + timestamp + '\n' + nonce + '\n' + bodyHash
+  return Buffer.from(parts, 'utf8')
 }
 
-/** `<timestamp>.<base64 signature>` for one request; `body` is the exact text sent ('' for none). */
-export function createDeviceProof(privateKey: KeyObject, method: string, path: string, now = Date.now(), body = ''): string {
+/** `<timestamp>.<nonce>.<base64 signature>` (or legacy `<timestamp>.<base64 signature>` when `nonce` is `''`). */
+export function createDeviceProof(privateKey: KeyObject, method: string, path: string, now = Date.now(), body = '', nonce?: string): string {
   const timestamp = String(now)
-  return timestamp + '.' + sign(null, proofMessage(method, path, timestamp, body), privateKey).toString('base64')
+  const resolvedNonce = nonce ?? randomBytes(12).toString('base64url')
+  const signature = sign(null, proofMessage(method, path, timestamp, body, resolvedNonce), privateKey).toString('base64')
+  return resolvedNonce === '' ? timestamp + '.' + signature : timestamp + '.' + resolvedNonce + '.' + signature
 }
 
 export function checkDeviceProof(publicKey: KeyObject, proof: string, method: string, path: string, now = Date.now(), body = ''): boolean {
-  const match = /^(\d{10,16})\.([A-Za-z0-9+/]+={0,2})$/.exec(proof)
-  if (match === null) return false
-  const [, timestamp = '', signature = ''] = match
+  const withNonce = /^(\d{10,16})\.([A-Za-z0-9_-]{8,64})\.([A-Za-z0-9+/]+={0,2})$/.exec(proof)
+  const legacy = withNonce === null ? /^(\d{10,16})\.([A-Za-z0-9+/]+={0,2})$/.exec(proof) : null
+  if (withNonce === null && legacy === null) return false
+  const timestamp = withNonce !== null ? (withNonce[1] ?? '') : (legacy?.[1] ?? '')
+  const nonce = withNonce !== null ? (withNonce[2] ?? '') : ''
+  const signature = withNonce !== null ? (withNonce[3] ?? '') : (legacy?.[2] ?? '')
   if (Math.abs(now - Number(timestamp)) > DEVICE_PROOF_WINDOW_MS) return false
   try {
-    return verify(null, proofMessage(method, path, timestamp, body), publicKey, Buffer.from(signature, 'base64'))
+    return verify(null, proofMessage(method, path, timestamp, body, nonce), publicKey, Buffer.from(signature, 'base64'))
   } catch {
     return false
   }

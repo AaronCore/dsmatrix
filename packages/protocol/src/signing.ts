@@ -92,11 +92,12 @@ export function publicKeyFromPrivatePem(privateKeyPem: string): KeyObject {
   return createPublicKey(createPrivateKey(privateKeyPem))
 }
 
-export function signDocument<T>(payload: T, privateKeyPem: string): SignedDocument<T> {
-  const privateKey = createPrivateKey(privateKeyPem)
+export function signDocument<T>(payload: T, privateKeyInput: string | KeyObject, keyId?: string): SignedDocument<T> {
+  const privateKey = typeof privateKeyInput === 'string' ? createPrivateKey(privateKeyInput) : privateKeyInput
   if (privateKey.asymmetricKeyType !== 'ed25519') throw new Error('organisation keys must be Ed25519')
   const value = sign(null, Buffer.from(canonicalJson(payload), 'utf8'), privateKey).toString('base64')
-  return { payload, signature: { alg: 'ed25519', keyId: keyIdFor(createPublicKey(privateKey)), value } }
+  const resolvedKeyId = keyId ?? keyIdFor(createPublicKey(privateKey))
+  return { payload, signature: { alg: 'ed25519', keyId: resolvedKeyId, value } }
 }
 
 export function isSignedDocument(value: unknown): value is SignedDocument {

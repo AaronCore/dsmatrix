@@ -144,6 +144,7 @@ export function createComposer(
 ): Composer {
   /** One entry per person, valid for one tenant revision and market-token rotation bucket. */
   const cache = new Map<string, { revision: number; marketBucket: number; content: Content }>()
+  const issuingKeys = new Map<string, Promise<{ key: string; createdAt: number }>>()
   const skillDigests = new WeakMap<ManagedSkill['files'], string>()
   let cacheScope = ''
 
@@ -401,6 +402,10 @@ export function createComposer(
       // Everything but the two fields that change without the configuration changing.
       fingerprint: sha256(canonicalJson({ ...state, skills: fingerprintSkills, revision: 0, issuedAt: '' })),
     }
+    const baseChecked = validateDesiredState(needsGatewayKey
+      ? { ...state, credentials: { ...state.credentials, [config.gateway.credential]: PREVIEW_KEY } }
+      : state)
+    if (!baseChecked.ok) throw new Error('composed state is invalid at ' + baseChecked.path + ': ' + baseChecked.reason)
     cache.set(cacheKey, { revision: tenant.config_revision, marketBucket, content: result })
     return result
   }
@@ -414,36 +419,57 @@ export function createComposer(
   }
 
   /** The device's key, issued on first need and renewed shortly before it expires. */
-  async function deviceKey(person: User, deviceId: string, models: string[]): Promise<string> {
+  async function ensureDeviceKey(person: User, deviceId: string, models: string[]): Promise<{ key: string; createdAt: number }> {
     if (gateway === undefined) throw new Error('no gateway configured')
-    const row = await keyRow(deviceId)
-    if (row !== undefined && (row.expires_at === null || row.expires_at - Date.now() > RENEW_BEFORE_MS)) return sealer.open(row.key_sealed)
-    const issued = await gateway.issue(person, models, deviceId)
-    // Replace the stored key only after the previous one is gone from the
-    // gateway. LiteLLM does not consult device/member status, so an old virtual
-    // key that is no longer in `device_keys` would survive revokeDeviceKey.
-    if (row !== undefined) {
+    const inflight = issuingKeys.get(deviceId)
+    if (inflight !== undefined) return inflight
+    // Keep get -> create -> set in one synchronous turn so concurrent first pulls share one gateway.issue() call.
+    const work = (async (): Promise<{ key: string; createdAt: number }> => {
+      const current = await keyRow(deviceId)
+      if (current !== undefined && (current.expires_at === null || current.expires_at - Date.now() > RENEW_BEFORE_MS)) {
+        return { key: sealer.open(current.key_sealed), createdAt: current.created_at }
+      }
+      const issued = await gateway.issue(person, models, deviceId)
+      // Replace the stored key only after the previous one is gone from the
+      // gateway. LiteLLM does not consult device/member status, so an old virtual
+      // key that is no longer in `device_keys` would survive revokeDeviceKey.
+      if (current !== undefined) {
+        try {
+          await gateway.revoke(sealer.open(current.key_sealed))
+        } catch (error) {
+          await gateway.revoke(issued.key).catch(() => undefined)
+          await store.audit({ actorType: 'system', action: 'gateway.key.revoke_failed', target: deviceId, detail: { gateway: gateway.kind, user: person.id } })
+          if (current.expires_at === null || current.expires_at > Date.now()) {
+            return { key: sealer.open(current.key_sealed), createdAt: current.created_at }
+          }
+          throw error
+        }
+      }
+      const createdAt = Date.now()
       try {
-        await gateway.revoke(sealer.open(row.key_sealed))
+        await store.db.run(
+          `INSERT INTO device_keys (tenant_id, device_id, user_id, gateway, key_sealed, expires_at, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (tenant_id, device_id, gateway) DO UPDATE SET
+             user_id = EXCLUDED.user_id,
+             key_sealed = EXCLUDED.key_sealed,
+             expires_at = EXCLUDED.expires_at,
+             created_at = EXCLUDED.created_at`,
+          [store.tenantId, deviceId, person.id, gateway.kind, sealer.seal(issued.key), issued.expiresAt ?? null, createdAt],
+        )
       } catch (error) {
         await gateway.revoke(issued.key).catch(() => undefined)
-        await store.audit({ actorType: 'system', action: 'gateway.key.revoke_failed', target: deviceId, detail: { gateway: gateway.kind, user: person.id } })
-        if (row.expires_at === null || row.expires_at > Date.now()) return sealer.open(row.key_sealed)
         throw error
       }
-    }
+      await store.audit({ actorType: 'system', action: 'gateway.key.issued', target: deviceId, detail: { gateway: gateway.kind, user: person.id, models } })
+      return { key: issued.key, createdAt }
+    })()
+    issuingKeys.set(deviceId, work)
     try {
-      await store.db.transaction(async (tx) => {
-        await tx.run('DELETE FROM device_keys WHERE tenant_id = $1 AND device_id = $2 AND gateway = $3', [store.tenantId, deviceId, gateway.kind])
-        await tx.run('INSERT INTO device_keys (tenant_id, device_id, user_id, gateway, key_sealed, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-          [store.tenantId, deviceId, person.id, gateway.kind, sealer.seal(issued.key), issued.expiresAt ?? null, Date.now()])
-      })
-    } catch (error) {
-      await gateway.revoke(issued.key).catch(() => undefined)
-      throw error
+      return await work
+    } finally {
+      if (issuingKeys.get(deviceId) === work) issuingKeys.delete(deviceId)
     }
-    await store.audit({ actorType: 'system', action: 'gateway.key.issued', target: deviceId, detail: { gateway: gateway.kind, user: person.id, models } })
-    return issued.key
   }
 
   /** A device's fingerprint: the person's configuration, and which key the device was given. */
@@ -451,7 +477,7 @@ export function createComposer(
     return sha256(configuration.fingerprint + '|' + (configuration.needsGatewayKey && key !== undefined ? String(key.created_at) : ''))
   }
 
-  async function compose(person: User, deviceId?: string, capabilities: ComposeCapabilities = {}): Promise<DesiredState> {
+  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined }> {
     const configuration = await content(
       person,
       capabilities.mcp !== false,
@@ -463,13 +489,22 @@ export function createComposer(
     )
     // A fresh object each time: the cached one must not pick up a device's key.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
+    let keyCreatedAt: number | undefined
     if (configuration.needsGatewayKey) {
-      // Deliver the key under the reference the routes name.
-      state.credentials = { ...state.credentials, [config.gateway.credential]: deviceId === undefined ? PREVIEW_KEY : await deviceKey(person, deviceId, configuration.gatewayModels) }
+      if (deviceId === undefined) {
+        state.credentials = { ...state.credentials, [config.gateway.credential]: PREVIEW_KEY }
+      } else {
+        const issued = await ensureDeviceKey(person, deviceId, configuration.gatewayModels)
+        if (typeof issued.key !== 'string' || issued.key === '') throw new Error('composed state is invalid at $.credentials: empty gateway key')
+        state.credentials = { ...state.credentials, [config.gateway.credential]: issued.key }
+        keyCreatedAt = issued.createdAt
+      }
     }
-    const checked = validateDesiredState(state)
-    if (!checked.ok) throw new Error('composed state is invalid at ' + checked.path + ': ' + checked.reason)
-    return checked.value
+    return { state, configuration, keyCreatedAt }
+  }
+
+  async function compose(person: User, deviceId?: string, capabilities: ComposeCapabilities = {}): Promise<DesiredState> {
+    return (await buildState(person, deviceId, capabilities)).state
   }
 
   async function revoke(rows: Array<{ key_sealed: string }>): Promise<void> {
@@ -480,17 +515,11 @@ export function createComposer(
   return {
     compose,
     async signedFor(person, deviceId, capabilities) {
-      const includeMcp = capabilities?.mcp !== false
-      const includeBranding = capabilities?.branding !== false
-      const includeModelCapabilities = capabilities?.modelCapabilities !== false
-      const includeAgentRuntime = capabilities?.agentRuntime !== false
-      const includeForceUpdates = capabilities?.forceUpdates !== false
-      const includePluginPolicies = capabilities?.pluginPolicies !== false
-      const state = await compose(person, deviceId, { mcp: includeMcp, branding: includeBranding, modelCapabilities: includeModelCapabilities, agentRuntime: includeAgentRuntime, forceUpdates: includeForceUpdates, pluginPolicies: includePluginPolicies })
+      const { state, configuration, keyCreatedAt } = await buildState(person, deviceId, capabilities)
       const key = await store.signingKey()
       return {
-        signed: signDocument(state, key.privateKeyPem),
-        fingerprint: deviceFingerprint(await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies), await keyRow(deviceId)),
+        signed: signDocument(state, key.privateKey, key.record.keyId),
+        fingerprint: deviceFingerprint(configuration, keyCreatedAt === undefined ? undefined : { created_at: keyCreatedAt }),
       }
     },
     async expected(devices) {

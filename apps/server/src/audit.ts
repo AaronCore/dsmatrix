@@ -11,7 +11,7 @@
 
 import { canonicalJson } from '@dsmatrix/protocol'
 import { sha256 } from './crypto.ts'
-import { retryTransaction, type Db } from './db.ts'
+import { retryTransaction, type Db, type Param } from './db.ts'
 
 export interface AuditInput {
   actorType: 'user' | 'admin' | 'system' | 'device'
@@ -46,35 +46,170 @@ function eventHash(tenantId: string, event: Omit<StoredEvent, 'hash'>): string {
   }))
 }
 
-async function writeAudit(db: Db, tenantId: string, input: AuditInput): Promise<void> {
-  const tip = await db.get<{ seq: number; hash: string }>(
-    'SELECT seq, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1', [tenantId])
-  const receivedAt = Date.now()
-  const event: Omit<StoredEvent, 'hash'> = {
-    seq: (tip?.seq ?? 0) + 1,
-    at: input.at ?? receivedAt,
-    actor_type: input.actorType,
-    actor_id: input.actorId ?? null,
+const AUDIT_BATCH_LIMIT = 200
+
+export async function lockAuditChain(tx: Db, tenantId: string): Promise<void> {
+  if (tx.engine !== 'postgres') return
+  await tx.get("SELECT pg_advisory_xact_lock(hashtext('dsmatrix:audit:' || $1))", [tenantId])
+}
+
+interface PreparedAuditInput {
+  actorType: AuditInput['actorType']
+  actorId: string | null
+  action: string
+  target: string | null
+  detail: string | null
+  source: 'server' | 'client'
+  at: number | undefined
+}
+
+function prepareAuditInput(input: AuditInput): PreparedAuditInput {
+  return {
+    actorType: input.actorType,
+    actorId: input.actorId ?? null,
     action: input.action,
     target: input.target ?? null,
     detail: input.detail === undefined ? null : JSON.stringify(input.detail),
     source: input.source ?? 'server',
-    prev_hash: tip?.hash ?? GENESIS,
+    at: input.at,
   }
-  await db.run(
-    'INSERT INTO audit_events (seq, tenant_id, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash, received_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)',
-    [event.seq, tenantId, event.at, event.actor_type, event.actor_id, event.action, event.target, event.detail, event.source, event.prev_hash, eventHash(tenantId, event), receivedAt],
+}
+
+async function writeAuditBatch(tx: Db, tenantId: string, inputs: readonly PreparedAuditInput[]): Promise<void> {
+  if (inputs.length === 0) return
+  // Advisory lock prevents concurrent PostgreSQL writers from racing on the hash-chain tip.
+  await lockAuditChain(tx, tenantId)
+  const tip = await tx.get<{ seq: number; hash: string }>(
+    'SELECT seq, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1', [tenantId])
+  let prevSeq = tip?.seq ?? 0
+  let prevHash = tip?.hash ?? GENESIS
+  const receivedAt = Date.now()
+  const params: Param[] = []
+  const valuesSql: string[] = []
+  for (const input of inputs) {
+    const seq = prevSeq + 1
+    const event: Omit<StoredEvent, 'hash'> = {
+      seq,
+      at: input.at ?? receivedAt,
+      actor_type: input.actorType,
+      actor_id: input.actorId,
+      action: input.action,
+      target: input.target,
+      detail: input.detail,
+      source: input.source,
+      prev_hash: prevHash,
+    }
+    const hash = eventHash(tenantId, event)
+    const offset = params.length
+    params.push(
+      event.seq, tenantId, event.at, event.actor_type, event.actor_id, event.action,
+      event.target, event.detail, event.source, event.prev_hash, hash, receivedAt,
+    )
+    valuesSql.push(
+      '($' + String(offset + 1) + ', $' + String(offset + 2) + ', $' + String(offset + 3)
+      + ', $' + String(offset + 4) + ', $' + String(offset + 5) + ', $' + String(offset + 6)
+      + ', $' + String(offset + 7) + ', $' + String(offset + 8) + ', $' + String(offset + 9)
+      + ', $' + String(offset + 10) + ', $' + String(offset + 11) + ', $' + String(offset + 12) + ')',
+    )
+    prevSeq = seq
+    prevHash = hash
+  }
+  await tx.run(
+    'INSERT INTO audit_events (seq, tenant_id, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash, received_at) VALUES '
+      + valuesSql.join(', '),
+    params,
   )
 }
 
-export async function appendAuditInTransaction(db: Db, tenantId: string, input: AuditInput): Promise<void> {
-  await writeAudit(db, tenantId, input)
+interface PendingAuditEntry {
+  input: PreparedAuditInput
+  resolve: () => void
+  reject: (error: unknown) => void
 }
 
-export async function appendAudit(db: Db, tenantId: string, input: AuditInput): Promise<void> {
-  await retryTransaction(db, async (tx) => {
-    await writeAudit(tx, tenantId, input)
+interface AuditQueue {
+  pending: PendingAuditEntry[]
+  flushing: boolean
+  waiters: Array<() => void>
+}
+
+const auditQueues = new WeakMap<Db, Map<string, AuditQueue>>()
+
+function getAuditQueue(db: Db, tenantId: string): AuditQueue {
+  let byTenant = auditQueues.get(db)
+  if (byTenant === undefined) {
+    byTenant = new Map()
+    auditQueues.set(db, byTenant)
+  }
+  let queue = byTenant.get(tenantId)
+  if (queue === undefined) {
+    queue = { pending: [], flushing: false, waiters: [] }
+    byTenant.set(tenantId, queue)
+  }
+  return queue
+}
+
+async function flushAuditQueue(db: Db, tenantId: string, queue: AuditQueue): Promise<void> {
+  queue.flushing = true
+  try {
+    while (queue.pending.length > 0) {
+      const batch = queue.pending.splice(0, AUDIT_BATCH_LIMIT)
+      try {
+        // READ COMMITTED is required so the statement after pg_advisory_xact_lock sees the just-committed chain tip.
+        await retryTransaction(db, tx => writeAuditBatch(tx, tenantId, batch.map(item => item.input)), { isolation: 'read_committed' })
+        for (const item of batch) item.resolve()
+      } catch (batchError) {
+        if (batch.length === 1) {
+          batch[0]?.reject(batchError)
+          continue
+        }
+        // Fall back to single-row commits so one bad event does not drop healthy events in the same batch.
+        for (const item of batch) {
+          try {
+            await retryTransaction(db, tx => writeAuditBatch(tx, tenantId, [item.input]), { isolation: 'read_committed' })
+            item.resolve()
+          } catch (itemError) {
+            item.reject(itemError)
+          }
+        }
+      }
+    }
+  } finally {
+    queue.flushing = false
+    if (queue.pending.length > 0) {
+      void flushAuditQueue(db, tenantId, queue)
+    } else if (queue.waiters.length > 0) {
+      const waiters = queue.waiters
+      queue.waiters = []
+      for (const resolve of waiters) resolve()
+    }
+  }
+}
+
+export async function appendAuditInTransaction(db: Db, tenantId: string, input: AuditInput): Promise<void> {
+  await writeAuditBatch(db, tenantId, [prepareAuditInput(input)])
+}
+
+export function appendAudit(db: Db, tenantId: string, input: AuditInput): Promise<void> {
+  let prepared: PreparedAuditInput
+  try {
+    prepared = prepareAuditInput(input)
+  } catch (error) {
+    return Promise.reject(error)
+  }
+  const queue = getAuditQueue(db, tenantId)
+  return new Promise<void>((resolve, reject) => {
+    queue.pending.push({ input: prepared, resolve, reject })
+    if (!queue.flushing) {
+      void flushAuditQueue(db, tenantId, queue)
+    }
   })
+}
+
+export function flushAudit(db: Db, tenantId: string): Promise<void> {
+  const queue = auditQueues.get(db)?.get(tenantId)
+  if (queue === undefined || (!queue.flushing && queue.pending.length === 0)) return Promise.resolve()
+  return new Promise<void>((resolve) => { queue.waiters.push(resolve) })
 }
 
 /**

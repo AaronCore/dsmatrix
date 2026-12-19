@@ -396,6 +396,14 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS skill_submissions_user ON skill_submissions (tenant_id, user_id, created_at)',
     ],
   },
+  {
+    id: 24,
+    statements: [
+      // Fully covered by the leading columns of `gateway_requests_cursor` and `mcp_requests_cursor`.
+      'DROP INDEX IF EXISTS gateway_requests_time',
+      'DROP INDEX IF EXISTS mcp_requests_time',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {

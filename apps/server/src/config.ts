@@ -12,6 +12,7 @@ import type { DirectorySyncConfig } from './identity/sync.ts'
 import type { WeComConfig } from './identity/wecom.ts'
 
 export const DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const DEFAULT_DB_POOL_MAX = 25
 const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 export interface GatewayConfig {
@@ -82,6 +83,7 @@ export interface ServerConfig {
   /** 32+ random bytes; encrypts stored secrets and derives cookie keys. */
   secret: string
   databaseUrl: string
+  dbPoolMax: number
   tenant: { id: string; name: string }
   /** Console access before any administrator exists; rotate after first use. */
   bootstrapToken?: string
@@ -143,6 +145,15 @@ function days(value: string | undefined, fallback: number): number {
   const parsed = Number(value)
   if (!Number.isFinite(parsed) || parsed < 0) throw new Error('retention days must be 0 (keep) or a positive number: ' + value)
   return Math.floor(parsed)
+}
+
+function boundedInt(value: string | undefined, fallback: number, min: number, max: number, name: string): number {
+  if (value === undefined || value.trim() === '') return fallback
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(name + ' must be an integer between ' + String(min) + ' and ' + String(max) + ': ' + value)
+  }
+  return parsed
 }
 
 function positiveMs(value: string | undefined, fallback: number, name: string): number {
@@ -261,6 +272,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     publicUrl,
     secret,
     databaseUrl,
+    dbPoolMax: boundedInt(env['DSMATRIX_DB_POOL_MAX'], DEFAULT_DB_POOL_MAX, 1, 200, 'DSMATRIX_DB_POOL_MAX'),
     tenant: { id: tenantId, name: env['DSMATRIX_TENANT_NAME'] ?? 'My Organisation' },
     devLogin: flag(env['DSMATRIX_DEV_LOGIN']),
     passwordLogin: flag(env['DSMATRIX_PASSWORD_LOGIN']),

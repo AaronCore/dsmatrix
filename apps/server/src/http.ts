@@ -35,15 +35,31 @@ export type Handler = (ctx: Context) => Promise<void> | void
 interface Route { method: string; pattern: RegExp; keys: string[]; handler: Handler }
 
 export function createRouter() {
-  const routes: Route[] = []
+  const staticRoutes = new Map<string, Map<string, Handler>>()
+  const dynamicRoutes: Route[] = []
   function add(method: string, path: string, handler: Handler): void {
+    if (!path.includes(':')) {
+      let methods = staticRoutes.get(path)
+      if (methods === undefined) {
+        methods = new Map()
+        staticRoutes.set(path, methods)
+      }
+      methods.set(method, handler)
+      return
+    }
     const keys: string[] = []
     const pattern = new RegExp('^' + path.replace(/:(\w+)/g, (_match, key: string) => { keys.push(key); return '([^/]+)' }) + '$')
-    routes.push({ method, pattern, keys, handler })
+    dynamicRoutes.push({ method, pattern, keys, handler })
   }
   function match(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | 'method' | undefined {
     let pathMatched = false
-    for (const route of routes) {
+    const staticMethods = staticRoutes.get(pathname)
+    if (staticMethods !== undefined) {
+      pathMatched = true
+      const handler = staticMethods.get(method) ?? (method === 'HEAD' ? staticMethods.get('GET') : undefined)
+      if (handler !== undefined) return { handler, params: {} }
+    }
+    for (const route of dynamicRoutes) {
       const found = route.pattern.exec(pathname)
       if (found === null) continue
       pathMatched = true

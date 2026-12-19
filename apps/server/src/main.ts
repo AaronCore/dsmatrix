@@ -7,7 +7,7 @@ import { migrate } from './migrations.ts'
 import { createStore } from './store.ts'
 
 const config = loadConfig()
-const db = await openDb(config.databaseUrl)
+const db = await openDb(config.databaseUrl, { poolMax: config.dbPoolMax })
 if (process.argv[2] === 'recover-admin') {
   try {
     await migrate(db)

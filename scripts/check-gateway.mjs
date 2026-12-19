@@ -178,6 +178,25 @@ try {
   assert.deepEqual([usage[0].requests, usage[0].prompt_tokens, usage[0].completion_tokens], [3, 17, 4])
   console.log('✓ requests and tokens are counted per person and day')
 
+  // Concurrent streamed requests for the same user commit accurately through batched gateway_requests + gateway_usage writes.
+  {
+    const beforeUsage = (await admin('GET', '/admin/api/usage')).body.rows[0]
+    const beforeCount = (await app.store.db.get('SELECT COUNT(*) AS n FROM gateway_requests WHERE tenant_id = $1', [app.store.tenantId])).n
+    const concurrentStreams = await Promise.all(Array.from({ length: 6 }, async () => {
+      const res = await llm(key, 'chat/completions', { model: 'deepseek-chat', stream: true, messages: [{ role: 'user', content: 'burst' }] })
+      assert.equal(res.status, 200)
+      await res.text()
+    }))
+    assert.equal(concurrentStreams.length, 6)
+    const afterUsage = (await admin('GET', '/admin/api/usage')).body.rows[0]
+    const afterCount = (await app.store.db.get('SELECT COUNT(*) AS n FROM gateway_requests WHERE tenant_id = $1', [app.store.tenantId])).n
+    assert.equal(afterCount - beforeCount, 6, 'all concurrent requests are persisted in gateway_requests')
+    assert.equal(afterUsage.requests - beforeUsage.requests, 6, 'all concurrent requests are aggregated in gateway_usage')
+    assert.equal(afterUsage.prompt_tokens - beforeUsage.prompt_tokens, 6 * 7)
+    assert.equal(afterUsage.completion_tokens - beforeUsage.completion_tokens, 6 * 2)
+    console.log('✓ concurrent streamed requests aggregate accurately via batched writes')
+  }
+
   // ---- model catalog: a second upstream, names people use, prices ----
   const preview = await admin('POST', '/admin/api/catalog/upstreams/test', { baseUrl: vendorUrl, apiKey: 'sk-vendor' })
   assert.deepEqual(preview.body.models, ['vendor-model', 'vendor-mini'])
@@ -568,8 +587,19 @@ try {
   assert.equal((await fullExport.text()).trimEnd().split('\r\n').length - 1, 100001, 'every matching record is exported')
   console.log('✓ CSV export streams past 100,000 matching requests without truncation')
 
-  // Gateway stream idle timeout: config validation, header timeout, mid-stream idle timeout, and per-chunk reset.
+  // Gateway stream idle timeout and DB pool config validation.
   {
+    assert.equal(config.dbPoolMax, 25, 'default DSMATRIX_DB_POOL_MAX is 25')
+    assert.equal(loadConfig({
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40),
+      DSMATRIX_DB_POOL_MAX: '40',
+    }).dbPoolMax, 40)
+    for (const invalidPool of ['0', '-1', '201', 'abc']) {
+      assert.throws(() => loadConfig({
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40),
+        DSMATRIX_DB_POOL_MAX: invalidPool,
+      }), /DSMATRIX_DB_POOL_MAX/)
+    }
     assert.equal(config.gateway.streamIdleTimeoutMs, 300_000, 'default DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS aligns with llm-pi-ai (300000ms)')
     for (const invalidTimeout of ['0', '-1', 'abc', '2147483648']) {
       assert.throws(() => loadConfig({

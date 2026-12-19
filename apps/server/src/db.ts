@@ -17,13 +17,17 @@ import { dirname } from 'node:path'
 export type Row = Record<string, unknown>
 export type Param = string | number | null
 
+export interface TransactionOptions {
+  isolation?: 'serializable' | 'read_committed'
+}
+
 export interface Db {
   readonly engine: 'sqlite' | 'postgres'
   all<T extends object = Row>(sql: string, params?: Param[]): Promise<T[]>
   get<T extends object = Row>(sql: string, params?: Param[]): Promise<T | undefined>
   run(sql: string, params?: Param[]): Promise<number>
-  /** SQLite serializes transactions. PostgreSQL runs them at serializable isolation. */
-  transaction<T>(work: (db: Db) => Promise<T>): Promise<T>
+  /** SQLite serializes transactions. PostgreSQL defaults to serializable isolation. */
+  transaction<T>(work: (db: Db) => Promise<T>, options?: TransactionOptions): Promise<T>
   close(): Promise<void>
 }
 
@@ -47,11 +51,11 @@ export function isRetryable(error: unknown): boolean {
 }
 
 /** Retry a database-only transaction on PostgreSQL SSI / unique conflicts. */
-export async function retryTransaction<T>(db: Db, work: (tx: Db) => Promise<T>): Promise<T> {
+export async function retryTransaction<T>(db: Db, work: (tx: Db) => Promise<T>, options?: TransactionOptions): Promise<T> {
   const MAX_RETRIES = 4
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await db.transaction(work)
+      return await db.transaction(work, options)
     } catch (error) {
       if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error
     }
@@ -122,10 +126,10 @@ export function describePostgresTarget(url: string): string {
   }
 }
 
-async function openPostgres(url: string): Promise<Db> {
+async function openPostgres(url: string, options?: { poolMax?: number }): Promise<Db> {
   console.log('[db] connecting to database at ' + describePostgresTarget(url))
   const pg = await import('pg')
-  const pool = new pg.default.Pool({ connectionString: url, max: 10 })
+  const pool = new pg.default.Pool({ connectionString: url, max: options?.poolMax ?? 25 })
   const wrap = (query: (sql: string, params: Param[]) => Promise<{ rows: Row[]; rowCount: number | null }>): Omit<Db, 'transaction' | 'close' | 'engine'> => ({
     all: async <T extends object>(sql: string, params: Param[] = []) => (await query(sql, params)).rows.map(row => normalise<T>(row)),
     get: async <T extends object>(sql: string, params: Param[] = []) => {
@@ -139,10 +143,10 @@ async function openPostgres(url: string): Promise<Db> {
   return {
     engine: 'postgres',
     ...wrap((sql, params) => pool.query(sql, params)),
-    async transaction<T>(work: (inner: Db) => Promise<T>): Promise<T> {
+    async transaction<T>(work: (inner: Db) => Promise<T>, txOptions?: TransactionOptions): Promise<T> {
       const client = await pool.connect()
       try {
-        await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
+        await client.query(txOptions?.isolation === 'read_committed' ? 'BEGIN' : 'BEGIN ISOLATION LEVEL SERIALIZABLE')
         const inner: Db = {
           engine: 'postgres',
           ...wrap((sql, params) => client.query(sql, params)),
@@ -164,8 +168,8 @@ async function openPostgres(url: string): Promise<Db> {
 }
 
 /** `sqlite:<path>` (or `sqlite::memory:`) or a `postgres://` URL. */
-export function openDb(url: string): Promise<Db> {
+export function openDb(url: string, options?: { poolMax?: number }): Promise<Db> {
   if (url.startsWith('sqlite:')) return openSqlite(url.slice('sqlite:'.length) || ':memory:')
-  if (url.startsWith('postgres://') || url.startsWith('postgresql://')) return openPostgres(url)
+  if (url.startsWith('postgres://') || url.startsWith('postgresql://')) return openPostgres(url, options)
   throw new Error('DATABASE_URL must start with sqlite: or postgres://')
 }

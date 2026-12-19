@@ -670,7 +670,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     // An administrator can sign in for real: the bootstrap token is done.
     if (person.role === 'admin' && options?.closeBootstrap !== false) {
       const closed = await store.db.run('UPDATE tenants SET bootstrap_closed_at = $1 WHERE id = $2 AND bootstrap_closed_at IS NULL', [Date.now(), store.tenantId])
-      if (closed === 1) await store.audit({ actorType: 'system', action: 'bootstrap.closed', detail: { by: person.id } })
+      if (closed === 1) {
+        store.invalidateCache()
+        await store.audit({ actorType: 'system', action: 'bootstrap.closed', detail: { by: person.id } })
+      }
     }
     return refreshToken
   }

@@ -12,7 +12,7 @@
  * @module @dsmatrix/server/retention
  */
 
-import { appendAudit } from './audit.ts'
+import { appendAudit, lockAuditChain } from './audit.ts'
 import type { Db } from './db.ts'
 
 const DAY_MS = 86_400_000
@@ -49,6 +49,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   let audit = 0
   if (config.auditDays > 0) {
     audit = await db.transaction(async (tx) => {
+      await lockAuditChain(tx, tenantId)
       // Never remove the newest event: the chain needs a tip to append to.
       const tip = await tx.get<{ seq: number }>('SELECT seq FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1', [tenantId])
       if (tip === undefined) return 0
@@ -69,7 +70,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
 }
 
 /** Run now and then every hour until the returned function is called. */
-export function startRetention(db: Db, tenantId: string, config: RetentionConfig): () => void {
+export function startRetention(db: Db, tenantId: string, config: RetentionConfig): () => Promise<void> {
   let running: Promise<unknown> = Promise.resolve()
   const run = (): void => {
     running = runRetention(db, tenantId, config).catch((error: unknown) => { console.error('[retention]', error) })
@@ -77,5 +78,5 @@ export function startRetention(db: Db, tenantId: string, config: RetentionConfig
   run()
   const timer = setInterval(run, HOUR_MS)
   timer.unref()
-  return () => { clearInterval(timer); void running }
+  return async () => { clearInterval(timer); await running }
 }

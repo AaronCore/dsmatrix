@@ -7,6 +7,7 @@
  * @module @dsmatrix/server/store
  */
 
+import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
 import { appendAudit, appendAuditInTransaction, type AuditInput } from './audit.ts'
 import { MAX_USER_ATTRIBUTES, normalizeUserAttributes, parseStoredAttributes } from './attributes.ts'
@@ -38,7 +39,7 @@ export interface User {
   locked_until: number | null
 }
 
-interface UserRow {
+export interface UserRow {
   id: string
   name: string
   email: string | null
@@ -62,7 +63,7 @@ export interface UserAuthRecord {
   locked_until: number | null
 }
 
-function toUser(row: UserRow): User {
+export function toUser(row: UserRow): User {
   return {
     id: row.id,
     name: row.name,
@@ -82,7 +83,7 @@ function toUser(row: UserRow): User {
 
 export interface Department { id: string; parent_id: string | null; name: string; external_id: string | null; source: string | null }
 
-const USER_COLUMNS = 'id, name, email, role, status, department_id, source, disabled_by, attributes, password_hash, password_updated_at, must_change_password, locked_until'
+export const USER_COLUMNS = 'id, name, email, role, status, department_id, source, disabled_by, attributes, password_hash, password_updated_at, must_change_password, locked_until'
 
 export const DEVICE_LIMIT_POLICIES = ['kick_oldest', 'reject'] as const
 export type DeviceLimitPolicy = typeof DEVICE_LIMIT_POLICIES[number]
@@ -232,12 +233,37 @@ export type BindingSelection = { profileId: string; targets: BindingTarget[] } |
 const BINDING_COLUMNS = 'id, profile_id, target_type, target_id, priority'
 
 export function createStore(db: Db, tenantId: string, sealer: Sealer) {
+  const CACHE_TTL_MS = 2_000
+  const SIGNING_KEY_CACHE_TTL_MS = 60_000
+  let version = 0
+  let tenantCache: { at: number; value: TenantRecord } | undefined
+  let signingKeyCache: { at: number; value: { record: PublicKeyRecord; privateKeyPem: string; privateKey: KeyObject } } | undefined
+  let departmentsCache: { at: number; value: Department[] } | undefined
+  let profileSnapshotCache: {
+    at: number
+    bindings: Binding[]
+    specsById: Map<string, { version: number; spec: ProfileSpec }>
+  } | undefined
+
+  function invalidateCache(): void {
+    version += 1
+    tenantCache = undefined
+    signingKeyCache = undefined
+    departmentsCache = undefined
+    profileSnapshotCache = undefined
+  }
+
+  function cacheVersion(): number {
+    return version
+  }
+
   async function audit(input: AuditInput): Promise<void> {
     await appendAudit(db, tenantId, input)
   }
 
   async function bumpRevision(inner: Db = db): Promise<void> {
     await inner.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
+    invalidateCache()
   }
 
   async function ensureTenant(name: string, options?: { passwordLoginEnabled?: boolean }): Promise<void> {
@@ -258,6 +284,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
           [tenantId, generated.record.keyId, generated.record.publicKey, sealer.seal(generated.privateKeyPem), Date.now()])
       }
     })
+    invalidateCache()
   }
 
   async function updateTenant(patch: {
@@ -422,7 +449,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       params.push(0)
       updates.push('admin_password_login_enabled = $' + String(params.length))
     }
-    return retryTransaction(db, async (tx) => {
+    const result = await retryTransaction(db, async (tx) => {
       if (updates.length > 0) {
         const txParams = [...params, tenantId]
         await tx.run('UPDATE tenants SET ' + updates.join(', ') + ', config_revision = config_revision + 1 WHERE id = $' + String(txParams.length), txParams)
@@ -434,6 +461,8 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       if (updated === undefined) throw new Error('tenant missing')
       return normalizeTenant(updated)
     })
+    invalidateCache()
+    return result
   }
 
   async function updateTenantName(rawName: unknown): Promise<TenantRecord> {
@@ -442,19 +471,30 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   }
 
   async function tenant(): Promise<TenantRecord> {
+    const now = Date.now()
+    if (tenantCache !== undefined && now - tenantCache.at < CACHE_TTL_MS) return tenantCache.value
+    const fetchedVersion = version
     const row = await db.get<TenantRecord>(
       'SELECT ' + TENANT_COLUMNS + ' FROM tenants WHERE id = $1',
       [tenantId],
     )
     if (row === undefined) throw new Error('tenant missing')
-    return normalizeTenant(row)
+    const normalized = normalizeTenant(row)
+    if (version === fetchedVersion) tenantCache = { at: now, value: normalized }
+    return normalized
   }
 
-  async function signingKey(): Promise<{ record: PublicKeyRecord; privateKeyPem: string }> {
+  async function signingKey(): Promise<{ record: PublicKeyRecord; privateKeyPem: string; privateKey: KeyObject }> {
+    const now = Date.now()
+    if (signingKeyCache !== undefined && now - signingKeyCache.at < SIGNING_KEY_CACHE_TTL_MS) return signingKeyCache.value
+    const fetchedVersion = version
     const row = await db.get<{ key_id: string; public_key: string; private_key_sealed: string }>(
       'SELECT key_id, public_key, private_key_sealed FROM org_keys WHERE tenant_id = $1 AND active = 1', [tenantId])
     if (row === undefined) throw new Error('organisation key missing')
-    return { record: { keyId: row.key_id, publicKey: row.public_key }, privateKeyPem: sealer.open(row.private_key_sealed) }
+    const privateKeyPem = sealer.open(row.private_key_sealed)
+    const value = { record: { keyId: row.key_id, publicKey: row.public_key }, privateKeyPem, privateKey: createPrivateKey(privateKeyPem) }
+    if (version === fetchedVersion) signingKeyCache = { at: now, value }
+    return value
   }
 
   async function publicKeys(): Promise<PublicKeyRecord[]> {
@@ -484,7 +524,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   }
 
   async function recoverAdmin(id: string): Promise<void> {
-    await db.transaction(async tx => {
+    await retryTransaction(db, async tx => {
       const active = await tx.get("SELECT id FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' LIMIT 1", [tenantId])
       if (active !== undefined) throw new HttpError(409, 'active_admin_exists', 'An active administrator can restore access from the console.')
       const changed = await tx.run("UPDATE users SET role = 'admin', updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'active'", [Date.now(), tenantId, id])
@@ -702,7 +742,12 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   }
 
   async function departments(): Promise<Department[]> {
-    return db.all<Department>('SELECT id, parent_id, name, external_id, source FROM departments WHERE tenant_id = $1 ORDER BY name', [tenantId])
+    const now = Date.now()
+    if (departmentsCache !== undefined && now - departmentsCache.at < CACHE_TTL_MS) return departmentsCache.value
+    const fetchedVersion = version
+    const rows = await db.all<Department>('SELECT id, parent_id, name, external_id, source FROM departments WHERE tenant_id = $1 ORDER BY name', [tenantId])
+    if (version === fetchedVersion) departmentsCache = { at: now, value: rows }
+    return rows
   }
 
   async function createDepartment(name: string, parentId: string | null, externalId: string | null = null): Promise<Department> {
@@ -711,6 +756,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     }
     const id = newId('dep')
     await db.run('INSERT INTO departments (id, tenant_id, parent_id, name, external_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [id, tenantId, parentId, name, externalId, Date.now()])
+    invalidateCache()
     return { id, parent_id: parentId, name, external_id: externalId, source: null }
   }
 
@@ -874,13 +920,6 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     return (await profile(id)) as Profile
   }
 
-  async function currentSpec(id: string): Promise<{ version: number; spec: ProfileSpec } | undefined> {
-    const row = await db.get<{ version: number; spec: string }>(
-      'SELECT v.version AS version, v.spec AS spec FROM profiles p JOIN profile_versions v ON v.profile_id = p.id AND v.version = p.current_version WHERE p.tenant_id = $1 AND p.id = $2 AND p.archived_at IS NULL',
-      [tenantId, id])
-    return row === undefined ? undefined : { version: row.version, spec: JSON.parse(row.spec) as ProfileSpec }
-  }
-
   async function bindings(): Promise<Binding[]> {
     return db.all<Binding>('SELECT ' + BINDING_COLUMNS + ' FROM profile_bindings WHERE tenant_id = $1 ORDER BY target_type, priority, created_at, id', [tenantId])
   }
@@ -917,12 +956,36 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     if (actor !== undefined) await appendAuditInTransaction(tx, tenantId, { actorType: 'admin', actorId: actor, action: 'binding.deleted', target: id })
   }
 
+  async function profileSnapshot(): Promise<{ bindings: Binding[]; specsById: Map<string, { version: number; spec: ProfileSpec }> }> {
+    const now = Date.now()
+    if (profileSnapshotCache !== undefined && now - profileSnapshotCache.at < CACHE_TTL_MS) {
+      return profileSnapshotCache
+    }
+    const fetchedVersion = version
+    const [bindingRows, specRows] = await Promise.all([
+      db.all<Binding>('SELECT ' + BINDING_COLUMNS + ' FROM profile_bindings WHERE tenant_id = $1 ORDER BY target_type, priority, created_at, id', [tenantId]),
+      db.all<{ id: string; version: number; spec: string }>(
+        'SELECT p.id AS id, v.version AS version, v.spec AS spec FROM profiles p JOIN profile_versions v ON v.tenant_id = p.tenant_id AND v.profile_id = p.id AND v.version = p.current_version WHERE p.tenant_id = $1 AND p.archived_at IS NULL',
+        [tenantId],
+      ),
+    ])
+    const specsById = new Map<string, { version: number; spec: ProfileSpec }>()
+    for (const row of specRows) {
+      specsById.set(row.id, { version: row.version, spec: JSON.parse(row.spec) as ProfileSpec })
+    }
+    const snapshot = { at: now, bindings: bindingRows, specsById }
+    if (version === fetchedVersion) profileSnapshotCache = snapshot
+    return snapshot
+  }
+
   async function bind(input: { profileId: string; targetType: Binding['target_type']; targetId: string; priority?: number }, actor?: string): Promise<Binding> {
-    return retryTransaction(db, async tx => {
+    const binding = await retryTransaction(db, async tx => {
       const { binding, created } = await addBinding(tx, input.profileId, { type: input.targetType, id: input.targetId }, input.priority ?? 0, actor)
       if (created) await bumpRevision(tx)
       return binding
     })
+    invalidateCache()
+    return binding
   }
 
   async function unbind(id: string, actor?: string): Promise<void> {
@@ -930,6 +993,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       await deleteBinding(tx, id, actor)
       await bumpRevision(tx)
     })
+    invalidateCache()
   }
 
   async function replaceBindings(selection: BindingSelection, baseIds: string[], actor: string): Promise<void> {
@@ -955,6 +1019,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       for (const binding of removed) await deleteBinding(tx, binding.id, actor)
       await bumpRevision(tx)
     })
+    invalidateCache()
   }
 
   /**
@@ -962,8 +1027,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
    * organisation-wide, then each department from the root down, then personal.
    */
   async function profilesFor(person: User): Promise<Array<{ id: string; version: number; spec: ProfileSpec }>> {
-    const all = await bindings()
-    const chain = await departmentChain(person.department_id)
+    const [{ bindings: all, specsById }, chain] = await Promise.all([profileSnapshot(), departmentChain(person.department_id)])
     const ordered: Binding[] = [
       ...all.filter(binding => binding.target_type === 'tenant'),
       ...chain.flatMap(dep => all.filter(binding => binding.target_type === 'department' && binding.target_id === dep)),
@@ -971,14 +1035,14 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     ]
     const out: Array<{ id: string; version: number; spec: ProfileSpec }> = []
     for (const binding of ordered) {
-      const spec = await currentSpec(binding.profile_id)
+      const spec = specsById.get(binding.profile_id)
       if (spec !== undefined && !out.some(entry => entry.id === binding.profile_id)) out.push({ id: binding.profile_id, ...spec })
     }
     return out
   }
 
   return {
-    db, tenantId, audit, bumpRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
+    db, tenantId, invalidateCache, cacheVersion, audit, bumpRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
     departments, createDepartment, departmentByPath, departmentPath,

@@ -63,9 +63,18 @@ function calendarBoundary(wall: number, timeZone: string): number {
   return Math.max(before, after)
 }
 
+const localDayCache = new Map<string, { start: number; end: number; day: string }>()
+
 /** The local calendar day of an instant, `YYYY-MM-DD`. */
 export function localDay(at: number, timeZone: string): string {
-  return new Date(at + zoneOffset(at, timeZone)).toISOString().slice(0, 10)
+  const cached = localDayCache.get(timeZone)
+  if (cached !== undefined && at >= cached.start && at < cached.end) return cached.day
+  const day = new Date(at + zoneOffset(at, timeZone)).toISOString().slice(0, 10)
+  const window = periodWindow('day', at, timeZone)
+  if (window.reset !== undefined && at >= window.start && at < window.reset) {
+    localDayCache.set(timeZone, { start: window.start, end: window.reset, day })
+  }
+  return day
 }
 
 /**
@@ -268,9 +277,44 @@ function metricSql(metric: Metric): string {
   return "SUM(CASE WHEN status <> 'refused' THEN 1 ELSE 0 END)"
 }
 
-export function createMetering(db: Db, tenantId: string, sealer: Sealer, config: ServerConfig) {
+export interface DailyUsageDelta {
+  userId: string
+  promptTokens: number
+  completionTokens: number
+}
+
+interface PendingGatewayRecord {
+  entry: RequestRecord
+  day: string
+  daily?: DailyUsageDelta
+  resolve: () => void
+  reject: (error: unknown) => void
+}
+
+const GATEWAY_RECORD_BATCH_LIMIT = 200
+
+export function createMetering(
+  db: Db,
+  tenantId: string,
+  sealer: Sealer,
+  config: ServerConfig,
+  departmentsSource?: () => Promise<ReadonlyArray<{ id: string; parent_id: string | null }>>,
+) {
   const timeZone = config.timeZone
   const builtin = config.gateway.upstreamUrl
+  const CACHE_TTL_MS = 2_000
+  const MAX_UPSTREAM_TARGETS_CACHE = 500
+  let cacheVersion = 0
+  let modelsCache: { at: number; list: CatalogModel[]; byId: Map<string, CatalogModel> } | undefined
+  let quotasCache: { at: number; list: Quota[] } | undefined
+  const upstreamTargetsCache = new Map<string, { at: number; value: { url: string; key?: string } }>()
+
+  function invalidateCache(): void {
+    cacheVersion += 1
+    modelsCache = undefined
+    quotasCache = undefined
+    upstreamTargetsCache.clear()
+  }
 
   // ---------- upstreams ----------
 
@@ -288,9 +332,20 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
   /** Where to send a request for this upstream, with its key; undefined when it does not exist. */
   async function upstreamTarget(id: string): Promise<{ url: string; key?: string } | undefined> {
     if (id === 'default') return builtin === undefined ? undefined : { url: builtin, ...config.gateway.upstreamKey !== undefined && { key: config.gateway.upstreamKey } }
+    const now = Date.now()
+    const cached = upstreamTargetsCache.get(id)
+    if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return cached.value
+    const fetchedVersion = cacheVersion
     const row = await db.get<{ base_url: string; key_sealed: string | null }>('SELECT base_url, key_sealed FROM upstreams WHERE tenant_id = $1 AND id = $2', [tenantId, id])
-    if (row === undefined) return undefined
-    return { url: row.base_url, ...row.key_sealed !== null && { key: sealer.open(row.key_sealed) } }
+    const value = row === undefined ? undefined : { url: row.base_url, ...row.key_sealed !== null && { key: sealer.open(row.key_sealed) } }
+    if (value !== undefined && cacheVersion === fetchedVersion) {
+      if (upstreamTargetsCache.size >= MAX_UPSTREAM_TARGETS_CACHE && !upstreamTargetsCache.has(id)) {
+        const oldest = upstreamTargetsCache.keys().next().value
+        if (oldest !== undefined) upstreamTargetsCache.delete(oldest)
+      }
+      upstreamTargetsCache.set(id, { at: now, value })
+    }
+    return value
   }
 
   function baseUrl(value: unknown): string {
@@ -319,6 +374,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
       if (input.baseUrl !== undefined) await db.run('UPDATE upstreams SET base_url = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [baseUrl(input.baseUrl), now, tenantId, id])
       if (key !== undefined) await db.run('UPDATE upstreams SET key_sealed = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [key, now, tenantId, id])
     }
+    invalidateCache()
     const saved = (await upstreams()).find(item => item.id === id)
     if (saved === undefined) throw new HttpError(404, 'upstream_not_found')
     return saved
@@ -329,17 +385,28 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
     const used = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM catalog_models WHERE tenant_id = $1 AND upstream_id = $2', [tenantId, id])
     if (Number(used?.n ?? 0) > 0) throw new HttpError(409, 'upstream_in_use')
     await db.run('DELETE FROM upstreams WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    invalidateCache()
   }
 
   // ---------- catalog ----------
 
+  async function loadModelsSnapshot(): Promise<{ list: CatalogModel[]; byId: Map<string, CatalogModel> }> {
+    const now = Date.now()
+    if (modelsCache !== undefined && now - modelsCache.at < CACHE_TTL_MS) return modelsCache
+    const fetchedVersion = cacheVersion
+    const list = (await db.all<ModelRow>('SELECT * FROM catalog_models WHERE tenant_id = $1 ORDER BY recommended DESC, id', [tenantId])).map(modelFromRow)
+    const byId = new Map(list.map(entry => [entry.id, entry]))
+    const snapshot = { at: now, list, byId }
+    if (cacheVersion === fetchedVersion) modelsCache = snapshot
+    return snapshot
+  }
+
   async function models(): Promise<CatalogModel[]> {
-    return (await db.all<ModelRow>('SELECT * FROM catalog_models WHERE tenant_id = $1 ORDER BY recommended DESC, id', [tenantId])).map(modelFromRow)
+    return (await loadModelsSnapshot()).list
   }
 
   async function model(id: string): Promise<CatalogModel | undefined> {
-    const row = await db.get<ModelRow>('SELECT * FROM catalog_models WHERE tenant_id = $1 AND id = $2', [tenantId, id])
-    return row === undefined ? undefined : modelFromRow(row)
+    return (await loadModelsSnapshot()).byId.get(id)
   }
 
   function parsePositiveTokenLimit(value: unknown, fallback: number | null, errorCode: string): number | null {
@@ -416,6 +483,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
       await db.run('UPDATE catalog_models SET name = $1, upstream_id = $2, upstream_model = $3, input_price = $4, output_price = $5, cache_read_price = $6, context_window = $7, '
         + 'max_tokens = $8, input_modalities = $9, reasoning_efforts = $10, tags = $11, recommended = $12, enabled = $13, updated_at = $14 WHERE tenant_id = $15 AND id = $16', values)
     }
+    invalidateCache()
     const saved = await model(id)
     if (saved === undefined) throw new HttpError(500, 'model_not_saved')
     return saved
@@ -423,6 +491,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
 
   async function deleteModel(id: string): Promise<void> {
     await db.run('DELETE FROM catalog_models WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    invalidateCache()
   }
 
   /** Keep published IDs stable, even when a second provider offers the same model name. */
@@ -450,15 +519,126 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
 
   // ---------- requests ----------
 
-  async function record(entry: RequestRecord): Promise<void> {
-    await db.run('INSERT INTO gateway_requests (id, tenant_id, user_id, department_id, started_at, day, endpoint, model, served_model, upstream_id, fallback_from, client, stream, '
+  const pendingRecords: PendingGatewayRecord[] = []
+  let flushingRecords = false
+  let flushWaiters: Array<() => void> = []
+
+  async function writeRecordBatch(batch: readonly PendingGatewayRecord[]): Promise<void> {
+    const params: Param[] = []
+    const valuesSql: string[] = []
+    const dailyTotals = new Map<string, { userId: string; day: string; requests: number; promptTokens: number; completionTokens: number }>()
+    for (const item of batch) {
+      const entry = item.entry
+      const offset = params.length
+      params.push(
+        newId('req'), tenantId, entry.userId, entry.departmentId, entry.startedAt, item.day, entry.endpoint, entry.model,
+        entry.servedModel ?? null, entry.upstreamId ?? null, entry.fallbackFrom ?? null, entry.client ?? null, entry.stream ? 1 : 0,
+        entry.status, entry.httpStatus, entry.error ?? null, entry.stopReason ?? null,
+        entry.tokens.input, entry.tokens.cacheRead, entry.tokens.output, entry.tokens.reasoning, entry.costMicros, entry.ttftMs ?? null, entry.durationMs, entry.deviceId ?? null,
+      )
+      valuesSql.push(
+        '($' + String(offset + 1) + ', $' + String(offset + 2) + ', $' + String(offset + 3) + ', $' + String(offset + 4) + ', $' + String(offset + 5)
+        + ', $' + String(offset + 6) + ', $' + String(offset + 7) + ', $' + String(offset + 8) + ', $' + String(offset + 9) + ', $' + String(offset + 10)
+        + ', $' + String(offset + 11) + ', $' + String(offset + 12) + ', $' + String(offset + 13) + ', $' + String(offset + 14) + ', $' + String(offset + 15)
+        + ', $' + String(offset + 16) + ', $' + String(offset + 17) + ', $' + String(offset + 18) + ', $' + String(offset + 19) + ', $' + String(offset + 20)
+        + ', $' + String(offset + 21) + ', $' + String(offset + 22) + ', $' + String(offset + 23) + ', $' + String(offset + 24) + ', $' + String(offset + 25) + ')',
+      )
+      if (item.daily !== undefined) {
+        const key = item.daily.userId + '|' + item.day
+        const existing = dailyTotals.get(key)
+        if (existing === undefined) {
+          dailyTotals.set(key, {
+            userId: item.daily.userId,
+            day: item.day,
+            requests: 1,
+            promptTokens: item.daily.promptTokens,
+            completionTokens: item.daily.completionTokens,
+          })
+        } else {
+          existing.requests += 1
+          existing.promptTokens += item.daily.promptTokens
+          existing.completionTokens += item.daily.completionTokens
+        }
+      }
+    }
+    const insertSql = 'INSERT INTO gateway_requests (id, tenant_id, user_id, department_id, started_at, day, endpoint, model, served_model, upstream_id, fallback_from, client, stream, '
       + 'status, http_status, error, stop_reason, input_tokens, cache_read_tokens, output_tokens, reasoning_tokens, cost_micros, ttft_ms, duration_ms, device_id) '
-      + 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)', [
-      newId('req'), tenantId, entry.userId, entry.departmentId, entry.startedAt, localDay(entry.startedAt, timeZone), entry.endpoint, entry.model,
-      entry.servedModel ?? null, entry.upstreamId ?? null, entry.fallbackFrom ?? null, entry.client ?? null, entry.stream ? 1 : 0,
-      entry.status, entry.httpStatus, entry.error ?? null, entry.stopReason ?? null,
-      entry.tokens.input, entry.tokens.cacheRead, entry.tokens.output, entry.tokens.reasoning, entry.costMicros, entry.ttftMs ?? null, entry.durationMs, entry.deviceId ?? null,
-    ])
+      + 'VALUES ' + valuesSql.join(', ')
+    if (dailyTotals.size === 0) {
+      await db.run(insertSql, params)
+      return
+    }
+    // Sort keys so concurrent flushes acquire gateway_usage row locks in deterministic order.
+    const sortedDaily = [...dailyTotals.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, v]) => v)
+    await db.transaction(async (tx) => {
+      await tx.run(insertSql, params)
+      for (const agg of sortedDaily) {
+        await tx.run(
+          `INSERT INTO gateway_usage (tenant_id, user_id, day, requests, prompt_tokens, completion_tokens)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (tenant_id, user_id, day) DO UPDATE SET
+             requests = gateway_usage.requests + EXCLUDED.requests,
+             prompt_tokens = gateway_usage.prompt_tokens + EXCLUDED.prompt_tokens,
+             completion_tokens = gateway_usage.completion_tokens + EXCLUDED.completion_tokens`,
+          [tenantId, agg.userId, agg.day, agg.requests, agg.promptTokens, agg.completionTokens],
+        )
+      }
+    }, { isolation: 'read_committed' })
+  }
+
+  async function runRecordFlush(): Promise<void> {
+    flushingRecords = true
+    try {
+      while (pendingRecords.length > 0) {
+        const batch = pendingRecords.splice(0, GATEWAY_RECORD_BATCH_LIMIT)
+        try {
+          await writeRecordBatch(batch)
+          for (const item of batch) item.resolve()
+        } catch (batchError) {
+          if (batch.length === 1) {
+            batch[0]?.reject(batchError)
+            continue
+          }
+          // Fall back to single-row commits so one bad record does not drop healthy records in the same batch.
+          for (const item of batch) {
+            try {
+              await writeRecordBatch([item])
+              item.resolve()
+            } catch (itemError) {
+              item.reject(itemError)
+            }
+          }
+        }
+      }
+    } finally {
+      flushingRecords = false
+      if (pendingRecords.length > 0) {
+        void runRecordFlush()
+      } else if (flushWaiters.length > 0) {
+        const waiters = flushWaiters
+        flushWaiters = []
+        for (const resolve of waiters) resolve()
+      }
+    }
+  }
+
+  function recordWithDaily(entry: RequestRecord, daily?: DailyUsageDelta): Promise<void> {
+    const day = localDay(entry.startedAt, timeZone)
+    return new Promise<void>((resolve, reject) => {
+      pendingRecords.push({ entry, day, daily, resolve, reject })
+      if (!flushingRecords) {
+        void runRecordFlush()
+      }
+    })
+  }
+
+  function flush(): Promise<void> {
+    if (!flushingRecords && pendingRecords.length === 0) return Promise.resolve()
+    return new Promise<void>((resolve) => { flushWaiters.push(resolve) })
+  }
+
+  async function record(entry: RequestRecord): Promise<void> {
+    await recordWithDaily(entry, undefined)
   }
 
   function where(filter: UsageFilter): { sql: string; params: Param[] } {
@@ -626,7 +806,10 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
   // ---------- departments ----------
 
   async function departmentTree(): Promise<Map<string, string | null>> {
-    return new Map((await db.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId])).map(row => [row.id, row.parent_id]))
+    const rows = departmentsSource !== undefined
+      ? await departmentsSource()
+      : await db.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId])
+    return new Map(rows.map(row => [row.id, row.parent_id]))
   }
 
   /** A department and everything under it. */
@@ -648,7 +831,12 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
   // ---------- quotas ----------
 
   async function quotas(): Promise<Quota[]> {
-    return (await db.all<QuotaRow>('SELECT * FROM quotas WHERE tenant_id = $1 ORDER BY created_at', [tenantId])).map(quotaFromRow)
+    const now = Date.now()
+    if (quotasCache !== undefined && now - quotasCache.at < CACHE_TTL_MS) return quotasCache.list
+    const fetchedVersion = cacheVersion
+    const list = (await db.all<QuotaRow>('SELECT * FROM quotas WHERE tenant_id = $1 ORDER BY created_at', [tenantId])).map(quotaFromRow)
+    if (cacheVersion === fetchedVersion) quotasCache = { at: now, list }
+    return list
   }
 
   async function saveQuota(id: string | undefined, input: Record<string, unknown>): Promise<Quota> {
@@ -703,6 +891,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
       await db.run('UPDATE quotas SET target_type = $1, target_id = $2, scope_type = $3, scope_id = $4, period = $5, metric = $6, amount = $7, action = $8, fallback_model = $9, updated_at = $10 WHERE tenant_id = $11 AND id = $12',
         [targetType, targetId, scopeType, scopeId, period, metric, amount, action, fallbackModel, now, tenantId, id as string])
     }
+    invalidateCache()
     const saved = (await quotas()).find(quota => quota.id === id)
     if (saved === undefined) throw new HttpError(500, 'quota_not_saved')
     return saved
@@ -710,6 +899,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
 
   async function deleteQuota(id: string): Promise<void> {
     await db.run('DELETE FROM quotas WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    invalidateCache()
   }
 
   /** The limits that cover one person: the organisation's, their departments', and their own or the member default. */
@@ -721,6 +911,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
         all = all.filter(quota => quota.targetId === null || quota.targetId === filter.targetId)
       }
     }
+    if (all.length === 0) return []
     const departments = await ancestors(person.department_id)
     const own = all.filter(quota => quota.scopeType === 'user' && quota.scopeId === person.id)
     return all.filter(quota => quota.scopeType === 'tenant'
@@ -774,8 +965,10 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
    * spent fallback limit sends it to its fallback model instead.
    */
   async function check(person: { id: string; department_id: string | null }, now = Date.now()) {
+    const applicable = await quotasFor(person, { targetType: 'llm' })
+    if (applicable.length === 0) return { kind: 'ok' as const }
     const status = []
-    for (const quota of await quotasFor(person, { targetType: 'llm' })) {
+    for (const quota of applicable) {
       const { used, reset } = await usedBy(quota, person.id, now)
       status.push({ quota, used, reset, spent: used >= quota.amount })
     }
@@ -788,8 +981,10 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
 
   /** Whether an MCP tool call batch of `count` calls may go ahead. */
   async function checkMcp(person: { id: string; department_id: string | null }, mcpId: string, now = Date.now(), count = 1) {
+    const applicable = await quotasFor(person, { targetType: 'mcp', targetId: mcpId })
+    if (applicable.length === 0) return { kind: 'ok' as const }
     const status = []
-    for (const quota of await quotasFor(person, { targetType: 'mcp', targetId: mcpId })) {
+    for (const quota of applicable) {
       const { used, reset } = await usedBy(quota, person.id, now)
       status.push({ quota, used, reset, spent: used + count > quota.amount })
     }
@@ -833,8 +1028,8 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
   }
 
   return {
-    timeZone, upstreams, upstreamTarget, baseUrl, saveUpstream, deleteUpstream, models, model, saveModel, deleteModel, addUpstreamModels,
-    record, summary, requests, recordMcp, mcpSummary, mcpRequests, subtree, quotas, saveQuota, deleteQuota, quotasFor, statusFor, check, checkMcp, overview,
+    timeZone, invalidateCache, flush, upstreams, upstreamTarget, baseUrl, saveUpstream, deleteUpstream, models, model, saveModel, deleteModel, addUpstreamModels,
+    record, recordWithDaily, summary, requests, recordMcp, mcpSummary, mcpRequests, subtree, quotas, saveQuota, deleteQuota, quotasFor, statusFor, check, checkMcp, overview,
   }
 }
 

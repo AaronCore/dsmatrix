@@ -7,13 +7,13 @@ import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { extname, join, normalize, sep } from 'node:path'
-import { createPublicKey } from 'node:crypto'
+import { createPublicKey, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
   API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
-import { appendAuditInTransaction, queryAudit, verifyAudit } from './audit.ts'
+import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { changePasswordPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
@@ -319,9 +319,9 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
   const market = createMarket(db, store.tenantId, config, fetchImpl, sealer)
   const runtimePacks = createRuntimePackStore(db, store.tenantId, config)
-  const clientReleases = createClientReleaseStore(db, store.tenantId, config)
+  const clientReleases = createClientReleaseStore(db, store.tenantId, config, () => store.invalidateCache())
   await market.sealMcpConfigsAtRest()
-  const metering = createMetering(db, store.tenantId, sealer, config)
+  const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments())
   const composer = createComposer(
     store,
     config,
@@ -587,6 +587,37 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   /** Proofs already accepted, until they expire: each one is good for a single request. */
   const usedProofs = new Map<string, number>()
+  const MAX_USED_PROOFS = 200_000
+  const USED_PROOFS_PRUNE_MS = 10_000
+  function pruneUsedProofs(now: number): void {
+    // Entries share a fixed TTL and Map preserves insertion order, so stop at the first live entry.
+    for (const [seen, until] of usedProofs) {
+      if (until > now) break
+      usedProofs.delete(seen)
+    }
+  }
+  const usedProofsTimer = setInterval(() => pruneUsedProofs(Date.now()), USED_PROOFS_PRUNE_MS)
+  usedProofsTimer.unref()
+  let lastProofOverflowLogAt = 0
+
+  const devicePublicKeys = new Map<string, { raw: string; key: KeyObject }>()
+  const MAX_DEVICE_KEY_CACHE = 10_000
+  const deviceLastSeen = new Map<string, { at: number; protocol: number }>()
+  const MAX_DEVICE_LAST_SEEN = 50_000
+  // `kick_oldest` device eviction orders by `last_seen_at`, so active devices share this 30s refresh granularity.
+  const DEVICE_LAST_SEEN_THROTTLE_MS = 30_000
+
+  function getDevicePublicKey(deviceId: string, rawKey: string): KeyObject {
+    const cached = devicePublicKeys.get(deviceId)
+    if (cached !== undefined && cached.raw === rawKey) return cached.key
+    const key = createPublicKey({ key: Buffer.from(rawKey, 'base64'), format: 'der', type: 'spki' })
+    if (devicePublicKeys.size >= MAX_DEVICE_KEY_CACHE && !devicePublicKeys.has(deviceId)) {
+      const oldest = devicePublicKeys.keys().next().value
+      if (oldest !== undefined) devicePublicKeys.delete(oldest)
+    }
+    devicePublicKeys.set(deviceId, { raw: rawKey, key })
+    return key
+  }
 
   /**
    * Bearer token plus a proof from the device key the server enrolled. The
@@ -603,14 +634,29 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (row.status === 'evicted') throw new HttpError(401, 'device_evicted', 'This device was signed out because the account signed in on another device.')
     if (row.status !== 'active') throw new HttpError(403, 'device_revoked')
     if (sessionDeviceId !== null && sessionDeviceId !== deviceId) throw new HttpError(401, 'unauthorized')
-    const key = createPublicKey({ key: Buffer.from(row.public_key, 'base64'), format: 'der', type: 'spki' })
+    const key = getDevicePublicKey(deviceId, row.public_key)
     const proof = String(ctx.req.headers[DEVICE_PROOF_HEADER] ?? '')
     const now = Date.now()
     if (!checkDeviceProof(key, proof, ctx.method, ctx.url.pathname, now, raw)) throw new HttpError(401, 'invalid_device_proof')
+    pruneUsedProofs(now)
     if ((usedProofs.get(proof) ?? 0) > now) throw new HttpError(401, 'replayed_device_proof')
-    for (const [seen, until] of usedProofs) if (until <= now) usedProofs.delete(seen)
+    if (usedProofs.size >= MAX_USED_PROOFS) {
+      if (now - lastProofOverflowLogAt >= 30_000) {
+        lastProofOverflowLogAt = now
+        console.warn('[server] usedProofs capacity reached (' + String(MAX_USED_PROOFS) + '); rejecting new device requests to preserve replay protection')
+      }
+      throw new HttpError(429, 'too_many_requests', 'Server replay-protection buffer is full; retry shortly.')
+    }
     usedProofs.set(proof, now + DEVICE_PROOF_WINDOW_MS * 2)
-    await db.run('UPDATE devices SET last_seen_at = $1, protocol = $2 WHERE tenant_id = $3 AND id = $4', [now, protocol, store.tenantId, deviceId])
+    const seen = deviceLastSeen.get(deviceId)
+    if (seen === undefined || seen.protocol !== protocol || now - seen.at >= DEVICE_LAST_SEEN_THROTTLE_MS) {
+      await db.run('UPDATE devices SET last_seen_at = $1, protocol = $2 WHERE tenant_id = $3 AND id = $4', [now, protocol, store.tenantId, deviceId])
+      if (deviceLastSeen.size >= MAX_DEVICE_LAST_SEEN && !deviceLastSeen.has(deviceId)) {
+        const oldest = deviceLastSeen.keys().next().value
+        if (oldest !== undefined) deviceLastSeen.delete(oldest)
+      }
+      deviceLastSeen.set(deviceId, { at: now, protocol })
+    }
     if (sessionDeviceId === null) await auth.ensureSessionDevice(sessionId, deviceId)
     if (options.touchActivity === true) await auth.touchSession(sessionId, lastActiveAt, now)
     let body: unknown = {}
@@ -2473,6 +2519,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (saved === undefined) throw new HttpError(404, 'upstream_not_found')
       return { saved, added: selected.length === 0 ? [] : await catalog.addUpstreamModels(saved.id, selected) }
     })
+    metering.invalidateCache()
     const bumpedByRename = !builtIn && id !== undefined && typeof body['name'] === 'string'
     if (added.length > 0 || bumpedByRename) await store.bumpRevision()
     if (!builtIn) {
@@ -3229,6 +3276,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       })
       return { updated }
     })
+    store.invalidateCache()
     sendJson(ctx.res, 200, cascade ? { ok: true, removedFromProfiles: outcome.updated } : { ok: true })
   })
 
@@ -3558,7 +3606,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, await officeCatalogPayload())
   })
   async function seedOfficeSkills(actor: string): Promise<{ created: string[]; skipped: string[] }> {
-    return retryTransaction(db, async transaction => {
+    const result = await retryTransaction(db, async transaction => {
       const txMarket = createMarket(transaction, store.tenantId, config, fetchImpl, sealer)
       const existing = new Set((await transaction.all<{ id: string }>('SELECT id FROM market_skills WHERE tenant_id = $1', [store.tenantId])).map(item => item.id))
       const created: string[] = []
@@ -3576,6 +3624,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       return { created, skipped }
     })
+    store.invalidateCache()
+    return result
   }
 
   router.post('/admin/api/office-skills/seed', async (ctx) => {
@@ -3672,6 +3722,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       return { created: createdIds, skipped: skippedIds }
     })
+    store.invalidateCache()
     await sendJsonCompressed(ctx.req, ctx.res, 200, { created, skipped, ...(await presetCatalogPayload()) })
   })
 
@@ -3702,6 +3753,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       return outcome
     })
+    store.invalidateCache()
     sendJson(ctx.res, 200, result)
   })
   router.get('/admin/api/skills/:id', async (ctx) => {
@@ -3821,6 +3873,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.delete('/admin/api/mcps/:id', async (ctx) => {
     const me = await admin(ctx)
     await market.deleteMcp(ctx.params['id'] ?? '')
+    metering.invalidateCache()
     await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'mcp.deleted', target: ctx.params['id'] })
     sendJson(ctx.res, 200, { ok: true })
@@ -3940,12 +3993,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     }),
     close: async () => {
       shuttingDown = true
-      stopRetention()
+      clearInterval(usedProofsTimer)
+      await stopRetention()
       await directory?.stop()
       const closing = new Promise<void>(resolve => { server.close(() => { resolve() }) })
       // Long polls wake every two seconds; idle keep-alive sockets close now.
       server.closeIdleConnections()
       await closing
+      await metering.flush()
+      await flushAudit(db, store.tenantId)
       await db.close()
     },
   }

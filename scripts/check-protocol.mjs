@@ -1,6 +1,6 @@
 /** The shared protocol: validation, signatures, profile merge and device proofs. */
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import {
   canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, logoToSafeImageUrl, mergeProfiles,
   OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, signDocument, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
@@ -61,6 +61,8 @@ assert.equal(canonicalJson({ b: 1, a: [true, { d: null, c: 'x' }], u: undefined 
 const org = generateOrganizationKey()
 const signed = signDocument(full, org.privateKeyPem)
 assert.deepEqual(verifyDocument(JSON.parse(JSON.stringify(signed)), [org.record]), { ok: true, value: full })
+const signedWithKeyObject = signDocument(full, createPrivateKey(org.privateKeyPem), org.record.keyId)
+assert.deepEqual(verifyDocument(JSON.parse(JSON.stringify(signedWithKeyObject)), [org.record]), { ok: true, value: full }, 'signDocument accepts cached KeyObject and keyId')
 const tampered = structuredClone(signed); tampered.payload.tools.deny = []
 assert.equal(verifyDocument(tampered, [org.record]).ok, false, 'a changed payload fails')
 assert.equal(verifyDocument(signed, [generateOrganizationKey().record]).ok, false, 'an unpinned key fails')
@@ -109,7 +111,15 @@ assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/desired-state', 1_80
 const posted = createDeviceProof(privateKey, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"applied"}')
 assert.equal(checkDeviceProof(publicKey, posted, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"applied"}'), true)
 assert.equal(checkDeviceProof(publicKey, posted, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"failed"}'), false, 'bound to the body')
-console.log('✓ device proofs bind method, path, time and body')
+const proofA = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '')
+const proofB = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '')
+assert.notEqual(proofA, proofB, 'same-millisecond device proofs include unique nonces')
+assert.equal(checkDeviceProof(publicKey, proofA, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true)
+assert.equal(checkDeviceProof(publicKey, proofB, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true)
+const legacyProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '', '')
+assert.equal(legacyProof.split('.').length, 2, 'empty nonce produces legacy 2-part proof')
+assert.equal(checkDeviceProof(publicKey, legacyProof, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true, 'legacy 2-part proof remains accepted')
+console.log('✓ device proofs bind method, path, time, nonce and body (with legacy 2-part compatibility)')
 
 const day = 86_400_000
 assert.equal(usableOffline({ ...base, offline: { graceDays: 3 } }, 0, 2 * day), true)

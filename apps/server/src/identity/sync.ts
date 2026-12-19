@@ -225,6 +225,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
       await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
       return planned.users.disable.map(person => person.id)
     })
+    store.invalidateCache()
     for (const id of disabled) await options.onDisabled(id)
     // Who came, went and came back is part of the audit trail; renames are in the run summary.
     for (const person of planned.users.create) await store.audit({ actorType: 'system', action: 'directory.user.created', target: person.externalId, detail: { source, name: person.name } })

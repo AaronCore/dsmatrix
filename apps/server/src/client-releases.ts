@@ -111,7 +111,7 @@ export interface ClientUpdateFeedDocument {
 
 const MAX_RELEASE_NOTES_CHARS = 32_000
 
-export function createClientReleaseStore(db: Db, tenantId: string, config: ServerConfig) {
+export function createClientReleaseStore(db: Db, tenantId: string, config: ServerConfig, onRevisionBump?: () => void) {
   function tenantDir(): string {
     const root = resolve(config.clientReleasesDir)
     const dir = resolve(root, tenantId)
@@ -286,7 +286,9 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
           movedToFinal = true
         }
         try {
+          let bumped = false
           await retryTransaction(db, async (tx) => {
+            bumped = false
             replacedSha256 = undefined
             const release = await tx.get<{ status: string }>(
               'SELECT status FROM client_releases WHERE tenant_id = $1 AND version = $2',
@@ -326,8 +328,10 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
             )
             if (release?.status === 'published') {
               await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
+              bumped = true
             }
           })
+          if (bumped) onRevisionBump?.()
         } catch (err) {
           await pruneUnreferencedFileLocked(sha256)
           throw err
@@ -450,6 +454,7 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
       )
       await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
     })
+    onRevisionBump?.()
     const published = (await list()).find(item => item.version === version)
     if (published === undefined) throw new HttpError(404, 'client_release_not_found')
     return published
@@ -471,6 +476,7 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
       )
       await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
     })
+    if (previous !== null) onRevisionBump?.()
     return { version: previous }
   }
 
@@ -479,7 +485,9 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
     if (!isClientUpdatePlatform(rawPlatform)) throw new HttpError(400, 'invalid_client_platform')
     const platform = rawPlatform
     let removed: { filename: string; sha256: string } | undefined
+    let bumped = false
     await retryTransaction(db, async (tx) => {
+      bumped = false
       const release = await tx.get<{ status: string }>(
         'SELECT status FROM client_releases WHERE tenant_id = $1 AND version = $2',
         [tenantId, version],
@@ -504,9 +512,11 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
       await tx.run('UPDATE client_releases SET updated_at = $1 WHERE tenant_id = $2 AND version = $3', [Date.now(), tenantId, version])
       if (release.status === 'published') {
         await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
+        bumped = true
       }
       removed = asset
     })
+    if (bumped) onRevisionBump?.()
     if (removed === undefined) throw new HttpError(404, 'client_asset_not_found')
     await pruneUnreferencedFile(removed.sha256)
     return { version, platform, filename: removed.filename, sha256: removed.sha256 }
