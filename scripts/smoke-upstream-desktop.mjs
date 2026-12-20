@@ -226,8 +226,11 @@ export async function runSmoke() {
   const asar = readAsarHeader(appAsarPath)
   assert(Boolean(asar.header.files?.lib?.files?.['pro-extension.mjs']), 'app.asar missing lib/pro-extension.mjs')
   assert(Boolean(asar.header.files?.lib?.files?.['pro-shell-preload.cjs']), 'app.asar missing lib/pro-shell-preload.cjs')
+  assert(Boolean(asar.header.files?.lib?.files?.['pro-preload.cjs']), 'app.asar missing lib/pro-preload.cjs')
   const preloadAppText = readAsarText(asar, ['lib', 'preload-app.cjs']) ?? ''
-  assert(preloadAppText.includes('pro:connection:get-status'), 'app.asar lib/preload-app.cjs missing pro preload bridge')
+  assert(preloadAppText.includes('./pro-preload.cjs'), 'app.asar lib/preload-app.cjs missing pro preload bridge')
+  const proPreloadText = readAsarText(asar, ['lib', 'pro-preload.cjs']) ?? ''
+  assert(proPreloadText.includes('pro:connection:get-status'), 'app.asar lib/pro-preload.cjs missing pro:connection:get-status')
 
   await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay, workbenchEntryPath })
   console.log(`smoke-upstream-desktop ok (app=${appPath}, version=${expectedVersion}, helpers=${helperBundles.length})`)

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2.0.4-rc.8] - 2026-12-20
+
+- **修复 macOS 桌面冒烟检查**：改为核验打包后的 `preload-app.cjs` 会加载 `pro-preload.cjs`，并在 `pro-preload.cjs` 中检查 `pro:connection:get-status`，避免把会被压缩丢掉的注释当成桥接标记。
+
 ## [2.0.4-rc.7] - 2026-12-20
 
 - **修复知识库控制台上传测试**：精确匹配「上传文档 / Upload files」，避免点到「上传文件夹」后把文件列表交给目录选择器。
