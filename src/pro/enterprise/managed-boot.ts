@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { validateDesiredState } from '@dsmatrix/protocol'
-import { applyDesiredState } from './reconcile.ts'
+import { applyDesiredState, cleanupPendingKnowledgeWipe } from './reconcile.ts'
 
 export const MANAGED_STATE_VARIABLE = 'DSH_DESKTOP_MANAGED_STATE'
 
@@ -15,6 +15,7 @@ export function prepareManagedDesktopProfile(request: ManagedBootRequest): { cha
   if (request.policyPluginAvailable !== true) {
     throw new Error('安装包缺少企业策略插件 / The installation is missing the organisation policy plugin')
   }
+  cleanupPendingKnowledgeWipe(request.home)
   const cached = JSON.parse(readFileSync(request.statePath, 'utf8')) as { state?: unknown }
   const state = validateDesiredState(cached.state)
   if (!state.ok) throw new Error('cached desired state ' + state.path + ' ' + state.reason)

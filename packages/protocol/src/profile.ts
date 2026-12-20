@@ -12,13 +12,65 @@
  * @module @dsmatrix/protocol/profile
  */
 
-import { DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, MCP_NAME, SKILL_NAME, validateDesiredState, type DesiredState } from './desired-state.ts'
-import { array, asResult, string, type Result } from './validation.ts'
+import { DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, KB_SPACE_ID, MCP_NAME, SKILL_NAME, validateDesiredState, type DesiredState } from './desired-state.ts'
+import { array, asResult, fail, string, type Result } from './validation.ts'
+
+export interface KnowledgeLibraryRef {
+  spaceId: string
+  pathPrefix?: string
+}
+
+export type KnowledgeLibraryEntry = string | KnowledgeLibraryRef
+
+const WINDOWS_INVALID_CHARS = /[<>:"|?*]/
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
+export function normalizeFolderPrefix(raw: string): string {
+  if (typeof raw !== 'string') throw new Error('pathPrefix must be a string')
+  const unified = raw.normalize('NFC').replace(/\\/g, '/')
+  if (unified.trim() === '') return ''
+  const trimmed = unified.replace(/^\/+|\/+$/g, '')
+  if (trimmed === '') return ''
+  for (const part of trimmed.split('/')) {
+    if (part === '' || part === '.' || part === '..') throw new Error('pathPrefix contains an invalid segment')
+    if (part.trim() !== part || part.endsWith('.')) throw new Error('pathPrefix segment has invalid whitespace or dot')
+    if (WINDOWS_INVALID_CHARS.test(part) || WINDOWS_RESERVED_NAME.test(part)) throw new Error('pathPrefix segment contains an invalid Windows name')
+    if (new TextEncoder().encode(part).length > 255) throw new Error('pathPrefix segment exceeds 255 UTF-8 bytes')
+    for (let i = 0; i < part.length; i += 1) {
+      const code = part.charCodeAt(i)
+      if (code <= 0x1f || code === 0x7f || code === 0) throw new Error('pathPrefix contains a control character')
+    }
+  }
+  return trimmed
+}
+
+function normalizeKnowledgeLibrary(entries: readonly KnowledgeLibraryEntry[]): KnowledgeLibraryEntry[] {
+  const out: KnowledgeLibraryEntry[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+    const prefix = normalizeFolderPrefix(ref.pathPrefix ?? '')
+    const key = ref.spaceId + '\0' + prefix.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(prefix === '' ? ref.spaceId : { spaceId: ref.spaceId, pathPrefix: prefix })
+    }
+  }
+  return out.filter((entry, index, all) => {
+    const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+    return !all.some((other, otherIndex) => {
+      if (otherIndex === index) return false
+      const otherRef = typeof other === 'string' ? { spaceId: other, pathPrefix: '' } : other
+      return otherRef.spaceId === ref.spaceId && (otherRef.pathPrefix ?? '') === ''
+    })
+  })
+}
 
 export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'tools' | 'updates' | 'offline' | 'agentRuntime' | 'cua'> & {
   /** Library IDs resolved by the server before composing a device document. */
   skillLibrary?: string[]
   mcpLibrary?: string[]
+  knowledgeLibrary?: KnowledgeLibraryEntry[]
 }
 
 const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'agentRuntime', 'cua'] as const
@@ -26,7 +78,7 @@ const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'tools', 'updates', 
 /** Validate an authored profile with the desired-state rules for the same fields. */
 export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { ok: false, path: '$', reason: 'must be an object' }
-  const { mcpLibrary, skillLibrary, ...settings } = value as Record<string, unknown>
+  const { mcpLibrary, skillLibrary, knowledgeLibrary, ...settings } = value as Record<string, unknown>
   for (const key of Object.keys(settings)) {
     if (!(PROFILE_KEYS as readonly string[]).includes(key)) return { ok: false, path: '$.' + key, reason: 'is not a profile field' }
   }
@@ -52,6 +104,28 @@ export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
     const ids = asResult(() => array(mcpLibrary, '$.mcpLibrary', 200).map((id, i) => string(id, '$.mcpLibrary[' + i + ']', { pattern: MCP_NAME })))
     if (!ids.ok) return ids
     spec.mcpLibrary = [...new Set(ids.value)]
+  }
+  if (knowledgeLibrary !== undefined) {
+    const entries = asResult(() => array(knowledgeLibrary, '$.knowledgeLibrary', 200).map((entry, i) => {
+      const path = '$.knowledgeLibrary[' + i + ']'
+      if (typeof entry === 'string') return string(entry, path, { pattern: KB_SPACE_ID })
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) fail(path, 'must be a string or object')
+      const record = entry as Record<string, unknown>
+      const keys = Object.keys(record)
+      if (keys.some(key => key !== 'spaceId' && key !== 'pathPrefix')) fail(path, 'contains an unknown key')
+      const spaceId = string(record['spaceId'], path + '.spaceId', { pattern: KB_SPACE_ID })
+      const rawPathPrefix = record['pathPrefix']
+      if (rawPathPrefix !== undefined && typeof rawPathPrefix !== 'string') fail(path + '.pathPrefix', 'must be a string')
+      let pathPrefix: string
+      try {
+        pathPrefix = normalizeFolderPrefix(rawPathPrefix ?? '')
+      } catch (error) {
+        fail(path + '.pathPrefix', error instanceof Error ? error.message : 'has an invalid format')
+      }
+      return pathPrefix === '' ? spaceId : { spaceId, pathPrefix }
+    }))
+    if (!entries.ok) return entries
+    spec.knowledgeLibrary = normalizeKnowledgeLibrary(entries.value)
   }
   return { ok: true, value: spec }
 }
@@ -100,6 +174,10 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
     if (layer.mcpLibrary !== undefined) {
       const refs = unionInOrder(merged.mcpLibrary, layer.mcpLibrary)
       if (refs !== undefined) merged.mcpLibrary = refs
+    }
+    if (layer.knowledgeLibrary !== undefined) {
+      const refs = normalizeKnowledgeLibrary([...(merged.knowledgeLibrary ?? []), ...layer.knowledgeLibrary])
+      if (refs.length > 0) merged.knowledgeLibrary = refs
     }
     if (layer.mcp !== undefined) {
       const byName = new Map((merged.mcp ?? []).map(server => [server.name, server]))

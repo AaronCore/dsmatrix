@@ -1,0 +1,1136 @@
+/**
+ * Incremental knowledge base sync engine: watches `.desired-spaces.json`,
+ * resolves credentials dynamically per request via `ctx.credentials`, downloads
+ * via ranged chunks with SHA-256 verification into `.objects/`, writes read-only
+ * space directories, self-heals drift, and isolates Windows file-lock errors.
+ */
+
+import { createHash, randomBytes } from 'node:crypto'
+import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, type FSWatcher } from 'node:fs'
+import { open, rename, rm, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { Readable } from 'node:stream'
+import { normalizePosixPath, type KnowledgeEntryItem, type KnowledgePluginConfig, type KnowledgeSnapshot, type KnowledgeSpaceState, type KnowledgeSubmissionView } from '../shared/types.ts'
+import type { KnowledgeAttachmentsStore } from './attachments.ts'
+
+export const DESIRED_SPACES_FILENAME = '.desired-spaces.json'
+export const LEDGER_FILENAME = '.ledger.json'
+export const OBJECTS_DIRNAME = '.objects'
+const RANGE_CHUNK_BYTES = 8 * 1024 * 1024
+const DOWNLOAD_CONCURRENCY = 3
+const LOCK_RETRY_DELAYS_MS = [50, 150, 350]
+const LOCKED_SPACE_RETRY_MS = 10_000
+const WATCHER_RESTART_MS = 2_000
+const SHA256_RE = /^[0-9a-f]{64}$/
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+const RESERVED_SLUGS = new Set(['objects', 'ledger', 'attachments', 'desired-spaces'])
+
+function isValidSha256(value: string): boolean {
+  return SHA256_RE.test(value)
+}
+
+function isValidSlug(value: string): boolean {
+  return SLUG_RE.test(value) && !RESERVED_SLUGS.has(value)
+}
+
+function isSafeSize(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isInsideDir(root: string, candidate: string): boolean {
+  const normRoot = process.platform === 'win32' ? resolve(root).toLowerCase() : resolve(root)
+  const normCandidate = process.platform === 'win32' ? resolve(candidate).toLowerCase() : resolve(candidate)
+  const rel = relative(normRoot, normCandidate)
+  if (rel === '' || isAbsolute(rel)) return false
+  return rel !== '..' && !rel.startsWith('..' + sep)
+}
+
+function makeTreeWritable(target: string): void {
+  let info
+  try { info = lstatSync(target) } catch { return }
+  if (info.isSymbolicLink()) return
+  if (info.isDirectory()) {
+    try { chmodSync(target, 0o755) } catch { /* ignore */ }
+    let entries: string[] = []
+    try { entries = readdirSync(target) } catch { return }
+    for (const name of entries) {
+      makeTreeWritable(join(target, name))
+    }
+    return
+  }
+  try { chmodSync(target, 0o644) } catch { /* ignore */ }
+}
+
+function parseContentRange(header: string | null): { start: number; end: number; total: number } | undefined {
+  if (header === null) return undefined
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim())
+  if (match === null) return undefined
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const total = match[3] === '*' ? -1 : Number(match[3])
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return undefined
+  return { start, end, total }
+}
+
+export interface DesiredSpaceSummary {
+  id: string
+  slug: string
+  name: string
+  permission: 'read' | 'maintain'
+  syncPolicy: 'auto' | 'optional'
+  subscribed: boolean
+  allowContributions?: boolean
+  manifestRevision?: number
+  manifestHash?: string
+  maintainPrefixes?: string[]
+}
+
+interface DesiredSpacesFile {
+  version?: number
+  spaces: DesiredSpaceSummary[]
+}
+
+interface LedgerFileEntry {
+  id: string
+  relPath: string
+  version: number
+  sha256: string
+  sizeBytes: number
+  mtimeMs: number
+  mimeType: string
+}
+
+interface LedgerSpaceEntry {
+  id: string
+  slug: string
+  manifestRevision: number
+  manifestHash: string
+  files: Record<string, LedgerFileEntry>
+  pendingDeletes?: string[]
+}
+
+interface LedgerDocument {
+  version: 1
+  spaces: Record<string, LedgerSpaceEntry>
+}
+
+interface ManifestResponse {
+  spaceId: string
+  slug: string
+  manifestRevision: number
+  manifestHash: string
+  documents: Array<{
+    id: string
+    relPath: string
+    title: string
+    mimeType: string
+    sha256: string
+    sizeBytes: number
+    version: number
+    tags: string[]
+    updatedAt: string
+  }>
+}
+
+function emptyLedger(): LedgerDocument {
+  return { version: 1, spaces: {} }
+}
+
+function isLockError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise(resolveFn => setTimeout(resolveFn, ms))
+}
+
+async function renameWithRetry(src: string, dest: string): Promise<void> {
+  for (let attempt = 0; attempt <= LOCK_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      await rename(src, dest)
+      return
+    } catch (error) {
+      const delay = LOCK_RETRY_DELAYS_MS[attempt]
+      if (!isLockError(error) || delay === undefined) throw error
+      if (existsSync(dest)) {
+        try { chmodSync(dest, 0o644) } catch { /* ignore */ }
+      }
+      await sleep(delay)
+    }
+  }
+}
+
+async function makeReadOnly(path: string): Promise<void> {
+  try {
+    chmodSync(path, 0o444)
+  } catch {
+    // Best-effort on filesystems ignoring POSIX mode bits.
+  }
+}
+
+async function makeWritableAndRemove(path: string): Promise<void> {
+  try { chmodSync(path, 0o644) } catch { /* ignore */ }
+  await rm(path, { force: true })
+}
+
+function ensureSafeParentDirectories(root: string, target: string, createMissing: boolean): void {
+  const normalizedRoot = resolve(root)
+  const parent = dirname(resolve(target))
+  const rel = relative(normalizedRoot, parent)
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+    throw new Error('path escapes knowledge space')
+  }
+
+  let rootInfo
+  try {
+    rootInfo = lstatSync(normalizedRoot)
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error
+    if (!createMissing) return
+    mkdirSync(normalizedRoot, { recursive: true })
+    rootInfo = lstatSync(normalizedRoot)
+  }
+  if (rootInfo.isSymbolicLink()) throw new Error('knowledge space directory must not be a symbolic link')
+  if (!rootInfo.isDirectory()) throw new Error('knowledge space path is not a directory')
+
+  let current = normalizedRoot
+  const segments = rel === '' ? [] : rel.split(sep).filter(Boolean)
+  for (const segment of segments) {
+    current = join(current, segment)
+    let info
+    try {
+      info = lstatSync(current)
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') throw error
+      if (!createMissing) break
+      mkdirSync(current)
+      info = lstatSync(current)
+    }
+    if (info.isSymbolicLink()) throw new Error('knowledge space parent directory must not be a symbolic link')
+    if (!info.isDirectory()) throw new Error('knowledge space parent path is not a directory')
+  }
+}
+
+async function copyFileFromObject(objectPath: string, destPath: string, spaceRoot: string): Promise<void> {
+  ensureSafeParentDirectories(spaceRoot, destPath, true)
+  try {
+    const existing = lstatSync(destPath)
+    if (existing.isSymbolicLink()) {
+      rmSync(destPath, { force: true })
+    } else {
+      try { chmodSync(destPath, 0o644) } catch { /* ignore */ }
+    }
+  } catch { /* dest does not exist yet */ }
+  const tmp = destPath + '.kb-' + randomBytes(6).toString('hex') + '.tmp'
+  const src = await open(objectPath, 'r')
+  try {
+    const out = createWriteStream(tmp)
+    await new Promise<void>((resolveFn, rejectFn) => {
+      const stream = src.createReadStream()
+      stream.on('error', rejectFn)
+      out.on('error', rejectFn)
+      out.on('finish', resolveFn)
+      stream.pipe(out)
+    })
+  } finally {
+    await src.close().catch(() => undefined)
+  }
+  try {
+    await renameWithRetry(tmp, destPath)
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw error
+  }
+  await makeReadOnly(destPath)
+}
+
+async function sha256File(path: string): Promise<string> {
+  const fh = await open(path, 'r')
+  try {
+    const hash = createHash('sha256')
+    const stream = fh.createReadStream()
+    for await (const chunk of stream) {
+      hash.update(chunk as Buffer)
+    }
+    return hash.digest('hex')
+  } finally {
+    await fh.close().catch(() => undefined)
+  }
+}
+
+export class KnowledgeSyncEngine {
+  private readonly knowledgeDir: string
+  private readonly desiredFile: string
+  private readonly ledgerFile: string
+  private readonly objectsDir: string
+  private readonly serverUrl: string
+  private readonly credentialName: string
+  private readonly maxFileBytes: number
+  private readonly maxLocalBytes: number
+  private watcher: FSWatcher | undefined
+  private watcherRestartTimer: ReturnType<typeof setTimeout> | undefined
+  private lockedRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private debounceTimer: ReturnType<typeof setTimeout> | undefined
+  private activeAbort: AbortController | undefined
+  private syncChain: Promise<void> = Promise.resolve()
+  private ledgerChain: Promise<void> = Promise.resolve()
+  private inFlightDownloads = new Map<string, Promise<string>>()
+  private listeners = new Set<(snapshot: KnowledgeSnapshot) => void>()
+  private subscriptionOverrides = new Map<string, boolean>()
+  private snapshot: KnowledgeSnapshot
+  private disposed = false
+
+  constructor(
+    private readonly config: Required<Pick<KnowledgePluginConfig, 'serverUrl' | 'credential' | 'knowledgeDir' | 'desiredFile'>> & KnowledgePluginConfig,
+    private readonly resolveToken: (refName: string) => Promise<string | undefined>,
+    private readonly attachments: KnowledgeAttachmentsStore,
+  ) {
+    this.knowledgeDir = resolve(config.knowledgeDir)
+    this.desiredFile = resolve(config.desiredFile)
+    this.ledgerFile = join(this.knowledgeDir, LEDGER_FILENAME)
+    this.objectsDir = join(this.knowledgeDir, OBJECTS_DIRNAME)
+    this.serverUrl = config.serverUrl.replace(/\/+$/, '')
+    this.credentialName = config.credential
+    this.maxFileBytes = config.maxFileBytes ?? 50 * 1024 * 1024
+    this.maxLocalBytes = config.maxLocalBytes ?? 10 * 1024 * 1024 * 1024
+    this.snapshot = {
+      enabled: true,
+      knowledgeDir: this.knowledgeDir,
+      syncing: false,
+      spaces: [],
+      updatedAt: Date.now(),
+    }
+  }
+
+  getSnapshot(): KnowledgeSnapshot {
+    return this.snapshot
+  }
+
+  subscribe(listener: (snapshot: KnowledgeSnapshot) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private emit(): void {
+    this.snapshot = { ...this.snapshot, updatedAt: Date.now() }
+    for (const listener of this.listeners) {
+      try { listener(this.snapshot) } catch { /* isolate observer errors */ }
+    }
+  }
+
+  start(): void {
+    mkdirSync(this.objectsDir, { recursive: true })
+    this.refreshSpacesFromDesired()
+    this.startWatching()
+    void this.syncNow()
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer)
+      this.debounceTimer = undefined
+    }
+    if (this.watcherRestartTimer !== undefined) {
+      clearTimeout(this.watcherRestartTimer)
+      this.watcherRestartTimer = undefined
+    }
+    if (this.lockedRetryTimer !== undefined) {
+      clearTimeout(this.lockedRetryTimer)
+      this.lockedRetryTimer = undefined
+    }
+    this.activeAbort?.abort()
+    this.activeAbort = undefined
+    this.watcher?.close()
+    this.watcher = undefined
+    this.inFlightDownloads.clear()
+    this.listeners.clear()
+  }
+
+  onCredentialUpdated(refName: string): void {
+    if (refName !== this.credentialName) return
+    this.activeAbort?.abort()
+    this.activeAbort = undefined
+    this.snapshot = { ...this.snapshot, authError: undefined }
+    this.emit()
+    this.scheduleSync(50)
+  }
+
+  private startWatching(): void {
+    if (this.disposed) return
+    const dir = dirname(this.desiredFile)
+    mkdirSync(dir, { recursive: true })
+    try {
+      this.watcher?.close()
+      const watcher = watch(dir, (_eventType, filename) => {
+        if (filename !== null && filename !== this.desiredFile.split(/[/\\]/).pop()) return
+        this.scheduleSync(120)
+      })
+      watcher.on('error', () => {
+        try { watcher.close() } catch { /* ignore */ }
+        if (this.watcher === watcher) this.watcher = undefined
+        if (!this.disposed && this.watcherRestartTimer === undefined) {
+          this.watcherRestartTimer = setTimeout(() => {
+            this.watcherRestartTimer = undefined
+            this.startWatching()
+          }, WATCHER_RESTART_MS)
+          this.watcherRestartTimer.unref?.()
+        }
+      })
+      watcher.unref?.()
+      this.watcher = watcher
+    } catch {
+      // Directory watcher unsupported on some virtual filesystems; syncNow still works.
+    }
+  }
+
+  private scheduleLockedRetry(): void {
+    if (this.disposed || this.lockedRetryTimer !== undefined) return
+    this.lockedRetryTimer = setTimeout(() => {
+      this.lockedRetryTimer = undefined
+      void this.syncNow({ forceManifest: false })
+    }, LOCKED_SPACE_RETRY_MS)
+    this.lockedRetryTimer.unref?.()
+  }
+
+  private scheduleSync(delayMs: number): void {
+    if (this.disposed) return
+    if (this.debounceTimer !== undefined) clearTimeout(this.debounceTimer)
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined
+      void this.syncNow()
+    }, delayMs)
+    this.debounceTimer.unref?.()
+  }
+
+  private readDesiredSpaces(): DesiredSpaceSummary[] {
+    try {
+      const parsed = JSON.parse(readFileSync(this.desiredFile, 'utf8')) as DesiredSpacesFile | DesiredSpaceSummary[]
+      const list = Array.isArray(parsed) ? parsed : parsed.spaces
+      if (!Array.isArray(list)) return []
+      return list.map((space) => {
+        const override = this.subscriptionOverrides.get(space.id)
+        if (override === undefined) return space
+        if (space.subscribed === override) {
+          this.subscriptionOverrides.delete(space.id)
+          return space
+        }
+        return { ...space, subscribed: override }
+      })
+    } catch {
+      return []
+    }
+  }
+
+  private readLedgerSync(): LedgerDocument {
+    try {
+      const parsed = JSON.parse(readFileSync(this.ledgerFile, 'utf8')) as Partial<LedgerDocument>
+      if (parsed.version !== 1 || typeof parsed.spaces !== 'object') return emptyLedger()
+      return { version: 1, spaces: { ...parsed.spaces } }
+    } catch {
+      return emptyLedger()
+    }
+  }
+
+  private writeLedgerAtomic(doc: LedgerDocument): Promise<void> {
+    const next = this.ledgerChain.then(async () => {
+      mkdirSync(this.knowledgeDir, { recursive: true })
+      const tmp = `${this.ledgerFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+      const writeContent = JSON.stringify(doc, null, 2) + '\n'
+      const fsWrite = createWriteStream(tmp)
+      await new Promise<void>((resolveFn, rejectFn) => {
+        fsWrite.on('error', rejectFn)
+        fsWrite.on('finish', resolveFn)
+        fsWrite.end(writeContent, 'utf8')
+      })
+      try {
+        await renameWithRetry(tmp, this.ledgerFile)
+      } catch (error) {
+        await rm(tmp, { force: true }).catch(() => undefined)
+        throw error
+      }
+    })
+    this.ledgerChain = next.catch(() => undefined)
+    return next
+  }
+
+  private refreshSpacesFromDesired(): DesiredSpaceSummary[] {
+    const desired = this.readDesiredSpaces()
+    const ledger = this.readLedgerSync()
+    const prevById = new Map(this.snapshot.spaces.map(s => [s.id, s]))
+    const nextSpaces: KnowledgeSpaceState[] = desired.map((space) => {
+      const prev = prevById.get(space.id)
+      const led = ledger.spaces[space.id]
+      const files = led !== undefined ? Object.values(led.files) : []
+      return {
+        id: space.id,
+        slug: space.slug,
+        name: space.name,
+        permission: space.permission,
+        syncPolicy: space.syncPolicy,
+        subscribed: space.subscribed,
+        ...(space.allowContributions !== undefined ? { allowContributions: space.allowContributions } : {}),
+        ...(space.manifestRevision !== undefined ? { manifestRevision: space.manifestRevision } : {}),
+        ...(space.manifestHash !== undefined ? { manifestHash: space.manifestHash } : {}),
+        ...(space.maintainPrefixes !== undefined ? { maintainPrefixes: space.maintainPrefixes } : {}),
+        status: prev?.status ?? 'idle',
+        fileCount: files.length,
+        totalBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
+        syncedFiles: files.length,
+        ...(prev?.lastError !== undefined ? { lastError: prev.lastError } : {}),
+        ...(prev?.lockedFiles !== undefined ? { lockedFiles: prev.lockedFiles } : {}),
+      }
+    })
+    this.snapshot = { ...this.snapshot, spaces: nextSpaces }
+    this.emit()
+    return desired
+  }
+
+  private objectPath(sha256: string): string {
+    if (!isValidSha256(sha256)) {
+      throw new Error('invalid blob sha256')
+    }
+    return join(this.objectsDir, sha256 + '.bin')
+  }
+
+  private safeSpaceFilePath(slug: string, relPath: string): string {
+    if (!isValidSlug(slug)) {
+      throw new Error('invalid knowledge space slug')
+    }
+    const base = resolve(this.knowledgeDir)
+    const root = resolve(base, slug)
+    if (!isInsideDir(base, root)) {
+      throw new Error('space slug escapes knowledgeDir')
+    }
+    if (relPath === '' || relPath.includes('\0') || relPath.includes('\\') || relPath.startsWith('/')) {
+      throw new Error('invalid relPath')
+    }
+    const target = resolve(root, relPath)
+    if (!isInsideDir(root, target)) {
+      throw new Error('relPath escapes space directory')
+    }
+    ensureSafeParentDirectories(root, target, false)
+    return target
+  }
+
+  private removeSpaceDirectory(slug: string): boolean {
+    if (!isValidSlug(slug)) return true
+    const base = resolve(this.knowledgeDir)
+    const dir = resolve(base, slug)
+    if (!isInsideDir(base, dir)) return true
+    if (!existsSync(dir)) return true
+    makeTreeWritable(dir)
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      return !existsSync(dir)
+    }
+    return !existsSync(dir)
+  }
+
+  private async fetchWithAuth(path: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+    const token = await this.resolveToken(this.credentialName)
+    if (token === undefined || token === '') {
+      const error = new Error('knowledge credential missing') as Error & { status?: number }
+      error.status = 401
+      throw error
+    }
+    const headers = new Headers(init.headers)
+    headers.set('authorization', 'Bearer ' + token)
+    return fetch(this.serverUrl + path, { ...init, headers, signal })
+  }
+
+  private async downloadBlobToObject(sha256: string, sizeBytes: number, signal: AbortSignal): Promise<string> {
+    if (!isValidSha256(sha256)) throw new Error('invalid blob sha256')
+    if (!isSafeSize(sizeBytes)) throw new Error('invalid blob sizeBytes')
+    if (sizeBytes > this.maxFileBytes) throw new Error(`blob exceeds limit of ${this.maxFileBytes} bytes`)
+    const objPath = this.objectPath(sha256)
+    if (existsSync(objPath)) {
+      try {
+        const info = await stat(objPath)
+        if (info.size === sizeBytes) return objPath
+      } catch { /* re-download */ }
+    }
+    const inflight = this.inFlightDownloads.get(sha256)
+    if (inflight !== undefined) return inflight
+    const task = (async () => {
+      mkdirSync(this.objectsDir, { recursive: true })
+      const tmpPath = join(this.objectsDir, `.dl-${sha256}-${randomBytes(4).toString('hex')}.tmp`)
+      const out = await open(tmpPath, 'w')
+      try {
+        let written = 0
+        const encoded = encodeURIComponent(sha256)
+        const streamIntoFile = async (res: Response, expectedBytes: number): Promise<void> => {
+          if (res.body === null) throw new Error('empty blob stream')
+          const reader = res.body.getReader()
+          let received = 0
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            received += value.byteLength
+            written += value.byteLength
+            if (written > sizeBytes || written > this.maxFileBytes) {
+              await reader.cancel().catch(() => undefined)
+              throw new Error('blob stream exceeded declared size')
+            }
+            await out.write(value)
+          }
+          if (received !== expectedBytes) {
+            throw new Error(`blob chunk size mismatch: expected ${expectedBytes}, got ${received}`)
+          }
+        }
+        if (sizeBytes <= RANGE_CHUNK_BYTES) {
+          const res = await this.fetchWithAuth(`/v1/knowledge/blobs/${encoded}`, { method: 'GET' }, signal)
+          if (res.status === 401 || res.status === 403) {
+            throw Object.assign(new Error(`blob download unauthorized (${res.status})`), { status: res.status })
+          }
+          if (!res.ok) throw new Error(`blob download failed (${res.status})`)
+          await streamIntoFile(res, sizeBytes)
+        } else {
+          for (let start = 0; start < sizeBytes; start += RANGE_CHUNK_BYTES) {
+            const end = Math.min(sizeBytes - 1, start + RANGE_CHUNK_BYTES - 1)
+            const expectedChunk = end - start + 1
+            const res = await this.fetchWithAuth(`/v1/knowledge/blobs/${encoded}`, {
+              method: 'GET',
+              headers: { range: `bytes=${start}-${end}` },
+            }, signal)
+            if (res.status === 401 || res.status === 403) {
+              throw Object.assign(new Error(`blob download unauthorized (${res.status})`), { status: res.status })
+            }
+            if (res.status === 200) {
+              if (start > 0) throw new Error('server returned 200 for non-initial range request')
+              await streamIntoFile(res, sizeBytes)
+              break
+            }
+            if (res.status !== 206) throw new Error(`blob range failed (${res.status})`)
+            const range = parseContentRange(res.headers.get('content-range'))
+            if (range === undefined || range.start !== start || range.end !== end) {
+              throw new Error('invalid content-range response header')
+            }
+            await streamIntoFile(res, expectedChunk)
+          }
+        }
+        await out.close()
+        if (written !== sizeBytes) {
+          throw new Error(`blob size mismatch: expected ${sizeBytes}, got ${written}`)
+        }
+        const digest = await sha256File(tmpPath)
+        if (digest !== sha256) {
+          throw new Error(`blob sha256 mismatch: expected ${sha256}, got ${digest}`)
+        }
+        await renameWithRetry(tmpPath, objPath)
+        return objPath
+      } catch (error) {
+        await out.close().catch(() => undefined)
+        await rm(tmpPath, { force: true }).catch(() => undefined)
+        throw error
+      }
+    })()
+    this.inFlightDownloads.set(sha256, task)
+    try {
+      return await task
+    } finally {
+      this.inFlightDownloads.delete(sha256)
+    }
+  }
+
+  private async runPool<T>(items: ReadonlyArray<T>, concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+    let cursor = 0
+    const worker = async () => {
+      for (;;) {
+        const idx = cursor
+        cursor += 1
+        const item = items[idx]
+        if (item === undefined) return
+        await fn(item)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()))
+  }
+
+  private updateSpaceState(spaceId: string, patch: Partial<KnowledgeSpaceState>): void {
+    this.snapshot = {
+      ...this.snapshot,
+      spaces: this.snapshot.spaces.map(s => (s.id === spaceId ? { ...s, ...patch } : s)),
+    }
+    this.emit()
+  }
+
+  async syncNow(options?: { forceManifest?: boolean }): Promise<KnowledgeSnapshot> {
+    const run = this.syncChain.then(() => this.performSync(options))
+    this.syncChain = run.catch(() => undefined)
+    await run
+    return this.snapshot
+  }
+
+  private async performSync(options?: { forceManifest?: boolean }): Promise<void> {
+    if (this.disposed) return
+    const forceManifest = options?.forceManifest === true
+    const abort = new AbortController()
+    this.activeAbort = abort
+    this.snapshot = { ...this.snapshot, syncing: true }
+    const desired = this.refreshSpacesFromDesired()
+    const ledger = this.readLedgerSync()
+    const activeIds = new Set(desired.filter(s => isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
+    let sawAuthError = false
+    let sawLockedSpace = false
+
+    try {
+      // 1. Remove revoked or unsubscribed spaces first; keep ledger entry if directory removal failed.
+      for (const [spaceId, entry] of Object.entries(ledger.spaces)) {
+        if (activeIds.has(spaceId)) continue
+        if (this.removeSpaceDirectory(entry.slug)) {
+          Reflect.deleteProperty(ledger.spaces, spaceId)
+        } else {
+          sawLockedSpace = true
+        }
+      }
+      await this.attachments.pruneRemovedSpaces(activeIds)
+      await this.writeLedgerAtomic(ledger)
+
+      // 2. Sync each active space incrementally.
+      let totalLocalBytes = 0
+      for (const space of desired) {
+        if (abort.signal.aborted || this.disposed) break
+        if (!isValidSlug(space.slug)) {
+          this.updateSpaceState(space.id, { status: 'error', lastError: 'invalid space slug' })
+          continue
+        }
+        if (!activeIds.has(space.id)) {
+          this.updateSpaceState(space.id, { status: 'idle', fileCount: 0, totalBytes: 0, syncedFiles: 0, lastError: undefined })
+          continue
+        }
+        const led = ledger.spaces[space.id]
+        if (led !== undefined && led.slug !== space.slug) {
+          if (!this.removeSpaceDirectory(led.slug)) {
+            sawLockedSpace = true
+          }
+        }
+        const hasPendingDeletes = (led?.pendingDeletes?.length ?? 0) > 0
+        const needsManifest = forceManifest
+          || led === undefined
+          || led.slug !== space.slug
+          || led.manifestHash === ''
+          || hasPendingDeletes
+          || (space.manifestHash !== undefined && led.manifestHash !== space.manifestHash)
+
+        if (!needsManifest && led !== undefined) {
+          const lockedFiles: string[] = []
+          for (const file of Object.values(led.files)) {
+            if (!isValidSha256(file.sha256) || !isSafeSize(file.sizeBytes)) {
+              led.manifestHash = ''
+              break
+            }
+            let abs: string
+            try {
+              abs = this.safeSpaceFilePath(space.slug, file.relPath)
+            } catch {
+              led.manifestHash = ''
+              continue
+            }
+            let intact = false
+            try {
+              const info = lstatSync(abs)
+              const readonlyOk = process.platform === 'win32' || (info.mode & 0o222) === 0
+              intact = !info.isSymbolicLink() && info.isFile() && info.size === file.sizeBytes && Math.abs(info.mtimeMs - file.mtimeMs) < 10 && readonlyOk
+            } catch {
+              intact = false
+            }
+            if (!intact) {
+              const obj = this.objectPath(file.sha256)
+              if (existsSync(obj)) {
+                try {
+                  await copyFileFromObject(obj, abs, resolve(this.knowledgeDir, space.slug))
+                  const info = lstatSync(abs)
+                  file.mtimeMs = info.mtimeMs
+                } catch (error) {
+                  if (isLockError(error)) lockedFiles.push(file.relPath)
+                  else led.manifestHash = ''
+                }
+              } else {
+                led.manifestHash = ''
+              }
+            }
+          }
+          if (led.manifestHash !== '') {
+            const files = Object.values(led.files)
+            const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
+            totalLocalBytes += spaceBytes
+            if (lockedFiles.length > 0) sawLockedSpace = true
+            this.updateSpaceState(space.id, {
+              status: lockedFiles.length > 0 ? 'locked' : 'synced',
+              fileCount: files.length,
+              syncedFiles: files.length - lockedFiles.length,
+              totalBytes: spaceBytes,
+              lockedFiles: lockedFiles.length > 0 ? lockedFiles : undefined,
+              lastError: undefined,
+            })
+            await this.writeLedgerAtomic(ledger)
+            continue
+          }
+        }
+
+        this.updateSpaceState(space.id, { status: 'syncing', lastError: undefined })
+        let res: Response
+        try {
+          res = await this.fetchWithAuth(`/v1/knowledge/spaces/${encodeURIComponent(space.id)}/manifest`, { method: 'GET' }, abort.signal)
+        } catch (error) {
+          const status = (error as { status?: number }).status
+          if (status === 401 || status === 403) {
+            sawAuthError = true
+            this.snapshot = { ...this.snapshot, authError: `HTTP ${status}` }
+            this.updateSpaceState(space.id, { status: 'auth_error', lastError: `HTTP ${status}` })
+            break
+          }
+          this.updateSpaceState(space.id, { status: 'error', lastError: error instanceof Error ? error.message : String(error) })
+          continue
+        }
+        if (res.status === 401 || res.status === 403) {
+          sawAuthError = true
+          this.snapshot = { ...this.snapshot, authError: `HTTP ${res.status}` }
+          this.updateSpaceState(space.id, { status: 'auth_error', lastError: `HTTP ${res.status}` })
+          break
+        }
+        if (!res.ok) {
+          this.updateSpaceState(space.id, { status: 'error', lastError: `HTTP ${res.status}` })
+          continue
+        }
+        const manifest = await res.json() as ManifestResponse
+        const prevFiles = led !== undefined && led.slug === space.slug ? led.files : {}
+        const desiredPaths = new Set(manifest.documents.map(d => d.relPath))
+        const lockedFiles: string[] = []
+        const failedFiles: string[] = []
+        const quotaSkippedFiles: string[] = []
+        const nextPendingDeletes: string[] = []
+        let firstError: string | undefined
+        const nextFiles: Record<string, LedgerFileEntry> = {}
+
+        // Retry previously locked deletes plus newly removed files in this space.
+        const toDelete = new Set<string>([
+          ...(led !== undefined && led.slug === space.slug ? (led.pendingDeletes ?? []) : []),
+          ...Object.keys(prevFiles),
+        ])
+        for (const oldPath of toDelete) {
+          if (desiredPaths.has(oldPath)) continue
+          try {
+            const abs = this.safeSpaceFilePath(space.slug, oldPath)
+            await makeWritableAndRemove(abs)
+          } catch (error) {
+            if (isLockError(error)) {
+              lockedFiles.push(oldPath)
+              nextPendingDeletes.push(oldPath)
+            } else {
+              failedFiles.push(oldPath)
+              firstError ??= error instanceof Error ? error.message : String(error)
+            }
+          }
+        }
+
+        // Reserve quota synchronously before concurrent download pool starts.
+        let reservedBytes = totalLocalBytes
+        const workItems: ManifestResponse['documents'] = []
+        for (const doc of manifest.documents) {
+          if (!isValidSha256(doc.sha256) || !isSafeSize(doc.sizeBytes)) {
+            failedFiles.push(doc.relPath)
+            firstError ??= `invalid manifest entry for ${doc.relPath}`
+            continue
+          }
+          if (doc.sizeBytes > this.maxFileBytes || reservedBytes + doc.sizeBytes > this.maxLocalBytes) {
+            quotaSkippedFiles.push(doc.relPath)
+            firstError ??= `local storage limit exceeded for ${doc.relPath}`
+            continue
+          }
+          reservedBytes += doc.sizeBytes
+          workItems.push(doc)
+        }
+
+        let authFailed = false
+        await this.runPool(workItems, DOWNLOAD_CONCURRENCY, async (doc) => {
+          if (abort.signal.aborted || authFailed) return
+          try {
+            const abs = this.safeSpaceFilePath(space.slug, doc.relPath)
+            const existing = prevFiles[doc.relPath]
+            const objPath = this.objectPath(doc.sha256)
+            if (existing !== undefined && existing.sha256 === doc.sha256 && existsSync(objPath)) {
+              try {
+                const info = lstatSync(abs)
+                const readonlyOk = process.platform === 'win32' || (info.mode & 0o222) === 0
+                if (!info.isSymbolicLink() && info.isFile() && info.size === doc.sizeBytes && Math.abs(info.mtimeMs - existing.mtimeMs) < 10 && readonlyOk) {
+                  nextFiles[doc.relPath] = {
+                    id: doc.id,
+                    relPath: doc.relPath,
+                    version: doc.version,
+                    sha256: doc.sha256,
+                    sizeBytes: doc.sizeBytes,
+                    mtimeMs: info.mtimeMs,
+                    mimeType: doc.mimeType,
+                  }
+                  return
+                }
+              } catch { /* fall through to restore/download */ }
+            }
+            const downloaded = await this.downloadBlobToObject(doc.sha256, doc.sizeBytes, abort.signal)
+            await copyFileFromObject(downloaded, abs, resolve(this.knowledgeDir, space.slug))
+            const info = lstatSync(abs)
+            nextFiles[doc.relPath] = {
+              id: doc.id,
+              relPath: doc.relPath,
+              version: doc.version,
+              sha256: doc.sha256,
+              sizeBytes: doc.sizeBytes,
+              mtimeMs: info.mtimeMs,
+              mimeType: doc.mimeType,
+            }
+          } catch (error) {
+            const status = (error as { status?: number }).status
+            if (status === 401 || status === 403) {
+              authFailed = true
+              sawAuthError = true
+              this.snapshot = { ...this.snapshot, authError: `HTTP ${status}` }
+              this.updateSpaceState(space.id, { status: 'auth_error', lastError: `HTTP ${status}` })
+              abort.abort()
+              return
+            }
+            if (isLockError(error)) {
+              lockedFiles.push(doc.relPath)
+            } else {
+              failedFiles.push(doc.relPath)
+              firstError ??= error instanceof Error ? error.message : String(error)
+            }
+          }
+        })
+        if (authFailed) break
+
+        const clean = lockedFiles.length === 0 && failedFiles.length === 0 && quotaSkippedFiles.length === 0 && nextPendingDeletes.length === 0
+        if (lockedFiles.length > 0 || nextPendingDeletes.length > 0) sawLockedSpace = true
+        ledger.spaces[space.id] = {
+          id: space.id,
+          slug: space.slug,
+          manifestRevision: manifest.manifestRevision,
+          manifestHash: clean ? manifest.manifestHash : '',
+          files: nextFiles,
+          ...(nextPendingDeletes.length > 0 ? { pendingDeletes: nextPendingDeletes } : {}),
+        }
+        await this.writeLedgerAtomic(ledger)
+        const syncedList = Object.values(nextFiles)
+        const spaceBytes = syncedList.reduce((s, f) => s + f.sizeBytes, 0)
+        totalLocalBytes += spaceBytes
+        const nextStatus: KnowledgeSpaceState['status'] = failedFiles.length > 0 || quotaSkippedFiles.length > 0
+          ? 'error'
+          : lockedFiles.length > 0
+            ? 'locked'
+            : 'synced'
+        this.updateSpaceState(space.id, {
+          status: nextStatus,
+          manifestRevision: manifest.manifestRevision,
+          manifestHash: manifest.manifestHash,
+          fileCount: manifest.documents.length,
+          syncedFiles: syncedList.length,
+          totalBytes: spaceBytes,
+          lockedFiles: lockedFiles.length > 0 ? lockedFiles : undefined,
+          lastError: firstError,
+        })
+      }
+
+      if (!sawAuthError && this.snapshot.authError !== undefined) {
+        this.snapshot = { ...this.snapshot, authError: undefined }
+      }
+      if (sawLockedSpace) this.scheduleLockedRetry()
+
+      // 3. Local CAS GC for unreferenced objects.
+      const referenced = new Set<string>()
+      for (const space of Object.values(ledger.spaces)) {
+        for (const file of Object.values(space.files)) referenced.add(file.sha256)
+      }
+      try {
+        for (const entry of readdirSync(this.objectsDir)) {
+          if (!entry.endsWith('.bin')) continue
+          const digest = entry.slice(0, -4)
+          if (!isValidSha256(digest)) continue
+          if (!referenced.has(digest)) {
+            rmSync(join(this.objectsDir, entry), { force: true })
+          }
+        }
+      } catch {
+        // Ignore GC errors.
+      }
+      await this.attachments.pruneRemovedSpaces(activeIds)
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = undefined
+      this.snapshot = { ...this.snapshot, syncing: false }
+      this.emit()
+    }
+  }
+
+  listEntries(spaceId: string, prefix = ''): KnowledgeEntryItem[] {
+    const ledger = this.readLedgerSync()
+    const space = ledger.spaces[spaceId]
+    if (space === undefined) return []
+    const cleanPrefix = normalizePosixPath(prefix).replace(/^\/+|\/+$/g, '')
+    const dirSeen = new Set<string>()
+    const out: KnowledgeEntryItem[] = []
+    for (const file of Object.values(space.files)) {
+      if (cleanPrefix !== '' && !file.relPath.startsWith(cleanPrefix + '/')) continue
+      const rest = cleanPrefix === '' ? file.relPath : file.relPath.slice(cleanPrefix.length + 1)
+      const slash = rest.indexOf('/')
+      if (slash >= 0) {
+        const name = rest.slice(0, slash)
+        const relPath = cleanPrefix === '' ? name : cleanPrefix + '/' + name
+        if (dirSeen.has(relPath)) continue
+        dirSeen.add(relPath)
+        out.push({
+          kind: 'directory',
+          spaceId: space.id,
+          slug: space.slug,
+          relPath,
+          absPath: normalizePosixPath(join(this.knowledgeDir, space.slug, relPath)),
+          name,
+          sizeBytes: 0,
+        })
+      } else {
+        out.push({
+          kind: 'file',
+          id: file.id,
+          spaceId: space.id,
+          slug: space.slug,
+          relPath: file.relPath,
+          absPath: normalizePosixPath(join(this.knowledgeDir, space.slug, file.relPath)),
+          name: rest,
+          sizeBytes: file.sizeBytes,
+          version: file.version,
+          mimeType: file.mimeType,
+          sha256: file.sha256,
+          mtimeMs: file.mtimeMs,
+        })
+      }
+    }
+    return out.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)))
+  }
+
+  searchFiles(query: string, limit = 50): KnowledgeEntryItem[] {
+    const ledger = this.readLedgerSync()
+    const q = query.trim().toLowerCase()
+    const out: KnowledgeEntryItem[] = []
+    for (const space of Object.values(ledger.spaces)) {
+      for (const file of Object.values(space.files)) {
+        const haystack = (space.slug + '/' + file.relPath).toLowerCase()
+        if (q !== '' && !haystack.includes(q)) continue
+        out.push({
+          kind: 'file',
+          id: file.id,
+          spaceId: space.id,
+          slug: space.slug,
+          relPath: file.relPath,
+          absPath: normalizePosixPath(join(this.knowledgeDir, space.slug, file.relPath)),
+          name: file.relPath.split('/').at(-1) ?? file.relPath,
+          sizeBytes: file.sizeBytes,
+          version: file.version,
+          mimeType: file.mimeType,
+          sha256: file.sha256,
+          mtimeMs: file.mtimeMs,
+        })
+        if (out.length >= limit) return out
+      }
+    }
+    return out
+  }
+
+  async setSubscription(spaceId: string, subscribed: boolean, signal?: AbortSignal): Promise<KnowledgeSnapshot> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/subscription`,
+      { method: subscribed ? 'PUT' : 'DELETE' },
+      signal,
+    )
+    if (!res.ok) throw new Error(`subscription update failed (${res.status})`)
+    this.subscriptionOverrides.set(spaceId, subscribed)
+    this.snapshot = {
+      ...this.snapshot,
+      spaces: this.snapshot.spaces.map(s => (s.id === spaceId ? { ...s, subscribed } : s)),
+    }
+    this.emit()
+    return this.syncNow()
+  }
+
+  async uploadFileStream(params: {
+    spaceId: string
+    relPath: string
+    title?: string
+    note?: string
+    filePath: string
+    asSubmission: boolean
+    signal?: AbortSignal
+  }): Promise<{ ok: boolean; id: string }> {
+    const openFlags = process.platform === 'win32'
+      ? constants.O_RDONLY
+      : (constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const fh = await open(params.filePath, openFlags)
+    try {
+      const info = await fh.stat()
+      if (!info.isFile()) throw new Error('only regular files can be uploaded')
+      if (info.size > this.maxFileBytes) throw new Error(`file exceeds limit of ${this.maxFileBytes} bytes`)
+      const headers: Record<string, string> = {
+        'content-type': 'application/octet-stream',
+        'content-length': String(info.size),
+        'x-kb-rel-path': encodeURIComponent(params.relPath),
+      }
+      if (params.title !== undefined) headers['x-kb-title'] = encodeURIComponent(params.title)
+      if (params.note !== undefined) headers['x-kb-note'] = encodeURIComponent(params.note)
+      if (params.asSubmission) headers['x-kb-space-id'] = encodeURIComponent(params.spaceId)
+      const path = params.asSubmission
+        ? '/v1/knowledge/submissions'
+        : `/v1/knowledge/spaces/${encodeURIComponent(params.spaceId)}/documents`
+      const bodyStream = Readable.toWeb(fh.createReadStream()) as unknown as BodyInit
+      const res = await this.fetchWithAuth(
+        path,
+        { method: 'POST', headers, body: bodyStream, duplex: 'half' } as RequestInit,
+        params.signal,
+      )
+      if (!res.ok) {
+        const text = await res.text()
+        throw new Error(`upload failed (${res.status}): ${text}`)
+      }
+      const json = await res.json() as { id: string }
+      if (!params.asSubmission) void this.syncNow({ forceManifest: true })
+      return { ok: true, id: json.id }
+    } finally {
+      await fh.close().catch(() => undefined)
+    }
+  }
+
+  async deleteDocument(spaceId: string, docId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE' },
+      signal,
+    )
+    if (!res.ok) throw new Error(`delete failed (${res.status})`)
+    void this.syncNow({ forceManifest: true })
+    return { ok: true }
+  }
+
+  async listSubmissions(spaceId?: string, signal?: AbortSignal): Promise<KnowledgeSubmissionView[]> {
+    const path = spaceId !== undefined && spaceId !== ''
+      ? `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/submissions`
+      : '/v1/knowledge/submissions'
+    const res = await this.fetchWithAuth(path, { method: 'GET' }, signal)
+    if (!res.ok) throw new Error(`list submissions failed (${res.status})`)
+    const data = await res.json() as { submissions?: KnowledgeSubmissionView[] }
+    return data.submissions ?? []
+  }
+
+  async reviewSubmission(submissionId: string, decision: 'approve' | 'reject', reviewNote?: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/submissions/${encodeURIComponent(submissionId)}/review`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision, ...(reviewNote !== undefined ? { reviewNote } : {}) }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(`review failed (${res.status})`)
+    if (decision === 'approve') void this.syncNow({ forceManifest: true })
+    return { ok: true }
+  }
+}

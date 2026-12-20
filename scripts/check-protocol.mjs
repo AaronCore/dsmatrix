@@ -217,8 +217,8 @@ assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
 assert.equal(validateProfileSpec(arMerged).ok, true)
 console.log('✓ agentRuntime policy validation and profile merge rules verified')
 
-// Mandatory client update policy validation & protocol v8
-assert.equal(PROTOCOL_VERSION, 8)
+// Mandatory client update policy validation & protocol v9
+assert.equal(PROTOCOL_VERSION, 9)
 const mandatoryDoc = validateDesiredState({
   ...base,
   updates: { feedUrl: 'https://intranet.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },
@@ -287,3 +287,65 @@ const mergedPlugins = mergeProfiles([
 assert.deepEqual(mergedPlugins.plugins?.required, [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }])
 assert.equal(validateProfileSpec(mergedPlugins).ok, true)
 console.log('✓ plugin install policies (exact/min/seed/manual) validation and profile merge verified')
+
+// Enterprise knowledge base config validation & ProfileSpec.knowledgeLibrary
+const validKnowledge = validateDesiredState({
+  ...base,
+  credentials: { DSMATRIX_KB_TOKEN: 'kb-dsmatrix-token' },
+  knowledge: {
+    serverUrl: 'https://kb.acme.example',
+    credential: 'DSMATRIX_KB_TOKEN',
+    maxFileBytes: 50 * 1024 * 1024,
+    maxLocalBytes: 5 * 1024 * 1024 * 1024,
+    spaces: [
+      {
+        id: 'kbs_eng-01',
+        slug: 'engineering-specs',
+        name: '研发规范',
+        permission: 'maintain',
+        syncPolicy: 'auto',
+        subscribed: true,
+        allowContributions: true,
+        manifestRevision: 4,
+        manifestHash: 'a'.repeat(64),
+      },
+      {
+        id: 'kbs_fin-01',
+        slug: 'finance-policies',
+        name: '财务制度',
+        permission: 'read',
+        syncPolicy: 'optional',
+        subscribed: false,
+        allowContributions: false,
+      },
+    ],
+  },
+})
+assert.equal(validKnowledge.ok, true, JSON.stringify(validKnowledge))
+for (const [label, knowledge, path] of [
+  ['unknown knowledge key', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], extra: true }, '$.knowledge.extra'],
+  ['invalid space id', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'bad_1', slug: 'eng', name: 'Eng', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[0].id'],
+  ['invalid slug dot prefix', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: '.objects', name: 'Eng', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[0].slug'],
+  ['duplicate space id', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_1', slug: 'b', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].id'],
+  ['duplicate space slug', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'dup', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_2', slug: 'dup', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].slug'],
+  ['uppercase manifestHash', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestHash: 'A'.repeat(64) }] }, '$.knowledge.spaces[0].manifestHash'],
+  ['maxFileBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxFileBytes: 524_288_001 }, '$.knowledge.maxFileBytes'],
+  ['maxLocalBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxLocalBytes: 107_374_182_401 }, '$.knowledge.maxLocalBytes'],
+  ['invalid allowContributions type', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, allowContributions: 'yes' }] }, '$.knowledge.spaces[0].allowContributions'],
+  ['invalid credential ref', { serverUrl: 'https://kb.acme.example', credential: 'lower_ref', spaces: [] }, '$.knowledge.credential'],
+]) {
+  const res = validateDesiredState({ ...base, knowledge })
+  assert.equal(res.ok, false, label)
+  assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
+}
+const kbProfileA = validateProfileSpec({ knowledgeLibrary: ['kbs_alpha', 'kbs_beta', 'kbs_alpha'] })
+const kbProfileB = validateProfileSpec({ knowledgeLibrary: ['kbs_beta', 'kbs_gamma'] })
+assert.equal(kbProfileA.ok && kbProfileB.ok, true)
+assert.deepEqual(kbProfileA.value.knowledgeLibrary, ['kbs_alpha', 'kbs_beta'])
+assert.deepEqual(mergeProfiles([kbProfileA.value, kbProfileB.value]).knowledgeLibrary, ['kbs_alpha', 'kbs_beta', 'kbs_gamma'])
+const kbFolders = validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: '/eng\\frontend/' }, { spaceId: 'kbs_alpha', pathPrefix: 'eng' }, 'kbs_alpha'] })
+assert.equal(kbFolders.ok, true)
+assert.deepEqual(kbFolders.value.knowledgeLibrary, ['kbs_alpha'], 'whole-space reference reduces folder references')
+assert.equal(validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: 'eng//frontend' }] }).ok, false)
+assert.equal(validateProfileSpec({ knowledgeLibrary: ['invalid-id'] }).ok, false)
+console.log('✓ knowledge desired-state config and ProfileSpec.knowledgeLibrary validation/merge verified')

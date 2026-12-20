@@ -264,6 +264,7 @@ const HIGH_RISK_ACTIONS = [
   'directory.user.disabled',
   'agent-runtime.corrupted',
   'user.password_change_failed',
+  'kb.access.denied',
 ] as const
 
 export async function queryAudit(db: Db, tenantId: string, query: AuditQuery): Promise<Array<Record<string, unknown>>> {

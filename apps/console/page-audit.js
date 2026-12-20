@@ -6,7 +6,7 @@ import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pag
 const PAGE = 100
 
 export async function render(ctx) {
-  const [users, departments, profiles, bindings, catalog, market, skills, mcps] = await Promise.all([
+  const [users, departments, profiles, bindings, catalog, market, skills, mcps, kbSpaces] = await Promise.all([
     api('GET', '/admin/api/users'),
     api('GET', '/admin/api/departments').catch(() => []),
     api('GET', '/admin/api/profiles').catch(() => []),
@@ -15,6 +15,7 @@ export async function render(ctx) {
     api('GET', '/admin/api/market').catch(() => ({ sources: [] })),
     api('GET', '/admin/api/skills').catch(() => []),
     api('GET', '/admin/api/mcps').catch(() => []),
+    api('GET', '/admin/api/kb/spaces').catch(() => []),
   ])
   const names = new Map(users.map(user => [user.id, user.name]))
   const lookup = {
@@ -26,6 +27,7 @@ export async function render(ctx) {
     upstreams: new Map((catalog.upstreams ?? []).map(up => [up.id, up.builtin ? t('默认服务商') : up.name])),
     skills: new Map((skills ?? []).map(skill => [skill.id, skill.title])),
     mcps: new Map((mcps ?? []).map(item => [item.id, item.title])),
+    kbSpaces: new Map((kbSpaces ?? []).map(item => [item.id, item.name])),
     sources: new Map((market.sources ?? []).map(source => [source.id, source.name || source.url])),
   }
   const filters = { action: '', actor: '', source: '', q: '', days: '30', from: '', to: '', preset: 'all' }

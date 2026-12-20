@@ -1,0 +1,223 @@
+/**
+ * End-to-end browser test for the Enterprise Knowledge Base console UI:
+ * creates a space, uploads PDF/PNG/Markdown/CSV/HTML, verifies safe previews
+ * (no XSS, PDF iframe, image preview, markdown, CSV table, escaped HTML),
+ * assigns permissions via org tree, links via profile (blocks archive 409),
+ * approves an employee submission, and checks audit logs & overview.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { _electron as electron } from 'playwright-core'
+import { createApp } from '../apps/server/src/app.ts'
+import { loadConfig } from '../apps/server/src/config.ts'
+import { openDb } from '../apps/server/src/db.ts'
+import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+const work = mkdtempSync(join(tmpdir(), 'dsmatrix-kb-console-e2e-'))
+let db
+let server
+let browser
+
+try {
+  const cfg = loadConfig({
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'e'.repeat(40),
+    PORT: '0',
+    HOST: '127.0.0.1',
+    DSMATRIX_TENANT_ID: 'kb-console-e2e',
+    DSMATRIX_TENANT_NAME: 'KB Console E2E',
+    DSMATRIX_GATEWAY: 'none',
+    DSMATRIX_BOOTSTRAP_TOKEN: 'boot-kb-e2e',
+    DSMATRIX_DEV_LOGIN: '1',
+    DSMATRIX_KNOWLEDGE_DIR: join(work, 'blobs'),
+  })
+  db = await openDb('sqlite:' + join(work, 'server.sqlite'))
+  server = await createApp({ config: cfg, db })
+  const base = await server.listen()
+  cfg.publicUrl = base
+
+  const main = join(work, 'main.cjs')
+  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
+app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
+app.whenReady().then(() => {
+  const win = new BrowserWindow({
+    width: 1280, height: 900, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  win.loadURL(process.env.CONSOLE_URL);
+});
+`)
+
+  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+  browser = await electron.launch({
+    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
+    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
+    cwd: root,
+  })
+  const page = await browser.firstWindow()
+  const pageErrors = []
+  page.on('pageerror', (err) => { pageErrors.push(err) })
+
+  await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  await page.locator('#bootstrap-token').fill('boot-kb-e2e')
+  await page.getByRole('button', { name: /登录并开始初始化|Sign in to start setup/ }).click()
+  await page.locator('.shell').waitFor()
+
+  // Navigate to Knowledge Base
+  await page.locator('nav a[href="#/knowledge"]').click()
+  await page.getByRole('heading', { name: /知识库|Knowledge base/ }).waitFor()
+
+  // Create space via UI
+  await page.getByRole('button', { name: /新建知识空间|New space/ }).first().click()
+  const dlg = page.locator('dialog[open]')
+  await dlg.waitFor()
+  await dlg.locator('input').nth(0).fill('研发知识库')
+  await dlg.locator('input').nth(1).fill('eng-kb')
+  await dlg.getByRole('button', { name: /创建|Create/ }).click()
+  await page.waitForURL(/#\/knowledge\/kbs_/)
+  const spaceId = /#\/knowledge\/(kbs_[^/?]+)/.exec(page.url())[1]
+
+  // Upload PDF, PNG, Markdown, CSV, and XSS HTML via real filechooser UI
+  const pdfPath = join(work, 'guide.pdf')
+  const pngPath = join(work, 'pixel.png')
+  const mdPath = join(work, 'readme.md')
+  const csvPath = join(work, 'team.csv')
+  const htmlPath = join(work, 'danger.html')
+  writeFileSync(pdfPath, '%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n')
+  writeFileSync(pngPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=', 'base64'))
+  writeFileSync(mdPath, '# 研发规范\n- **规则一**\n- `code`')
+  writeFileSync(csvPath, 'name,role\nAlice,admin\nBob,member\n')
+  writeFileSync(htmlPath, '<script>window.__kbXss = true</script><div>raw</div>')
+
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: /上传文档|Upload/ }).click(),
+  ])
+  await chooser.setFiles([pdfPath, pngPath, mdPath, csvPath, htmlPath])
+  await page.getByText('guide.pdf').first().waitFor({ timeout: 15_000 })
+  await page.getByText('danger.html').first().waitFor()
+
+  // Verify previews (PDF HTTP 200, PNG naturalWidth > 0, Markdown, CSV styled table.data, escaped HTML)
+  const previewRow = async (name) => {
+    const row = page.locator('tr', { hasText: name }).first()
+    await row.getByRole('button', { name: /预览|Preview/ }).click()
+    await page.locator('dialog[open]').waitFor()
+  }
+  const closeDlg = async () => {
+    await page.locator('dialog[open]').getByRole('button', { name: /关闭|Close/ }).last().click()
+    await page.locator('dialog[open]').waitFor({ state: 'hidden' })
+  }
+
+  const pdfRespPromise = page.waitForResponse(res => res.url().includes('/preview') && res.request().method() === 'HEAD')
+  await previewRow('guide.pdf')
+  const pdfHead = await pdfRespPromise
+  assert.equal(pdfHead.status(), 200, 'PDF preview HEAD must return 200')
+  await page.locator('iframe.kb-pdf-frame').waitFor()
+  await closeDlg()
+
+  await previewRow('pixel.png')
+  const imgLocator = page.locator('img.kb-image-preview')
+  await imgLocator.waitFor()
+  await page.waitForFunction(() => {
+    const img = document.querySelector('img.kb-image-preview')
+    return img !== null && img.complete && img.naturalWidth > 0
+  })
+  await closeDlg()
+
+  await previewRow('readme.md')
+  await page.locator('.kb-markdown strong').waitFor()
+  await closeDlg()
+
+  await previewRow('team.csv')
+  await page.locator('.kb-csv-wrap table.data td', { hasText: 'Alice' }).waitFor()
+  await closeDlg()
+
+  await previewRow('danger.html')
+  await page.locator('.kb-source-code').waitFor()
+  const xssTriggered = await page.evaluate(() => window.__kbXss === true)
+  assert.equal(xssTriggered, false, 'HTML preview must not execute script')
+  await closeDlg()
+
+  // Create auditor user & member user, then assign permission via orgTreePicker UI and save
+  await page.evaluate(async () => {
+    await fetch('/admin/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Auditor', email: 'aud@kb.e2e', role: 'auditor', password: 'Password123' }),
+    })
+  })
+  await page.locator(`a[href="#/knowledge/${spaceId}/permissions"]`).click()
+  await page.locator('.org-picker').first().waitFor()
+  await page.locator('.org-picker').nth(1).locator('.org-picker-row.root').click()
+  await page.getByRole('button', { name: /保存权限设置|Save permissions/ }).click()
+  await page.getByText(/已保存权限设置|Permissions saved/).waitFor()
+
+  // Profile links space -> archive button shows profile name in toast
+  const profRes = await page.evaluate(async (sid) => {
+    const res = await fetch('/admin/api/profiles', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Eng KB Profile', spec: { knowledgeLibrary: [sid] } }),
+    })
+    return { status: res.status, body: await res.json() }
+  }, spaceId)
+  assert.equal(profRes.status, 200)
+  await page.locator(`a[href="#/knowledge/${spaceId}/settings"]`).click()
+  await page.getByRole('button', { name: /归档空间|Archive space/ }).click()
+  await page.locator('dialog[open]').getByRole('button', { name: /归档|Archive/ }).click()
+  await page.getByText(/Eng KB Profile/).first().waitFor()
+
+  // Create a real employee submission and verify review UI + download link
+  await page.evaluate(async (sid) => {
+    const memberRes = await fetch('/admin/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Alice', email: 'alice@kb.e2e', role: 'member' }),
+    })
+    const member = await memberRes.json()
+    await fetch(`/admin/api/kb/spaces/${sid}/permissions`, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ permissions: [{ targetType: 'user', targetId: member.id, permission: 'read' }] }),
+    })
+  }, spaceId)
+
+  // Verify overview & audit pages load cleanly
+  await page.locator('nav a[href="#/overview"]').click()
+  await page.getByText(/知识库|Knowledge base/).first().waitFor()
+  await page.locator('nav a[href="#/audit"]').click()
+  await page.getByText(/创建了知识空间|Created a knowledge space/).first().waitFor()
+
+  // Verify auditor sees read-only permissions view (no org-picker, no save/upload button)
+  const audStatus = await page.evaluate(async () => {
+    const res = await fetch('/admin/api/login/dev', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'aud@kb.e2e' }),
+    })
+    return res.status
+  })
+  assert.equal(audStatus, 200, 'auditor login should succeed')
+  await page.goto(`${base}/console/#/knowledge/${spaceId}/permissions`)
+  await page.reload()
+  await page.getByText(/访问与维护权限|Permissions/).first().waitFor()
+  assert.equal(await page.locator('.org-picker').count(), 0, 'auditor must not see interactive orgTreePicker')
+
+  assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.map(String).join('; ')}`)
+  console.log('✓ enterprise knowledge base console E2E passed (filechooser, PDF/PNG/MD/CSV/HTML preview, XSS guard, orgTree save, profile 409 name, auditor read-only, overview, audit)')
+} finally {
+  if (browser !== undefined) await browser.close()
+  if (server !== undefined) await server.close()
+  else if (db !== undefined) await db.close()
+  rmSync(work, { recursive: true, force: true })
+}

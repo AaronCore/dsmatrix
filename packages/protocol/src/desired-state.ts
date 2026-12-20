@@ -136,6 +136,35 @@ export interface CuaPolicy {
   disabled?: boolean
 }
 
+export const KB_SPACE_ID = /^kbs_[A-Za-z0-9_-]{1,64}$/
+export const KB_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
+export const KB_SHA256 = /^[0-9a-f]{64}$/
+export const KB_PERMISSIONS = ['read', 'maintain'] as const
+export type KbPermission = typeof KB_PERMISSIONS[number]
+export const KB_SYNC_POLICIES = ['auto', 'optional'] as const
+export type KbSyncPolicy = typeof KB_SYNC_POLICIES[number]
+
+export interface ManagedKnowledgeSpace {
+  id: string
+  slug: string
+  name: string
+  permission: KbPermission
+  syncPolicy: KbSyncPolicy
+  subscribed: boolean
+  allowContributions?: boolean
+  manifestRevision?: number
+  manifestHash?: string
+  maintainPrefixes?: string[]
+}
+
+export interface DesiredKnowledgeConfig {
+  serverUrl: string
+  credential: string
+  spaces: ManagedKnowledgeSpace[]
+  maxFileBytes?: number
+  maxLocalBytes?: number
+}
+
 export interface AgentRuntimePolicy {
   /** Defaults to `'bundled'` in enterprise mode. */
   python?: AgentRuntimePythonMode
@@ -202,6 +231,8 @@ export interface DesiredState {
   agentRuntime?: AgentRuntimePolicy
   /** Computer Use Agent (CUA) desktop automation toggle. */
   cua?: CuaPolicy
+  /** Enterprise knowledge base sync configuration and authorized space summaries. */
+  knowledge?: DesiredKnowledgeConfig
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -412,10 +443,69 @@ function parseCua(value: unknown, path: string): CuaPolicy {
   return out
 }
 
+function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['serverUrl', 'credential', 'spaces', 'maxFileBytes', 'maxLocalBytes'])
+  const serverUrl = httpUrl(raw['serverUrl'], path + '.serverUrl')
+  const credential = string(raw['credential'], path + '.credential', { pattern: CREDENTIAL_NAME })
+  const ids = new Set<string>()
+  const slugs = new Set<string>()
+  const spaces = array(raw['spaces'], path + '.spaces', 200).map((item, index) => {
+    const at = path + '.spaces[' + String(index) + ']'
+    const space = record(item, at)
+    onlyKeys(space, at, ['id', 'slug', 'name', 'permission', 'syncPolicy', 'subscribed', 'allowContributions', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
+    const id = string(space['id'], at + '.id', { pattern: KB_SPACE_ID })
+    if (ids.has(id)) fail(at + '.id', 'is a duplicate')
+    ids.add(id)
+    const slug = string(space['slug'], at + '.slug', { pattern: KB_SLUG })
+    if (slugs.has(slug)) fail(at + '.slug', 'is a duplicate')
+    slugs.add(slug)
+    const name = string(space['name'], at + '.name', { max: 120 })
+    const permission = string(space['permission'], at + '.permission')
+    if (!(KB_PERMISSIONS as readonly string[]).includes(permission)) {
+      fail(at + '.permission', 'must be one of ' + KB_PERMISSIONS.join(', '))
+    }
+    const syncPolicy = string(space['syncPolicy'], at + '.syncPolicy')
+    if (!(KB_SYNC_POLICIES as readonly string[]).includes(syncPolicy)) {
+      fail(at + '.syncPolicy', 'must be one of ' + KB_SYNC_POLICIES.join(', '))
+    }
+    const subscribed = boolean(space['subscribed'], at + '.subscribed')
+    const out: ManagedKnowledgeSpace = {
+      id,
+      slug,
+      name,
+      permission: permission as KbPermission,
+      syncPolicy: syncPolicy as KbSyncPolicy,
+      subscribed,
+    }
+    if (space['allowContributions'] !== undefined) {
+      out.allowContributions = boolean(space['allowContributions'], at + '.allowContributions')
+    }
+    if (space['manifestRevision'] !== undefined) {
+      out.manifestRevision = integer(space['manifestRevision'], at + '.manifestRevision', 1, Number.MAX_SAFE_INTEGER)
+    }
+    if (space['manifestHash'] !== undefined) {
+      out.manifestHash = string(space['manifestHash'], at + '.manifestHash', { max: 64, pattern: KB_SHA256 })
+    }
+    if (space['maintainPrefixes'] !== undefined) {
+      out.maintainPrefixes = array(space['maintainPrefixes'], at + '.maintainPrefixes', 200).map((prefix, prefixIndex) => string(prefix, at + '.maintainPrefixes[' + prefixIndex + ']', { max: 4096 }))
+    }
+    return out
+  })
+  const out: DesiredKnowledgeConfig = { serverUrl, credential, spaces }
+  if (raw['maxFileBytes'] !== undefined) {
+    out.maxFileBytes = integer(raw['maxFileBytes'], path + '.maxFileBytes', 1, 524_288_000)
+  }
+  if (raw['maxLocalBytes'] !== undefined) {
+    out.maxLocalBytes = integer(raw['maxLocalBytes'], path + '.maxLocalBytes', 1, 107_374_182_400)
+  }
+  return out
+}
+
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua'])
+    'credentials', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -592,6 +682,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['cua'] !== undefined) {
     state.cua = parseCua(doc['cua'], '$.cua')
+  }
+  if (doc['knowledge'] !== undefined) {
+    state.knowledge = parseKnowledge(doc['knowledge'], '$.knowledge')
   }
   return state
 }

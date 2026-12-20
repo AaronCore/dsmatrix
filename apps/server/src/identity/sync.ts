@@ -81,6 +81,8 @@ export interface DirectorySyncOptions {
   config: DirectorySyncConfig
   /** The same off-boarding as a manual disable: sessions, gateway keys, devices. */
   onDisabled(userId: string): Promise<void>
+  /** Called after department removals or member department changes commit. */
+  onTopologyChanged?(): Promise<void>
 }
 
 export function createDirectorySync(options: DirectorySyncOptions) {
@@ -219,13 +221,17 @@ export function createDirectorySync(options: DirectorySyncOptions) {
         // Its people move to no department, its assignments go, its sub-departments move up.
         await tx.run('UPDATE users SET department_id = NULL WHERE tenant_id = $1 AND department_id = $2', [tenantId, dep.id])
         await tx.run("DELETE FROM profile_bindings WHERE tenant_id = $1 AND target_type = 'department' AND target_id = $2", [tenantId, dep.id])
+        await tx.run("DELETE FROM kb_permissions WHERE tenant_id = $1 AND target_type = 'department' AND target_id = $2", [tenantId, dep.id])
         await tx.run('UPDATE departments SET parent_id = NULL WHERE tenant_id = $1 AND parent_id = $2', [tenantId, dep.id])
         await tx.run('DELETE FROM departments WHERE tenant_id = $1 AND id = $2', [tenantId, dep.id])
       }
-      await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
+      await tx.run('UPDATE tenants SET config_revision = config_revision + 1, kb_revision = kb_revision + 1 WHERE id = $1', [tenantId])
       return planned.users.disable.map(person => person.id)
     })
     store.invalidateCache()
+    if (options.onTopologyChanged !== undefined && (planned.departments.remove.length > 0 || planned.users.update.some(u => u.fields.includes('department')))) {
+      await options.onTopologyChanged()
+    }
     for (const id of disabled) await options.onDisabled(id)
     // Who came, went and came back is part of the audit trail; renames are in the run summary.
     for (const person of planned.users.create) await store.audit({ actorType: 'system', action: 'directory.user.created', target: person.externalId, detail: { source, name: person.name } })

@@ -23,6 +23,8 @@ export interface RetentionConfig {
   requestDays: number
   /** Days of audit events; 0 keeps them. */
   auditDays: number
+  /** Optional enterprise knowledge base housekeeping hook (soft-deleted docs, orphan tmp files, delayed CAS GC). */
+  runKnowledgeRetention?: (now: number) => Promise<void>
 }
 
 export interface RetentionResult {
@@ -65,6 +67,9 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
       return tx.run('DELETE FROM audit_events WHERE tenant_id = $1 AND seq <= $2', [tenantId, last.seq])
     })
     if (audit > 0) await appendAudit(db, tenantId, { actorType: 'system', action: 'audit.pruned', detail: { events: audit, olderThanDays: config.auditDays } })
+  }
+  if (config.runKnowledgeRetention !== undefined) {
+    await config.runKnowledgeRetention(now)
   }
   return { signIn, requests, audit }
 }

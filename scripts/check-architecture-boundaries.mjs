@@ -83,8 +83,12 @@ export function checkArchitectureBoundaries() {
     )
   }
 
-  // 2. Client plugin bundle must stay strictly browser-only with no node:* / electron / Node-side src/pro imports.
-  const clientFiles = collectSourceFiles(join(ROOT_DIR, 'src', 'workbench-plugin', 'client'))
+  // 2. Client plugin bundles must stay strictly browser-only with no node:* / electron / Node-side src/pro imports.
+  const clientFiles = [
+    ...collectSourceFiles(join(ROOT_DIR, 'src', 'workbench-plugin', 'client')),
+    ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'client')),
+    ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'shared')),
+  ]
   const nodeBuiltinRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:node:|electron['"]|(?:fs|path|child_process|crypto|http|https|os|net|tls|worker_threads)['"]|[^'"\n]*\/pro\/(?!brand-mark\.ts['"]))/u
   for (const file of clientFiles) {
     const content = readNormalized(file)
@@ -100,9 +104,18 @@ export function checkArchitectureBoundaries() {
   const hostPluginFiles = [
     ...collectSourceFiles(join(ROOT_DIR, 'src', 'workbench-plugin'))
       .filter((file) => !file.startsWith(workbenchClientDir)),
+    ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host')),
     join(ROOT_DIR, 'src', 'pro', 'enterprise', 'policy-plugin.ts'),
   ]
   const hostForbiddenRe = /(?:(?:from|import|require)\s*(?:\(\s*|\s+)['"]electron['"]|extension\.ts|shell-pages)/u
+  const knowledgeHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host'))
+  const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
+  for (const file of knowledgeHostFiles) {
+    const content = readNormalized(file)
+    if (knowledgeHostForbiddenRe.test(content)) {
+      throw new Error(`Knowledge plugin host must not statically import @deepseek-ai/* or zod: ${file}`)
+    }
+  }
   for (const hostFile of hostPluginFiles) {
     const content = readNormalized(hostFile)
     assert.equal(

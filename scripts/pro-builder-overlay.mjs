@@ -72,6 +72,9 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
     ...(existsSync(join(BUILD_DIR, 'workbench-plugin'))
       ? [{ from: join(BUILD_DIR, 'workbench-plugin'), to: 'workbench-plugin', filter: ['**/*'] }]
       : []),
+    ...(existsSync(join(BUILD_DIR, 'knowledge-plugin'))
+      ? [{ from: join(BUILD_DIR, 'knowledge-plugin'), to: 'knowledge-plugin', filter: ['**/*'] }]
+      : []),
     ...(existsSync(join(BUILD_DIR, 'bundled-plugins'))
       ? [{ from: join(BUILD_DIR, 'bundled-plugins'), to: 'bundled-plugins', filter: ['**/*'] }]
       : []),

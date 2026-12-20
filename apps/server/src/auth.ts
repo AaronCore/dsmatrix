@@ -207,6 +207,57 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     return false
   }
 
+  /** Verify active client session unconditionally; apply idle expiry and touch only when idle policy is enabled. */
+  async function verifyAndTouchDeviceSession(deviceId: string, userId: string, now = Date.now()): Promise<'ok' | 'idle_expired' | 'no_session'> {
+    const row = await store.db.get<{ id: string; user_id: string; created_at: number; last_active_at: number | null; expires_at: number; revoked: number }>(
+      "SELECT id, user_id, created_at, last_active_at, expires_at, revoked FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND user_id = $3 AND kind = 'client' ORDER BY created_at DESC LIMIT 1",
+      [store.tenantId, deviceId, userId],
+    )
+    const policy = await readIdlePolicy()
+    if (row !== undefined) {
+      if (Number(row.revoked) !== 0 || Number(row.expires_at) < now) return 'no_session'
+      if (policy.enabled && isSessionIdleExpired(row.last_active_at, row.created_at, now, policy)) {
+        await expireIdleSession(row.id, row.user_id, 'client')
+        return 'idle_expired'
+      }
+      if (policy.enabled) await touchSession(row.id, row.last_active_at, now)
+      return 'ok'
+    }
+    const legacy = await store.db.all<{ id: string; user_id: string; created_at: number; last_active_at: number | null; expires_at: number }>(
+      "SELECT id, user_id, created_at, last_active_at, expires_at FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND kind = 'client' AND revoked = 0 AND device_id IS NULL AND expires_at >= $3 ORDER BY created_at DESC LIMIT 2",
+      [store.tenantId, userId, now],
+    )
+    const candidate = legacy[0]
+    if (candidate === undefined) return 'no_session'
+    if (policy.enabled && isSessionIdleExpired(candidate.last_active_at, candidate.created_at, now, policy)) {
+      await expireIdleSession(candidate.id, candidate.user_id, 'client')
+      return 'idle_expired'
+    }
+    if (policy.enabled) await touchSession(candidate.id, candidate.last_active_at, now)
+    if (legacy.length === 1) await ensureSessionDevice(candidate.id, deviceId)
+    return 'ok'
+  }
+
+  /** Read-only check used by background sync endpoints; never refreshes last_active_at. */
+  async function isDeviceSessionActive(deviceId: string, userId: string, now = Date.now()): Promise<boolean> {
+    const row = await store.db.get<{ created_at: number; last_active_at: number | null; expires_at: number; revoked: number }>(
+      "SELECT created_at, last_active_at, expires_at, revoked FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND user_id = $3 AND kind = 'client' ORDER BY created_at DESC LIMIT 1",
+      [store.tenantId, deviceId, userId],
+    )
+    if (row !== undefined) {
+      if (Number(row.revoked) !== 0 || Number(row.expires_at) < now) return false
+      const policy = await readIdlePolicy()
+      return !isSessionIdleExpired(row.last_active_at, row.created_at, now, policy)
+    }
+    const session = await store.db.get<{ created_at: number; last_active_at: number | null; expires_at: number }>(
+      "SELECT created_at, last_active_at, expires_at FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND kind = 'client' AND revoked = 0 AND device_id IS NULL ORDER BY created_at DESC LIMIT 1",
+      [store.tenantId, userId],
+    )
+    if (session === undefined || Number(session.expires_at) < now) return false
+    const policy = await readIdlePolicy()
+    return !isSessionIdleExpired(session.last_active_at, session.created_at, now, policy)
+  }
+
   async function startFlow(kind: FlowKind, client?: { redirect: string; state: string; challenge: string }): Promise<Flow> {
     const flow: Flow = {
       id: randomToken(24), kind,
@@ -537,10 +588,13 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         "SELECT id, user_id, expires_at, revoked, revoked_reason, created_at, last_active_at FROM sessions WHERE refresh_hash = $1 AND tenant_id = $2 AND kind = 'client'", [presented, store.tenantId])
       if (session === undefined) {
         // A token rotated away is back: it was copied. End the session for both holders.
-        const reused = await store.db.get<{ id: string; user_id: string }>(
-          "SELECT id, user_id FROM sessions WHERE prev_refresh_hash = $1 AND tenant_id = $2 AND kind = 'client' AND revoked = 0", [presented, store.tenantId])
+        const reused = await store.db.get<{ id: string; user_id: string; device_id: string | null }>(
+          "SELECT id, user_id, device_id FROM sessions WHERE prev_refresh_hash = $1 AND tenant_id = $2 AND kind = 'client' AND revoked = 0", [presented, store.tenantId])
         if (reused !== undefined) {
           await revokeSession(reused.id)
+          if (reused.device_id !== null && reused.device_id !== '') {
+            await store.db.run('DELETE FROM kb_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
+          }
           await store.audit({ actorType: 'system', action: 'session.refresh_reused', actorId: reused.user_id, target: reused.id })
         }
         throw new HttpError(400, 'invalid_grant')
@@ -576,11 +630,15 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     }
   }
 
-  async function logout(refreshToken: string): Promise<void> {
-    const session = await store.db.get<{ id: string; user_id: string }>('SELECT id, user_id FROM sessions WHERE refresh_hash = $1 AND tenant_id = $2', [sha256(refreshToken), store.tenantId])
-    if (session === undefined) return
+  async function logout(refreshToken: string): Promise<{ userId: string; deviceId: string | null } | undefined> {
+    const session = await store.db.get<{ id: string; user_id: string; device_id: string | null }>(
+      'SELECT id, user_id, device_id FROM sessions WHERE refresh_hash = $1 AND tenant_id = $2',
+      [sha256(refreshToken), store.tenantId],
+    )
+    if (session === undefined) return undefined
     await revokeSession(session.id)
     await store.audit({ actorType: 'user', actorId: session.user_id, action: 'logout' })
+    return { userId: session.user_id, deviceId: session.device_id }
   }
 
   async function revokeSession(sessionId: string, reason?: string): Promise<void> {
@@ -758,7 +816,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     setConnectors, signInMethods, callbackUrl, startFlow, flow, redirectTo, callback, devLogin,
     passwordLogin, completePasswordChange, changeOwnPassword,
     issueCode, clientErrorRedirect, token, logout, revokeSession, ensureSessionDevice, revokeDeviceSessions, revokeUserSessions,
-    touchSession, touchDeviceSession, checkClientSessionIdle,
+    touchSession, touchDeviceSession, verifyAndTouchDeviceSession, checkClientSessionIdle, isDeviceSessionActive,
     authenticate, authenticateConsole, authenticateBootstrap, consoleSession, consolePerson, consoleLogout, bootstrapSession, bootstrapValid, bootstrapOpen,
   }
 }

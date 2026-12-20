@@ -64,6 +64,8 @@ function contentSummary(spec) {
   if (skillCount) parts.push(badge('Skill ' + skillCount, 'plain'))
   const mcpCount = (spec.mcp?.length ?? 0) + (spec.mcpLibrary?.length ?? 0)
   if (mcpCount) parts.push(badge('MCP ' + mcpCount, 'plain'))
+  const kbCount = spec.knowledgeLibrary?.length ?? 0
+  if (kbCount) parts.push(badge(tf('知识库 {n}', { n: kbCount }), 'plain'))
   if (spec.agentRuntime) parts.push(badge(t('智能体环境'), 'plain'))
   if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
   return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
@@ -443,8 +445,8 @@ export async function renderDetail(ctx, id, tab = 'config') {
   const isDirty = () => !archived && (stableJson(draft.spec) !== stableJson(saved) || draft.name !== profile.name || draft.description !== (profile.description ?? ''))
   const modelsDirty = () => stableJson(draft.spec.models ?? null) !== stableJson(saved.models ?? null)
   const toolsDirty = () => stableJson(draft.spec.tools ?? null) !== stableJson(saved.tools ?? null)
-  const extensionsDirty = () => stableJson({ p: draft.spec.plugins ?? null, s: draft.spec.skills ?? null, sl: draft.spec.skillLibrary ?? null, m: draft.spec.mcp ?? null, ml: draft.spec.mcpLibrary ?? null })
-    !== stableJson({ p: saved.plugins ?? null, s: saved.skills ?? null, sl: saved.skillLibrary ?? null, m: saved.mcp ?? null, ml: saved.mcpLibrary ?? null })
+  const extensionsDirty = () => stableJson({ p: draft.spec.plugins ?? null, s: draft.spec.skills ?? null, sl: draft.spec.skillLibrary ?? null, m: draft.spec.mcp ?? null, ml: draft.spec.mcpLibrary ?? null, kl: draft.spec.knowledgeLibrary ?? null })
+    !== stableJson({ p: saved.plugins ?? null, s: saved.skills ?? null, sl: saved.skillLibrary ?? null, m: saved.mcp ?? null, ml: saved.mcpLibrary ?? null, kl: saved.knowledgeLibrary ?? null })
   const advancedDirty = () => stableJson({ u: draft.spec.updates ?? null, o: draft.spec.offline ?? null, ar: draft.spec.agentRuntime ?? null })
     !== stableJson({ u: saved.updates ?? null, o: saved.offline ?? null, ar: saved.agentRuntime ?? null })
 
@@ -541,12 +543,13 @@ export async function renderDetail(ctx, id, tab = 'config') {
   if (normalizedTab === 'assign') body = assignTab(ctx, profile, mine, departments, users, devices, reach)
   else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable)
   else if (normalizedTab === 'extensions') {
-    const [librarySkills, libraryMcps, marketData] = await Promise.all([
+    const [librarySkills, libraryMcps, marketData, libraryKbSpaces] = await Promise.all([
       api('GET', '/admin/api/skills').catch(() => []),
       api('GET', '/admin/api/mcps').catch(() => []),
       api('GET', '/admin/api/market').catch(() => null),
+      api('GET', '/admin/api/kb/spaces?includeArchived=0').catch(() => []),
     ])
-    body = extensionsTab(draft, changed, editable, librarySkills, libraryMcps, marketData)
+    body = extensionsTab(draft, changed, editable, librarySkills, libraryMcps, marketData, libraryKbSpaces)
   }
   else if (normalizedTab === 'advanced') body = advancedTab(ctx, profile, users, draft, changed, editable, tab === 'json')
   else {
@@ -919,15 +922,17 @@ function pluginPolicySelect(value, onChange, writable, label = t('分发策略')
   return el
 }
 
-function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps = [], marketData = null) {
+function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps = [], marketData = null, libraryKbSpaces = []) {
   const spec = draft.spec
   const libraryRef = { items: librarySkills }
   const mcpLibraryRef = { items: libraryMcps }
+  const kbLibraryRef = { items: libraryKbSpaces }
   let defaultPolicy = 'seed'
   const host = h('div')
   const redraw = () => { changed(); host.replaceChildren(...sections()) }
   const sections = () => {
     const skillById = new Map(libraryRef.items.map(item => [item.id, item]))
+    const kbById = new Map(kbLibraryRef.items.map(item => [item.id, item]))
     const globalSkills = libraryRef.items.filter(item => item.distribution === 'everyone')
     const globalMcps = mcpLibraryRef.items.filter(item => item.distribution === 'everyone' && item.config?.enabled !== false)
     const unhostedWarnings = pluginRegistryMismatchWarning(spec, marketData)
@@ -1078,10 +1083,111 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
         ], [...(spec.mcpLibrary ?? []).map(name => ({ name, library: true })), ...(spec.mcp ?? [])], { emptyState: h('p', { class: 'faint' }, t('暂无场景包专属 MCP')) }),
       ].filter(Boolean),
     }),
+    // knowledge library
+    panel({
+      title: t('知识库'),
+      description: t('命中此场景包的成员自动获得对应知识空间的访问与自动同步权限'),
+      actions: writable ? [
+        button(t('从知识库选择'), { kind: 'small', iconName: 'folder', onclick: () => pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) }),
+      ] : [],
+      body: [
+        (spec.knowledgeLibrary ?? []).length > 0 && table([
+          { label: t('知识空间 / 目录'), cell: entry => {
+            const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+            return h('div', {},
+              h('a', { class: 'cell-title', href: '#/knowledge/' + encodeURIComponent(ref.spaceId) }, kbById.get(ref.spaceId)?.name ?? ref.spaceId),
+              h('div', { class: 'cell-sub mono' }, ref.pathPrefix ? `${kbById.get(ref.spaceId)?.slug ?? ref.spaceId} / ${ref.pathPrefix}` : kbById.get(ref.spaceId)?.slug ?? ref.spaceId))
+          } },
+          { label: t('状态'), cell: entry => {
+            const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+            return badge(kbById.has(ref.spaceId) ? t('自动同步') : t('库中已归档或删除'), kbById.has(ref.spaceId) ? 'plain' : 'warn')
+          } },
+          { label: '', className: 'right', cell: entry => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: t('移除'), onclick: () => {
+            const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+            spec.knowledgeLibrary = spec.knowledgeLibrary.filter(item => {
+              const current = typeof item === 'string' ? { spaceId: item, pathPrefix: '' } : item
+              return current.spaceId !== ref.spaceId || (current.pathPrefix ?? '') !== (ref.pathPrefix ?? '')
+            })
+            if (spec.knowledgeLibrary.length === 0) delete spec.knowledgeLibrary
+            redraw()
+          } }) },
+        ], spec.knowledgeLibrary ?? []),
+        (spec.knowledgeLibrary ?? []).length === 0 && h('p', { class: 'muted' }, t('暂无场景包关联知识库')),
+      ],
+    }),
     ]
   }
   host.replaceChildren(...sections())
   return host
+}
+
+async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
+  const list = await api('GET', '/admin/api/kb/spaces?includeArchived=0')
+  kbLibraryRef.items = list
+  const docsBySpace = new Map(await Promise.all(list.map(async (space) => [space.id, await api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/documents').catch(() => [])])))
+  const refOf = (entry) => typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+  const keyOf = (entry) => { const ref = refOf(entry); return ref.spaceId + '\0' + (ref.pathPrefix ?? '').toLowerCase() }
+  const chosen = new Set((spec.knowledgeLibrary ?? []).map(keyOf))
+  const initial = new Set(chosen)
+  let query = ''
+  const picked = await openDialog({
+    title: t('从知识库选择'),
+    wide: true,
+    isDirty: () => !sameMembers(chosen, initial),
+    build: (close) => {
+      const listHost = h('div', { class: 'preset-picker-list' })
+      const drawList = () => {
+        const q = query.trim().toLowerCase()
+        const matched = list.filter(item => q === ''
+          || item.name.toLowerCase().includes(q)
+          || item.slug.toLowerCase().includes(q)
+          || (item.description ?? '').toLowerCase().includes(q))
+        if (matched.length === 0) {
+          listHost.replaceChildren(h('p', { class: 'muted' }, t('没有匹配的知识空间')))
+          return
+        }
+        const options = matched.flatMap(item => {
+          const folders = new Set([''])
+          for (const doc of docsBySpace.get(item.id) ?? []) {
+            const parts = doc.relPath.split('/')
+            for (let i = 1; i < parts.length; i += 1) folders.add(parts.slice(0, i).join('/'))
+          }
+          return [...folders].sort().map(pathPrefix => ({ item, pathPrefix }))
+        })
+        listHost.replaceChildren(h('div', { class: 'checks' }, options.map(({ item, pathPrefix }) => {
+          const key = item.id + '\0' + pathPrefix.toLowerCase()
+          return h('label', { class: 'check' + (chosen.has(key) ? ' on' : '') },
+          h('input', { type: 'checkbox', checked: chosen.has(key), onchange: (event) => {
+            if (event.target.checked) chosen.add(key); else chosen.delete(key)
+            event.target.closest('.check').classList.toggle('on', event.target.checked)
+          } }),
+          h('div', {},
+            h('div', { class: 'check-title title-line' }, item.name, pathPrefix ? h('span', { class: 'mono' }, ' / ' + pathPrefix) : '', badge(item.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), 'plain')),
+            item.description && h('div', { class: 'check-desc' }, item.description),
+            h('div', { class: 'cell-sub mono' }, item.slug + ' / ' + tf('{n} 个文件', { n: item.fileCount }))))
+        })))
+      }
+      drawList()
+      return {
+        body: list.length === 0
+          ? empty({ iconName: 'folder', title: t('暂无知识空间'), text: t('请先在知识库中创建空间，再在此按场景包关联下发'), action: h('a', { class: 'btn', href: '#/knowledge', onclick: () => close() }, t('前往知识库')) })
+          : [
+            h('p', { class: 'muted' }, t('勾选的知识空间将按引用随此场景包自动同步给命中成员')),
+            h('div', { class: 'preset-picker-bar' }, searchBox(t('搜索知识空间（名称、标识、简介）'), (value) => { query = value; drawList() })),
+            listHost,
+          ],
+        actions: list.length === 0 ? [] : [button(t('取消'), { onclick: () => close() }), button(t('确定'), { kind: 'primary', onclick: () => close(true) })],
+      }
+    },
+  })
+  if (!picked) return
+  const refs = [...chosen].map(key => {
+    const [spaceId, pathPrefix = ''] = key.split('\0')
+    return pathPrefix === '' ? spaceId : { spaceId, pathPrefix }
+  })
+  if (refs.length > 0) spec.knowledgeLibrary = refs
+  else delete spec.knowledgeLibrary
+  redraw()
 }
 
 async function pickSkillFromLibrary(spec, libraryRef, redraw) {

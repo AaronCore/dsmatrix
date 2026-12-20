@@ -41,6 +41,10 @@ import {
 } from './preset-skills-catalog.ts'
 import { startRetention } from './retention.ts'
 import { createClientReleaseStore, type ClientReleaseStore } from './client-releases.ts'
+import {
+  classifyPreview, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_TOKEN_PREFIX,
+  matchesIfNoneMatch, normalizeRelPath, type KbPermissionInput,
+} from './knowledge-store.ts'
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
 import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { installProxy, PROXY_PREFIX } from './proxy.ts'
@@ -320,6 +324,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   const market = createMarket(db, store.tenantId, config, fetchImpl, sealer)
   const runtimePacks = createRuntimePackStore(db, store.tenantId, config)
   const clientReleases = createClientReleaseStore(db, store.tenantId, config, () => store.invalidateCache())
+  const knowledgeStore = createKnowledgeStore(store, config, sealer)
   await market.sealMcpConfigsAtRest()
   const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments())
   const composer = createComposer(
@@ -332,6 +337,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       ? async () => ({ models: await metering.models(), upstreams: await metering.upstreams() })
       : undefined,
     () => clientReleases.publishedVersion(),
+    knowledgeStore,
   )
   const router = createRouter()
   /** The server's own address, named on browser pages so people can see who serves them. */
@@ -339,9 +345,16 @@ export async function createApp(options: AppOptions): Promise<App> {
   const secureCookies = config.publicUrl.startsWith('https:')
   /** Ends waiting long polls before the database closes. */
   let shuttingDown = false
-  const stopRetention = startRetention(db, store.tenantId, config.retention)
+  const stopRetention = startRetention(db, store.tenantId, {
+    ...config.retention,
+    runKnowledgeRetention: (now) => knowledgeStore.runRetention(now).then(() => undefined),
+  })
   let directory: DirectorySync | undefined = initialIdentity.directory === undefined ? undefined
-    : createDirectorySync({ db, store, connector: initialIdentity.directory, config: config.directorySync, onDisabled: userId => offboard(userId) })
+    : createDirectorySync({
+      db, store, connector: initialIdentity.directory, config: config.directorySync,
+      onDisabled: userId => offboard(userId),
+      onTopologyChanged: async () => { await knowledgeStore.pruneUnauthorizedSubscriptions() },
+    })
   directory?.start()
 
   // Identity reloads and writes are serialised as one critical section. Without
@@ -359,7 +372,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     const next = createIdentitySources(effectiveIdentityConfig(), fetchImpl)
     auth.setConnectors(next.signIn)
     directory = next.directory === undefined ? undefined
-      : createDirectorySync({ db, store, connector: next.directory, config: config.directorySync, onDisabled: userId => offboard(userId) })
+      : createDirectorySync({
+        db, store, connector: next.directory, config: config.directorySync,
+        onDisabled: userId => offboard(userId),
+        onTopologyChanged: async () => { await knowledgeStore.pruneUnauthorizedSubscriptions() },
+      })
     if (startTimer) directory?.start()
   }
 
@@ -411,7 +428,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   function crossSiteDownload(req: { method?: string; headers: Record<string, string | string[] | undefined> }, pathname: string): boolean {
     const method = (req.method ?? 'GET').toUpperCase()
     if (method !== 'GET' && method !== 'HEAD') return false
-    if (pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
+    const isKbDownload = /^\/admin\/api\/kb\/(?:documents\/[^/]+\/(?:download|preview)|submissions\/[^/]+\/(?:download|preview))$/.test(pathname)
+    if (!isKbDownload && pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
     const site = req.headers['sec-fetch-site']
     return typeof site === 'string' && site === 'cross-site'
   }
@@ -425,9 +443,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     return Number.isInteger(version) && version >= 1 && version <= 99 ? version : fallback
   }
 
-  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8. Older clients reject unknown keys. */
-  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean } {
-    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8 }
+  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8; enterprise knowledge base in protocol 9. Older clients reject unknown keys. */
+  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean; knowledge: boolean } {
+    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8, knowledge: protocol >= 9 }
   }
 
   router.get(API.discovery, async ({ req, res }) => {
@@ -571,7 +589,10 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.logout, async ({ req, res }) => {
-    await auth.logout((await readForm(req)).get('refresh_token') ?? '')
+    const loggedOut = await auth.logout((await readForm(req)).get('refresh_token') ?? '')
+    if (loggedOut?.deviceId !== undefined && loggedOut.deviceId !== null && loggedOut.deviceId !== '') {
+      await knowledgeStore.revokeDeviceToken(loggedOut.deviceId)
+    }
     sendJson(res, 200, { ok: true })
   })
 
@@ -813,6 +834,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (outcome.kind === 'enrolled') {
       for (const victimId of outcome.evictedIds) {
         await composer.revokeDeviceKey(victimId)
+        await knowledgeStore.revokeDeviceToken(victimId)
         await store.audit({
           actorType: 'system',
           actorId: person.id,
@@ -832,6 +854,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await db.run("UPDATE devices SET status = 'left', last_seen_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'active'",
       [Date.now(), store.tenantId, deviceId])
     await composer.revokeDeviceKey(deviceId)
+    await knowledgeStore.revokeDeviceToken(deviceId)
     await store.audit({ actorType: 'device', actorId: person.id, action: 'device.left', target: deviceId })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -893,6 +916,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (updated === 0) throw new HttpError(404, 'device_not_found')
     await auth.revokeDeviceSessions(targetId, 'device_revoked')
     await composer.revokeDeviceKey(targetId)
+    await knowledgeStore.revokeDeviceToken(targetId)
     await store.audit({ actorType: 'user', actorId: person.id, action: 'device.self_revoked', target: targetId, detail: { fromDevice: deviceId } })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -926,36 +950,41 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { person, deviceId, sessionId, protocol } = await device(ctx)
     const deadline = Date.now() + 50_000
     let closed = false
-    let previous: { revision: number; marketBucket: number; keyCreatedAt: number | null; fingerprint: string | undefined } | undefined
+    let previous: { revision: number; kbRevision: number; marketBucket: number; keyCreatedAt: number | null; kbTokenHash: string | null; fingerprint: string | undefined } | undefined
+    const trackKb = protocol >= 9
     ctx.res.on('close', () => { closed = true })
     for (;;) {
       if (shuttingDown) { if (!ctx.res.headersSent) sendJson(ctx.res, 503, { error: 'shutting_down' }); return }
       const row = await db.get<{
         revision: number
+        kb_revision: number
         idle_timeout_enabled: number
         idle_timeout_minutes: number
         device_status: string | null
         served_fingerprint: string | null
         person_status: string | null
         key_created_at: number | null
+        kb_token_hash: string | null
         session_revoked: number | null
         session_expires_at: number | null
         session_created_at: number | null
         session_last_active_at: number | null
       }>(
-        `SELECT t.config_revision AS revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
+        `SELECT t.config_revision AS revision, t.kb_revision AS kb_revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
           d.status AS device_status, d.served_fingerprint,
-          u.status AS person_status, k.created_at AS key_created_at,
+          u.status AS person_status, k.created_at AS key_created_at, kt.token_hash AS kb_token_hash,
           s.revoked AS session_revoked, s.expires_at AS session_expires_at,
           s.created_at AS session_created_at, s.last_active_at AS session_last_active_at
         FROM tenants t
         LEFT JOIN devices d ON d.id = $2 AND d.tenant_id = t.id
         LEFT JOIN users u ON u.id = $3 AND u.tenant_id = t.id
         LEFT JOIN device_keys k ON k.tenant_id = t.id AND k.device_id = d.id AND k.gateway = $4
+        LEFT JOIN kb_device_tokens kt ON kt.tenant_id = t.id AND kt.device_id = d.id
         LEFT JOIN sessions s ON s.id = $5 AND s.tenant_id = t.id
         WHERE t.id = $1`,
         [store.tenantId, deviceId, person.id, config.gateway.kind, sessionId])
       const revision = row?.revision ?? 0
+      const kbRevision = trackKb ? Number(row?.kb_revision ?? 0) : 0
       const now = Date.now()
       const idleEnabled = Number(row?.idle_timeout_enabled ?? 0) !== 0
       const idleTimeoutMs = Math.max(15, Number(row?.idle_timeout_minutes ?? 120) || 120) * 60_000
@@ -973,9 +1002,20 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (row?.device_status === 'active' && row.person_status === 'active' && sessionValid) {
         const marketBucket = market.tokenBucket()
         const keyCreatedAt = row.key_created_at
-        if (previous === undefined || previous.revision !== revision || previous.marketBucket !== marketBucket || previous.keyCreatedAt !== keyCreatedAt) {
+        const kbTokenHash = trackKb ? (row.kb_token_hash ?? null) : null
+        if (
+          previous === undefined
+          || previous.revision !== revision
+          || previous.kbRevision !== kbRevision
+          || previous.marketBucket !== marketBucket
+          || previous.keyCreatedAt !== keyCreatedAt
+          || previous.kbTokenHash !== kbTokenHash
+        ) {
+          if (previous !== undefined && (previous.revision !== revision || previous.kbRevision !== kbRevision)) {
+            store.invalidateTenantCache()
+          }
           const expected = await composer.expected([{ id: deviceId, user_id: person.id, protocol }])
-          previous = { revision, marketBucket, keyCreatedAt, fingerprint: expected.get(deviceId) }
+          previous = { revision, kbRevision, marketBucket, keyCreatedAt, kbTokenHash, fingerprint: expected.get(deviceId) }
         }
         changed = previous.fingerprint !== row.served_fingerprint
       }
@@ -999,7 +1039,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.changePassword, async (ctx) => {
-    const { person, sessionId, body: payload } = await device(ctx, { touchActivity: true })
+    const { person, deviceId, sessionId, body: payload } = await device(ctx, { touchActivity: true })
     const body = payload as { currentPassword?: unknown; newPassword?: unknown }
     if (typeof body.currentPassword !== 'string' || typeof body.newPassword !== 'string') {
       throw new HttpError(400, 'invalid_password_payload')
@@ -1007,7 +1047,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     const revokedDevices = await auth.changeOwnPassword(person.id, body.currentPassword, body.newPassword, sessionId)
     for (const revokedDeviceId of revokedDevices) {
       await composer.revokeDeviceKey(revokedDeviceId)
+      await knowledgeStore.revokeDeviceToken(revokedDeviceId)
     }
+    await knowledgeStore.revokeOtherUserTokens(person.id, deviceId)
     sendJson(ctx.res, 200, { ok: true })
   })
 
@@ -1463,13 +1505,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get('/admin/api/navigation', async (ctx) => {
     const current = await admin(ctx, false)
     const count = async (sql: string): Promise<number> => Number((await db.get<{ n: number }>(sql, [store.tenantId]))?.n ?? 0)
-    const [payload, members, devices, profiles] = await Promise.all([
+    const [payload, members, devices, profiles, kbPendingSubmissions] = await Promise.all([
       adminMe(current),
       count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND status = 'active'"),
       count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'"),
       count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL'),
+      knowledgeStore.pendingSubmissionCount(),
     ])
-    sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles } })
+    sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions } })
   })
   router.patch('/admin/api/organization', async (ctx) => {
     const me = await admin(ctx)
@@ -1588,6 +1631,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     for (const revokedDeviceId of revokedDevices) {
       await composer.revokeDeviceKey(revokedDeviceId)
     }
+    await knowledgeStore.revokeUserTokens(me.id)
     sendJson(ctx.res, 200, { ok: true })
   })
 
@@ -1643,6 +1687,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await store.setUserPassword(id, await hashPassword(strength.value), mustChange)
     await auth.revokeUserSessions(id)
     await composer.revokeGatewayKey(id)
+    await knowledgeStore.revokeUserTokens(id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'user.password_reset', target: id, detail: { mustChangePassword: mustChange } })
     sendJson(ctx.res, 200, (await store.user(id)) ?? person)
   })
@@ -1703,7 +1748,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const person = mutatesAdminAccess ? await mutateIdentity(applyUserPatch) : await applyUserPatch()
     const emailChanged = patch.email !== undefined && patch.email !== before.email
-    if (emailChanged) await auth.revokeUserSessions(person.id)
+    if (emailChanged) {
+      await auth.revokeUserSessions(person.id)
+      await knowledgeStore.revokeUserTokens(person.id)
+    }
+    if (patch.departmentId !== undefined && patch.departmentId !== before.department_id) {
+      await knowledgeStore.pruneUnauthorizedSubscriptions(undefined, { userId: person.id })
+    }
     if (patch.status === 'disabled') await offboard(person.id)
     const { attributes: nextAttrs, ...auditPatch } = patch
     await store.audit({
@@ -1725,6 +1776,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   async function offboard(userId: string): Promise<void> {
     await auth.revokeUserSessions(userId)
     await composer.revokeGatewayKey(userId)
+    await knowledgeStore.revokeUserTokens(userId)
+    await db.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
     await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'", [store.tenantId, userId])
   }
 
@@ -1990,7 +2043,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await admin(ctx, false)
     const person = await store.user(ctx.params['id'] ?? '')
     if (person === undefined) throw new HttpError(404, 'user_not_found')
-    const state = await composer.compose(person)
+    const state = await composer.compose(person, undefined, composeCapabilities(PROTOCOL_VERSION))
     if (state.credentials !== undefined) state.credentials = Object.fromEntries(Object.keys(state.credentials).map(name => [name, MCP_SECRET_MASK]))
     if (state.mcp !== undefined) state.mcp = state.mcp.map(redactMcpConfig)
     await sendJsonCompressed(ctx.req, ctx.res, 200, state)
@@ -2076,6 +2129,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await auth.revokeDeviceSessions(id, 'device_revoked')
     // The device's gateway key stops working now, wherever a copy of it went.
     await composer.revokeDeviceKey(id)
+    await knowledgeStore.revokeDeviceToken(id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'device.revoked', target: id })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -3881,6 +3935,740 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   installProxy(router, store, config, fetchImpl, metering, auth)
   installMcpProxy(router, store, config, fetchImpl, metering, market, auth)
+
+  // ---------- enterprise knowledge base API (client + console) ----------
+
+  function truncateAuditTarget(target: string): string {
+    return target.length > 200 ? target.slice(0, 200) : target
+  }
+
+  async function authenticateKnowledgeToken(ctx: Context, touchActivity: boolean): Promise<{ deviceId: string; userId: string; person: User }> {
+    const raw = bearer(ctx.req)
+    if (raw === undefined || !raw.startsWith(KB_TOKEN_PREFIX)) {
+      throw new HttpError(401, 'unauthorized', 'valid knowledge base token required')
+    }
+    const authResult = await knowledgeStore.authenticateToken(raw)
+    if (authResult === undefined) {
+      throw new HttpError(401, 'unauthorized', 'knowledge base token invalid or revoked')
+    }
+    if (touchActivity) {
+      const status = await auth.verifyAndTouchDeviceSession(authResult.deviceId, authResult.userId)
+      if (status !== 'ok') {
+        await store.audit({ actorType: 'device', actorId: authResult.userId, action: 'kb.access.denied', target: truncateAuditTarget(ctx.url.pathname), detail: { reason: status } })
+        throw new HttpError(401, status === 'idle_expired' ? 'session_idle_expired' : 'unauthorized')
+      }
+    } else {
+      const active = await auth.isDeviceSessionActive(authResult.deviceId, authResult.userId)
+      if (!active) {
+        await store.audit({ actorType: 'device', actorId: authResult.userId, action: 'kb.access.denied', target: truncateAuditTarget(ctx.url.pathname), detail: { reason: 'session_inactive' } })
+        throw new HttpError(401, 'unauthorized', 'device session expired or idle')
+      }
+    }
+    return authResult
+  }
+
+  function parseExpectedVersionHeader(ctx: Context): number | undefined {
+    const raw = decodeKbHeader(ctx.req.headers['x-kb-expected-version']) ?? ctx.url.searchParams.get('expectedVersion') ?? undefined
+    if (raw === undefined || raw.trim() === '') return undefined
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed)) throw new HttpError(400, 'invalid_expected_version')
+    const parsed = Number(trimmed)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) throw new HttpError(400, 'invalid_expected_version')
+    return parsed
+  }
+
+  function parseTagsHeader(ctx: Context): string[] | undefined {
+    const raw = decodeKbHeader(ctx.req.headers['x-kb-tags'])
+    if (raw === undefined) return undefined
+    let parsed: unknown
+    let isJson = false
+    try {
+      parsed = JSON.parse(raw) as unknown
+      isJson = true
+    } catch {
+      parsed = undefined
+    }
+    if (isJson) return knowledgeStore.normalizeTags(parsed)
+    return knowledgeStore.normalizeTags(raw.split(','))
+  }
+
+  async function serveDocumentPreview(ctx: Context, digest: string, relPath: string): Promise<void> {
+    const { head, size } = await knowledgeStore.readBlobHead(digest, 32)
+    const classified = classifyPreview(relPath, head, size)
+    if (classified === undefined) {
+      throw new HttpError(415, 'kb_preview_unsupported', 'inline preview is not supported for this file type or size')
+    }
+    await knowledgeStore.streamBlob(ctx.req, ctx.res, digest, {
+      contentType: classified.contentType,
+      frameOptions: classified.frameOptions,
+      csp: classified.csp,
+      ...(classified.maxBytes !== undefined ? { maxBytes: classified.maxBytes } : {}),
+    })
+  }
+
+  function formatDocAdmin(doc: {
+    id: string; space_id: string; rel_path: string; title: string; mime_type: string; sha256: string;
+    size_bytes: number; current_version: number; tags: string; summary: string | null;
+    created_by: string | null; updated_by: string | null; created_at: number; updated_at: number; deleted_at: number | null;
+  }) {
+    return {
+      id: doc.id,
+      spaceId: doc.space_id,
+      relPath: doc.rel_path,
+      title: doc.title,
+      mimeType: doc.mime_type,
+      sha256: doc.sha256,
+      sizeBytes: Number(doc.size_bytes),
+      currentVersion: Number(doc.current_version),
+      tags: knowledgeStore.parseTags(doc.tags),
+      summary: doc.summary,
+      createdBy: doc.created_by,
+      updatedBy: doc.updated_by,
+      createdAt: Number(doc.created_at),
+      updatedAt: Number(doc.updated_at),
+      deletedAt: doc.deleted_at === null ? null : Number(doc.deleted_at),
+    }
+  }
+
+  // Client plugin API (/v1/knowledge/*)
+  router.get(API.knowledgeSpaces, async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const spaces = await knowledgeStore.resolveUserSpaces(person)
+    sendJson(ctx.res, 200, { spaces })
+  })
+
+  router.put(API.knowledgeSpaces + '/:spaceId/subscription', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    let space
+    try {
+      space = await knowledgeStore.setSubscription(person, spaceId, true)
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) {
+        await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'subscription_forbidden' } })
+      }
+      throw error
+    }
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.subscription.added', target: spaceId })
+    sendJson(ctx.res, 200, space)
+  })
+
+  router.delete(API.knowledgeSpaces + '/:spaceId/subscription', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    let space
+    try {
+      space = await knowledgeStore.setSubscription(person, spaceId, false)
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) {
+        await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'subscription_forbidden' } })
+      }
+      throw error
+    }
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.subscription.removed', target: spaceId })
+    sendJson(ctx.res, 200, space)
+  })
+
+  router.get(API.knowledgeSpaces + '/:spaceId/manifest', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    try {
+      await knowledgeStore.requireSpaceAccess(person, spaceId, 'read')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'manifest_forbidden' } })
+      throw error
+    }
+    const manifest = await knowledgeStore.buildManifest(spaceId, person)
+    const etag = `W/"${manifest.manifestHash}"`
+    if (matchesIfNoneMatch(ctx.req.headers['if-none-match'], etag)) {
+      ctx.res.writeHead(304, { etag, 'cache-control': 'no-store' })
+      ctx.res.end()
+      return
+    }
+    ctx.res.setHeader('etag', etag)
+    await sendJsonCompressed(ctx.req, ctx.res, 200, manifest)
+  })
+
+  router.get(API.knowledgeBlobs + '/:sha256', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const digest = ctx.params['sha256'] ?? ''
+    const allowed = await knowledgeStore.canReadBlob(person, digest)
+    if (!allowed) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(digest), detail: { reason: 'blob_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'access to blob denied')
+    }
+    await knowledgeStore.streamBlob(ctx.req, ctx.res, digest, {
+      contentType: 'application/octet-stream',
+    })
+  })
+
+  router.post(API.knowledgeSpaces + '/:spaceId/documents', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const relPath = decodeKbHeader(ctx.req.headers['x-kb-rel-path']) ?? ctx.url.searchParams.get('relPath') ?? ''
+    try {
+      await knowledgeStore.assertPathPermission(person, spaceId, relPath, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      ctx.req.resume()
+      throw error
+    }
+    normalizeRelPath(relPath)
+    await knowledgeStore.assertSpaceWritable(spaceId)
+    const title = decodeKbHeader(ctx.req.headers['x-kb-title']) ?? ctx.url.searchParams.get('title') ?? undefined
+    const note = decodeKbHeader(ctx.req.headers['x-kb-note']) ?? ctx.url.searchParams.get('note') ?? undefined
+    const summary = decodeKbHeader(ctx.req.headers['x-kb-summary']) ?? undefined
+    const tags = parseTagsHeader(ctx)
+    const expectedVersion = parseExpectedVersionHeader(ctx)
+    const staged = await knowledgeStore.stageStreamToTemp(ctx.req)
+    try {
+      const { document, created } = await knowledgeStore.saveUploadedDocument({
+        spaceId,
+        relPath,
+        ...(title !== undefined ? { title } : {}),
+        ...(note !== undefined ? { changeNote: note } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        staged,
+        actorId: person.id,
+        bumpRevision: true,
+      })
+      await store.audit({
+        actorType: 'user',
+        actorId: person.id,
+        action: created ? 'kb.document.uploaded' : 'kb.document.updated',
+        target: document.id,
+        detail: { spaceId, relPath: document.rel_path, version: Number(document.current_version), sizeBytes: staged.sizeBytes },
+      })
+      sendJson(ctx.res, created ? 201 : 200, formatDocAdmin(document))
+    } finally {
+      await knowledgeStore.cleanupStagedBlob(staged)
+    }
+  })
+
+  router.patch(API.knowledgeSpaces + '/:spaceId/documents/:docId', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const docId = ctx.params['docId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const existing = await knowledgeStore.getDocument(docId)
+    if (existing === undefined || existing.document.space_id !== spaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    try {
+      await knowledgeStore.assertPathPermission(person, spaceId, existing.document.rel_path, 'maintain')
+      if (body['relPath'] !== undefined) await knowledgeStore.assertPathPermission(person, spaceId, body['relPath'], 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      throw error
+    }
+    const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isSafeInteger(body['expectedVersion']) && body['expectedVersion'] >= 0
+      ? body['expectedVersion']
+      : undefined
+    const { document, moved } = await knowledgeStore.updateDocument({
+      docId,
+      spaceId,
+      ...(body['relPath'] !== undefined ? { relPath: body['relPath'] } : {}),
+      ...(body['title'] !== undefined ? { title: body['title'] } : {}),
+      ...(body['tags'] !== undefined ? { tags: body['tags'] } : {}),
+      ...(body['summary'] !== undefined ? { summary: body['summary'] } : {}),
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      actorId: person.id,
+    })
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: moved ? 'kb.document.moved' : 'kb.document.updated',
+      target: document.id,
+      detail: { spaceId, relPath: document.rel_path },
+    })
+    sendJson(ctx.res, 200, formatDocAdmin(document))
+  })
+
+  router.delete(API.knowledgeSpaces + '/:spaceId/documents/:docId', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const docId = ctx.params['docId'] ?? ''
+    const existing = await knowledgeStore.getDocument(docId)
+    if (existing === undefined || existing.document.space_id !== spaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    try {
+      await knowledgeStore.assertPathPermission(person, spaceId, existing.document.rel_path, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      throw error
+    }
+    const expectedVersion = parseExpectedVersionHeader(ctx)
+    const deleted = await knowledgeStore.deleteDocument(docId, spaceId, expectedVersion)
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.document.deleted',
+      target: deleted.id,
+      detail: { spaceId, relPath: deleted.rel_path },
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.get(API.knowledgeSubmissions, async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const submissions = await knowledgeStore.listSubmissions({ userId: person.id })
+    sendJson(ctx.res, 200, { submissions })
+  })
+
+  router.post(API.knowledgeSubmissions, async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = decodeKbHeader(ctx.req.headers['x-kb-space-id']) ?? ctx.url.searchParams.get('spaceId') ?? ''
+    const relPath = decodeKbHeader(ctx.req.headers['x-kb-rel-path']) ?? ctx.url.searchParams.get('relPath') ?? ''
+    const title = decodeKbHeader(ctx.req.headers['x-kb-title']) ?? ctx.url.searchParams.get('title') ?? undefined
+    const note = decodeKbHeader(ctx.req.headers['x-kb-note']) ?? ctx.url.searchParams.get('note') ?? undefined
+    let precheck: { remainingUserBytes: number }
+    try {
+      precheck = await knowledgeStore.precheckSubmission(person, spaceId, relPath)
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) {
+        await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: error.code } })
+      }
+      ctx.req.resume()
+      throw error
+    }
+    const staged = await knowledgeStore.stageStreamToTemp(ctx.req, {
+      maxBytes: precheck.remainingUserBytes,
+      errorCode: 'kb_submission_limit',
+    })
+    try {
+      const created = await knowledgeStore.createSubmission({
+        person,
+        spaceId,
+        relPath,
+        ...(title !== undefined ? { title } : {}),
+        ...(note !== undefined ? { note } : {}),
+        staged,
+      })
+      await store.audit({
+        actorType: 'user',
+        actorId: person.id,
+        action: 'kb.submission.created',
+        target: created.id,
+        detail: { spaceId, relPath: created.rel_path, sizeBytes: staged.sizeBytes },
+      })
+      sendJson(ctx.res, 201, {
+        id: created.id,
+        userId: created.user_id,
+        spaceId: created.space_id,
+        relPath: created.rel_path,
+        title: created.title,
+        mimeType: created.mime_type,
+        sha256: created.sha256,
+        sizeBytes: Number(created.size_bytes),
+        status: created.status,
+        ...(created.note !== null ? { note: created.note } : {}),
+        createdAt: new Date(Number(created.created_at)).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      })
+    } finally {
+      await knowledgeStore.cleanupStagedBlob(staged)
+    }
+  })
+
+  router.get(API.knowledgeSpaces + '/:spaceId/submissions', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    try {
+      await knowledgeStore.requireSpaceAccess(person, spaceId, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      throw error
+    }
+    const status = ctx.url.searchParams.get('status') ?? undefined
+    const access = await knowledgeStore.requireSpaceAccess(person, spaceId, 'maintain')
+    const submissions = await knowledgeStore.listSubmissions({ spaceId, ...(status !== undefined ? { status } : {}), pathPrefixes: access.maintainPrefixes })
+    sendJson(ctx.res, 200, { submissions })
+  })
+
+  router.post(API.knowledgeSubmissions + '/:id/review', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const submissionId = ctx.params['id'] ?? ''
+    const existing = await knowledgeStore.getSubmission(submissionId)
+    if (existing === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    try {
+      await knowledgeStore.assertPathPermission(person, existing.space_id, existing.rel_path, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: submissionId, detail: { reason: 'review_forbidden' } })
+      throw error
+    }
+    const body = await readJsonObject(ctx.req)
+    const decision = body['decision'] === 'approve' ? 'approve' : body['decision'] === 'reject' ? 'reject' : undefined
+    if (decision === undefined) throw new HttpError(400, 'invalid_review_decision', 'decision must be approve or reject')
+    const reviewNote = typeof body['reviewNote'] === 'string' ? body['reviewNote'] : undefined
+    const result = await knowledgeStore.reviewSubmission({
+      submissionId,
+      decision,
+      ...(reviewNote !== undefined ? { reviewNote } : {}),
+      reviewerId: person.id,
+      expectedSpaceId: existing.space_id,
+    })
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: decision === 'approve' ? 'kb.submission.approved' : 'kb.submission.rejected',
+      target: submissionId,
+      detail: { spaceId: existing.space_id, relPath: existing.rel_path },
+    })
+    sendJson(ctx.res, 200, {
+      id: result.submission.id,
+      status: result.submission.status,
+      ...(result.document !== undefined ? { document: formatDocAdmin(result.document) } : {}),
+    })
+  })
+
+  // Admin console API (/admin/api/kb/*)
+  router.get('/admin/api/kb/quota', async (ctx) => {
+    await admin(ctx, false)
+    sendJson(ctx.res, 200, await knowledgeStore.quotaInfo())
+  })
+
+  router.patch('/admin/api/kb/quota', async (ctx) => {
+    const me = await admin(ctx)
+    const body = await readJsonObject(ctx.req)
+    const patch: { quotaBytes?: number | null; maxFileBytes?: number | null } = {}
+    if (body['quotaBytes'] === null || typeof body['quotaBytes'] === 'number') patch.quotaBytes = body['quotaBytes']
+    if (body['maxFileBytes'] === null || typeof body['maxFileBytes'] === 'number') patch.maxFileBytes = body['maxFileBytes']
+    const quota = await knowledgeStore.updateQuota(patch)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.quota.updated', detail: { quotaBytes: quota.quotaBytes, maxFileBytes: quota.maxFileBytes } })
+    sendJson(ctx.res, 200, quota)
+  })
+
+  router.get('/admin/api/kb/spaces', async (ctx) => {
+    await admin(ctx, false)
+    const includeArchived = ctx.url.searchParams.get('includeArchived') !== '0'
+    sendJson(ctx.res, 200, await knowledgeStore.listSpacesAdmin(includeArchived))
+  })
+
+  router.post('/admin/api/kb/spaces', async (ctx) => {
+    const me = await admin(ctx)
+    const body = await readJsonObject(ctx.req)
+    const created = await knowledgeStore.createSpace({
+      slug: body['slug'],
+      name: body['name'],
+      description: body['description'],
+      syncPolicy: body['syncPolicy'],
+      allowContributions: body['allowContributions'],
+    }, me.id)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name } })
+    const all = await knowledgeStore.listSpacesAdmin(true)
+    sendJson(ctx.res, 201, all.find(s => s.id === created.id) ?? created)
+  })
+
+  router.get('/admin/api/kb/spaces/:id', async (ctx) => {
+    await admin(ctx, false)
+    const spaceId = ctx.params['id'] ?? ''
+    const all = await knowledgeStore.listSpacesAdmin(true)
+    const space = all.find(s => s.id === spaceId)
+    if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const permissions = await knowledgeStore.listPermissions(spaceId)
+    sendJson(ctx.res, 200, {
+      ...space,
+      permissions: permissions.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })),
+    })
+  })
+
+  router.patch('/admin/api/kb/spaces/:id', async (ctx) => {
+    const me = await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const updated = await knowledgeStore.updateSpace(spaceId, {
+      ...(body['name'] !== undefined ? { name: body['name'] } : {}),
+      ...(body['description'] !== undefined ? { description: body['description'] } : {}),
+      ...(body['syncPolicy'] !== undefined ? { syncPolicy: body['syncPolicy'] } : {}),
+      ...(body['allowContributions'] !== undefined ? { allowContributions: body['allowContributions'] } : {}),
+    })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.updated', target: spaceId, detail: { name: updated.name } })
+    const all = await knowledgeStore.listSpacesAdmin(true)
+    sendJson(ctx.res, 200, all.find(s => s.id === spaceId))
+  })
+
+  router.post('/admin/api/kb/spaces/:id/archive', async (ctx) => {
+    const me = await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const archived = await knowledgeStore.archiveSpace(spaceId)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.archived', target: spaceId, detail: { name: archived.name } })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.post('/admin/api/kb/spaces/:id/restore', async (ctx) => {
+    const me = await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const restored = await knowledgeStore.restoreSpace(spaceId)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.restored', target: spaceId, detail: { name: restored.name } })
+    const all = await knowledgeStore.listSpacesAdmin(true)
+    sendJson(ctx.res, 200, all.find(s => s.id === spaceId))
+  })
+
+  router.post('/admin/api/kb/spaces/:id/commit', async (ctx) => {
+    await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const space = await knowledgeStore.getSpaceRow(spaceId)
+    if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    await knowledgeStore.commitBatchRevision()
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.get('/admin/api/kb/spaces/:id/permissions', async (ctx) => {
+    await admin(ctx, false)
+    const spaceId = ctx.params['id'] ?? ''
+    const permissions = await knowledgeStore.listPermissions(spaceId)
+    sendJson(ctx.res, 200, permissions.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })))
+  })
+
+  router.put('/admin/api/kb/spaces/:id/permissions', async (ctx) => {
+    const me = await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    if (!Array.isArray(body['permissions'])) {
+      throw new HttpError(400, 'invalid_kb_permission', 'permissions must be an array')
+    }
+    const rules: KbPermissionInput[] = body['permissions'].map((item) => {
+      const entry = (item ?? {}) as Record<string, unknown>
+      return {
+        targetType: entry['targetType'] as KbPermissionInput['targetType'],
+        targetId: typeof entry['targetId'] === 'string' ? entry['targetId'] : '',
+        permission: entry['permission'] as KbPermissionInput['permission'],
+        ...(typeof entry['pathPrefix'] === 'string' ? { pathPrefix: entry['pathPrefix'] } : {}),
+      }
+    })
+    const scopePathPrefix = typeof body['pathPrefix'] === 'string' ? body['pathPrefix'] : undefined
+    const saved = await knowledgeStore.replacePermissions(spaceId, rules, me.id, scopePathPrefix)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.permissions.updated', target: spaceId, detail: { rules: saved.length, scopePathPrefix: scopePathPrefix ?? null } })
+    sendJson(ctx.res, 200, saved.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })))
+  })
+
+  router.post('/admin/api/kb/spaces/:id/folders/rename', async (ctx) => {
+    const me = await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    if (typeof body['fromPrefix'] !== 'string' || typeof body['toPrefix'] !== 'string') throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix are required')
+    const result = await knowledgeStore.renameFolder(spaceId, body['fromPrefix'], body['toPrefix'], me.id)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.folder.renamed', target: spaceId, detail: result })
+    sendJson(ctx.res, 200, result)
+  })
+
+  router.get('/admin/api/kb/spaces/:id/effective-access', async (ctx) => {
+    await admin(ctx, false)
+    const userId = ctx.url.searchParams.get('userId') ?? ''
+    const person = await store.user(userId)
+    if (person === undefined) throw new HttpError(404, 'user_not_found', 'user not found')
+    sendJson(ctx.res, 200, await knowledgeStore.effectiveAccess(person, ctx.params['id'] ?? ''))
+  })
+
+  router.get('/admin/api/kb/spaces/:id/documents', async (ctx) => {
+    await admin(ctx, false)
+    const spaceId = ctx.params['id'] ?? ''
+    const search = ctx.url.searchParams.get('q') ?? undefined
+    const docs = await knowledgeStore.listDocuments(spaceId, search !== undefined ? { search } : undefined)
+    sendJson(ctx.res, 200, docs.map(formatDocAdmin))
+  })
+
+  router.post('/admin/api/kb/spaces/:id/documents', async (ctx) => {
+    const me = await admin(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    const relPath = decodeKbHeader(ctx.req.headers['x-kb-rel-path']) ?? ctx.url.searchParams.get('relPath') ?? ''
+    normalizeRelPath(relPath)
+    await knowledgeStore.assertSpaceWritable(spaceId)
+    const title = decodeKbHeader(ctx.req.headers['x-kb-title']) ?? ctx.url.searchParams.get('title') ?? undefined
+    const note = decodeKbHeader(ctx.req.headers['x-kb-note']) ?? ctx.url.searchParams.get('note') ?? undefined
+    const summary = decodeKbHeader(ctx.req.headers['x-kb-summary']) ?? undefined
+    const tags = parseTagsHeader(ctx)
+    const expectedVersion = parseExpectedVersionHeader(ctx)
+    const batchCommit = ctx.url.searchParams.get('batchCommit')
+    const bumpRevision = batchCommit !== '0'
+    const staged = await knowledgeStore.stageStreamToTemp(ctx.req)
+    try {
+      const { document, created } = await knowledgeStore.saveUploadedDocument({
+        spaceId,
+        relPath,
+        ...(title !== undefined ? { title } : {}),
+        ...(note !== undefined ? { changeNote: note } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        staged,
+        actorId: me.id,
+        bumpRevision,
+      })
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: created ? 'kb.document.uploaded' : 'kb.document.updated',
+        target: document.id,
+        detail: { spaceId, relPath: document.rel_path, version: Number(document.current_version), sizeBytes: staged.sizeBytes },
+      })
+      sendJson(ctx.res, created ? 201 : 200, formatDocAdmin(document))
+    } finally {
+      await knowledgeStore.cleanupStagedBlob(staged)
+    }
+  })
+
+  router.get('/admin/api/kb/documents/:docId', async (ctx) => {
+    await admin(ctx, false)
+    const docId = ctx.params['docId'] ?? ''
+    const found = await knowledgeStore.getDocument(docId)
+    if (found === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    sendJson(ctx.res, 200, {
+      ...formatDocAdmin(found.document),
+      versions: found.versions.map(v => ({
+        version: Number(v.version),
+        sha256: v.sha256,
+        sizeBytes: Number(v.size_bytes),
+        mimeType: v.mime_type,
+        changeNote: v.change_note,
+        createdBy: v.created_by,
+        createdAt: Number(v.created_at),
+      })),
+    })
+  })
+
+  router.patch('/admin/api/kb/documents/:docId', async (ctx) => {
+    const me = await admin(ctx)
+    const docId = ctx.params['docId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
+      ? body['expectedVersion']
+      : undefined
+    const { document, moved } = await knowledgeStore.updateDocument({
+      docId,
+      ...(body['relPath'] !== undefined ? { relPath: body['relPath'] } : {}),
+      ...(body['title'] !== undefined ? { title: body['title'] } : {}),
+      ...(body['tags'] !== undefined ? { tags: body['tags'] } : {}),
+      ...(body['summary'] !== undefined ? { summary: body['summary'] } : {}),
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      actorId: me.id,
+    })
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: moved ? 'kb.document.moved' : 'kb.document.updated',
+      target: document.id,
+      detail: { spaceId: document.space_id, relPath: document.rel_path },
+    })
+    sendJson(ctx.res, 200, formatDocAdmin(document))
+  })
+
+  router.delete('/admin/api/kb/documents/:docId', async (ctx) => {
+    const me = await admin(ctx)
+    const docId = ctx.params['docId'] ?? ''
+    const expectedVersion = parseExpectedVersionHeader(ctx)
+    const deleted = await knowledgeStore.deleteDocument(docId, undefined, expectedVersion)
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'kb.document.deleted',
+      target: deleted.id,
+      detail: { spaceId: deleted.space_id, relPath: deleted.rel_path },
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.get('/admin/api/kb/documents/:docId/preview', async (ctx) => {
+    await admin(ctx, false)
+    const docId = ctx.params['docId'] ?? ''
+    const found = await knowledgeStore.getDocument(docId)
+    if (found === undefined || found.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    await serveDocumentPreview(ctx, found.document.sha256, found.document.rel_path)
+  })
+
+  router.get('/admin/api/kb/documents/:docId/download', async (ctx) => {
+    await admin(ctx, false)
+    const docId = ctx.params['docId'] ?? ''
+    const found = await knowledgeStore.getDocument(docId)
+    if (found === undefined || found.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    const fileName = found.document.rel_path.split('/').at(-1) ?? found.document.title
+    await knowledgeStore.streamBlob(ctx.req, ctx.res, found.document.sha256, {
+      contentType: found.document.mime_type || 'application/octet-stream',
+      contentDisposition: formatRfc5987Attachment(fileName),
+      frameOptions: 'DENY',
+      csp: "default-src 'none'; sandbox",
+    })
+  })
+
+  router.post('/admin/api/kb/documents/:docId/rollback', async (ctx) => {
+    const me = await admin(ctx)
+    const docId = ctx.params['docId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const targetVersion = body['version']
+    if (typeof targetVersion !== 'number' || !Number.isInteger(targetVersion) || targetVersion < 1) {
+      throw new HttpError(400, 'invalid_version', 'version must be a positive integer')
+    }
+    const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
+      ? body['expectedVersion']
+      : undefined
+    const updated = await knowledgeStore.rollbackDocument(docId, targetVersion, expectedVersion, me.id)
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'kb.document.rolled_back',
+      target: updated.id,
+      detail: { spaceId: updated.space_id, relPath: updated.rel_path, targetVersion, newVersion: Number(updated.current_version) },
+    })
+    sendJson(ctx.res, 200, formatDocAdmin(updated))
+  })
+
+  router.get('/admin/api/kb/submissions', async (ctx) => {
+    await admin(ctx, false)
+    const status = ctx.url.searchParams.get('status') ?? undefined
+    const spaceId = ctx.url.searchParams.get('spaceId') ?? undefined
+    const submissions = await knowledgeStore.listSubmissions({
+      ...(status !== undefined ? { status } : {}),
+      ...(spaceId !== undefined ? { spaceId } : {}),
+    })
+    sendJson(ctx.res, 200, { submissions })
+  })
+
+  router.get('/admin/api/kb/submissions/:id/preview', async (ctx) => {
+    await admin(ctx, false)
+    const id = ctx.params['id'] ?? ''
+    const sub = await knowledgeStore.getSubmission(id)
+    if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    await serveDocumentPreview(ctx, sub.sha256, sub.rel_path)
+  })
+
+  router.get('/admin/api/kb/submissions/:id/download', async (ctx) => {
+    await admin(ctx, false)
+    const id = ctx.params['id'] ?? ''
+    const sub = await knowledgeStore.getSubmission(id)
+    if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    const fileName = sub.rel_path.split('/').at(-1) ?? sub.title
+    await knowledgeStore.streamBlob(ctx.req, ctx.res, sub.sha256, {
+      contentType: sub.mime_type || 'application/octet-stream',
+      contentDisposition: formatRfc5987Attachment(fileName),
+      frameOptions: 'DENY',
+      csp: "default-src 'none'; sandbox",
+    })
+  })
+
+  router.post('/admin/api/kb/submissions/:id/review', async (ctx) => {
+    const me = await admin(ctx)
+    const submissionId = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const decision = body['decision'] === 'approve' ? 'approve' : body['decision'] === 'reject' ? 'reject' : undefined
+    if (decision === undefined) throw new HttpError(400, 'invalid_review_decision', 'decision must be approve or reject')
+    const reviewNote = typeof body['reviewNote'] === 'string' ? body['reviewNote'] : undefined
+    const result = await knowledgeStore.reviewSubmission({
+      submissionId,
+      decision,
+      ...(reviewNote !== undefined ? { reviewNote } : {}),
+      reviewerId: me.id,
+    })
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: decision === 'approve' ? 'kb.submission.approved' : 'kb.submission.rejected',
+      target: submissionId,
+      detail: { spaceId: result.submission.space_id, relPath: result.submission.rel_path },
+    })
+    sendJson(ctx.res, 200, {
+      id: result.submission.id,
+      status: result.submission.status,
+      ...(result.document !== undefined ? { document: formatDocAdmin(result.document) } : {}),
+    })
+  })
 
   // ---------- console static files ----------
 

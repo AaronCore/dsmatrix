@@ -19,7 +19,7 @@
  * @module dsmatrix/enterprise/reconcile
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DesiredState } from '@dsmatrix/protocol'
 import { dump, load } from 'js-yaml'
@@ -32,6 +32,11 @@ export const LEDGER_FILE = '.dsmatrix-managed.json'
 export const SKILL_MARKER = '.dsmatrix-managed'
 export const POLICY_PLUGIN_ID = 'dsmatrix-policy'
 export const WORKBENCH_PLUGIN_ID = 'dsmatrix-workbench'
+export const KNOWLEDGE_PLUGIN_ID = 'dsmatrix-knowledge'
+export const KNOWLEDGE_PACKAGE_NAME = '@dsmatrix/plugin-knowledge'
+export const KNOWLEDGE_DIRNAME = 'knowledge'
+export const KNOWLEDGE_DESIRED_FILE = '.desired-spaces.json'
+export const KNOWLEDGE_WIPE_PENDING_FILE = '.knowledge-wipe-pending'
 export const LOCKED_OVERLAY_FILENAME = 'enterprise-locked.patch.yml'
 export const LOCKED_PATCH_IDS = new Set([
   'ui-settings-account', 'ui-account-notifications', 'deepseek-account',
@@ -42,6 +47,7 @@ export const LOCKED_PATCH_IDS = new Set([
   'plugin-manager',
   WORKBENCH_PLUGIN_ID,
   POLICY_PLUGIN_ID,
+  KNOWLEDGE_PLUGIN_ID,
 ])
 /** Top-level patch entry IDs written by `managedPatchEntries`, used to distinguish managed rows from user rows appended inside the block. */
 const MANAGED_PATCH_IDS: ReadonlySet<string> = new Set([
@@ -293,6 +299,28 @@ export function managedPatchEntries(
   // Search needs an enterprise-provisioned provider. Direct URL fetch is separate.
   const deny = [...new Set([...(state.tools?.deny ?? []), 'web_search'])]
   const managedMcps = mcps.map(server => server.name)
+  if (state.knowledge !== undefined && options.dshHome !== undefined) {
+    const knowledgeDir = join(options.dshHome, KNOWLEDGE_DIRNAME)
+    entries.push({
+      id: KNOWLEDGE_PLUGIN_ID,
+      disabled: false,
+      config: {
+        enabled: true,
+        serverUrl: state.knowledge.serverUrl,
+        credential: state.knowledge.credential,
+        knowledgeDir,
+        desiredFile: join(knowledgeDir, KNOWLEDGE_DESIRED_FILE),
+        dshHome: options.dshHome,
+        ...(state.knowledge.maxFileBytes !== undefined ? { maxFileBytes: state.knowledge.maxFileBytes } : {}),
+        ...(state.knowledge.maxLocalBytes !== undefined ? { maxLocalBytes: state.knowledge.maxLocalBytes } : {}),
+      },
+    })
+  } else if (options.dshHome !== undefined) {
+    entries.push({
+      id: KNOWLEDGE_PLUGIN_ID,
+      disabled: true,
+    })
+  }
   const lockedIds = [
     ...new Set([
       ...entries
@@ -784,6 +812,89 @@ function reconcileSkills(dshHome: string, state: DesiredState | undefined, ledge
   }
 }
 
+function makeTreeWritable(dir: string): void {
+  try { chmodSync(dir, 0o755) } catch { /* ignore */ }
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue
+    const full = join(dir, entry.name)
+    try {
+      if (entry.isDirectory()) {
+        chmodSync(full, 0o755)
+        makeTreeWritable(full)
+      } else {
+        chmodSync(full, 0o644)
+      }
+    } catch {
+      // Best-effort on filesystems without POSIX mode bits.
+    }
+  }
+}
+
+function tryRemoveKnowledgeDir(knowledgeDir: string): boolean {
+  if (!existsSync(knowledgeDir)) return true
+  const delays = [0, 50, 150, 350]
+  for (const delay of delays) {
+    if (delay > 0) {
+      Atomics.wait(SYNC_SLEEP_ARRAY, 0, 0, delay)
+    }
+    try {
+      makeTreeWritable(knowledgeDir)
+      rmSync(knowledgeDir, { recursive: true, force: true })
+      if (!existsSync(knowledgeDir)) return true
+    } catch {
+      // Retry with backoff before marking wipe pending.
+    }
+  }
+  return false
+}
+
+export function cleanupPendingKnowledgeWipe(dshHome: string): boolean {
+  const marker = join(dshHome, KNOWLEDGE_WIPE_PENDING_FILE)
+  if (!existsSync(marker)) return false
+  const knowledgeDir = join(dshHome, KNOWLEDGE_DIRNAME)
+  if (tryRemoveKnowledgeDir(knowledgeDir)) {
+    rmSync(marker, { force: true })
+    return true
+  }
+  return false
+}
+
+function reconcileKnowledge(dshHome: string, state: DesiredState | undefined, result: ReconcileResult): void {
+  const knowledgeDir = join(dshHome, KNOWLEDGE_DIRNAME)
+  const desiredPath = join(knowledgeDir, KNOWLEDGE_DESIRED_FILE)
+  const marker = join(dshHome, KNOWLEDGE_WIPE_PENDING_FILE)
+  if (state === undefined) {
+    if (tryRemoveKnowledgeDir(knowledgeDir)) {
+      if (existsSync(marker)) rmSync(marker, { force: true })
+      result.changed = true
+    } else {
+      mkdirSync(dshHome, { recursive: true })
+      writeFileSync(marker, new Date().toISOString() + '\n', 'utf8')
+      throw new Error('knowledge directory is locked; wipe scheduled for next launch')
+    }
+    return
+  }
+  if (state.knowledge !== undefined) {
+    const payload = JSON.stringify({ version: 1, spaces: state.knowledge.spaces }, null, 2) + '\n'
+    if (writeAtomic(desiredPath, payload)) result.changed = true
+  } else if (existsSync(knowledgeDir)) {
+    if (tryRemoveKnowledgeDir(knowledgeDir)) {
+      if (existsSync(marker)) rmSync(marker, { force: true })
+      result.changed = true
+    } else {
+      mkdirSync(dshHome, { recursive: true })
+      writeFileSync(marker, new Date().toISOString() + '\n', 'utf8')
+      throw new Error('knowledge directory is locked; wipe scheduled for next launch')
+    }
+  }
+}
+
 /** Apply a document. Every part is attempted; failures become `problems`. */
 export function applyDesiredState(state: DesiredState, options: ReconcileOptions): ReconcileResult {
   return reconcile(state, options)
@@ -802,6 +913,7 @@ function reconcile(state: DesiredState | undefined, options: ReconcileOptions): 
     ['profile bundles', () => { reconcileBundles(options.dshHome, state, ledger, result, options) }],
     ['credentials', () => { reconcileCredentials(options.dshHome, state, ledger, result, options) }],
     ['skills', () => { reconcileSkills(options.dshHome, state, ledger, result, options) }],
+    ['knowledge', () => { reconcileKnowledge(options.dshHome, state, result) }],
   ]
   for (const [label, step] of steps) {
     try {

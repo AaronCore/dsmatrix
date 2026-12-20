@@ -112,6 +112,16 @@ export interface ServerConfig {
   clientReleasesDir: string
   /** Maximum uploaded desktop client installer size in bytes. */
   clientReleaseMaxBytes: number
+  /** Directory holding content-addressed enterprise knowledge base blobs. */
+  knowledgeDir: string
+  /** Maximum single knowledge base file size in bytes. */
+  knowledgeMaxFileBytes: number
+  /** Default tenant knowledge base physical storage quota in bytes. */
+  knowledgeDefaultQuotaBytes: number
+  /** Retention days for soft-deleted knowledge base documents. */
+  knowledgeTrashRetentionDays: number
+  /** Maximum retained version history entries per document. */
+  knowledgeMaxVersions: number
 }
 
 function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
@@ -262,6 +272,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     }
     return './data/client-releases'
   })()
+  const defaultKnowledgeDir = (() => {
+    if (databaseUrl.startsWith('sqlite:')) {
+      const dbPath = databaseUrl.slice('sqlite:'.length)
+      if (dbPath !== '' && dbPath !== ':memory:') return join(dirname(dbPath), 'knowledge-blobs')
+    }
+    return './data/knowledge-blobs'
+  })()
   const tenantId = env['DSMATRIX_TENANT_ID']?.trim() || 'default'
   if (tenantId === '.' || tenantId === '..' || !TENANT_ID_RE.test(tenantId)) {
     throw new Error('DSMATRIX_TENANT_ID must start with an alphanumeric character and only contain A-Za-z0-9._- (max 128 chars)')
@@ -291,6 +308,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     runtimePackMaxBytes: Math.min(1024, Math.max(10, days(env['DSMATRIX_RUNTIME_PACK_MAX_MB'], 512) || 512)) * 1024 * 1024,
     clientReleasesDir: env['DSMATRIX_CLIENT_RELEASES_DIR']?.trim() || defaultClientReleasesDir,
     clientReleaseMaxBytes: Math.min(2048, Math.max(10, days(env['DSMATRIX_CLIENT_RELEASE_MAX_MB'], 512) || 512)) * 1024 * 1024,
+    knowledgeDir: env['DSMATRIX_KNOWLEDGE_DIR']?.trim() || defaultKnowledgeDir,
+    knowledgeMaxFileBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_FILE_MB'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_FILE_MB') * 1024 * 1024,
+    knowledgeDefaultQuotaBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB'], 10, 1, 10_000, 'DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB') * 1024 * 1024 * 1024,
+    knowledgeTrashRetentionDays: days(env['DSMATRIX_KNOWLEDGE_TRASH_RETENTION_DAYS'], 30),
+    knowledgeMaxVersions: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_VERSIONS'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_VERSIONS'),
   }
   const directory = directoryFrom(env)
   if (directory !== undefined) config.directory = directory

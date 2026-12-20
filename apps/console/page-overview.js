@@ -81,6 +81,7 @@ function eventIcon(action) {
   if (action.startsWith('market.')) return 'store'
   if (action.startsWith('skill.')) return 'book'
   if (action.startsWith('mcp.')) return 'plug'
+  if (action.startsWith('kb.')) return 'folder'
   if (action.startsWith('quota.')) return 'gauge'
   if (action.startsWith('identity.') || action.startsWith('directory.')) return 'key'
   if (action.startsWith('organization.')) return 'building'
@@ -111,6 +112,12 @@ export function eventTargetText(event, lookup) {
   }
   if (event.action.startsWith('skill.')) return lookup.skills?.get(target) ?? detail?.title ?? target
   if (event.action.startsWith('mcp.')) return lookup.mcps?.get(target) ?? detail?.title ?? target
+  if (event.action.startsWith('kb.space.') || event.action === 'kb.permission.updated' || event.action.startsWith('kb.subscription.')) {
+    return lookup.kbSpaces?.get(target) ?? detail?.name ?? target
+  }
+  if (event.action.startsWith('kb.document.') || event.action.startsWith('kb.submission.')) {
+    return detail?.relPath ?? target
+  }
   if (event.action.startsWith('market.source.')) return lookup.sources?.get(target) ?? detail?.name ?? detail?.url ?? target
   if (event.action.startsWith('market.plugin.')) return target
   if (event.action === 'organization.updated') return detail?.name ?? ''
@@ -173,7 +180,7 @@ function miniTrendChart(summary, today) {
 
 export async function render(ctx) {
   const isDirect = ctx.me.gateway === 'direct'
-  const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, usage, quotas] = await Promise.all([
+  const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, kbSpaces, usage, quotas] = await Promise.all([
     api('GET', '/admin/api/users'),
     api('GET', '/admin/api/departments').catch(() => []),
     api('GET', '/admin/api/devices'),
@@ -186,6 +193,7 @@ export async function render(ctx) {
     api('GET', '/admin/api/market').catch(() => ({ plugins: [], sources: [] })),
     api('GET', '/admin/api/skills').catch(() => []),
     api('GET', '/admin/api/mcps').catch(() => []),
+    api('GET', '/admin/api/kb/spaces?includeArchived=1').catch(() => []),
     isDirect ? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(ctx.me.today, -29), to: ctx.me.today })).catch(() => null) : Promise.resolve(null),
     isDirect ? api('GET', '/admin/api/quotas').catch(() => []) : Promise.resolve([]),
   ])
@@ -236,6 +244,7 @@ export async function render(ctx) {
     upstreams: new Map((catalog.upstreams ?? []).map(up => [up.id, up.builtin ? t('默认服务商') : up.name])),
     skills: new Map((skills ?? []).map(skill => [skill.id, skill.title])),
     mcps: new Map((mcps ?? []).map(item => [item.id, item.title])),
+    kbSpaces: new Map((kbSpaces ?? []).map(item => [item.id, item.name])),
     sources: new Map((market.sources ?? []).map(source => [source.id, source.name || source.url])),
   }
 
@@ -378,6 +387,17 @@ export async function render(ctx) {
       actionLabel: t('设置单价'),
     })
   }
+  const kbPendingCount = ctx.counts?.kbPendingSubmissions ?? 0
+  const kbActiveSpaceCount = (kbSpaces ?? []).filter(item => item.archivedAt === null).length
+  if (kbPendingCount > 0) {
+    issues.push({
+      tone: 'warn',
+      title: tf('{n} 条知识库投稿待审核', { n: kbPendingCount }),
+      sub: t('员工提交的共享文档审核通过后将同步至对应空间'),
+      href: '#/knowledge?view=submissions',
+      actionLabel: t('前往审核'),
+    })
+  }
   if (deviceCounts.personal > 0) {
     issues.push({
       tone: '',
@@ -489,6 +509,7 @@ export async function render(ctx) {
       statRow(t('插件市场'), tf('{n} 个已上架', { n: full(approvedPlugins.length) }), '#/market'),
       statRow(t('Skill 库'), tf('{n} 个', { n: full((skills ?? []).length) }), '#/skills'),
       statRow(t('MCP 库'), tf('{n} 个', { n: full((mcps ?? []).length) }), '#/mcps'),
+      statRow(t('知识库'), kbPendingCount > 0 ? tf('{n} 个空间 · {p} 条待审', { n: full(kbActiveSpaceCount), p: full(kbPendingCount) }) : tf('{n} 个空间', { n: full(kbActiveSpaceCount) }), '#/knowledge'),
     ].filter(Boolean)),
   })
 

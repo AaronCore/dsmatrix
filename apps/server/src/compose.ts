@@ -26,6 +26,7 @@ import {
 import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
+import { KB_TOKEN_CREDENTIAL_REF, type KnowledgeStore } from './knowledge-store.ts'
 import type { Market } from './market.ts'
 import { hasMaskedMcpSecrets } from './mcp-credentials.ts'
 import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
@@ -104,7 +105,7 @@ function credentialiseMcpSecrets(state: DesiredState): void {
 }
 
 /** Optional sections a client can parse. Older clients reject unknown keys wholesale, so newer sections are capability-gated. */
-export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean }
+export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean; knowledge?: boolean }
 
 export interface CatalogSnapshot {
   models: CatalogModel[]
@@ -130,6 +131,8 @@ interface Content {
   gatewayModels: string[]
   /** Whether the device needs an organisation gateway key (LLM routes or proxied MCPs). */
   needsGatewayKey: boolean
+  /** Whether the device needs an independent device-scoped knowledge base token. */
+  needsKnowledgeToken: boolean
   fingerprint: string
 }
 
@@ -141,15 +144,16 @@ export function createComposer(
   market?: Market,
   catalogSource?: () => Promise<CatalogSnapshot>,
   publishedClientVersion?: () => Promise<string | undefined>,
+  knowledgeStore?: KnowledgeStore,
 ): Composer {
-  /** One entry per person, valid for one tenant revision and market-token rotation bucket. */
-  const cache = new Map<string, { revision: number; marketBucket: number; content: Content }>()
+  /** One entry per person, valid for one tenant revision, market-token rotation bucket, and (for v9+) kb_revision. */
+  const cache = new Map<string, { revision: number; marketBucket: number; kbRevision: number; content: Content }>()
   const issuingKeys = new Map<string, Promise<{ key: string; createdAt: number }>>()
   const skillDigests = new WeakMap<ManagedSkill['files'], string>()
   let cacheScope = ''
 
   /** The person's configuration without credentials. Pure: nothing is issued or written. */
-  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean): Promise<Content> {
+  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean, includeKnowledge: boolean): Promise<Content> {
     const tenant = await store.tenant()
     const marketBucket = market === undefined ? 0 : market.tokenBucket()
     const scope = String(tenant.config_revision) + '|' + String(marketBucket)
@@ -157,9 +161,12 @@ export function createComposer(
       cache.clear()
       cacheScope = scope
     }
-    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-') + (includePluginPolicies ? 'p' : '-')
+    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-') + (includePluginPolicies ? 'p' : '-') + (includeKnowledge ? 'k' : '-')
     const cached = cache.get(cacheKey)
-    if (cached !== undefined && cached.revision === tenant.config_revision && cached.marketBucket === marketBucket) return cached.content
+    const kbRevision = includeKnowledge ? tenant.kb_revision : 0
+    if (cached !== undefined && cached.revision === tenant.config_revision && cached.marketBucket === marketBucket && (!includeKnowledge || cached.kbRevision === kbRevision)) {
+      return cached.content
+    }
     const layers = await store.profilesFor(person)
     // The market goes under every profile: a profile's skill of the same name
     // wins, and its blocked plugins only add to the market's.
@@ -202,7 +209,7 @@ export function createComposer(
       if (fromMarket.skills.length > 0) base.skills = fromMarket.skills
       if (fromMarket.mcp.length > 0) base.mcp = fromMarket.mcp
     }
-    const merged = mergeProfiles([base, ...layers.map(({ spec: { mcp: inlineMcp, mcpLibrary, skills: inlineSkills, skillLibrary, ...spec } }) => {
+    const merged = mergeProfiles([base, ...layers.map(({ spec: { mcp: inlineMcp, mcpLibrary, skills: inlineSkills, skillLibrary, knowledgeLibrary: _knowledgeLibrary, ...spec } }) => {
       const mcp: ManagedMcpServer[] = []
       for (const id of mcpLibrary ?? []) {
         const config = fromMarket?.mcpById.get(id)
@@ -386,6 +393,31 @@ export function createComposer(
       ...merged,
     }
     credentialiseMcpSecrets(state)
+    let needsKnowledgeToken = false
+    if (includeKnowledge && knowledgeStore !== undefined) {
+      const profileSpaceIds = new Map<string, string[]>()
+      for (const layer of layers) {
+        for (const entry of layer.spec.knowledgeLibrary ?? []) {
+          const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
+          const prefixes = profileSpaceIds.get(ref.spaceId) ?? []
+          prefixes.push(ref.pathPrefix ?? '')
+          profileSpaceIds.set(ref.spaceId, prefixes)
+        }
+      }
+      const userSpaces = await knowledgeStore.resolveUserSpaces(person, profileSpaceIds)
+      if (userSpaces.length > 0) {
+        const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
+        const maxLocalBytes = Math.min(107_374_182_400, Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes))
+        state.knowledge = {
+          serverUrl: publicBase,
+          credential: KB_TOKEN_CREDENTIAL_REF,
+          spaces: knowledgeStore.toManagedSpaces(userSpaces),
+          maxFileBytes,
+          maxLocalBytes,
+        }
+        needsKnowledgeToken = true
+      }
+    }
     const routes = Object.values(state.models?.providers ?? {}).filter(route => route.credential === config.gateway.credential)
     const gatewayModels = gateway === undefined ? [] : [...new Set(routes.flatMap(route => route.models.map(model => model.id)))]
     const needsGatewayKey = gateway !== undefined && (gatewayModels.length > 0 || hasProxiedMcp)
@@ -398,15 +430,20 @@ export function createComposer(
       return { name, digest }
     })
     const result: Content = {
-      state, gatewayModels, needsGatewayKey,
+      state, gatewayModels, needsGatewayKey, needsKnowledgeToken,
       // Everything but the two fields that change without the configuration changing.
       fingerprint: sha256(canonicalJson({ ...state, skills: fingerprintSkills, revision: 0, issuedAt: '' })),
     }
-    const baseChecked = validateDesiredState(needsGatewayKey
-      ? { ...state, credentials: { ...state.credentials, [config.gateway.credential]: PREVIEW_KEY } }
+    const previewCredentials = {
+      ...state.credentials,
+      ...(needsGatewayKey ? { [config.gateway.credential]: PREVIEW_KEY } : {}),
+      ...(needsKnowledgeToken ? { [KB_TOKEN_CREDENTIAL_REF]: PREVIEW_KEY } : {}),
+    }
+    const baseChecked = validateDesiredState(needsGatewayKey || needsKnowledgeToken
+      ? { ...state, credentials: previewCredentials }
       : state)
     if (!baseChecked.ok) throw new Error('composed state is invalid at ' + baseChecked.path + ': ' + baseChecked.reason)
-    cache.set(cacheKey, { revision: tenant.config_revision, marketBucket, content: result })
+    cache.set(cacheKey, { revision: tenant.config_revision, marketBucket, kbRevision, content: result })
     return result
   }
 
@@ -472,12 +509,20 @@ export function createComposer(
     }
   }
 
-  /** A device's fingerprint: the person's configuration, and which key the device was given. */
-  function deviceFingerprint(configuration: Content, key: { created_at: number } | undefined): string {
-    return sha256(configuration.fingerprint + '|' + (configuration.needsGatewayKey && key !== undefined ? String(key.created_at) : ''))
+  /** A device's fingerprint: the person's configuration, and which keys the device was given. */
+  function deviceFingerprint(
+    configuration: Content,
+    key: { created_at: number } | undefined,
+    kbToken: { created_at: number; token_hash?: string } | undefined,
+  ): string {
+    const gatewayPart = configuration.needsGatewayKey && key !== undefined ? String(key.created_at) : ''
+    const kbPart = configuration.needsKnowledgeToken && kbToken !== undefined
+      ? (kbToken.token_hash !== undefined && kbToken.token_hash !== '' ? kbToken.token_hash.slice(0, 16) : String(kbToken.created_at))
+      : ''
+    return sha256(configuration.fingerprint + '|' + gatewayPart + (kbPart === '' ? '' : '|' + kbPart))
   }
 
-  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined }> {
+  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined }> {
     const configuration = await content(
       person,
       capabilities.mcp !== false,
@@ -486,10 +531,12 @@ export function createComposer(
       capabilities.agentRuntime !== false,
       capabilities.forceUpdates !== false,
       capabilities.pluginPolicies !== false,
+      capabilities.knowledge === true,
     )
     // A fresh object each time: the cached one must not pick up a device's key.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
     let keyCreatedAt: number | undefined
+    let kbToken: { created_at: number; token_hash?: string } | undefined
     if (configuration.needsGatewayKey) {
       if (deviceId === undefined) {
         state.credentials = { ...state.credentials, [config.gateway.credential]: PREVIEW_KEY }
@@ -500,7 +547,16 @@ export function createComposer(
         keyCreatedAt = issued.createdAt
       }
     }
-    return { state, configuration, keyCreatedAt }
+    if (configuration.needsKnowledgeToken && knowledgeStore !== undefined) {
+      if (deviceId === undefined) {
+        state.credentials = { ...state.credentials, [KB_TOKEN_CREDENTIAL_REF]: PREVIEW_KEY }
+      } else {
+        const issued = await knowledgeStore.ensureDeviceToken(deviceId, person.id)
+        state.credentials = { ...state.credentials, [KB_TOKEN_CREDENTIAL_REF]: issued.token }
+        kbToken = { created_at: issued.createdAt, token_hash: issued.tokenHash }
+      }
+    }
+    return { state, configuration, keyCreatedAt, kbToken }
   }
 
   async function compose(person: User, deviceId?: string, capabilities: ComposeCapabilities = {}): Promise<DesiredState> {
@@ -515,11 +571,15 @@ export function createComposer(
   return {
     compose,
     async signedFor(person, deviceId, capabilities) {
-      const { state, configuration, keyCreatedAt } = await buildState(person, deviceId, capabilities)
+      const { state, configuration, keyCreatedAt, kbToken } = await buildState(person, deviceId, capabilities)
       const key = await store.signingKey()
       return {
         signed: signDocument(state, key.privateKey, key.record.keyId),
-        fingerprint: deviceFingerprint(configuration, keyCreatedAt === undefined ? undefined : { created_at: keyCreatedAt }),
+        fingerprint: deviceFingerprint(
+          configuration,
+          keyCreatedAt === undefined ? undefined : { created_at: keyCreatedAt },
+          kbToken,
+        ),
       }
     },
     async expected(devices) {
@@ -528,12 +588,20 @@ export function createComposer(
       // Watch is one device; the admin list is a batch. Neither path should scan the whole tenant.
       const deviceIds = [...new Set(devices.map(device => device.id))]
       const userIds = [...new Set(devices.map(device => device.user_id))]
-      const keys = gateway === undefined ? [] : await store.db.all<{ device_id: string; created_at: number }>(
-        'SELECT device_id, created_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
-          deviceIds.map((_, index) => '$' + String(index + 3)).join(', ') + ')',
-        [store.tenantId, gateway.kind, ...deviceIds])
+      const [keys, kbTokens, peopleRows] = await Promise.all([
+        gateway === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number }>(
+          'SELECT device_id, created_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
+            deviceIds.map((_, index) => '$' + String(index + 3)).join(', ') + ')',
+          [store.tenantId, gateway.kind, ...deviceIds]),
+        knowledgeStore === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
+          'SELECT device_id, created_at, token_hash FROM kb_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
+            deviceIds.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
+          [store.tenantId, ...deviceIds]),
+        store.usersByIds(userIds),
+      ])
       const keyOf = new Map(keys.map(row => [row.device_id, row]))
-      const people = new Map((await store.usersByIds(userIds)).map(person => [person.id, person]))
+      const kbTokenOf = new Map(kbTokens.map(row => [row.device_id, row]))
+      const people = new Map(peopleRows.map(person => [person.id, person]))
       for (const device of devices) {
         const person = people.get(device.user_id)
         if (person !== undefined) {
@@ -545,7 +613,15 @@ export function createComposer(
           const includeAgentRuntime = proto >= 6
           const includeForceUpdates = proto >= 7
           const includePluginPolicies = proto >= 8
-          out.set(device.id, deviceFingerprint(await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies), keyOf.get(device.id)))
+          const includeKnowledge = proto >= 9
+          out.set(
+            device.id,
+            deviceFingerprint(
+              await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies, includeKnowledge),
+              keyOf.get(device.id),
+              includeKnowledge ? kbTokenOf.get(device.id) : undefined,
+            ),
+          )
         }
       }
       return out

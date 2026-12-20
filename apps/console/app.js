@@ -19,10 +19,11 @@ import * as market from './page-market.js'
 import * as skills from './page-skills.js'
 import * as mcps from './page-mcps.js'
 import * as branding from './page-branding.js'
+import * as knowledge from './page-knowledge.js'
 
 const root = document.getElementById('app')
 let me = null
-let counts = { members: 0, devices: 0, profiles: 0 }
+let counts = { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0 }
 let dirty = false
 /** Hash prefix within which unsaved changes survive navigation (a profile's tabs). */
 let dirtyScope = ''
@@ -37,6 +38,7 @@ const NAV = [
     { href: '#/market', label: t('插件市场'), icon: 'store' },
     { href: '#/skills', label: t('Skill 库'), icon: 'book' },
     { href: '#/mcps', label: t('MCP 库'), icon: 'plug' },
+    { href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions },
   ] },
   { group: t('组织与管控'), items: [
     { href: '#/members', match: ['#/members', '#/departments', '#/identity'], label: t('成员与组织'), icon: 'people', count: () => counts.members },
@@ -64,6 +66,8 @@ const ROUTES = [
   [/^#\/skills$/, skills.renderList],
   [/^#\/skills\/([^/]+)$/, skills.renderDetail],
   [/^#\/mcps$/, mcps.render],
+  [/^#\/knowledge$/, knowledge.renderList],
+  [/^#\/knowledge\/([^/]+)(?:\/([a-z-]+))?$/, knowledge.renderDetail],
   [/^#\/devices$/, devices.render],
   [/^#\/updates$/, updates.render],
   [/^#\/audit$/, audit.render],
@@ -158,8 +162,12 @@ function shell(crumbs, content) {
         group.items.map(item => {
           const prefixes = item.match ?? [item.href]
           const active = prefixes.some(prefix => hash === prefix || hash.startsWith(prefix + '/'))
+          const warnCount = item.warnCount ? Number(item.warnCount() ?? 0) : 0
           return h('a', { href: item.href, class: active ? 'active' : null, 'aria-current': active ? 'page' : null },
-            icon(item.icon), item.label, item.count && h('span', { class: 'count' }, item.count()))
+            icon(item.icon),
+            item.label,
+            item.count && h('span', { class: 'count' }, item.count()),
+            warnCount > 0 && h('span', { class: 'badge warn plain nav-warn-count' }, String(warnCount)))
         }))))),
     h('header', { class: 'topbar' },
       topbarNav,
@@ -339,6 +347,7 @@ async function route() {
       await handler({
         ...ctx,
         me: navigation.me,
+        counts: navigation.counts,
         query: new URLSearchParams(query),
         canWrite: () => navigation.me.role === 'admin' || navigation.me.role === 'bootstrap',
         render: (crumbs, content) => { if (isCurrent()) shell(crumbs, content) },

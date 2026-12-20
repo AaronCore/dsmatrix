@@ -12,8 +12,8 @@
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { EnterpriseBranding, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. */
-export const PROTOCOL_VERSION = 8
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. */
+export const PROTOCOL_VERSION = 9
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -46,6 +46,12 @@ export const API = {
   plugins: '/v1/plugins',
   /** The limits currently applying to the signed-in person, with usage and reset time. */
   quotas: '/v1/quotas',
+  /** Enterprise knowledge base spaces, manifests, and subscriptions. */
+  knowledgeSpaces: '/v1/knowledge/spaces',
+  /** Enterprise knowledge base content-addressed blob downloads. */
+  knowledgeBlobs: '/v1/knowledge/blobs',
+  /** Enterprise knowledge base employee submissions. */
+  knowledgeSubmissions: '/v1/knowledge/submissions',
 } as const
 
 export const DEVICE_ID_HEADER = 'x-dsmatrix-device-id'
@@ -242,6 +248,73 @@ export interface ClientQuotaItem {
 export interface QuotaListResponse {
   timeZone: string
   quotas: ClientQuotaItem[]
+}
+
+export interface KnowledgeSpaceSummary {
+  id: string
+  slug: string
+  name: string
+  description?: string
+  permission: 'read' | 'maintain'
+  syncPolicy: 'auto' | 'optional'
+  effectiveSyncMode: 'auto' | 'optional'
+  subscribed: boolean
+  allowContributions: boolean
+  manifestRevision: number
+  manifestHash: string
+  fileCount: number
+  totalBytes: number
+  updatedAt: string
+  readPrefixes?: string[]
+  maintainPrefixes?: string[]
+}
+
+export interface KnowledgeSpaceListResponse {
+  spaces: KnowledgeSpaceSummary[]
+}
+
+export interface KnowledgeManifestEntry {
+  id: string
+  relPath: string
+  title: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+  version: number
+  tags: string[]
+  summary?: string
+  updatedAt: string
+}
+
+export interface KnowledgeManifestResponse {
+  spaceId: string
+  slug: string
+  manifestRevision: number
+  manifestHash: string
+  documents: KnowledgeManifestEntry[]
+}
+
+export interface KnowledgeSubmissionItem {
+  id: string
+  userId: string
+  userName?: string
+  spaceId: string
+  spaceName?: string
+  relPath: string
+  title: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+  note?: string
+  status: 'pending' | 'approved' | 'rejected'
+  reviewNote?: string
+  reviewedBy?: string
+  createdAt: string
+  reviewedAt?: string
+}
+
+export interface KnowledgeSubmissionListResponse {
+  submissions: KnowledgeSubmissionItem[]
 }
 
 export interface AuditEventInput {

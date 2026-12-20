@@ -124,9 +124,12 @@ export interface TenantRecord {
   idle_timeout_minutes: number
   password_login_enabled: number
   admin_password_login_enabled: number
+  kb_revision: number
+  kb_storage_quota_bytes: number | null
+  kb_max_file_bytes: number | null
 }
 
-const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled'
+const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes'
 
 export function passwordLoginModeOf(row: Pick<TenantRecord, 'password_login_enabled' | 'admin_password_login_enabled'>): PasswordLoginMode {
   if (Number(row.password_login_enabled ?? 0) !== 0) return 'all'
@@ -155,6 +158,9 @@ function normalizeTenant(row: TenantRecord): TenantRecord {
     idle_timeout_minutes: Math.max(MIN_IDLE_TIMEOUT_MINUTES, Math.min(MAX_IDLE_TIMEOUT_MINUTES, Number(row.idle_timeout_minutes ?? 120) || 120)),
     password_login_enabled: Number(row.password_login_enabled ?? 0),
     admin_password_login_enabled: Number(row.admin_password_login_enabled ?? 0),
+    kb_revision: Number(row.kb_revision ?? 1),
+    kb_storage_quota_bytes: row.kb_storage_quota_bytes === null || row.kb_storage_quota_bytes === undefined ? null : Number(row.kb_storage_quota_bytes),
+    kb_max_file_bytes: row.kb_max_file_bytes === null || row.kb_max_file_bytes === undefined ? null : Number(row.kb_max_file_bytes),
   }
 }
 
@@ -236,6 +242,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   const CACHE_TTL_MS = 2_000
   const SIGNING_KEY_CACHE_TTL_MS = 60_000
   let version = 0
+  let tenantVersion = 0
   let tenantCache: { at: number; value: TenantRecord } | undefined
   let signingKeyCache: { at: number; value: { record: PublicKeyRecord; privateKeyPem: string; privateKey: KeyObject } } | undefined
   let departmentsCache: { at: number; value: Department[] } | undefined
@@ -247,10 +254,16 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
 
   function invalidateCache(): void {
     version += 1
+    tenantVersion += 1
     tenantCache = undefined
     signingKeyCache = undefined
     departmentsCache = undefined
     profileSnapshotCache = undefined
+  }
+
+  function invalidateTenantCache(): void {
+    tenantVersion += 1
+    tenantCache = undefined
   }
 
   function cacheVersion(): number {
@@ -263,6 +276,16 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
 
   async function bumpRevision(inner: Db = db): Promise<void> {
     await inner.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
+    invalidateCache()
+  }
+
+  async function bumpKbRevision(inner: Db = db): Promise<void> {
+    await inner.run('UPDATE tenants SET kb_revision = kb_revision + 1 WHERE id = $1', [tenantId])
+    invalidateTenantCache()
+  }
+
+  async function bumpConfigAndKbRevision(inner: Db = db): Promise<void> {
+    await inner.run('UPDATE tenants SET config_revision = config_revision + 1, kb_revision = kb_revision + 1 WHERE id = $1', [tenantId])
     invalidateCache()
   }
 
@@ -473,14 +496,14 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   async function tenant(): Promise<TenantRecord> {
     const now = Date.now()
     if (tenantCache !== undefined && now - tenantCache.at < CACHE_TTL_MS) return tenantCache.value
-    const fetchedVersion = version
+    const fetchedTenantVersion = tenantVersion
     const row = await db.get<TenantRecord>(
       'SELECT ' + TENANT_COLUMNS + ' FROM tenants WHERE id = $1',
       [tenantId],
     )
     if (row === undefined) throw new Error('tenant missing')
     const normalized = normalizeTenant(row)
-    if (version === fetchedVersion) tenantCache = { at: now, value: normalized }
+    if (tenantVersion === fetchedTenantVersion) tenantCache = { at: now, value: normalized }
     return normalized
   }
 
@@ -1042,10 +1065,10 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   }
 
   return {
-    db, tenantId, invalidateCache, cacheVersion, audit, bumpRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
+    db, tenantId, invalidateCache, invalidateTenantCache, cacheVersion, audit, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
-    departments, createDepartment, departmentByPath, departmentPath,
+    departments, createDepartment, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,
   }
 }

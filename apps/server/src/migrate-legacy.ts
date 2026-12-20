@@ -45,6 +45,7 @@ export interface MigrateLegacyResult {
   readonly devicesDeleted: number
   readonly sessionsDeleted: number
   readonly deviceKeysDeleted: number
+  readonly kbDeviceTokensDeleted: number
   readonly proxyKeysDeleted: number
   readonly sessionsClearedSkipped: boolean
   readonly clientReleaseAssetsDeleted: number
@@ -421,6 +422,17 @@ export async function migrateLegacy(options: MigrateLegacyOptions): Promise<Migr
           break
         }
       }
+      if (!hasLegacyDeviceKeys) {
+        const kbTokenRows = await tx.all<{ token_sealed: string }>('SELECT token_sealed FROM kb_device_tokens')
+        for (const row of kbTokenRows) {
+          try {
+            newSealer.open(row.token_sealed)
+          } catch {
+            hasLegacyDeviceKeys = true
+            break
+          }
+        }
+      }
 
       const hadLegacyWork = pendingRename !== undefined
         || orgKeysReencrypted > 0
@@ -434,6 +446,7 @@ export async function migrateLegacy(options: MigrateLegacyOptions): Promise<Migr
         || hasLegacyDeviceKeys
 
       let deviceKeysDeleted = 0
+      let kbDeviceTokensDeleted = 0
       let proxyKeysDeleted = 0
       let sessionsDeleted = 0
       let devicesDeleted = 0
@@ -484,6 +497,7 @@ export async function migrateLegacy(options: MigrateLegacyOptions): Promise<Migr
         }
 
         deviceKeysDeleted = await tx.run('DELETE FROM device_keys')
+        kbDeviceTokensDeleted = await tx.run('DELETE FROM kb_device_tokens')
         proxyKeysDeleted = await tx.run('DELETE FROM proxy_keys')
         await tx.run('DELETE FROM access_tokens')
         await tx.run('DELETE FROM auth_codes')
@@ -506,6 +520,7 @@ export async function migrateLegacy(options: MigrateLegacyOptions): Promise<Migr
         devicesDeleted,
         sessionsDeleted,
         deviceKeysDeleted,
+        kbDeviceTokensDeleted,
         proxyKeysDeleted,
         sessionsClearedSkipped,
         clientReleaseAssetsDeleted,
@@ -586,6 +601,7 @@ if (isDirectCliRun()) {
     devicesDeleted: result.devicesDeleted,
     sessionsDeleted: result.sessionsDeleted,
     deviceKeysDeleted: result.deviceKeysDeleted,
+    kbDeviceTokensDeleted: result.kbDeviceTokensDeleted,
     proxyKeysDeleted: result.proxyKeysDeleted,
     sessionsClearedSkipped: result.sessionsClearedSkipped,
     clientReleaseAssetsDeleted: result.clientReleaseAssetsDeleted,

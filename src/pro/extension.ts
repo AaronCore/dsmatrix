@@ -59,7 +59,9 @@ import {
   serializeDesktopPluginPolicy,
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
-import { applyDesiredState, readManagedRequiredPlugins, WORKBENCH_PLUGIN_ID } from './enterprise/reconcile.ts'
+import {
+  applyDesiredState, cleanupPendingKnowledgeWipe, KNOWLEDGE_PACKAGE_NAME, KNOWLEDGE_PLUGIN_ID, readManagedRequiredPlugins, WORKBENCH_PLUGIN_ID,
+} from './enterprise/reconcile.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import {
@@ -387,6 +389,7 @@ export function createProExtension(): ProExtensionHooks {
     clientVersion: desktopVersion,
     chinese: isChineseLocale,
     policyPluginAvailable: () => resolveResourceDirs().workbenchPluginEntry !== undefined,
+    beforeWipe: async () => { await bridgeContext?.stopHost() },
     secrets: () => secretCodec(),
     openBrowser: async (url) => {
       await shell.openExternal(url)
@@ -2370,6 +2373,9 @@ export function createProExtension(): ProExtensionHooks {
     async beforeBoot(options) {
       activeBundledDshVersion = options.bundledDshVersion
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
+      // Always finish any deferred enterprise knowledge wipe before Host starts,
+      // even after the user has left the organisation or switched to personal mode.
+      cleanupPendingKnowledgeWipe(join(clientHome, 'enterprise', 'dsh'))
 
       const pendingImport = hasPendingLegacyImport(clientHome)
       if (pendingImport && !matchesLegacyTarget(legacyScope(), computeEffectiveDshHome())) {
@@ -2603,11 +2609,20 @@ export function createProExtension(): ProExtensionHooks {
         existingConfig: readExistingPluginManagerPatchConfig(profileDir, dshHome),
       })
 
-      const { workbenchPluginEntry, bundledOverlayFile } = resolveResourceDirs()
+      const { workbenchPluginEntry, knowledgePluginEntry, bundledOverlayFile } = resolveResourceDirs()
       const pluginsOverlayPath = join(clientHome, 'desktop-plugins-overlay.patch.yml')
-      const pluginOverlayRows: unknown[] = workbenchPluginEntry !== undefined
-        ? [{ insert: [{ id: WORKBENCH_PLUGIN_ID, name: workbenchPluginEntry.replaceAll('\\', '/') }] }]
-        : []
+      const insertEntries: Array<Record<string, unknown>> = []
+      if (workbenchPluginEntry !== undefined) {
+        insertEntries.push({ id: WORKBENCH_PLUGIN_ID, name: workbenchPluginEntry.replaceAll('\\', '/') })
+      }
+      const hasInstalledMarketKnowledge = existsSync(join(dshHome, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
+        || existsSync(join(profileDir, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
+      const marketKnowledgeRequired = hasInstalledMarketKnowledge || (enterprise.active()
+        && (enterprise.currentDesiredState()?.plugins?.required ?? []).some(p => p.name === KNOWLEDGE_PACKAGE_NAME))
+      if (knowledgePluginEntry !== undefined && !marketKnowledgeRequired) {
+        insertEntries.push({ id: KNOWLEDGE_PLUGIN_ID, name: knowledgePluginEntry.replaceAll('\\', '/'), disabled: true })
+      }
+      const pluginOverlayRows: unknown[] = insertEntries.length > 0 ? [{ insert: insertEntries }] : []
       const patchFiles: string[] = []
       if (bundledOverlayFile) patchFiles.push(bundledOverlayFile)
       if (networkConfig !== undefined) {

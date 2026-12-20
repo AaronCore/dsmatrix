@@ -117,7 +117,11 @@ jobs:
           pnpm run check:role-workflows &&
           pnpm run check:security &&
           pnpm run check:console-tokens &&
-          pnpm run check:console
+          pnpm run check:console &&
+          pnpm run build:knowledge-plugin &&
+          pnpm run check:knowledge-server &&
+          pnpm run check:knowledge-plugin &&
+          pnpm run check:knowledge-console
 
   postgres:
     name: 管理服务端 PostgreSQL / Server on PostgreSQL
@@ -154,7 +158,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: 每项检查一个空数据库 / One empty database per check
         run: |
-          for db in server server_migrate gateway mcp_gateway market office_catalog preset_catalog oidc directory_feishu directory_dingtalk directory_wecom; do
+          for db in server server_migrate gateway mcp_gateway market office_catalog preset_catalog oidc directory_feishu directory_dingtalk directory_wecom knowledge; do
             psql -h 127.0.0.1 -U dsmatrix -d dsmatrix -c "CREATE DATABASE check_$db"
           done
       - name: 验证服务端 / Verify server
@@ -190,6 +194,10 @@ jobs:
         run: pnpm run check:directory
         env:
           DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_directory
+      - name: 验证企业知识库服务端 / Verify knowledge base server
+        run: pnpm run check:knowledge-server
+        env:
+          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_knowledge
 
   package-linux:
     name: Linux x64 打包冒烟 / Linux package smoke

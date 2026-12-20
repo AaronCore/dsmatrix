@@ -6,6 +6,18 @@ export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = typeof handler === 'function' ? handler : null
 }
 
+export function handleUnauthorized(path, code) {
+  if (unauthorizedHandler) unauthorizedHandler(path, code)
+}
+
+export function mapApiError(data, status) {
+  const known = data?.error ? KNOWN_ERRORS[data.error] : undefined
+  const error = new Error(known ?? (data?.message && data.message !== data.error ? data.message : describeError(data?.error, status)))
+  error.status = status
+  error.code = data?.error
+  return error
+}
+
 export async function api(method, path, body) {
   const response = await fetch(path, {
     method,
@@ -30,8 +42,9 @@ export async function api(method, path, body) {
   return data
 }
 
-export async function apiBinary(method, path, body, contentType = 'application/gzip') {
-  const headers = typeof FormData !== 'undefined' && body instanceof FormData ? {} : { 'content-type': contentType }
+export async function apiBinary(method, path, body, contentType = 'application/gzip', extraHeaders = undefined) {
+  const baseHeaders = typeof FormData !== 'undefined' && body instanceof FormData ? {} : { 'content-type': contentType }
+  const headers = extraHeaders ? { ...baseHeaders, ...extraHeaders } : baseHeaders
   const response = await fetch(path, {
     method,
     credentials: 'same-origin',
@@ -47,6 +60,8 @@ export async function apiBinary(method, path, body, contentType = 'application/g
     const error = new Error(known ?? (data?.message && data.message !== data.error ? data.message : describeError(data?.error, response.status)))
     error.status = response.status
     error.code = data?.error
+    if (data !== null && typeof data === 'object' && 'currentVersion' in data) error.currentVersion = data.currentVersion
+    if (data !== null && typeof data === 'object' && Array.isArray(data.profiles)) error.profiles = data.profiles
     throw error
   }
   return data
@@ -88,6 +103,33 @@ const KNOWN_ERRORS = {
   invalid_password_login_mode: t('账号密码登录策略无效'),
   password_login_mode_required: t('当前处于「仅管理员应急」模式，请使用三态密码登录策略明确变更，避免旧字段误降级'),
   last_sign_in_method: t('至少需保留一种正式登录方式，无法关闭当前唯一的登录方式'),
+  kb_space_in_use: t('该知识空间仍被活跃场景包引用，请先从相关场景包移除后再归档'),
+  kb_slug_exists: t('空间标识（slug）已被使用，请换一个标识'),
+  kb_path_conflict: t('目标路径与已有文件或目录前缀冲突'),
+  kb_quota_exceeded: t('已超出企业知识库存储配额，请清理历史文件或调高配额'),
+  kb_file_too_large: t('文件体积超过单文件上限'),
+  kb_version_conflict: t('文档已被其他成员修改，请刷新后重试'),
+  kb_submission_limit: t('待审核投稿数量或容量已达上限'),
+  kb_contributions_disabled: t('该空间已关闭员工共享投稿'),
+  kb_preview_unsupported: t('该文件类型或体积暂不支持在线预览，请下载查看'),
+  kb_submission_already_reviewed: t('该投稿已审核完成，无法重复操作'),
+  invalid_kb_slug: t('空间标识（slug）格式不合法或使用了保留名称'),
+  invalid_kb_path: t('目标路径不合法（禁止绝对路径、..、Windows 非法字符或保留名）'),
+  invalid_kb_name: t('空间名称须为 1–120 个字符'),
+  invalid_kb_quota: t('存储配额超出允许范围'),
+  invalid_kb_max_file: t('单文件上限须在 1 KB 到 500 MB 之间'),
+  invalid_kb_tags: t('标签格式不合法'),
+  invalid_kb_permission: t('权限规则格式不合法（不支持为全员授予维护权限）'),
+  invalid_kb_header: t('请求头元数据编码不合法'),
+  kb_space_not_found: t('未找到指定的知识空间'),
+  kb_space_archived: t('该知识空间已归档，无法修改文档'),
+  kb_space_limit_reached: t('活跃知识空间数量已达 200 个上限'),
+  kb_document_not_found: t('未找到指定的知识文档'),
+  kb_version_not_found: t('未找到指定的文档版本'),
+  kb_preview_too_large: t('文本文件超过 1 MB 在线预览上限，请下载查看'),
+  kb_submission_not_found: t('未找到指定的共享投稿'),
+  kb_blob_not_found: t('未找到对应的文件内容对象'),
+  kb_forbidden: t('无权访问该知识空间或文档'),
   last_password_admin: t('当前未配置企业 SSO，不能移除最后一位仍可凭本地密码登录的活跃管理员'),
   sign_in_method_unverified: t('不能移除最后一个已验证的正式登录路径；请保留密码应急通道，或确保仍有活跃管理员已通过当前 SSO 配置成功登录'),
   sso_reverification_required: t('密码应急通道不可用，不能替换最后一个已验证的 SSO 配置；请先启用「仅管理员应急」密码登录并设置管理员密码'),
@@ -329,6 +371,23 @@ const ACTIONS = {
   'user.password_reset': t('重置了成员密码'),
   'user.password_cleared': t('清除了成员本地密码'),
   'user.unlocked': t('解除了成员登录锁定'),
+  'kb.space.created': t('创建了知识空间'),
+  'kb.space.updated': t('更新了知识空间设置'),
+  'kb.space.archived': t('归档了知识空间'),
+  'kb.space.restored': t('恢复了知识空间'),
+  'kb.permission.updated': t('更新了知识空间权限'),
+  'kb.subscription.added': t('开启了知识空间同步'),
+  'kb.subscription.removed': t('取消了知识空间同步'),
+  'kb.document.uploaded': t('上传了知识库文档'),
+  'kb.document.updated': t('更新了知识库文档'),
+  'kb.document.moved': t('移动或重命名了知识库文档'),
+  'kb.document.deleted': t('删除了知识库文档'),
+  'kb.document.rolled_back': t('回滚了知识库文档版本'),
+  'kb.submission.created': t('提交了知识库共享投稿'),
+  'kb.submission.approved': t('审核通过了知识库投稿'),
+  'kb.submission.rejected': t('驳回了知识库投稿'),
+  'kb.quota.updated': t('更新了知识库存储配额'),
+  'kb.access.denied': t('拒绝了越权知识库访问'),
 }
 
 export function actionLabel(action) {
@@ -363,6 +422,7 @@ export const ACTION_GROUPS = [
   ['market', t('插件市场')],
   ['skill', t('Skill 库')],
   ['mcp', t('MCP 库')],
+  ['kb', t('知识库')],
   ['agent-runtime', t('Agent 运行时')],
   ['runtime-pack', t('运行时包')],
   ['client', t('客户端事件')],

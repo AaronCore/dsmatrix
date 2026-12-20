@@ -38,7 +38,7 @@ import {
   type PluginSyncReport,
 } from './plugin-sync.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
-import { applyDesiredState, DENIAL_LOG_FILE, LOCKED_OVERLAY_FILENAME, readManagedSeededPlugins, removeManagedConfiguration } from './reconcile.ts'
+import { applyDesiredState, cleanupPendingKnowledgeWipe, DENIAL_LOG_FILE, KNOWLEDGE_WIPE_PENDING_FILE, LOCKED_OVERLAY_FILENAME, readManagedSeededPlugins, removeManagedConfiguration } from './reconcile.ts'
 import { discoverServer, LOCAL_SESSION_FILE, ServerSession, SessionError, type SecretCodec } from './server-session.ts'
 
 export { MANAGED_STATE_VARIABLE }
@@ -92,6 +92,8 @@ export interface EnterpriseOptions {
   activityIntervalMs?: number
   /** Notifies the host shell when organisation status, policy, or branding changes. */
   onStatusChanged?: () => void
+  /** Called before wiping managed files on sign-out, remote revocation, or file wipe. */
+  beforeWipe?(): Promise<void>
   /** Override HTTP transport for organisation API calls (e.g. Electron net.fetch). */
   fetchImpl?: typeof fetch
   log(line: string): void
@@ -664,6 +666,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     stop()
     await runSerialized(async () => {
       options.log('[enterprise] removing managed configuration: ' + reason)
+      if (options.beforeWipe !== undefined) {
+        await options.beforeWipe().catch((error: unknown) => {
+          options.log('[enterprise] beforeWipe hook failed (Host may still hold knowledge file locks): ' + errorDetail(error))
+        })
+      }
       const cached = readCache()
       const pluginProblems = await removeManagedPlugins(dshHome(), options.runPluginCommand, {
         chinese: options.chinese,
@@ -687,6 +694,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   /** Decide whether the runtime may start, signing in first when asked to. */
   async function prepare(interactive: boolean, signal?: AbortSignal): Promise<Readiness> {
+    cleanupPendingKnowledgeWipe(dshHome())
     localProblems = []
     pluginProblems = []
     lastPluginFailures = []
@@ -1388,6 +1396,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       dshHome: active() ? dshHome() : undefined,
       server: source.kind === 'server' ? source.enrollment.server : undefined,
       deviceId: session?.deviceId(),
+      knowledge: {
+        enabled: state?.knowledge !== undefined,
+        spaceCount: state?.knowledge?.spaces.length ?? 0,
+        wipePending: existsSync(join(dshHome(), KNOWLEDGE_WIPE_PENDING_FILE)),
+      },
       document: state === undefined ? undefined : {
         revision: state.revision,
         issuedAt: state.issuedAt,
