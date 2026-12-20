@@ -157,14 +157,16 @@ function findCuaHelperBundles(dshUnpackedRoot) {
   return bundles
 }
 
-function readAsarHeader(asarPath) {
+export function readAsarHeader(asarPath) {
   const buf = readFileSync(asarPath)
+  // Chromium Pickle aligns the header string payload to 4-byte boundaries; payload starts at byte 8.
+  const headerPickleSize = buf.readUInt32LE(4)
   const headerSize = buf.readUInt32LE(12)
   const header = JSON.parse(buf.subarray(16, 16 + headerSize).toString('utf8'))
-  return { buf, dataOffset: 16 + headerSize, header }
+  return { buf, dataOffset: 8 + headerPickleSize, header }
 }
 
-function readAsarText(asar, fileParts) {
+export function readAsarText(asar, fileParts) {
   let node = asar.header
   for (const part of fileParts) {
     node = node?.files?.[part]

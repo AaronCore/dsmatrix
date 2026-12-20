@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { classifyChangedFiles } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
-import { assertMachOArch, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
+import { assertMachOArch, readAsarHeader, readAsarText, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
 import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
 
 assert.deepEqual(
@@ -176,6 +176,35 @@ try {
   writeFileSync(fatBin, fatHeader)
   assertMachOArch(fatBin, 'arm64')
   assertMachOArch(fatBin, 'x64')
+
+  // Verify Chromium Pickle 4-byte alignment across all headerSize % 4 remainders.
+  const prevBytes = Buffer.from('}\n}\n', 'utf8')
+  const preloadBytes = Buffer.from('//preload-start\nmodule.exports = {}\n', 'utf8')
+  for (let pad = 0; pad < 4; pad++) {
+    const headerObj = {
+      files: {
+        lib: {
+          files: {
+            'prev.js': { size: prevBytes.length, offset: '0' },
+            'preload-app.cjs': { size: preloadBytes.length, offset: String(prevBytes.length) },
+          },
+        },
+      },
+    }
+    const baseJson = JSON.stringify(headerObj)
+    const rawHeader = Buffer.from(baseJson + ' '.repeat(pad), 'utf8')
+    const alignedLen = (rawHeader.length + 3) & ~3
+    const prefix = Buffer.alloc(16 + alignedLen)
+    prefix.writeUInt32LE(4, 0)
+    prefix.writeUInt32LE(alignedLen + 8, 4)
+    prefix.writeUInt32LE(alignedLen + 4, 8)
+    prefix.writeUInt32LE(rawHeader.length, 12)
+    rawHeader.copy(prefix, 16)
+    const asarPath = join(work, `aligned-${pad}.asar`)
+    writeFileSync(asarPath, Buffer.concat([prefix, prevBytes, preloadBytes]))
+    const asar = readAsarHeader(asarPath)
+    assert.equal(readAsarText(asar, ['lib', 'preload-app.cjs']), preloadBytes.toString('utf8'))
+  }
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import electron from 'electron'
 import { sanitizedElectronEnv } from './electron-env.mjs'
 
 const ALLOWED_SANDBOXED_PRELOAD_REQUIRES = new Set(['electron', 'events', 'timers', 'url'])
@@ -70,7 +69,8 @@ run().catch((error) => {
 })
 `
 
-function runElectronProbe(probeMainPath, scratchDir) {
+async function runElectronProbe(probeMainPath, scratchDir) {
+  const { default: electron } = await import('electron')
   return new Promise((resolveProbe, rejectProbe) => {
     const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
     const electronArgs = headlessLinux ? ['--ozone-platform=headless', probeMainPath] : [probeMainPath]
