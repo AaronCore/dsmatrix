@@ -258,7 +258,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.run_desktop_package == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -323,7 +323,7 @@ jobs:
           - os: macos-26-intel
             arch: x64
             target: mac-x64
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -381,7 +381,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.run_desktop_package == 'true' && github.event_name != 'pull_request'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
