@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-20
+
+本版本为从 `v2.0.3` 演进至今的 `2.0.4` 正式发布（整合 `2.0.4-rc.1`–`2.0.4-rc.8` 全部改动及其后的知识库与发布流水线改进）。企业知识库依赖服务端 `console-v2.0.4`（协议 v10），企业模式部署须先升级服务端，再升级桌面客户端。
+
+- **企业知识库客户端插件（协议 v9–v10）**：新增独立 DSH 插件 `@dsmatrix/plugin-knowledge`（`packages/knowledge-plugin`），通过 Typert RPC 与 `ctx.credentials` 接入，不新增 Electron `PRO_IPC` 通道与上游补丁；按服务端下发的空间与目录授权将文档增量同步至本地只读目录，支持「自动同步 / 员工自选」订阅、工作区逻辑附加、`@` 引用与附件选择、在线预览以及员工产出物提交共享审核。空间设置「禁止下载」时，插件拒绝下载与导出副本（`kb_download_disabled`），仅保留应用内查看。
+- **企业工作台新增「知识库」页签**：工作台展示已授权知识空间的同步状态、订阅开关与手动同步，支持目录树浏览、文档搜索、Markdown、文本、CSV、图片与 PDF 在线预览与按空间权限下载；「概览」页新增知识库指标卡，显示空间总数与仅查看空间数量。
+- **内置运行时与插件市场升级**：上游 DeepSeek Harness 更新至 `dsh-v0.3.0-rc.4`，内置 DSH Market Pro 更新至 `1.29.1`，同步更新 macOS CUA helper 与完整性校验。
+- **Windows 卸载与 CUA 暂存修复**：升级过程中清理仍指向当前安装目录的旧版 `dsh://` 协议注册；CUA helper 在签名和 notarization 校验全部通过后才写入工作树，避免校验失败留下残留文件。
+- **桌面 preload 打包修复**：移除 Electron preload bundle 中 `node:module` 的裸导入，改用 preload 环境提供的全局模块加载入口，修复三平台 desktop bundle 构建失败；冒烟检查改为核验打包后 `preload-app.cjs` 加载 `pro-preload.cjs` 且其中包含 `pro:connection:get-status`，不再依赖会被压缩移除的注释标记，并新增 preload 沙箱校验。
+- **CI 与发布流水线提速**：新增按改动路径路由的 CI 作用域检测、上游补丁触达文件定向 lint、带缓存的上游 Host 构建脚本（`prepare:upstream-host`，显式构建 Typert Registry 与 API Gateway 运行时）与并行检查调度器（`check:ci`）；macOS 构建统一使用 `macos-15`，`mac-x64` 通过 Rosetta 2 完成打包与冒烟检查；根仓库 lint 纳入上游补丁目录并修复补丁引入的格式、类型安全与 CommonJS 加载问题。
+
 ## [2.0.4-rc.8] - 2026-12-20
 
 - **修复 macOS 桌面冒烟检查**：改为核验打包后的 `preload-app.cjs` 会加载 `pro-preload.cjs`，并在 `pro-preload.cjs` 中检查 `pro:connection:get-status`，避免把会被压缩丢掉的注释当成桥接标记。
