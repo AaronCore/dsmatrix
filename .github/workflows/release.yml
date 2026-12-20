@@ -109,7 +109,7 @@ jobs:
         run: bash scripts/setup-linux-ci.sh
 
       - name: 并行验证静态门禁、扩展与服务端 / Verify static gates, extensions and server
-        run: node scripts/run-ci-checks.mjs --suite all
+        run: pnpm run check:ci
 
   prepare-release:
     name: 创建草稿 Release / Create draft release
@@ -181,7 +181,8 @@ jobs:
           - name: macOS Intel
             id: macos-x64
             target: mac-x64
-            os: macos-15
+            # Under Rosetta on arm64 runners, uv falls back to building cryptography from source and fails.
+            os: macos-26-intel
           - name: Windows x64
             id: windows-x64
             target: win-x64

@@ -230,6 +230,18 @@ async function ensureBuild(force) {
   return buildOutcome.failed.length === 0
 }
 
+// electron/index.js downloads its binary lazily on first require; parallel Electron checks would race on the same file (ETXTBSY).
+async function ensureElectronBinary() {
+  const task = {
+    name: 'prepare:electron-binary',
+    command: process.execPath,
+    args: ['-e', "require('electron')"],
+    env: {},
+  }
+  const outcome = await runPool('prepare', [task], 1)
+  return outcome.failed.length === 0
+}
+
 async function main() {
   const { suite, concurrency, pgBaseUrl } = parseCliArgs(process.argv.slice(2))
   const totalFailed = []
@@ -246,6 +258,11 @@ async function main() {
       process.exitCode = 1
       return
     }
+  }
+
+  if ((suite === 'client' || suite === 'server' || suite === 'all') && !(await ensureElectronBinary())) {
+    process.exitCode = 1
+    return
   }
 
   if (suite === 'client' || suite === 'server') {

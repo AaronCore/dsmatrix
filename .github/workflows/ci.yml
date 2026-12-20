@@ -106,8 +106,8 @@ jobs:
 
       - name: 运行静态与服务端控制台检查 / Run static and server/console suites
         run: |
-          node scripts/run-ci-checks.mjs --suite static
-          node scripts/run-ci-checks.mjs --suite server
+          pnpm run check:ci:static
+          pnpm run check:ci:server
 
   postgres:
     name: 管理服务端 PostgreSQL / Server on PostgreSQL
@@ -168,7 +168,7 @@ jobs:
           SQL
 
       - name: 并行验证 PostgreSQL 服务端 / Verify server on PostgreSQL
-        run: node scripts/run-ci-checks.mjs --suite postgres
+        run: pnpm run check:ci:postgres
 
   contracts:
     name: 契约检查 ${{ matrix.os }} / Contracts ${{ matrix.os }}
@@ -247,11 +247,11 @@ jobs:
 
       - name: 并行执行 Linux 全量检查 / Run static and full contracts on Linux
         if: runner.os == 'Linux'
-        run: node scripts/run-ci-checks.mjs --suite all
+        run: pnpm run check:ci
 
       - name: 并行执行跨平台客户端契约检查 / Run client contracts on Windows and macOS
         if: runner.os != 'Linux'
-        run: node scripts/run-ci-checks.mjs --suite client
+        run: pnpm run check:ci:client
 
   package-linux:
     name: Linux x64 打包冒烟 / Linux package smoke
@@ -319,7 +319,8 @@ jobs:
           - os: macos-15
             arch: arm64
             target: mac-arm64
-          - os: macos-15
+          # Under Rosetta on arm64 runners, uv falls back to building cryptography from source and fails.
+          - os: macos-26-intel
             arch: x64
             target: mac-x64
     timeout-minutes: 45

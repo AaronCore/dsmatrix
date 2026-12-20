@@ -13,7 +13,7 @@
 - **内置运行时与插件市场升级**：上游 DeepSeek Harness 更新至 `dsh-v0.3.0-rc.4`，内置 DSH Market Pro 更新至 `1.29.1`，同步更新 macOS CUA helper 与完整性校验。
 - **Windows 卸载与 CUA 暂存修复**：升级过程中清理仍指向当前安装目录的旧版 `dsh://` 协议注册；CUA helper 在签名和 notarization 校验全部通过后才写入工作树，避免校验失败留下残留文件。
 - **桌面 preload 打包修复**：移除 Electron preload bundle 中 `node:module` 的裸导入，改用 preload 环境提供的全局模块加载入口，修复三平台 desktop bundle 构建失败；冒烟检查改为核验打包后 `preload-app.cjs` 加载 `pro-preload.cjs` 且其中包含 `pro:connection:get-status`，不再依赖会被压缩移除的注释标记，并新增 preload 沙箱校验。
-- **CI 与发布流水线提速**：新增按改动路径路由的 CI 作用域检测、上游补丁触达文件定向 lint、带缓存的上游 Host 构建脚本（`prepare:upstream-host`，显式构建 Typert Registry 与 API Gateway 运行时）与并行检查调度器（`check:ci`）；macOS 构建统一使用 `macos-15`，`mac-x64` 通过 Rosetta 2 完成打包与冒烟检查；根仓库 lint 纳入上游补丁目录并修复补丁引入的格式、类型安全与 CommonJS 加载问题。
+- **CI 与发布流水线提速**：新增按改动路径路由的 CI 作用域检测、上游补丁触达文件定向 lint、带缓存的上游 Host 构建脚本（`prepare:upstream-host`，显式构建 Typert Registry 与 API Gateway 运行时）与并行检查调度器（`check:ci`）；macOS Apple Silicon 构建与契约检查统一使用 `macos-15`，`mac-x64` 保持原生 Intel 节点打包；并行检查前预先下载 Electron 二进制以消除并发启动竞争；根仓库 lint 纳入上游补丁目录并修复补丁引入的格式、类型安全与 CommonJS 加载问题。
 
 ## [2.0.4-rc.8] - 2026-12-20
 

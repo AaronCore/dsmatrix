@@ -105,8 +105,8 @@ jobs:
 
       - name: 并行校验静态门禁、SQLite 服务端与控制台 / Verify static, SQLite server and console
         run: |
-          node scripts/run-ci-checks.mjs --suite static
-          node scripts/run-ci-checks.mjs --suite server
+          pnpm run check:ci:static
+          pnpm run check:ci:server
 
       - name: 批量创建隔离测试数据库 / Create isolated check databases
         run: |
@@ -126,7 +126,7 @@ jobs:
           SQL
 
       - name: 并行验证 PostgreSQL 服务端 / Verify server on PostgreSQL
-        run: node scripts/run-ci-checks.mjs --suite postgres
+        run: pnpm run check:ci:postgres
 
   docker:
     name: 构建并推送服务端镜像 / Build & push server Docker image

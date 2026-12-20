@@ -113,13 +113,14 @@ function writeArchive() {
   }
   const entries = ignored.stdout
     .split(/\r?\n/u)
-    .map((line) => line.trim())
+    // Windows bsdtar cannot visit `-T` entries that keep git's trailing directory slash.
+    .map((line) => line.trim().replace(/\/+$/u, ''))
     .filter((entry) => {
       if (!entry) return false
-      if (entry === 'node_modules/' || entry.includes('/node_modules/')) return false
-      if (entry.startsWith('apps/desktop/.desktop-build/')) return false
-      if (entry.startsWith('native/system/.release/')) return false
-      if (entry.startsWith('.build/')) return false
+      if (entry === 'node_modules' || entry.endsWith('/node_modules') || entry.includes('/node_modules/')) return false
+      if (entry === 'apps/desktop/.desktop-build' || entry.startsWith('apps/desktop/.desktop-build/')) return false
+      if (entry === 'native/system/.release' || entry.startsWith('native/system/.release/')) return false
+      if (entry === '.build' || entry.startsWith('.build/')) return false
       if (entry.endsWith('.tsbuildinfo')) return false
       return existsSync(join(UPSTREAM_DIR, entry))
     })
@@ -130,7 +131,7 @@ function writeArchive() {
   const listDir = mkdtempSync(join(tmpdir(), 'dsmatrix-upstream-tar-'))
   const listFile = join(listDir, 'entries.txt')
   try {
-    writeFileSync(listFile, `${entries.join('\n')}\n`, 'utf8')
+    writeFileSync(listFile, entries.join('\n'), 'utf8')
     const archive = spawnSync('tar', ['-czf', ARCHIVE_REL_FROM_UPSTREAM, '-T', listFile], {
       cwd: UPSTREAM_DIR,
       stdio: 'inherit',
