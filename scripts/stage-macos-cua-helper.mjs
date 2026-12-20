@@ -17,8 +17,8 @@ const CACHE_DIR = join(ROOT_DIR, '.build', 'downloads')
 
 const CUA_MACOS_SPEC = {
   name: '@deepseek-ai/dsh-cua-macos',
-  version: '0.3.0-rc.3',
-  integrity: 'sha512-SXHHv1TjwFhl13TV022fWmPkWN76pS9be90JFc4w1beVFBlQyAJ0pTw1c4Iaqymf20jBEvJ5Dk7tXyewVoEGWw==',
+  version: '0.3.0-rc.4',
+  integrity: 'sha512-CpsiQYC8G7E6ps4OK6du6uH22RJkMCkuntoj9tbk+GvYFEVeal10bK6hX995gSV59/ZRVI/Ei8iR5ID3ze6s0w==',
 }
 
 function registryBaseUrl() {
@@ -79,16 +79,9 @@ export async function stageMacOSCuaHelper({ destinationDir = UPSTREAM_CUA_MACOS_
       throw new Error('dsh-cua-macos tarball omits cua-helper.json or native/bin')
     }
 
-    const helperJsonDst = join(destinationDir, 'cua-helper.json')
-    const nativeBinDst = join(destinationDir, 'native', 'bin')
-    rmSync(nativeBinDst, { recursive: true, force: true })
-    mkdirSync(join(destinationDir, 'native'), { recursive: true })
-    cpSync(helperJsonSrc, helperJsonDst)
-    cpSync(nativeBinSrc, nativeBinDst, { recursive: true })
-
     const verifiedApps = []
     for (const archDir of ['darwin-arm64', 'darwin-x64']) {
-      const currentPath = join(nativeBinDst, archDir, 'current.json')
+      const currentPath = join(nativeBinSrc, archDir, 'current.json')
       if (!existsSync(currentPath)) {
         throw new Error(`missing ${archDir}/current.json in staged native/bin`)
       }
@@ -96,10 +89,17 @@ export async function stageMacOSCuaHelper({ destinationDir = UPSTREAM_CUA_MACOS_
       if (typeof bundle !== 'string' || bundle.length === 0) {
         throw new Error(`invalid bundle hash in ${currentPath}`)
       }
-      const appPath = join(nativeBinDst, archDir, bundle, 'DSH Computer Use.app')
+      const appPath = join(nativeBinSrc, archDir, bundle, 'DSH Computer Use.app')
       verifyAppBundle(appPath)
       verifiedApps.push(appPath)
     }
+
+    const helperJsonDst = join(destinationDir, 'cua-helper.json')
+    const nativeBinDst = join(destinationDir, 'native', 'bin')
+    rmSync(nativeBinDst, { recursive: true, force: true })
+    mkdirSync(join(destinationDir, 'native'), { recursive: true })
+    cpSync(helperJsonSrc, helperJsonDst)
+    cpSync(nativeBinSrc, nativeBinDst, { recursive: true })
     return { tarball, helperJsonDst, nativeBinDst, verifiedApps }
   } finally {
     rmSync(staging, { recursive: true, force: true })

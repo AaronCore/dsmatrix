@@ -150,7 +150,7 @@ export function compatibleMarketPeer(version: string, range: string): boolean {
   ) {
     return true
   }
-  // Temporary bridge until dsh-market-pro publishes a 0.3.x-compatible peer range.
+  // Keep previously bundled market versions loadable while users upgrade the client.
   return parsed.major === 0 && parsed.minor === 3 && range.includes('>=0.2.2-rc.1 <0.3.0')
 }
 

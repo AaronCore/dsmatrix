@@ -1,7 +1,7 @@
 {
   "name": "dsmatrix",
   "description": "基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台 / Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (dsh)",
-  "version": "2.0.3",
+  "version": "2.0.4-rc.1",
   "private": true,
   "type": "module",
   "main": ".build/pro-extension.mjs",
@@ -30,7 +30,8 @@
     "icons:tray": "electron scripts/make-tray-icons.cjs",
     "server": "node apps/server/src/main.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.workbench-plugin.json --noEmit && tsc -p tsconfig.knowledge-plugin.json --noEmit",
-    "lint": "oxlint -c .oxlintrc.json src scripts packages apps",
+    "lint": "oxlint -c .oxlintrc.json src scripts packages apps && pnpm run lint:upstream",
+    "lint:upstream": "cd upstream/deepseek-harness && corepack pnpm run lint",
     "check:pro": "node scripts/check-pro-extensions.mjs",
     "check:architecture": "node scripts/check-architecture-boundaries.mjs",
     "check:web-to-desktop-migration": "node scripts/check-web-to-desktop-migration.mjs",

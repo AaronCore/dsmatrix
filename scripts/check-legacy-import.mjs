@@ -227,7 +227,7 @@ try {
   mkdirSync(fakeMarketPluginDir, { recursive: true })
   writeFileSync(
     join(fakeMarketPluginDir, 'package.json'),
-    JSON.stringify({ name: 'dsh-market-pro', version: '1.28.3' }),
+    JSON.stringify({ name: 'dsh-market-pro', version: '1.29.1' }),
     'utf8',
   )
 

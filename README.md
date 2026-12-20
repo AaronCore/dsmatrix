@@ -25,14 +25,14 @@
 
 ## 定位与版本对比
 
-客户端基于上游 `deepseek-harness` 官方桌面底座（`dsh-v0.3.0-rc.3`）构建，采用 `3×3` 圆角点阵鲸鱼 Logo 与独立数据目录 `~/.dsmatrix`，安装包内已包含固定版本的官方 `@deepseek-ai/dsh` 运行时，无需额外安装 Node.js 或 `dsh` CLI。企业功能由桌面客户端与开源管理服务端（`apps/server` + Web 控制台）协同提供。
+客户端基于上游 `deepseek-harness` 官方桌面底座（`dsh-v0.3.0-rc.4`）构建，采用 `3×3` 圆角点阵鲸鱼 Logo 与独立数据目录 `~/.dsmatrix`，安装包内已包含固定版本的官方 `@deepseek-ai/dsh` 运行时，无需额外安装 Node.js 或 `dsh` CLI。企业功能由桌面客户端与开源管理服务端（`apps/server` + Web 控制台）协同提供。
 
 | 能力维度 | 企业使用（核心能力） | 个人使用 |
 |---|---|---|
 | **入口与品牌** | 内嵌原生「企业工作台」，支持自定义组织名称、应用品牌名、工作台入口名与 Logo 并热同步 | 默认「桌面设置」入口，个人开箱即用 |
 | **接入与认证** | 飞书 / 钉钉 / 企业微信 / OIDC SSO / **三态账号密码登录与防锁死校验**，或下发签名 `managed.json` 离线接入 | 安装后填入自己的 API Key 即可使用 |
 | **模型与 MCP** | 服务端模型库（对齐 `llm-pi-ai` 能力与推理等级，协议 v5）与远程 Streamable HTTP MCP 代理（按场景包隔离下发、防篡改身份头透传、流式网关超时与背压控制），真实密钥不出服务端，端侧持单设备密钥 | 使用个人 API Key 与本地/自定义 MCP |
-| **Skill 与插件** | 19 套部门与办公 IM 场景包模板 + 70 个开源预置 Skill + 离线内置 Word/Excel/PPT/PDF 核心包 + 文件夹批量导入与员工投稿审核；**协议 v8 插件四级分发策略（`exact`/`min`/`seed`/`manual`）**、内网 npm 镜像源、`.tgz` 托管与 24h 短期令牌 | 内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.28.3` 与精选插件订阅 |
+| **Skill 与插件** | 19 套部门与办公 IM 场景包模板 + 70 个开源预置 Skill + 离线内置 Word/Excel/PPT/PDF 核心包 + 文件夹批量导入与员工投稿审核；**协议 v8 插件四级分发策略（`exact`/`min`/`seed`/`manual`）**、内网 npm 镜像源、`.tgz` 托管与 24h 短期令牌 | 内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.29.1` 与精选插件订阅 |
 | **运行环境与分发** | Windows x64 / macOS arm64 离线内置签名 **Python 3.12.16 与办公库运行时**，支持策略下发（`bundled` / `local-first`）与在线同步、内网流式分发（`/v1/runtime-packs`）；支持**服务端托管桌面安装包、`dsmatrix-latest.json` 与强制升级（协议 v7）** | Windows x64 / macOS arm64 离线内置签名 **Python 3.12.16** 与常用办公/数据处理库，支持本机优先/内置优先切换 |
 | **额度、安全与审计** | 模型 + MCP 统一四级周期额度、超限降级、财务 CSV 对账；**单人设备并发管控**、**静默超时退出**、**macOS 钥匙串与非 macOS 凭据 fail-closed 加固**、插件策略 HMAC-SHA256 签名与防篡改链式审计 | 无服务端额度与集中审计 |
 | **数据隔离** | 独立企业数据目录（`~/.dsmatrix/enterprise/dsh`），受组织「个人模式策略」控制，支持在「客户端设置」受控同步旧版个人数据 | 使用独立客户端数据目录（`~/.dsmatrix/dsh`），支持在「桌面设置」同步旧版数据 |
@@ -166,7 +166,7 @@ docker pull ghcr.io/bruc3van/dsmatrix-server:latest
 ### 独立版本与交付状态
 
 - **管理控制台与服务端（`console-v2.0.0`）**：采用独立版本号（`console-v*`）与容器镜像（`ghcr.io/bruc3van/dsmatrix-server`）发布。`2.0.0` 正式版完成 DSMatrix 品牌升级（`DSMATRIX_*` 环境变量、`dsmatrix-server` 加密盐与 `migrate-legacy.ts` 离线迁移脚本）、`3×3` 点阵鲸鱼 Logo 焕新、协议 v8 场景包插件四级分发策略与托管源精确版本匹配、Skill 文件夹批量导入与员工投稿审核、MCP 按场景包隔离下发与 `createOnly` 原子创建、流式网关空闲超时与背压加固以及零内联样式 CSP 约束；完整历史记录见[控制台更新日志](apps/console/CHANGELOG.md)。
-- **桌面客户端（`v2.0.0`）**：`2.0.0` 正式版完成品牌升级（`app.dsmatrix.desktop`、`dsmatrix://`、`dsmatrix-latest.json`、`~/.dsmatrix` 独立数据目录）与 `3×3` 点阵鲸鱼图标体系重构，基于上游 `deepseek-harness` 官方桌面底座（`dsh-v0.3.0-rc.3`）重建应用外壳，统一个人与企业模式的旧版数据受控同步，新增「公司插件」页签、个人模式 Python 运行时本机优先/内置优先切换、非 macOS 凭据 fail-closed 加固及插件策略 HMAC-SHA256 签名，并将内置插件市场 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) 升级至 `1.28.3`；完整历史记录见[客户端更新日志](CHANGELOG.md)。
+- **桌面客户端（`v2.0.0`）**：`2.0.0` 正式版完成品牌升级（`app.dsmatrix.desktop`、`dsmatrix://`、`dsmatrix-latest.json`、`~/.dsmatrix` 独立数据目录）与 `3×3` 点阵鲸鱼图标体系重构，基于上游 `deepseek-harness` 官方桌面底座（`dsh-v0.3.0-rc.4`）重建应用外壳，统一个人与企业模式的旧版数据受控同步，新增「公司插件」页签、个人模式 Python 运行时本机优先/内置优先切换、非 macOS 凭据 fail-closed 加固及插件策略 HMAC-SHA256 签名，并将内置插件市场 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) 升级至 `1.29.1`；完整历史记录见[客户端更新日志](CHANGELOG.md)。
 - **后续方向**：详见[路线图](docs/roadmap.md)。
 
 ---
@@ -199,7 +199,7 @@ docker pull ghcr.io/bruc3van/dsmatrix-server:latest
 - **开箱即用**：首次启动填入自己的 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) API Key（或稍后在设置中配置），选择工作区目录即可开始会话；也可连接本机已有的官方 Web UI 或自定义地址。
 - **离线内置 Python 与办公库**：Windows x64 与 macOS arm64 安装包离线内置签名 `Python 3.12.16` 与常用办公/数据处理库，按需导入即可直接生成和解析 Word、Excel、PPT、PDF 与图表，无需自行安装 Python 或编译环境；可在「桌面设置 → 智能体环境」切换自动本机优先 / 内置优先来源、重检或移除。
 - **后台常驻与安全**：关闭窗口后在托盘 / 菜单栏持续运行，自动更新通过 `dsmatrix-latest.json` 并校验 HTTPS、域名白名单、签名延续性与 SHA-256；窗口启用沙箱与上下文隔离。
-- **插件与 MCP 生态**：首次启动默认订阅精选插件索引（`https://dsh-market-pro.com/index.json`，仅添加订阅，不自动安装），并内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.28.3`（个人模式默认启用，可在「桌面设置」或官方「插件 → 已安装」管理），一站式管理插件、技能与 200 个精选 / 托管 MCP，支持版本降级、批量更新、npm 来源筛选、全局通知、安装后 AI 安全审查及对话内选型（`/dsh-market-pro`、`/dsh-mcp-pro`）。
+- **插件与 MCP 生态**：首次启动默认订阅精选插件索引（`https://dsh-market-pro.com/index.json`，仅添加订阅，不自动安装），并内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) `1.29.1`（个人模式默认启用，可在「桌面设置」或官方「插件 → 已安装」管理），一站式管理插件、技能与 200 个精选 / 托管 MCP，支持版本降级、批量更新、npm 来源筛选、全局通知、安装后 AI 安全审查及对话内选型（`/dsh-market-pro`、`/dsh-mcp-pro`）。
 
 ---
 
