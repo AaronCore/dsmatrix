@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-20
+
+本版本为桌面客户端（`v*`）独立补丁发布，仅涉及桌面外壳、预加载脚本、品牌资源、工作台插件与构建/冒烟/CI 脚本，未改动 `apps/server`、`apps/console` 与 `packages/protocol`；管理服务端与控制台保持在 `console-v2.0.4`。
+
+- **修复沙盒预加载桥接失效导致的品牌与桌面设置缺失**：将 `upstream-patches/03-main-and-preload-pro-hooks.patch` 中 `preload-app.ts` 对 `./pro-preload.cjs` 的调用恢复为静态 `require('./pro-preload.cjs')`，由 `tsdown` 静态内联至沙盒 `preload-app.cjs`，恢复 `window.desktop`、左上角 DSMatrix 品牌与「桌面设置」入口；从 `app.asar` 移除不再引用的独立 `lib/pro-preload.cjs`；新增真实沙盒 Electron 探针校验（`scripts/lib/verify-sandboxed-preload.mjs`），并在 `check:pro` 与全平台桌面冒烟检查中执行。
+- **补齐启动页品牌替换与侧栏品牌插槽优先级**：构建期生成 `.build/welcome-brand.svg` 并在打包配置中替换上游 `renderer/assets/welcome-brand.svg`，打包阶段启用必需产物缺失即失败校验；将 `workbench-plugin` 的 `sidebar.brand.logo` 与 `sidebar.brand.title` 插槽优先级调整为 `-5`，避免与上游 `liveshare-viewer-brand` 同优先级冲突。
+- **优化 macOS 钥匙串授权时机与跨平台凭据异常处理**：在 `beforeBoot` 接触 `session.defaultSession` 前完成 macOS 钥匙串前置授权，避免与 Chromium `OSCryptAsync` 并发弹出两次系统授权框；为启动闪屏窗口配置独立内存分区（`partition: 'dsmatrix-boot-splash'`）并在重启前清理闪屏与保活状态；引导文案明确提示点按「始终允许」；在非交互启动与 `signOut()` 中捕获 `CredentialEncryptionError`，按 `MacKeychainAccessError` 与通用 `CredentialEncryptionError` 区分弹窗标题，并在未完成会话初始化时仍可清理残留 `session.json` 与 `device.json`。
+- **完善三平台桌面冒烟与发布流水线**：统一默认使用 `DSH_TYPESCRIPT_COMPILER=typescript6`；将 `smoke-upstream-desktop.mjs` 扩展至 macOS / Windows / Linux 并接入 CI 与 Release 打包任务；修复 Windows 冒烟测试子进程退出竞态、`USERPROFILE` 隔离、`matplotlib` 临时目录隔离与探针 JSON 文件回传，并适配无头 Linux 环境；在 `prepare-upstream-host.mjs` 中补充 `apps/desktop/lib/types/preload-app.js` 必需产物校验。
+
 ## [2.0.4] - 2026-12-20
 
 本版本为从 `v2.0.3` 演进至今的 `2.0.4` 正式发布（整合 `2.0.4-rc.1`–`2.0.4-rc.8` 全部改动及其后的知识库与发布流水线改进）。企业知识库依赖服务端 `console-v2.0.4`（协议 v10），企业模式部署须先升级服务端，再升级桌面客户端。
