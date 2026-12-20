@@ -9,7 +9,6 @@ const PRO_PACKAGE_JSON = join(ROOT_DIR, 'package.json')
 const BUILD_DIR = join(ROOT_DIR, '.build')
 const RESOURCES_DIR = join(ROOT_DIR, 'resources')
 const PRO_WIN_INSTALLER_SCRIPT = join(ROOT_DIR, 'scripts', 'prepare-pro-windows-installer.ps1')
-const PRO_TRAY_ICO = join(BUILD_DIR, 'tray-pro.ico')
 
 function readProPackageManifest() {
   const manifest = JSON.parse(readFileSync(PRO_PACKAGE_JSON, 'utf8'))
@@ -45,38 +44,71 @@ function normalizeExtraEntries(existing) {
   return Array.isArray(existing) ? [...existing] : []
 }
 
-export function applyProBuilderOverlay(baseConfig, env = process.env) {
+export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir = BUILD_DIR } = {}) {
   const proManifest = readProPackageManifest()
   const proVersion = resolveProAppVersion(env)
   const unsigned = env.DSH_DESKTOP_UNSIGNED === '1'
   const releaseMode = env.DSH_PRO_RELEASE === '1'
+  const requireArtifacts = releaseMode || env.DSH_PRO_REQUIRE_ARTIFACTS === '1'
   const artifactSuffix = releaseMode || !unsigned ? '' : '-unsigned'
+  const proTrayIco = join(buildDir, 'tray-pro.ico')
 
-  const proFileNames = ['pro-extension.mjs', 'pro-preload.cjs', 'pro-shell-preload.cjs']
-    .filter((name) => existsSync(join(BUILD_DIR, name)))
-  const proFiles = proFileNames.length > 0
-    ? [{ from: BUILD_DIR, to: 'lib', filter: proFileNames }]
-    : []
+  if (requireArtifacts) {
+    const requiredArtifacts = [
+      join(buildDir, 'pro-extension.mjs'),
+      join(buildDir, 'pro-preload.cjs'),
+      join(buildDir, 'pro-shell-preload.cjs'),
+      join(buildDir, 'welcome-brand.svg'),
+      join(buildDir, 'workbench-plugin', 'package.json'),
+      join(buildDir, 'workbench-plugin', 'lib', 'index.js'),
+      join(buildDir, 'workbench-plugin', 'lib', 'client.js'),
+      join(buildDir, 'knowledge-plugin', 'package.json'),
+      join(buildDir, 'knowledge-plugin', 'lib', 'index.js'),
+      join(buildDir, 'knowledge-plugin', 'lib', 'client.js'),
+      join(buildDir, 'bundled-plugins', 'dsh-market-pro', 'package.json'),
+      join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'),
+      join(ROOT_DIR, 'NOTICE'),
+    ]
+    const missing = requiredArtifacts.filter((artifactPath) => !existsSync(artifactPath))
+    if (missing.length > 0) {
+      throw new Error(
+        `pro-builder-overlay: missing required Pro packaging artifacts:\n  - ${missing.join('\n  - ')}`,
+      )
+    }
+  }
+
+  // pro-preload.cjs is statically inlined into preload-app.cjs by tsdown.
+  const proFileNames = ['pro-extension.mjs', 'pro-shell-preload.cjs']
+    .filter((name) => existsSync(join(buildDir, name)))
+  const proFiles = [
+    ...(proFileNames.length > 0 ? [{ from: buildDir, to: 'lib', filter: proFileNames }] : []),
+    ...(existsSync(join(buildDir, 'welcome-brand.svg'))
+      ? [
+          '!renderer/assets/welcome-brand.svg',
+          { from: buildDir, to: 'renderer/assets', filter: ['welcome-brand.svg'] },
+        ]
+      : []),
+  ]
 
   const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM ?? process.platform
   const baseExtraResources = normalizeExtraEntries(baseConfig.extraResources)
   const hasTrayIco = baseExtraResources.some((entry) => entry && typeof entry === 'object' && entry.to === 'tray.ico')
-  const useProTrayIco = hasTrayIco && (targetPlatform === 'win32' || existsSync(PRO_TRAY_ICO))
+  const useProTrayIco = hasTrayIco && (targetPlatform === 'win32' || existsSync(proTrayIco))
   const filteredBaseExtraResources = baseExtraResources.filter(
     (entry) => !(entry && typeof entry === 'object' && (entry.to === 'icon.png' || (useProTrayIco && entry.to === 'tray.ico'))),
   )
 
   const proExtraResources = [
     { from: join(RESOURCES_DIR, 'icon-win.png'), to: 'icon.png' },
-    ...(useProTrayIco ? [{ from: PRO_TRAY_ICO, to: 'tray.ico' }] : []),
-    ...(existsSync(join(BUILD_DIR, 'workbench-plugin'))
-      ? [{ from: join(BUILD_DIR, 'workbench-plugin'), to: 'workbench-plugin', filter: ['**/*'] }]
+    ...(useProTrayIco ? [{ from: proTrayIco, to: 'tray.ico' }] : []),
+    ...(existsSync(join(buildDir, 'workbench-plugin'))
+      ? [{ from: join(buildDir, 'workbench-plugin'), to: 'workbench-plugin', filter: ['**/*'] }]
       : []),
-    ...(existsSync(join(BUILD_DIR, 'knowledge-plugin'))
-      ? [{ from: join(BUILD_DIR, 'knowledge-plugin'), to: 'knowledge-plugin', filter: ['**/*'] }]
+    ...(existsSync(join(buildDir, 'knowledge-plugin'))
+      ? [{ from: join(buildDir, 'knowledge-plugin'), to: 'knowledge-plugin', filter: ['**/*'] }]
       : []),
-    ...(existsSync(join(BUILD_DIR, 'bundled-plugins'))
-      ? [{ from: join(BUILD_DIR, 'bundled-plugins'), to: 'bundled-plugins', filter: ['**/*'] }]
+    ...(existsSync(join(buildDir, 'bundled-plugins'))
+      ? [{ from: join(buildDir, 'bundled-plugins'), to: 'bundled-plugins', filter: ['**/*'] }]
       : []),
     ...(existsSync(join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'))
       ? [{ from: join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'), to: 'pro-overlay.patch.yml' }]
@@ -117,7 +149,7 @@ export function applyProBuilderOverlay(baseConfig, env = process.env) {
           '-IconPath',
           join(RESOURCES_DIR, 'icon-win.png'),
           '-TrayIcoPath',
-          PRO_TRAY_ICO,
+          proTrayIco,
         ],
         { windowsHide: true },
       )

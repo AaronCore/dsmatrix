@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { classifyChangedFiles } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
-import { assertMachOArch, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
+import { assertMachOArch, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
 import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
 
 assert.deepEqual(
@@ -79,6 +79,15 @@ assert.deepEqual(
   },
 )
 
+for (const pkgScript of [
+  'scripts/build-workbench-plugin.mjs',
+  'scripts/build-knowledge-plugin.mjs',
+  'scripts/lib/verify-sandboxed-preload.mjs',
+  'scripts/prepare-upstream-host.mjs',
+]) {
+  assert.equal(classifyChangedFiles([pkgScript]).run_desktop_package, true, `${pkgScript} must trigger desktop packaging`)
+}
+
 for (const fallbackScope of [
   classifyChangedFiles([]),
   classifyChangedFiles(['docs/roadmap.md'], { forceFull: true }),
@@ -106,6 +115,14 @@ assert.deepEqual(canExtendRuntimeOnHost({ platform: 'darwin', arch: 'arm64' }, '
   allowed: false,
   viaRosetta: false,
 })
+
+assert.deepEqual(resolveSmokeTarget(['--target', 'mac-x64'], {}, 'darwin', 'arm64'), { target: 'mac-x64', platform: 'darwin', arch: 'x64' })
+assert.deepEqual(resolveSmokeTarget(['--target=win-x64'], {}, 'darwin', 'arm64'), { target: 'win-x64', platform: 'win32', arch: 'x64' })
+assert.deepEqual(resolveSmokeTarget(['--target=linux-x64'], {}, 'darwin', 'arm64'), { target: 'linux-x64', platform: 'linux', arch: 'x64' })
+assert.deepEqual(resolveSmokeTarget([], { DSH_DESKTOP_TARGET_PLATFORM: 'linux', DSH_DESKTOP_TARGET_ARCH: 'x64' }, 'darwin', 'arm64'), { target: 'linux-x64', platform: 'linux', arch: 'x64' })
+assert.deepEqual(resolveSmokeTarget([], {}, 'win32', 'x64'), { target: 'win-x64', platform: 'win32', arch: 'x64' })
+assert.throws(() => resolveSmokeTarget(['--target', 'freebsd-x64'], {}, 'linux', 'x64'))
+assert.throws(() => resolveSmokeTarget(['--target'], {}, 'linux', 'x64'))
 
 assert.equal(resolveSmokeTargetArch(['--target', 'mac-x64'], {}, 'arm64'), 'x64')
 assert.equal(resolveSmokeTargetArch(['--target=mac-arm64'], {}, 'x64'), 'arm64')

@@ -55,13 +55,14 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
   const env = {
     ...process.env,
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-    DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: process.env.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER ?? '1',
+    DSH_TYPESCRIPT_COMPILER: process.env.DSH_TYPESCRIPT_COMPILER ?? 'typescript6',
     DSH_DESKTOP_TARGET_PLATFORM: targetPlatform,
     DSH_DESKTOP_TARGET_ARCH: targetArch,
     DSH_PRO_ROOT: ROOT_DIR,
     DSH_PRO_APP_VERSION: proVersion,
     DSH_PRO_PRODUCT_NAME: 'DSMatrix',
     DSH_PRO_LINUX_EXECUTABLE: 'dsmatrix',
+    DSH_PRO_REQUIRE_ARTIFACTS: '1',
     ...(releaseMode ? { DSH_PRO_RELEASE: '1' } : {}),
   }
   if (env.http_proxy || env.https_proxy || env.HTTP_PROXY || env.HTTPS_PROXY) {

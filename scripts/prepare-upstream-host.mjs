@@ -30,6 +30,7 @@ export const REQUIRED_UPSTREAM_OUTPUTS = [
   'packages/util/plugin-market-index/lib/index.js',
   'packages/typert/registry/lib/index.js',
   'packages/api/gateway/lib/client.node.js',
+  'apps/desktop/lib/types/preload-app.js',
 ]
 
 function findMissingOutputs() {
@@ -152,7 +153,7 @@ function runCorepackPnpm(args) {
       ...process.env,
       CI: process.env.CI ?? 'true',
       COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-      DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: process.env.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER ?? '1',
+      DSH_TYPESCRIPT_COMPILER: process.env.DSH_TYPESCRIPT_COMPILER ?? 'typescript6',
     },
     shell: process.platform === 'win32',
     stdio: 'inherit',

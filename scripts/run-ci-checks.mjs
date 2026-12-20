@@ -182,13 +182,8 @@ async function runPool(label, tasks, concurrency) {
   return { failed, wallSeconds, cpuSeconds }
 }
 
-function hasBuiltArtifacts(suite) {
-  if (!existsSync(join(ROOT_DIR, '.build', 'pro-extension.mjs'))) return false
-  if (suite === 'server') return true
-  return (
-    existsSync(join(ROOT_DIR, '.build', 'workbench-plugin', 'lib', 'index.js')) &&
-    existsSync(join(ROOT_DIR, '.build', 'knowledge-plugin', 'lib', 'index.js'))
-  )
+function hasServerBuildArtifact() {
+  return existsSync(join(ROOT_DIR, '.build', 'pro-extension.mjs'))
 }
 
 function parseCliArgs(argv) {
@@ -224,8 +219,7 @@ function parseCliArgs(argv) {
   return options
 }
 
-async function ensureBuild(force) {
-  if (!force && hasBuiltArtifacts('all')) return true
+async function ensureBuild() {
   const buildOutcome = await runPool('build-pro', [nodeTask('build:pro', 'scripts/build-pro.mjs')], 1)
   return buildOutcome.failed.length === 0
 }
@@ -247,7 +241,7 @@ async function main() {
   const totalFailed = []
 
   if (suite === 'static' || suite === 'all') {
-    const built = await ensureBuild(true)
+    const built = await ensureBuild()
     if (!built) {
       process.exitCode = 1
       return
@@ -266,8 +260,8 @@ async function main() {
   }
 
   if (suite === 'client' || suite === 'server') {
-    if (!hasBuiltArtifacts(suite)) {
-      const built = await ensureBuild(false)
+    if (suite === 'client' || !hasServerBuildArtifact()) {
+      const built = await ensureBuild()
       if (!built) {
         process.exitCode = 1
         return

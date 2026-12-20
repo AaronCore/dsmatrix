@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
+import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
 import {
@@ -688,6 +689,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       if (current !== undefined) {
         await current.signOut()
         current.forgetDevice()
+      } else {
+        rmSync(join(root, LOCAL_SESSION_FILE), { force: true })
+        rmSync(join(root, 'device.json'), { force: true })
       }
     })
   }
@@ -726,7 +730,25 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (!interactive && !existsSync(join(root, LOCAL_SESSION_FILE))) {
       return { kind: 'sign-in', ...gate, ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind } }
     }
-    const current = await openServerSession()
+    let current: ServerSession | undefined
+    try {
+      current = await openServerSession()
+    } catch (error) {
+      if (error instanceof CredentialEncryptionError) {
+        if (interactive) {
+          return { kind: 'sign-in', ...gate, reason: error.message }
+        }
+        return {
+          kind: 'blocked',
+          title: error instanceof MacKeychainAccessError
+            ? zh('需要钥匙串访问权限', 'Keychain access required')
+            : zh('凭据加密服务不可用', 'Credential encryption unavailable'),
+          reason: error.message,
+          personalAllowed,
+        }
+      }
+      throw error
+    }
     if (current === undefined) return { kind: 'ready' }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (!current.isSignedIn()) {
@@ -1779,7 +1801,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function signOut(): Promise<void> {
     stop()
     if (source.kind !== 'server') return
-    const current = existsSync(join(root, LOCAL_SESSION_FILE)) ? await openServerSession() : serverSession()
+    let current: ServerSession | undefined
+    if (existsSync(join(root, LOCAL_SESSION_FILE))) {
+      try {
+        current = await openServerSession()
+      } catch (error) {
+        if (!(error instanceof CredentialEncryptionError)) throw error
+        current = undefined
+      }
+    } else {
+      current = serverSession()
+    }
     if (current !== undefined) await current.leave().catch(() => undefined)
     await wipe(joined ? 'the person left the organisation' : 'the person signed out')
     session = undefined
@@ -1996,9 +2028,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return current.listSkillSubmissions()
   }
 
+  function needsStartupSecrets(): boolean {
+    return active() && source.kind === 'server' && existsSync(join(root, LOCAL_SESSION_FILE))
+  }
+
   return {
     get source() { return source },
-    reloadManagedSource, active, dshHome, lockedOverlayPath: () => lockedOverlayFile, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
+    reloadManagedSource, active, dshHome, needsStartupSecrets, lockedOverlayPath: () => lockedOverlayFile, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,

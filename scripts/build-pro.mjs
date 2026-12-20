@@ -1,6 +1,7 @@
 import { build } from 'esbuild'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { PRO_WELCOME_BRAND_SVG } from '../src/pro/brand-mark.ts'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const BUILD_DIR = join(ROOT_DIR, '.build')
@@ -55,10 +56,12 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
 
   assertSandboxedPreloadBundle(join(BUILD_DIR, 'pro-preload.cjs'))
   assertSandboxedPreloadBundle(join(BUILD_DIR, 'pro-shell-preload.cjs'))
+  writeFileSync(join(BUILD_DIR, 'welcome-brand.svg'), PRO_WELCOME_BRAND_SVG, 'utf8')
 
   const buildWorkbenchScript = join(ROOT_DIR, 'scripts', 'build-workbench-plugin.mjs')
   if (existsSync(buildWorkbenchScript)) {
-    await import('./build-workbench-plugin.mjs')
+    const { buildWorkbenchPlugin } = await import('./build-workbench-plugin.mjs')
+    await buildWorkbenchPlugin()
   }
   const buildKnowledgeScript = join(ROOT_DIR, 'scripts', 'build-knowledge-plugin.mjs')
   if (existsSync(buildKnowledgeScript)) {

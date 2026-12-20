@@ -286,9 +286,14 @@ jobs:
           DSH_MAC_SIGN_P12_BASE64: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_BASE64 || '' }}
           DSH_MAC_SIGN_P12_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_PASSWORD || '' }}
 
-      - name: 验证 macOS 签名身份与启动冒烟 / Verify macOS signing identity and smoke
+      - name: 验证 macOS 签名身份 / Verify macOS signing identity
         if: runner.os == 'macOS'
-        run: node scripts/check-mac-signature.mjs --target ${{ matrix.target }} && node scripts/smoke-upstream-desktop.mjs --target ${{ matrix.target }}
+        run: node scripts/check-mac-signature.mjs --target ${{ matrix.target }}
+        env:
+          DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
+
+      - name: 启动冒烟与产物校验 / Verify packaged app and smoke
+        run: node scripts/smoke-upstream-desktop.mjs --target ${{ matrix.target }}
         env:
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
 

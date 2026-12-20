@@ -2,23 +2,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app } from 'electron'
-import { PRO_BRAND_MARK_PATH } from './brand-mark.ts'
 import { BUNDLED_PLUGIN_NAME } from './bundled-market/index.ts'
 
-export const PRO_WELCOME_BRAND_SVG = `<svg width="472" height="40" viewBox="0 0 472 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-<style>
-  :root { --pro-fg: #0f1115; }
-  @media (prefers-color-scheme: dark) {
-    :root { --pro-fg: #f9fafb; }
-  }
-  .pro-title { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", sans-serif; font-size: 20px; font-weight: 700; fill: var(--pro-fg); }
-</style>
-<g transform="translate(158, 4) scale(0.64)">
-  <path d="${PRO_BRAND_MARK_PATH}" fill="var(--pro-fg)"/>
-</g>
-<text x="198" y="27" class="pro-title">DSMatrix</text>
-</svg>
-`
+export { PRO_WELCOME_BRAND_SVG } from './brand-mark.ts'
 
 export function writeAtomicFile(filePath: string, content: string): void {
   mkdirSync(dirname(filePath), { recursive: true })

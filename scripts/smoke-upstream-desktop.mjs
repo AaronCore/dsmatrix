@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { verifySandboxedPreloadBundle } from './lib/verify-sandboxed-preload.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const UPSTREAM_DESKTOP_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop')
@@ -17,9 +18,17 @@ const MAC_CPU_TYPE = {
   x64: 0x01000007,
 }
 
-export function resolveSmokeTargetArch(
+const SUPPORTED_SMOKE_TARGETS = new Map([
+  ['mac-arm64', { target: 'mac-arm64', platform: 'darwin', arch: 'arm64' }],
+  ['mac-x64', { target: 'mac-x64', platform: 'darwin', arch: 'x64' }],
+  ['win-x64', { target: 'win-x64', platform: 'win32', arch: 'x64' }],
+  ['linux-x64', { target: 'linux-x64', platform: 'linux', arch: 'x64' }],
+])
+
+export function resolveSmokeTarget(
   argv = process.argv.slice(2),
   env = process.env,
+  hostPlatform = process.platform,
   hostArch = process.arch,
 ) {
   let raw
@@ -27,7 +36,7 @@ export function resolveSmokeTargetArch(
     const arg = argv[i]
     if (arg === '--target') {
       raw = argv[++i]
-      if (!raw) throw new Error('smoke-upstream-desktop: --target requires mac-arm64 or mac-x64')
+      if (!raw) throw new Error('smoke-upstream-desktop: --target requires one of mac-arm64, mac-x64, win-x64, linux-x64')
     } else if (arg.startsWith('--target=')) {
       raw = arg.slice('--target='.length)
     } else if (arg !== '--') {
@@ -35,17 +44,33 @@ export function resolveSmokeTargetArch(
     }
   }
   if (raw !== undefined) {
-    if (raw === 'mac-arm64') return 'arm64'
-    if (raw === 'mac-x64') return 'x64'
-    throw new Error(`smoke-upstream-desktop: unsupported target ${JSON.stringify(raw)} (expected mac-arm64 or mac-x64)`)
+    const matched = SUPPORTED_SMOKE_TARGETS.get(raw)
+    if (matched === undefined) {
+      throw new Error(`smoke-upstream-desktop: unsupported target ${JSON.stringify(raw)} (expected one of: ${[...SUPPORTED_SMOKE_TARGETS.keys()].join(', ')})`)
+    }
+    return matched
   }
-  const envArch = env.DSH_DESKTOP_TARGET_ARCH?.trim()
-  if (envArch) {
-    if (envArch === 'arm64' || envArch === 'x64') return envArch
-    throw new Error(`smoke-upstream-desktop: unsupported DSH_DESKTOP_TARGET_ARCH ${JSON.stringify(envArch)}`)
+  const envPlatform = env.DSH_DESKTOP_TARGET_PLATFORM?.trim() || hostPlatform
+  const envArch = env.DSH_DESKTOP_TARGET_ARCH?.trim() || (envPlatform === 'win32' ? 'x64' : hostArch)
+  const osLabel = envPlatform === 'darwin' ? 'mac' : envPlatform === 'win32' ? 'win' : envPlatform
+  const candidate = `${osLabel}-${envArch}`
+  const matched = SUPPORTED_SMOKE_TARGETS.get(candidate)
+  if (matched === undefined) {
+    throw new Error(`smoke-upstream-desktop: unsupported target ${JSON.stringify(candidate)} (expected one of: ${[...SUPPORTED_SMOKE_TARGETS.keys()].join(', ')})`)
   }
-  if (hostArch === 'arm64' || hostArch === 'x64') return hostArch
-  throw new Error(`smoke-upstream-desktop: unsupported host arch ${JSON.stringify(hostArch)}`)
+  return matched
+}
+
+export function resolveSmokeTargetArch(
+  argv = process.argv.slice(2),
+  env = process.env,
+  hostArch = process.arch,
+) {
+  const resolved = resolveSmokeTarget(argv, { ...env, DSH_DESKTOP_TARGET_PLATFORM: 'darwin' }, 'darwin', hostArch)
+  if (resolved.platform !== 'darwin') {
+    throw new Error(`smoke-upstream-desktop: unsupported macOS target ${JSON.stringify(resolved.target)} (expected mac-arm64 or mac-x64)`)
+  }
+  return resolved.arch
 }
 
 export function assertMachOArch(binaryPath, targetArch) {
@@ -81,12 +106,35 @@ export function assertMachOArch(binaryPath, targetArch) {
   throw new Error(`unexpected Mach-O magic in ${binaryPath}: 0x${magicLE.toString(16)}`)
 }
 
-function defaultAppBundle(targetArch) {
+function defaultAppBundle({ target, platform, arch }) {
   const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8'))
-  const archDir = targetArch === 'arm64' ? 'mac-arm64' : 'mac'
+  const artifactsDir = join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', target, 'unsigned-artifacts')
+  const expectedVersion = process.env.DSH_PRO_APP_VERSION?.trim() || pkg.version
+  if (platform === 'darwin') {
+    const archDir = arch === 'arm64' ? 'mac-arm64' : 'mac'
+    const appPath = join(artifactsDir, archDir, 'DSMatrix.app')
+    return {
+      appPath,
+      resources: join(appPath, 'Contents', 'Resources'),
+      electronBin: join(appPath, 'Contents', 'MacOS', 'DSMatrix'),
+      expectedVersion,
+    }
+  }
+  if (platform === 'win32') {
+    const appPath = join(artifactsDir, 'win-unpacked')
+    return {
+      appPath,
+      resources: join(appPath, 'resources'),
+      electronBin: join(appPath, 'DSMatrix.exe'),
+      expectedVersion,
+    }
+  }
+  const appPath = join(artifactsDir, 'linux-unpacked')
   return {
-    appPath: join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', `mac-${targetArch}`, 'unsigned-artifacts', archDir, 'DSMatrix.app'),
-    expectedVersion: process.env.DSH_PRO_APP_VERSION?.trim() || pkg.version,
+    appPath,
+    resources: join(appPath, 'resources'),
+    electronBin: join(appPath, 'dsmatrix'),
+    expectedVersion,
   }
 }
 
@@ -185,16 +233,34 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
             ELECTRON_RUN_AS_NODE: '1',
             DSH_HOME: dshHome,
             HOME: scratch,
+            USERPROFILE: scratch,
             DSH_CLIENT_VERSION: '0.3.0-rc.4',
           },
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         },
       )
       let stderr = ''
+      let readyMsg = null
+      let settled = false
+      let shutdownTimer
+      const settleResolve = (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (shutdownTimer) clearTimeout(shutdownTimer)
+        resolveReady(value)
+      }
+      const settleReject = (error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (shutdownTimer) clearTimeout(shutdownTimer)
+        rejectReady(error)
+      }
       child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
       const timer = setTimeout(() => {
         child.kill('SIGKILL')
-        rejectReady(new Error(`desktop-host timed out waiting for ready; stderr=${stderr}`))
+        settleReject(new Error(`desktop-host timed out waiting for ready; stderr=${stderr}`))
       }, 45_000)
 
       child.on('message', (msg) => {
@@ -202,69 +268,93 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
         if (msg.type === 'starting') {
           child.send({ type: 'desktop-auth', secret })
         } else if (msg.type === 'ready') {
+          readyMsg = msg
           clearTimeout(timer)
           child.send({ type: 'shutdown' })
-          setTimeout(() => child.kill('SIGTERM'), 1000).unref()
-          resolveReady(msg)
+          shutdownTimer = setTimeout(() => {
+            child.kill('SIGKILL')
+          }, 5_000)
+          shutdownTimer.unref()
         } else if (msg.type === 'fatal') {
-          clearTimeout(timer)
           child.kill('SIGKILL')
-          rejectReady(new Error(`desktop-host fatal: ${msg.message}\n${msg.diagnostic ?? stderr}`))
+          settleReject(new Error(`desktop-host fatal: ${msg.message}\n${msg.diagnostic ?? stderr}`))
         }
       })
-      child.on('exit', (code) => {
-        if (code && code !== 0) {
-          clearTimeout(timer)
-          rejectReady(new Error(`desktop-host exited early with ${code}; stderr=${stderr}`))
+      child.once('error', (error) => {
+        settleReject(error)
+      })
+      child.once('close', (code, signal) => {
+        if (readyMsg !== null) {
+          settleResolve(readyMsg)
+          return
         }
+        settleReject(new Error(`desktop-host exited early with ${String(code ?? signal)}; stderr=${stderr}`))
       })
     })
     assert(typeof ready.url === 'string' && ready.url.startsWith('http://127.0.0.1:'), `unexpected host url: ${String(ready.url)}`)
   } finally {
-    rmSync(scratch, { recursive: true, force: true })
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 }
 
 export async function runSmoke(argv = process.argv.slice(2)) {
-  if (process.platform !== 'darwin') {
-    throw new Error('smoke-upstream-desktop currently targets macOS unpacked bundle')
-  }
-  const targetArch = resolveSmokeTargetArch(argv)
-  const { appPath, expectedVersion } = defaultAppBundle(targetArch)
+  const smokeTarget = resolveSmokeTarget(argv)
+  const { target, platform, arch: targetArch } = smokeTarget
+  assert(
+    platform === process.platform,
+    `target ${target} requires ${platform} host to execute packaged binary (current host: ${process.platform})`,
+  )
+  const { appPath, resources, electronBin, expectedVersion } = defaultAppBundle(smokeTarget)
   assert(existsSync(appPath), `missing app bundle at ${appPath}`)
-
-  const contents = join(appPath, 'Contents')
-  const resources = join(contents, 'Resources')
-  const electronBin = join(contents, 'MacOS', 'DSMatrix')
   assert(existsSync(electronBin), `missing executable at ${electronBin}`)
-  assertMachOArch(electronBin, targetArch)
-
-  const plist = readPlistJson(join(contents, 'Info.plist'))
-  assert(plist.CFBundleIdentifier === 'app.dsmatrix.desktop', `unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`)
-  assert(plist.CFBundleName === 'DSMatrix', `unexpected CFBundleName: ${plist.CFBundleName}`)
-  assert(plist.CFBundleShortVersionString === expectedVersion, `unexpected CFBundleShortVersionString: ${plist.CFBundleShortVersionString} !== ${expectedVersion}`)
-  const schemes = (plist.CFBundleURLTypes ?? []).flatMap((item) => item.CFBundleURLSchemes ?? [])
-  assert(schemes.includes('dsmatrix') && !schemes.includes('dsh'), `unexpected URL schemes: ${JSON.stringify(schemes)}`)
 
   const proOverlay = join(resources, 'pro-overlay.patch.yml')
   const primaryRuntime = join(resources, 'runtime', 'primary-runtime')
   const dshRoot = join(resources, 'app.asar', 'dsh')
   const dshUnpackedRoot = join(resources, 'app.asar.unpacked', 'dsh')
-  const frameForwarding = join(resources, 'app.asar.unpacked', 'lib', 'native', `darwin-${targetArch}`, 'frame-forwarding.node')
-  const cuaAnimator = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-animations', 'native', 'bin', `darwin-${targetArch}`, 'dsh-cua-animator')
   for (const required of [
     proOverlay,
-    join(resources, 'workbench-plugin', 'lib', 'index.js'),
     join(resources, 'workbench-plugin', 'package.json'),
+    join(resources, 'workbench-plugin', 'lib', 'index.js'),
+    join(resources, 'workbench-plugin', 'lib', 'client.js'),
+    join(resources, 'knowledge-plugin', 'package.json'),
+    join(resources, 'knowledge-plugin', 'lib', 'index.js'),
+    join(resources, 'knowledge-plugin', 'lib', 'client.js'),
     join(resources, 'bundled-plugins', 'dsh-market-pro', 'package.json'),
     join(resources, 'NOTICE'),
     join(resources, 'pro-icons'),
     join(primaryRuntime, 'runtime.json'),
     dshUnpackedRoot,
-    frameForwarding,
-    cuaAnimator,
   ]) {
     assert(existsSync(required), `missing packaged resource: ${required}`)
+  }
+
+  let helperCount = 0
+  if (platform === 'darwin') {
+    const contents = join(appPath, 'Contents')
+    assertMachOArch(electronBin, targetArch)
+
+    const plist = readPlistJson(join(contents, 'Info.plist'))
+    assert(plist.CFBundleIdentifier === 'app.dsmatrix.desktop', `unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`)
+    assert(plist.CFBundleName === 'DSMatrix', `unexpected CFBundleName: ${plist.CFBundleName}`)
+    assert(plist.CFBundleShortVersionString === expectedVersion, `unexpected CFBundleShortVersionString: ${plist.CFBundleShortVersionString} !== ${expectedVersion}`)
+    const schemes = (plist.CFBundleURLTypes ?? []).flatMap((item) => item.CFBundleURLSchemes ?? [])
+    assert(schemes.includes('dsmatrix') && !schemes.includes('dsh'), `unexpected URL schemes: ${JSON.stringify(schemes)}`)
+
+    const frameForwarding = join(resources, 'app.asar.unpacked', 'lib', 'native', `darwin-${targetArch}`, 'frame-forwarding.node')
+    const cuaAnimator = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-animations', 'native', 'bin', `darwin-${targetArch}`, 'dsh-cua-animator')
+    for (const required of [frameForwarding, cuaAnimator]) {
+      assert(existsSync(required), `missing macOS packaged resource: ${required}`)
+    }
+
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', appPath], { stdio: 'pipe' })
+    const helperBundles = findCuaHelperBundles(dshUnpackedRoot)
+    assert(helperBundles.length === 2, `expected 2 DSH Computer Use.app helper bundles, found ${helperBundles.length}`)
+    for (const helper of helperBundles) {
+      execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', helper], { stdio: 'pipe' })
+      execFileSync('/usr/bin/xcrun', ['stapler', 'validate', helper], { stdio: 'pipe' })
+    }
+    helperCount = helperBundles.length
   }
 
   const overlayContent = readFileSync(proOverlay, 'utf8')
@@ -277,19 +367,31 @@ export async function runSmoke(argv = process.argv.slice(2)) {
     assert(Object.hasOwn(runtimeManifest.pythonPackages, pkg), `primary-runtime missing ${pkg}`)
   }
 
-  const pythonBin = join(primaryRuntime, 'dependencies', 'python', 'bin', 'python3')
-  execFileSync(
-    pythonBin,
-    ['-I', '-B', '-c', 'import defusedxml, pdfplumber, reportlab, matplotlib, numpy, pandas, docx, pptx, openpyxl, PIL, lxml, xlsxwriter, pypdf'],
-    { env: { PATH: '' }, stdio: 'pipe' },
-  )
-
-  execFileSync('/usr/bin/codesign', ['--verify', '--strict', appPath], { stdio: 'pipe' })
-  const helperBundles = findCuaHelperBundles(dshUnpackedRoot)
-  assert(helperBundles.length === 2, `expected 2 DSH Computer Use.app helper bundles, found ${helperBundles.length}`)
-  for (const helper of helperBundles) {
-    execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', helper], { stdio: 'pipe' })
-    execFileSync('/usr/bin/xcrun', ['stapler', 'validate', helper], { stdio: 'pipe' })
+  const pythonBin = platform === 'win32'
+    ? join(primaryRuntime, 'dependencies', 'python', 'python.exe')
+    : join(primaryRuntime, 'dependencies', 'python', 'bin', 'python3')
+  const pythonScratch = mkdtempSync(join(tmpdir(), 'dsmatrix-python-smoke-'))
+  const pythonEnv = platform === 'win32'
+    ? {
+        SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
+        PATH: '',
+        TEMP: pythonScratch,
+        TMP: pythonScratch,
+        MPLCONFIGDIR: pythonScratch,
+      }
+    : {
+        PATH: '',
+        TMPDIR: pythonScratch,
+        MPLCONFIGDIR: pythonScratch,
+      }
+  try {
+    execFileSync(
+      pythonBin,
+      ['-I', '-B', '-c', 'import defusedxml, pdfplumber, reportlab, matplotlib, numpy, pandas, docx, pptx, openpyxl, PIL, lxml, xlsxwriter, pypdf'],
+      { env: pythonEnv, stdio: 'pipe' },
+    )
+  } finally {
+    rmSync(pythonScratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 
   const workbenchEntryPath = join(resources, 'workbench-plugin', 'lib', 'index.js')
@@ -297,14 +399,15 @@ export async function runSmoke(argv = process.argv.slice(2)) {
   const asar = readAsarHeader(appAsarPath)
   assert(Boolean(asar.header.files?.lib?.files?.['pro-extension.mjs']), 'app.asar missing lib/pro-extension.mjs')
   assert(Boolean(asar.header.files?.lib?.files?.['pro-shell-preload.cjs']), 'app.asar missing lib/pro-shell-preload.cjs')
-  assert(Boolean(asar.header.files?.lib?.files?.['pro-preload.cjs']), 'app.asar missing lib/pro-preload.cjs')
   const preloadAppText = readAsarText(asar, ['lib', 'preload-app.cjs']) ?? ''
-  assert(preloadAppText.includes('./pro-preload.cjs'), 'app.asar lib/preload-app.cjs missing pro preload bridge')
-  const proPreloadText = readAsarText(asar, ['lib', 'pro-preload.cjs']) ?? ''
-  assert(proPreloadText.includes('pro:connection:get-status'), 'app.asar lib/pro-preload.cjs missing pro:connection:get-status')
+  await verifySandboxedPreloadBundle(preloadAppText, { label: 'app.asar lib/preload-app.cjs' })
+  const welcomeBrandSvg = readAsarText(asar, ['renderer', 'assets', 'welcome-brand.svg'])
+  assert(typeof welcomeBrandSvg === 'string', 'app.asar missing renderer/assets/welcome-brand.svg')
+  assert(welcomeBrandSvg.includes('DSMatrix'), 'app.asar renderer/assets/welcome-brand.svg missing DSMatrix branding')
+  assert(!welcomeBrandSvg.includes('clip0_2141_5628'), 'app.asar renderer/assets/welcome-brand.svg still contains upstream DeepSeek Harness artwork')
 
   await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay, workbenchEntryPath })
-  console.log(`smoke-upstream-desktop ok (app=${appPath}, arch=${targetArch}, version=${expectedVersion}, helpers=${helperBundles.length})`)
+  console.log(`smoke-upstream-desktop ok (target=${target}, app=${appPath}, version=${expectedVersion}, helpers=${helperCount})`)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {

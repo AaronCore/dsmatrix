@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { verifySandboxedPreloadBundle } from './lib/verify-sandboxed-preload.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const scratch = mkdtempSync(join(tmpdir(), 'dsmatrix-pro-ext-'))
@@ -62,6 +63,7 @@ try {
   })
   await assert.rejects(() => Promise.resolve(unavailableCodec()), secretCodecMod.MacKeychainAccessError)
 
+  const cancelPrompts = []
   const cancelledCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'darwin',
     isEncryptionAvailable: () => false,
@@ -70,9 +72,34 @@ try {
     applicationName: 'DSMatrix',
     chinese: () => false,
     openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => true }),
-    confirmAuthorization: async () => 0,
+    confirmAuthorization: async (opts) => { cancelPrompts.push(opts); return 0 },
   })
-  await assert.rejects(() => Promise.resolve(cancelledCodec()), secretCodecMod.MacKeychainAccessError)
+  await assert.rejects(
+    () => Promise.resolve(cancelledCodec()),
+    (error) => error instanceof secretCodecMod.MacKeychainAccessError
+      && error.cancelled === true
+      && error.restartRequired === false,
+  )
+  assert.ok(cancelPrompts[0]?.detail.includes('Always Allow'), 'English keychain guidance must recommend Always Allow')
+
+  const zhPrompts = []
+  const cancelledZhCodec = secretCodecMod.createPlatformSecretCodecManager({
+    platform: 'darwin',
+    isEncryptionAvailable: () => false,
+    encryptString: (plain) => Buffer.from(plain),
+    decryptString: (buf) => buf.toString(),
+    applicationName: 'DSMatrix',
+    chinese: () => true,
+    openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => true }),
+    confirmAuthorization: async (opts) => { zhPrompts.push(opts); return 0 },
+  })
+  await assert.rejects(
+    () => Promise.resolve(cancelledZhCodec()),
+    (error) => error instanceof secretCodecMod.MacKeychainAccessError
+      && error.cancelled === true
+      && error.restartRequired === false,
+  )
+  assert.ok(zhPrompts[0]?.detail.includes('始终允许'), 'Chinese keychain guidance must recommend 始终允许')
 
   const deniedSafeStorageCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'darwin',
@@ -83,8 +110,18 @@ try {
     chinese: () => false,
     openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => false }),
   })
-  await assert.rejects(() => Promise.resolve(deniedSafeStorageCodec()), secretCodecMod.MacKeychainAccessError)
-  await assert.rejects(() => Promise.resolve(deniedSafeStorageCodec()), secretCodecMod.MacKeychainAccessError)
+  await assert.rejects(
+    () => Promise.resolve(deniedSafeStorageCodec()),
+    (error) => error instanceof secretCodecMod.MacKeychainAccessError
+      && error.restartRequired === true
+      && error.cancelled === false,
+  )
+  await assert.rejects(
+    () => Promise.resolve(deniedSafeStorageCodec()),
+    (error) => error instanceof secretCodecMod.MacKeychainAccessError
+      && error.restartRequired === true
+      && error.cancelled === false,
+  )
 
   const clientHome = join(scratch, 'client-home')
   mkdirSync(clientHome, { recursive: true })
@@ -369,6 +406,35 @@ try {
   const proLibEntry = overlayApplied.files.find((entry) => typeof entry === 'object' && entry.to === 'lib')
   assert.ok(proLibEntry && Array.isArray(proLibEntry.filter), 'pro-builder-overlay must package .build pro artifacts via directory + filter')
   assert.ok(proLibEntry.filter.includes('pro-extension.mjs') && proLibEntry.filter.includes('pro-shell-preload.cjs'))
+  assert.equal(proLibEntry.filter.includes('pro-preload.cjs'), false, 'pro-preload.cjs is inlined into preload-app.cjs and must not ship separately in app.asar')
+  const welcomeSvgPath = join(ROOT_DIR, '.build', 'welcome-brand.svg')
+  assert.ok(existsSync(welcomeSvgPath), 'missing .build/welcome-brand.svg (run pnpm run build:pro)')
+  const welcomeSvgContent = readFileSync(welcomeSvgPath, 'utf8')
+  assert.ok(welcomeSvgContent.includes('DSMatrix'), '.build/welcome-brand.svg must include DSMatrix branding')
+  assert.ok(
+    overlayApplied.files.includes('!renderer/assets/welcome-brand.svg'),
+    'pro-builder-overlay must exclude upstream renderer/assets/welcome-brand.svg',
+  )
+  assert.ok(
+    overlayApplied.files.some(
+      (entry) => typeof entry === 'object'
+        && entry.to === 'renderer/assets'
+        && Array.isArray(entry.filter)
+        && entry.filter.includes('welcome-brand.svg'),
+    ),
+    'pro-builder-overlay must replace renderer/assets/welcome-brand.svg with Pro branding',
+  )
+  const emptyBuildDir = join(scratch, 'empty-build')
+  mkdirSync(emptyBuildDir, { recursive: true })
+  assert.throws(
+    () => applyProBuilderOverlay(
+      { files: ['lib/main.js'], extraResources: [] },
+      { ...process.env, DSH_PRO_REQUIRE_ARTIFACTS: '1' },
+      { buildDir: emptyBuildDir },
+    ),
+    /missing required Pro packaging artifacts/u,
+    'pro-builder-overlay must fail fast when required Pro artifacts are missing',
+  )
   assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSMatrix/resources/package-type')))
   assert.ok(
     overlayApplied.deb.fpm.some((rule) => rule.includes('dsmatrix-deb.apparmor=/opt/DSMatrix/resources/apparmor-profile')),
@@ -1038,6 +1104,125 @@ try {
   assert.equal(typeof enterpriseIndexMod.applyDesiredState, 'function')
   assert.equal(typeof enterpriseIndexMod.applyEnterprisePolicy, 'function')
   assert.equal(typeof enterpriseIndexMod.ServerSession, 'function')
+
+  const kcBundleOut = join(scratch, 'kc-combined.mjs')
+  await build({
+    stdin: {
+      contents: [
+        "export { createEnterpriseController } from './src/pro/enterprise/controller.ts'",
+        "export { CredentialEncryptionError, MacKeychainAccessError } from './src/pro/security/secret-codec.ts'",
+      ].join('\n'),
+      resolveDir: ROOT_DIR,
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    external: ['electron'],
+    outfile: kcBundleOut,
+    logLevel: 'silent',
+  })
+  const kcCombined = await import(pathToFileURL(kcBundleOut).href)
+
+  const kcClientHome = join(scratch, 'kc-client-home')
+  const kcEnterpriseDir = join(kcClientHome, 'enterprise')
+  mkdirSync(kcEnterpriseDir, { recursive: true })
+  writeFileSync(join(kcEnterpriseDir, 'enrollment.json'), JSON.stringify({
+    schema: 'dsmatrix/enrollment',
+    version: 1,
+    server: 'https://enterprise.example.test',
+    organization: { id: 'kc-org', name: 'KC Org' },
+    keys: [{ keyId: 'k1', publicKey: 'MCowBQYDK2VwAyEAuR/4p1B3hX+F5m5o7k4q3W0c1V9z8A6d2G7j9K1L3M5=' }],
+  }))
+  const kcController = kcCombined.createEnterpriseController({
+    clientHome: kcClientHome,
+    managedDir: join(scratch, 'kc-managed-empty'),
+    clientVersion: '2.0.4',
+    chinese: () => true,
+    policyPluginAvailable: () => true,
+    secrets: () => Promise.reject(new kcCombined.MacKeychainAccessError('keychain denied', { restartRequired: true })),
+    openBrowser: async () => undefined,
+    runPluginCommand: async () => ({ ok: true, output: '' }),
+    dshVersion: () => '0.3.0-rc.4',
+    log: () => undefined,
+  })
+  assert.equal(kcController.needsStartupSecrets(), false, 'needsStartupSecrets is false without session.json')
+  writeFileSync(join(kcEnterpriseDir, 'session.json'), JSON.stringify({ server: 'https://enterprise.example.test', sealed: 'deadbeef' }))
+  assert.equal(kcController.needsStartupSecrets(), true, 'needsStartupSecrets is true with session.json')
+  const nonInteractiveReadiness = await kcController.prepare(false)
+  assert.equal(nonInteractiveReadiness.kind, 'blocked')
+  assert.equal(nonInteractiveReadiness.title, '需要钥匙串访问权限')
+  assert.equal(nonInteractiveReadiness.reason, 'keychain denied')
+  const interactiveReadiness = await kcController.prepare(true)
+  assert.equal(interactiveReadiness.kind, 'sign-in')
+  assert.equal(interactiveReadiness.reason, 'keychain denied')
+  await kcController.signOut()
+  assert.equal(existsSync(join(kcEnterpriseDir, 'session.json')), false, 'signOut clears session.json even when keychain is denied')
+  kcController.stop()
+
+  for (const [isChinese, expectedTitle] of [
+    [true, '凭据加密服务不可用'],
+    [false, 'Credential encryption unavailable'],
+  ]) {
+    const genericClientHome = join(scratch, isChinese ? 'generic-cred-zh' : 'generic-cred-en')
+    const genericEnterpriseDir = join(genericClientHome, 'enterprise')
+    mkdirSync(genericEnterpriseDir, { recursive: true })
+    writeFileSync(join(genericEnterpriseDir, 'enrollment.json'), JSON.stringify({
+      schema: 'dsmatrix/enrollment',
+      version: 1,
+      server: 'https://enterprise.example.test',
+      organization: { id: 'cred-org', name: 'Cred Org' },
+      keys: [{ keyId: 'k1', publicKey: 'MCowBQYDK2VwAyEAuR/4p1B3hX+F5m5o7k4q3W0c1V9z8A6d2G7j9K1L3M5=' }],
+    }))
+    writeFileSync(join(genericEnterpriseDir, 'session.json'), JSON.stringify({ server: 'https://enterprise.example.test', sealed: 'deadbeef' }))
+    const genericController = kcCombined.createEnterpriseController({
+      clientHome: genericClientHome,
+      managedDir: join(scratch, isChinese ? 'generic-managed-zh' : 'generic-managed-en'),
+      clientVersion: '2.0.4',
+      chinese: () => isChinese,
+      policyPluginAvailable: () => true,
+      secrets: () => Promise.reject(new kcCombined.CredentialEncryptionError('dpapi unavailable')),
+      openBrowser: async () => undefined,
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0-rc.4',
+      log: () => undefined,
+    })
+    const genericReadiness = await genericController.prepare(false)
+    assert.equal(genericReadiness.kind, 'blocked')
+    assert.equal(genericReadiness.title, expectedTitle)
+    assert.equal(genericReadiness.reason, 'dpapi unavailable')
+    genericController.stop()
+  }
+
+  const upstreamDir = join(ROOT_DIR, 'upstream', 'deepseek-harness')
+  const upstreamDesktopDir = join(upstreamDir, 'apps', 'desktop')
+  const preloadAppJsPath = join(upstreamDesktopDir, 'lib', 'types', 'preload-app.js')
+  const stagedProPreloadPath = join(upstreamDesktopDir, 'lib', 'types', 'pro-preload.cjs')
+  assert.ok(
+    existsSync(preloadAppJsPath),
+    `missing ${preloadAppJsPath} (run pnpm run prepare:upstream-host first)`,
+  )
+  assert.ok(
+    existsSync(stagedProPreloadPath),
+    `missing ${stagedProPreloadPath} (run pnpm run build:pro first)`,
+  )
+  const bundleResult = spawnSync(
+    'corepack',
+    ['pnpm', '--filter', '@deepseek-ai/dsh-desktop', 'run', 'bundle'],
+    {
+      cwd: upstreamDir,
+      env: { ...process.env, COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
+      shell: process.platform === 'win32',
+      stdio: 'inherit',
+    },
+  )
+  assert.equal(
+    bundleResult.status,
+    0,
+    `@deepseek-ai/dsh-desktop bundle failed with status ${String(bundleResult.status ?? bundleResult.signal)}`,
+  )
+  const bundledPreloadApp = readFileSync(join(upstreamDesktopDir, 'lib', 'preload-app.cjs'), 'utf8')
+  await verifySandboxedPreloadBundle(bundledPreloadApp, { label: 'apps/desktop/lib/preload-app.cjs' })
 
   console.log('✓ check-pro-extensions ok')
 } finally {

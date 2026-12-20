@@ -426,12 +426,12 @@ export function apply(ctx: CordisClientContext): void {
       const brandInject = () => ({ hooks: { workbench: controller.store } })
       const disposeMark = ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({
         name: 'sidebar.brand.mark',
-        priority: -10,
+        priority: -5,
         inject: brandInject,
       }, EnterpriseBrandMark))
       const disposeName = ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({
         name: 'sidebar.brand.name',
-        priority: -10,
+        priority: -5,
         inject: brandInject,
       }, EnterpriseBrandName))
       disposeBranding = () => {

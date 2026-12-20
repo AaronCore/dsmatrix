@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 env:
-  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: "1"
+  DSH_TYPESCRIPT_COMPILER: typescript6
 
 jobs:
   scope:
@@ -305,7 +305,7 @@ jobs:
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
-        run: node scripts/package-desktop.mjs linux-x64 --dir
+        run: node scripts/package-desktop.mjs linux-x64 --dir && node scripts/smoke-upstream-desktop.mjs --target linux-x64
 
   package-macos:
     name: macOS ${{ matrix.arch }} 打包冒烟 / macOS package smoke
@@ -436,4 +436,4 @@ jobs:
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
-        run: node scripts/package-desktop.mjs win-x64 --dir
+        run: node scripts/package-desktop.mjs win-x64 --dir && node scripts/smoke-upstream-desktop.mjs --target win-x64

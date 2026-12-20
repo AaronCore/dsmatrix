@@ -3,7 +3,16 @@ import { openMacKeychain } from './mac-keychain.ts'
 
 export class CredentialEncryptionError extends Error {}
 
-export class MacKeychainAccessError extends CredentialEncryptionError {}
+export class MacKeychainAccessError extends CredentialEncryptionError {
+  readonly restartRequired: boolean
+  readonly cancelled: boolean
+
+  constructor(message: string, options: { readonly restartRequired?: boolean; readonly cancelled?: boolean } = {}) {
+    super(message)
+    this.restartRequired = options.restartRequired === true
+    this.cancelled = options.cancelled === true
+  }
+}
 
 export interface KeychainProbe {
   silently<T>(action: () => T): T
@@ -47,9 +56,9 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
   async function authorizeMacKeychain(): Promise<SecretCodec> {
     const zh = deps.chinese()
     const retryAfterRestart = zh
-      ? '客户端未获得钥匙串访问权限。请重新启动客户端并重试，再在 macOS 弹窗中点按「允许」。'
-      : 'Keychain access was not granted. Restart the client and try again, then choose Allow in the macOS dialog.'
-    if (restartRequired) throw new MacKeychainAccessError(retryAfterRestart)
+      ? '客户端未获得钥匙串访问权限。请重新启动客户端并重试，再在 macOS 弹窗中点按「始终允许」。'
+      : 'Keychain access was not granted. Restart the client and try again, then choose Always Allow in the macOS dialog.'
+    if (restartRequired) throw new MacKeychainAccessError(retryAfterRestart, { restartRequired: true })
 
     if (!deps.openKeychain) {
       throw new MacKeychainAccessError(zh
@@ -73,14 +82,17 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
         title: 'DSMatrix',
         message: zh ? '允许访问钥匙串' : 'Allow Keychain access',
         detail: zh
-          ? '为了安全保存你的登录信息，macOS 会弹出一个钥匙串授权提示。这是本应用的正常操作，请点击「允许」。'
-          : `The client needs to encrypt your organisation sign-in credentials on this Mac. macOS will request access to the "${deps.applicationName} Safe Storage" item. Choose Allow in the system dialog.`,
+          ? '为了安全保存你的企业登录凭据，macOS 会弹出一个钥匙串授权提示。请在接下来的系统弹窗中点按「始终允许」，避免后续重复弹窗。'
+          : `To encrypt your organisation sign-in credentials on this Mac, macOS will request access to "${deps.applicationName} Safe Storage". Choose Always Allow in the system dialog to avoid repeated prompts.`,
         buttons: zh ? ['稍后', '继续'] : ['Not Now', 'Continue'],
         defaultId: 0,
         cancelId: 0,
       })
       if (answer !== 1) {
-        throw new MacKeychainAccessError(zh ? '已取消钥匙串授权。需要时可重试。' : 'Keychain authorisation was cancelled. You can try again when ready.')
+        throw new MacKeychainAccessError(
+          zh ? '已取消钥匙串授权。需要时可重试。' : 'Keychain authorisation was cancelled. You can try again when ready.',
+          { cancelled: true },
+        )
       }
     }
 
@@ -90,7 +102,7 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
     if (available) return encryptedCodec
 
     restartRequired = true
-    throw new MacKeychainAccessError(retryAfterRestart)
+    throw new MacKeychainAccessError(retryAfterRestart, { restartRequired: true })
   }
 
   return () => {

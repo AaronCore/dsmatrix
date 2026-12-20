@@ -107,7 +107,7 @@ import {
   createMacFolderAccessController,
   type ProtectedFolder,
 } from './security/mac-folder-access.ts'
-import { createPlatformSecretCodecManager, defaultOpenMacKeychain } from './security/secret-codec.ts'
+import { CredentialEncryptionError, MacKeychainAccessError, createPlatformSecretCodecManager, defaultOpenMacKeychain } from './security/secret-codec.ts'
 import {
   renderBootSplashHtml,
   renderConfirmDialogHtml,
@@ -305,6 +305,15 @@ export function createProExtension(): ProExtensionHooks {
     return raw ? resolve(raw) : undefined
   }
 
+  const showNativePermissionBox = async (
+    box: Electron.MessageBoxOptions,
+    parent?: Electron.BrowserWindow,
+  ): Promise<Electron.MessageBoxReturnValue> => (
+    parent && !parent.isDestroyed()
+      ? await dialog.showMessageBox(parent, box)
+      : await dialog.showMessageBox(box)
+  )
+
   const secretCodec = createPlatformSecretCodecManager({
     platform: process.platform,
     isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
@@ -315,19 +324,15 @@ export function createProExtension(): ProExtensionHooks {
     allowPlaintextFallback: process.env.DSH_DESKTOP_ALLOW_PLAINTEXT_SECRETS === '1',
     openKeychain: () => defaultOpenMacKeychain(resolveKeychainRuntimeRoot(activeRuntimeAnchor)),
     confirmAuthorization: async (opts) => {
-      const parent = bridgeContext?.getMainWindow()
-      const box = {
-        type: 'question' as const,
+      const res = await showNativePermissionBox({
+        type: 'question',
         title: opts.title,
         message: opts.message,
         detail: opts.detail,
         buttons: [...opts.buttons],
         defaultId: opts.defaultId,
         cancelId: opts.cancelId,
-      }
-      const res = parent && !parent.isDestroyed()
-        ? await dialog.showMessageBox(parent, box)
-        : await dialog.showMessageBox(box)
+      }, bridgeContext?.getMainWindow())
       return res.response
     },
   })
@@ -468,9 +473,8 @@ export function createProExtension(): ProExtensionHooks {
       settingsStore.patchSettings({ macFolderAccessHintDismissed: [...new Set([...current, ...folders])] })
     },
     ask: async (msg) => {
-      const parent = bridgeContext?.getMainWindow()
-      const opts = {
-        type: 'warning' as const,
+      const res = await showNativePermissionBox({
+        type: 'warning',
         title: isChineseLocale() ? '文件夹访问权限受限' : 'Folder Access Blocked',
         message: msg.message,
         detail: msg.detail,
@@ -478,10 +482,7 @@ export function createProExtension(): ProExtensionHooks {
         defaultId: 0,
         cancelId: 1,
         checkboxLabel: msg.checkboxLabel,
-      }
-      const res = parent && !parent.isDestroyed()
-        ? await dialog.showMessageBox(parent, opts)
-        : await dialog.showMessageBox(opts)
+      }, bridgeContext?.getMainWindow())
       return { response: res.response, checkboxChecked: res.checkboxChecked }
     },
     openSettings: () => {
@@ -764,6 +765,8 @@ export function createProExtension(): ProExtensionHooks {
           sandbox: true,
           contextIsolation: true,
           nodeIntegration: false,
+          // Non-persistent in-memory partition avoids touching session.defaultSession before Keychain auth.
+          partition: 'dsmatrix-boot-splash',
         },
       })
       splashWindow = win
@@ -2409,6 +2412,56 @@ export function createProExtension(): ProExtensionHooks {
 
       const hasSettingsFile = settingsStore.hasSettingsFile()
       let settings = settingsStore.loadSettings()
+
+      // Authorize macOS Keychain BEFORE touching session.defaultSession (which spawns
+      // Chromium's OSCryptAsync Keychain lookup and causes a second concurrent prompt).
+      if (process.platform === 'darwin' && enterprise.needsStartupSecrets()) {
+        closeBootSplash()
+        for (;;) {
+          try {
+            await secretCodec()
+            break
+          } catch (error) {
+            if (!(error instanceof CredentialEncryptionError)) throw error
+            const zh = isChineseLocale()
+            const canPersonal = enterprise.personalOption() !== undefined
+            const needsRestart = error instanceof MacKeychainAccessError && error.restartRequired
+            const primaryLabel = needsRestart ? (zh ? '重新启动' : 'Restart') : (zh ? '重试' : 'Retry')
+            const buttons = canPersonal
+              ? [zh ? '退出' : 'Quit', zh ? '切换到个人模式' : 'Switch to Personal Mode', primaryLabel]
+              : [zh ? '退出' : 'Quit', primaryLabel]
+            const primaryIndex = buttons.length - 1
+            const res = await showNativePermissionBox({
+              type: 'warning',
+              title: resolveBrandName(),
+              message: zh ? '需要钥匙串访问权限' : 'Keychain access required',
+              detail: error.message,
+              buttons,
+              defaultId: primaryIndex,
+              cancelId: 0,
+            })
+            if (res.response === primaryIndex) {
+              if (needsRestart) {
+                closeBootSplash()
+                releaseBootKeepAlive()
+                relaunchClient()
+                return await new Promise<never>(() => {})
+              }
+              continue
+            }
+            if (canPersonal && res.response === 1) {
+              await enterprise.choosePersonal(true)
+              enterprise.reloadManagedSource()
+              break
+            }
+            closeBootSplash()
+            releaseBootKeepAlive()
+            quitClient()
+            return await new Promise<never>(() => {})
+          }
+        }
+      }
+
       resolvedSystemProxy = await applyProxyToAllSessions(settings)
 
       if (shouldShowOnboarding({
