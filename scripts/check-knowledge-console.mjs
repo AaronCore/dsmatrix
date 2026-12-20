@@ -96,7 +96,7 @@ app.whenReady().then(() => {
 
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: /上传文档|Upload/ }).click(),
+    page.getByRole('button', { name: /上传文档|Upload/ }).first().click(),
   ])
   await chooser.setFiles([pdfPath, pngPath, mdPath, csvPath, htmlPath])
   await page.getByText('guide.pdf').first().waitFor({ timeout: 15_000 })
