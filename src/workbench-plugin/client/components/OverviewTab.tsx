@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { formatDeniedTools } from '../shared/tool-labels.ts'
 import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
-import type { CompanyMcpItem, CompanyPluginItemView, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn } from '../types.ts'
+import type { CompanyMcpItem, CompanyPluginItemView, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn, WorkbenchKnowledgeSpace } from '../types.ts'
 import { isPluginActionRequired } from './PluginsTab.tsx'
 
 export interface OverviewTabProps {
@@ -19,6 +19,8 @@ export interface OverviewTabProps {
   account: EnterpriseAccountOverview | null
   accountLoading: boolean
   accountError?: string | null
+  knowledgeAvailable?: boolean
+  knowledgeSpaces?: WorkbenchKnowledgeSpace[]
   chinese: boolean
   t: TranslateFn
   onSelectTab: (tab: WorkbenchTabId) => void
@@ -69,6 +71,8 @@ export function OverviewTab({
   account,
   accountLoading,
   accountError = null,
+  knowledgeAvailable = false,
+  knowledgeSpaces = [],
   chinese,
   t,
   onSelectTab,
@@ -106,6 +110,8 @@ export function OverviewTab({
   const mcpsEveryone = safeMcps.filter(m => m.distribution === 'everyone' || m.distribution === 'profile').length
   const pluginsInstalled = safePlugins.filter(p => p.installed).length
   const pluginsPending = safePlugins.filter(isPluginActionRequired).length
+  const safeSpaces = Array.isArray(knowledgeSpaces) ? knowledgeSpaces : []
+  const viewOnlySpaces = safeSpaces.filter(s => s.allowDownload === false).length
   const exhaustedCount = safeQuotas.filter(q => q.spent).length
 
   const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
@@ -193,6 +199,22 @@ export function OverviewTab({
                 : t('wb.kpi.pluginsSub', { installed: pluginsInstalled })}
           </span>
         </button>
+
+        {ent.mode === 'server' && (
+          <button type="button" className="dsh_wb_kpiCard is-clickable" onClick={() => { onSelectTab('knowledge') }}>
+            <span className="dsh_wb_kpiLabel">{t('wb.kpi.knowledge')}</span>
+            <span className="dsh_wb_kpiVal">{knowledgeAvailable ? String(safeSpaces.length) : '—'}</span>
+            <span className="dsh_wb_kpiSub">
+              {!knowledgeAvailable
+                ? t('wb.kpi.knowledgeUnavailable')
+                : safeSpaces.length === 0
+                  ? t('wb.kpi.knowledgeEmpty')
+                  : viewOnlySpaces > 0
+                    ? t('wb.kpi.knowledgeViewOnly', { total: safeSpaces.length, viewOnly: viewOnlySpaces })
+                    : t('wb.kpi.knowledgeSub', { total: safeSpaces.length })}
+            </span>
+          </button>
+        )}
 
         <div className="dsh_wb_kpiCard">
           <span className="dsh_wb_kpiLabel">{t('wb.kpi.models')}</span>

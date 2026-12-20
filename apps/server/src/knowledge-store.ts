@@ -51,6 +51,7 @@ export interface KbSpaceRow {
   description: string | null
   sync_policy: 'auto' | 'optional'
   allow_contributions: number
+  allow_download: number
   manifest_revision: number
   manifest_hash: string
   created_by: string | null
@@ -157,6 +158,7 @@ export interface KbSpaceAdminView {
   description: string | null
   syncPolicy: 'auto' | 'optional'
   allowContributions: boolean
+  allowDownload: boolean
   manifestRevision: number
   manifestHash: string
   fileCount: number
@@ -886,6 +888,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         effectiveSyncMode,
         subscribed: effectiveSyncMode === 'auto' ? true : subSet.has(space.id),
         allowContributions: Number(space.allow_contributions) !== 0,
+        allowDownload: Number(space.allow_download) !== 0,
         manifestRevision: Number(space.manifest_revision),
         manifestHash: filteredHash,
         fileCount: visibleDocs.length,
@@ -898,7 +901,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return out
   }
 
-  function toManagedSpaces(summaries: ReadonlyArray<KnowledgeSpaceSummary>): ManagedKnowledgeSpace[] {
+  function toManagedSpaces(summaries: ReadonlyArray<KnowledgeSpaceSummary>, includeDownloadControl = true): ManagedKnowledgeSpace[] {
     return summaries.slice(0, MAX_ACTIVE_SPACES).map((space) => {
       const entry: ManagedKnowledgeSpace = {
         id: space.id,
@@ -908,6 +911,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         syncPolicy: space.effectiveSyncMode,
         subscribed: space.subscribed,
         allowContributions: space.allowContributions,
+        ...(includeDownloadControl ? { allowDownload: space.allowDownload } : {}),
       }
       if (space.effectiveSyncMode === 'auto' || space.subscribed) {
         entry.manifestRevision = space.manifestRevision
@@ -1020,6 +1024,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         description: space.description,
         syncPolicy: space.sync_policy,
         allowContributions: Number(space.allow_contributions) !== 0,
+        allowDownload: Number(space.allow_download) !== 0,
         manifestRevision: Number(space.manifest_revision),
         manifestHash: space.manifest_hash,
         fileCount: stats.count,
@@ -1059,7 +1064,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return assertSpaceActiveForWrite(db, spaceId)
   }
 
-  async function createSpace(input: { slug: unknown; name: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown }, actorId: string): Promise<KbSpaceRow> {
+  async function createSpace(input: { slug: unknown; name: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown; allowDownload?: unknown }, actorId: string): Promise<KbSpaceRow> {
     const slug = validateSpaceSlug(input.slug)
     const name = typeof input.name === 'string' ? input.name.trim() : ''
     assertNoNul(name, 'invalid_kb_name')
@@ -1068,6 +1073,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     assertNoNul(description, 'invalid_kb_description')
     const syncPolicy = input.syncPolicy === 'optional' ? 'optional' : 'auto'
     const allowContributions = input.allowContributions === false ? 0 : 1
+    if (input.allowDownload !== undefined && typeof input.allowDownload !== 'boolean') {
+      throw new HttpError(400, 'invalid_allow_download', 'allowDownload must be a boolean')
+    }
+    const allowDownload = input.allowDownload === false ? 0 : 1
     const id = 'kbs_' + randomBytes(8).toString('base64url')
     const now = Date.now()
     const hash = emptyManifestHash()
@@ -1082,9 +1091,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         )
         if (dup !== undefined) throw new HttpError(409, 'kb_slug_exists', `space slug "${slug}" already exists`)
         await tx.run(
-          `INSERT INTO kb_spaces (id, tenant_id, slug, name, description, sync_policy, allow_contributions, manifest_revision, manifest_hash, created_by, created_at, updated_at, archived_at, archive_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $10, NULL, 'active')`,
-          [id, tenantId, slug, name, description, syncPolicy, allowContributions, hash, actorId, now],
+          `INSERT INTO kb_spaces (id, tenant_id, slug, name, description, sync_policy, allow_contributions, allow_download, manifest_revision, manifest_hash, created_by, created_at, updated_at, archived_at, archive_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $11, NULL, 'active')`,
+          [id, tenantId, slug, name, description, syncPolicy, allowContributions, allowDownload, hash, actorId, now],
         )
         await store.bumpConfigAndKbRevision(tx)
         const row = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, id])
@@ -1099,7 +1108,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return created
   }
 
-  async function updateSpace(spaceId: string, patch: { name?: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown }): Promise<KbSpaceRow> {
+  async function updateSpace(spaceId: string, patch: { name?: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown; allowDownload?: unknown }): Promise<KbSpaceRow> {
     const updated = await db.transaction(async (tx) => {
       await lockSpace(tx, tenantId, spaceId)
       const existing = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, spaceId])
@@ -1117,9 +1126,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const allowContributions = patch.allowContributions === undefined
         ? Number(existing.allow_contributions)
         : (patch.allowContributions ? 1 : 0)
+      if (patch.allowDownload !== undefined && typeof patch.allowDownload !== 'boolean') {
+        throw new HttpError(400, 'invalid_allow_download', 'allowDownload must be a boolean')
+      }
+      const allowDownload = patch.allowDownload === undefined
+        ? Number(existing.allow_download)
+        : (patch.allowDownload ? 1 : 0)
       await tx.run(
-        'UPDATE kb_spaces SET name = $1, description = $2, sync_policy = $3, allow_contributions = $4, updated_at = $5 WHERE tenant_id = $6 AND id = $7',
-        [name, description, syncPolicy, allowContributions, Date.now(), tenantId, spaceId],
+        'UPDATE kb_spaces SET name = $1, description = $2, sync_policy = $3, allow_contributions = $4, allow_download = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
+        [name, description, syncPolicy, allowContributions, allowDownload, Date.now(), tenantId, spaceId],
       )
       if (existing.sync_policy === 'optional' && syncPolicy === 'auto') {
         await tx.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])

@@ -105,7 +105,7 @@ function credentialiseMcpSecrets(state: DesiredState): void {
 }
 
 /** Optional sections a client can parse. Older clients reject unknown keys wholesale, so newer sections are capability-gated. */
-export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean; knowledge?: boolean }
+export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean; knowledge?: boolean; knowledgeDownloadControl?: boolean }
 
 export interface CatalogSnapshot {
   models: CatalogModel[]
@@ -153,7 +153,7 @@ export function createComposer(
   let cacheScope = ''
 
   /** The person's configuration without credentials. Pure: nothing is issued or written. */
-  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean, includeKnowledge: boolean): Promise<Content> {
+  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean, includeKnowledge: boolean, includeKnowledgeDownloadControl: boolean): Promise<Content> {
     const tenant = await store.tenant()
     const marketBucket = market === undefined ? 0 : market.tokenBucket()
     const scope = String(tenant.config_revision) + '|' + String(marketBucket)
@@ -161,7 +161,7 @@ export function createComposer(
       cache.clear()
       cacheScope = scope
     }
-    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-') + (includePluginPolicies ? 'p' : '-') + (includeKnowledge ? 'k' : '-')
+    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-') + (includePluginPolicies ? 'p' : '-') + (includeKnowledge ? 'k' : '-') + (includeKnowledgeDownloadControl ? 'd' : '-')
     const cached = cache.get(cacheKey)
     const kbRevision = includeKnowledge ? tenant.kb_revision : 0
     if (cached !== undefined && cached.revision === tenant.config_revision && cached.marketBucket === marketBucket && (!includeKnowledge || cached.kbRevision === kbRevision)) {
@@ -411,7 +411,7 @@ export function createComposer(
         state.knowledge = {
           serverUrl: publicBase,
           credential: KB_TOKEN_CREDENTIAL_REF,
-          spaces: knowledgeStore.toManagedSpaces(userSpaces),
+          spaces: knowledgeStore.toManagedSpaces(userSpaces, includeKnowledgeDownloadControl),
           maxFileBytes,
           maxLocalBytes,
         }
@@ -532,6 +532,7 @@ export function createComposer(
       capabilities.forceUpdates !== false,
       capabilities.pluginPolicies !== false,
       capabilities.knowledge === true,
+      capabilities.knowledgeDownloadControl === true,
     )
     // A fresh object each time: the cached one must not pick up a device's key.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
@@ -614,10 +615,11 @@ export function createComposer(
           const includeForceUpdates = proto >= 7
           const includePluginPolicies = proto >= 8
           const includeKnowledge = proto >= 9
+          const includeKnowledgeDownloadControl = proto >= 10
           out.set(
             device.id,
             deviceFingerprint(
-              await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies, includeKnowledge),
+              await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies, includeKnowledge, includeKnowledgeDownloadControl),
               keyOf.get(device.id),
               includeKnowledge ? kbTokenOf.get(device.id) : undefined,
             ),

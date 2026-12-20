@@ -202,6 +202,51 @@ try {
     assert.equal(statSync(localFile).mode & 0o222, 0, 'synced file must be read-only (0o444)')
   }
 
+  // Document listing, preview, and live fail-closed download control
+  const docList = await providedService.listSpaceDocuments(space.id)
+  assert.ok(docList.some(d => d.relPath === 'guide/readme.md'), 'listSpaceDocuments returns synced document')
+  const preview = await providedService.previewDocument(space.id, 'guide/readme.md')
+  assert.equal(preview.kind, 'markdown')
+  assert.equal(preview.allowDownload, true)
+  assert.ok(preview.text?.includes(docContent.toString('utf8').trim()))
+  const dlAllowed = await providedService.downloadDocument(space.id, 'guide/readme.md')
+  assert.equal(Buffer.from(dlAllowed.base64, 'base64').toString('utf8'), docContent.toString('utf8'))
+  // Admin disables downloads -> previewDocument checks live policy BEFORE downloadDocument runs
+  assert.equal((await adminCall('PATCH', `/admin/api/kb/spaces/${space.id}`, { allowDownload: false })).status, 200)
+  const previewRestricted = await providedService.previewDocument(space.id, 'guide/readme.md')
+  assert.equal(previewRestricted.allowDownload, false, 'previewDocument must check live allowDownload without waiting for downloadDocument')
+  await assert.rejects(() => providedService.downloadDocument(space.id, 'guide/readme.md'), /kb_download_disabled/)
+
+  // Scheme A: desired-state allowDownload=false clears local plaintext directory while keeping online preview working
+  writeFileSync(desiredSpacesPath, JSON.stringify({
+    version: 1,
+    spaces: ds.payload.knowledge.spaces.map(s => (s.id === space.id ? { ...s, allowDownload: false } : s)),
+  }))
+  const restrictedSnap = await providedService.syncNow()
+  assert.equal(restrictedSnap.spaces[0].status, 'synced')
+  assert.equal(existsSync(join(dshHome, KNOWLEDGE_DIRNAME, 'specs')), false, 'view-only space must remove local plaintext files')
+  const onlineDocs = await providedService.listSpaceDocuments(space.id)
+  assert.ok(onlineDocs.some(d => d.relPath === 'guide/readme.md'), 'listSpaceDocuments works online when view-only')
+  const onlinePreview = await providedService.previewDocument(space.id, 'guide/readme.md')
+  assert.equal(onlinePreview.kind, 'markdown')
+  assert.equal(onlinePreview.allowDownload, false)
+
+  // Missing binary returns document not found; fake PNG magic falls back to unsupported/binary
+  await assert.rejects(() => providedService.previewDocument(space.id, 'missing/no-such.zip'), /document not found/)
+  await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, Buffer.from('not a real png image'), {
+    'X-KB-Rel-Path': encodeURIComponent('fake/pixel.png'),
+  })
+  const fakePngPreview = await providedService.previewDocument(space.id, 'fake/pixel.png')
+  assert.equal(fakePngPreview.kind, 'unsupported')
+  assert.equal(fakePngPreview.reason, 'binary')
+
+  // Restore allowDownload for subsequent checks and re-sync local files
+  assert.equal((await adminCall('PATCH', `/admin/api/kb/spaces/${space.id}`, { allowDownload: true })).status, 200)
+  writeFileSync(desiredSpacesPath, JSON.stringify({ version: 1, spaces: ds.payload.knowledge.spaces }))
+  await providedService.syncNow()
+  assert.ok(existsSync(localFile), 're-enabling allowDownload restores local synced file')
+  console.log('✓ listSpaceDocuments, previewDocument (live policy + magic check), scheme-A cleanup, and fail-closed downloadDocument verified')
+
   // Tamper/delete and verify self-heal from .objects
   chmodSync(localFile, 0o644)
   rmSync(localFile)

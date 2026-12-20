@@ -152,6 +152,7 @@ export interface ManagedKnowledgeSpace {
   syncPolicy: KbSyncPolicy
   subscribed: boolean
   allowContributions?: boolean
+  allowDownload?: boolean
   manifestRevision?: number
   manifestHash?: string
   maintainPrefixes?: string[]
@@ -453,7 +454,7 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   const spaces = array(raw['spaces'], path + '.spaces', 200).map((item, index) => {
     const at = path + '.spaces[' + String(index) + ']'
     const space = record(item, at)
-    onlyKeys(space, at, ['id', 'slug', 'name', 'permission', 'syncPolicy', 'subscribed', 'allowContributions', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
+    onlyKeys(space, at, ['id', 'slug', 'name', 'permission', 'syncPolicy', 'subscribed', 'allowContributions', 'allowDownload', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
     const id = string(space['id'], at + '.id', { pattern: KB_SPACE_ID })
     if (ids.has(id)) fail(at + '.id', 'is a duplicate')
     ids.add(id)
@@ -480,6 +481,9 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
     }
     if (space['allowContributions'] !== undefined) {
       out.allowContributions = boolean(space['allowContributions'], at + '.allowContributions')
+    }
+    if (space['allowDownload'] !== undefined) {
+      out.allowDownload = boolean(space['allowDownload'], at + '.allowDownload')
     }
     if (space['manifestRevision'] !== undefined) {
       out.manifestRevision = integer(space['manifestRevision'], at + '.manifestRevision', 1, Number.MAX_SAFE_INTEGER)

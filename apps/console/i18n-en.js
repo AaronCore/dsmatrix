@@ -3704,4 +3704,7 @@ export const EN = {
   '已保存目录权限': 'Folder permissions saved',
   '子目录专项授权': 'Subfolder permissions',
   '文件夹前缀': 'Folder prefix',
+  '允许客户端下载文档': 'Allow clients to download documents',
+  '关闭后，员工在客户端仅可在线查看文档，无法下载或导出副本': 'When disabled, employees can only view documents in-app and cannot download or export copies',
+  '禁止下载': 'Download disabled',
 }

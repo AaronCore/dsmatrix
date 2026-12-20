@@ -443,9 +443,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     return Number.isInteger(version) && version >= 1 && version <= 99 ? version : fallback
   }
 
-  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8; enterprise knowledge base in protocol 9. Older clients reject unknown keys. */
-  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean; knowledge: boolean } {
-    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8, knowledge: protocol >= 9 }
+  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8; enterprise knowledge base in protocol 9; knowledge download control in protocol 10. Older clients reject unknown keys. */
+  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean; knowledge: boolean; knowledgeDownloadControl: boolean } {
+    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8, knowledge: protocol >= 9, knowledgeDownloadControl: protocol >= 10 }
   }
 
   router.get(API.discovery, async ({ req, res }) => {
@@ -4351,8 +4351,9 @@ export async function createApp(options: AppOptions): Promise<App> {
       description: body['description'],
       syncPolicy: body['syncPolicy'],
       allowContributions: body['allowContributions'],
+      allowDownload: body['allowDownload'],
     }, me.id)
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name } })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name, allowDownload: Number(created.allow_download) !== 0 } })
     const all = await knowledgeStore.listSpacesAdmin(true)
     sendJson(ctx.res, 201, all.find(s => s.id === created.id) ?? created)
   })
@@ -4379,8 +4380,9 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...(body['description'] !== undefined ? { description: body['description'] } : {}),
       ...(body['syncPolicy'] !== undefined ? { syncPolicy: body['syncPolicy'] } : {}),
       ...(body['allowContributions'] !== undefined ? { allowContributions: body['allowContributions'] } : {}),
+      ...(body['allowDownload'] !== undefined ? { allowDownload: body['allowDownload'] } : {}),
     })
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.updated', target: spaceId, detail: { name: updated.name } })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.updated', target: spaceId, detail: { name: updated.name, allowDownload: Number(updated.allow_download) !== 0 } })
     const all = await knowledgeStore.listSpacesAdmin(true)
     sendJson(ctx.res, 200, all.find(s => s.id === spaceId))
   })

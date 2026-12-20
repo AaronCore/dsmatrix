@@ -11,7 +11,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   KNOWLEDGE_NAMESPACE, KNOWLEDGE_SERVICE_KEY,
   canMaintainKnowledgePath,
-  type KnowledgeAttachmentRef, type KnowledgeEntryItem, type KnowledgeSnapshot, type KnowledgeSubmissionView,
+  type KnowledgeAttachmentRef,
+  type KnowledgeDocumentDownload,
+  type KnowledgeDocumentItem,
+  type KnowledgeDocumentPreview,
+  type KnowledgeEntryItem,
+  type KnowledgeSnapshot,
+  type KnowledgeSubmissionView,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
 import type { KnowledgeSyncEngine } from './sync.ts'
@@ -149,6 +155,18 @@ export function createKnowledgeRemoteService(
     async listEntries(spaceId: string, prefix?: string, signal?: AbortSignal): Promise<KnowledgeEntryItem[]> {
       void signal
       return sync.listEntries(spaceId, prefix ?? '')
+    },
+
+    async listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<KnowledgeDocumentItem[]> {
+      return sync.listSpaceDocuments(spaceId, signal)
+    },
+
+    async previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<KnowledgeDocumentPreview> {
+      return sync.previewDocument(spaceId, relPath, signal)
+    },
+
+    async downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<KnowledgeDocumentDownload> {
+      return sync.downloadDocument(spaceId, relPath, signal)
     },
 
     async searchFiles(query: string, limit?: number, signal?: AbortSignal): Promise<KnowledgeEntryItem[]> {

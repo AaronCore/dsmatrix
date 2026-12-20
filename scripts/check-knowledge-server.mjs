@@ -258,11 +258,30 @@ try {
     const maint = (await adminCall('POST', '/admin/api/users', { name: 'Maintainer', email: 'maint@kb.test', role: 'member' })).body
     const folderReader = (await adminCall('POST', '/admin/api/users', { name: 'Folder reader', email: 'folder-reader@kb.test', role: 'member' })).body
 
-    const spaceA = (await adminCall('POST', '/admin/api/kb/spaces', { name: '研发规范', slug: 'eng-specs', syncPolicy: 'auto' })).body
-    const spaceOpt = (await adminCall('POST', '/admin/api/kb/spaces', { name: '可选资料', slug: 'opt-docs', syncPolicy: 'optional' })).body
+    const spaceA = (await adminCall('POST', '/admin/api/kb/spaces', { name: '研发规范', slug: 'eng-specs', syncPolicy: 'auto', allowDownload: true })).body
+    const spaceOpt = (await adminCall('POST', '/admin/api/kb/spaces', { name: '可选资料', slug: 'opt-docs', syncPolicy: 'optional', allowDownload: false })).body
     const spaceB = (await adminCall('POST', '/admin/api/kb/spaces', { name: '财务资料', slug: 'fin-docs', syncPolicy: 'auto' })).body
     const folderSpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: '目录权限', slug: 'folder-acl', syncPolicy: 'auto' })).body
     assert.equal(spaceA.id.startsWith('kbs_'), true)
+    assert.equal(spaceA.allowDownload, true)
+    assert.equal(spaceOpt.allowDownload, false)
+    assert.equal(spaceB.allowDownload, true)
+
+    // Reject non-boolean allowDownload (fail-closed 400)
+    const badCreateDl = await adminCall('POST', '/admin/api/kb/spaces', { name: 'Bad DL', slug: 'bad-dl', allowDownload: 'false' })
+    assert.equal(badCreateDl.status, 400)
+    assert.equal(badCreateDl.body.error, 'invalid_allow_download')
+
+    // Toggle allowDownload via PATCH and verify validation & persistence
+    const badPatchDl = await adminCall('PATCH', `/admin/api/kb/spaces/${spaceA.id}`, { allowDownload: 0 })
+    assert.equal(badPatchDl.status, 400)
+    assert.equal(badPatchDl.body.error, 'invalid_allow_download')
+    const patchOff = await adminCall('PATCH', `/admin/api/kb/spaces/${spaceA.id}`, { allowDownload: false })
+    assert.equal(patchOff.status, 200)
+    assert.equal(patchOff.body.allowDownload, false)
+    const patchOn = await adminCall('PATCH', `/admin/api/kb/spaces/${spaceA.id}`, { allowDownload: true })
+    assert.equal(patchOn.status, 200)
+    assert.equal(patchOn.body.allowDownload, true)
 
     // Archive and recreate same slug
     assert.equal((await adminCall('POST', `/admin/api/kb/spaces/${spaceB.id}/archive`, {})).status, 200)
@@ -339,7 +358,15 @@ try {
     assert.equal(dsV8.payload.knowledge, undefined)
     assert.equal(dsV8.payload.credentials?.DSMATRIX_KB_TOKEN, undefined)
 
-    // Protocol >= 9 receives spaces; optional unsubscribed omits manifestHash
+    // Protocol 10 receives allowDownload on spaces (verified before enrolling devAlice v9, as default maxDevicesPerUser is 1)
+    const devAliceV10 = await enrollDevice(base, 'alice@kb.test', 10)
+    const dsAliceV10 = await (await devAliceV10.signedFetch('GET', API.desiredState)).json()
+    const optEntryV10 = dsAliceV10.payload.knowledge.spaces.find(s => s.id === spaceOpt.id)
+    assert.equal(optEntryV10.allowDownload, false, 'protocol 10 desired-state must include allowDownload=false')
+    const aEntryV10 = dsAliceV10.payload.knowledge.spaces.find(s => s.id === spaceA.id)
+    assert.equal(aEntryV10.allowDownload, true, 'protocol 10 desired-state must include allowDownload=true')
+
+    // Protocol 9 receives spaces without allowDownload; optional unsubscribed omits manifestHash
     const devAlice = await enrollDevice(base, 'alice@kb.test', 9)
     const devMaint = await enrollDevice(base, 'maint@kb.test', 9)
     const devBob = await enrollDevice(base, 'bob@kb.test', 9)
@@ -351,6 +378,12 @@ try {
     const optEntry = dsAlice.payload.knowledge.spaces.find(s => s.id === spaceOpt.id)
     assert.equal(optEntry.subscribed, false)
     assert.equal(optEntry.manifestHash, undefined)
+    assert.equal('allowDownload' in optEntry, false, 'protocol 9 desired-state must omit allowDownload')
+    const kbSpacesList = await fetch(base + API.knowledgeSpaces, { headers: { authorization: 'Bearer ' + aliceKbToken } })
+    assert.equal(kbSpacesList.status, 200)
+    const kbSpacesBody = await kbSpacesList.json()
+    assert.equal(kbSpacesBody.spaces.find(s => s.id === spaceOpt.id)?.allowDownload, false)
+    assert.equal(kbSpacesBody.spaces.find(s => s.id === spaceA.id)?.allowDownload, true)
     const b2Entry = dsAlice.payload.knowledge.spaces.find(s => s.id === spaceB2.id)
     assert.equal(b2Entry.syncPolicy, 'auto', 'profile-linked space forces auto sync')
 

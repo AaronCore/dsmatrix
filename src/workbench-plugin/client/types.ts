@@ -178,9 +178,80 @@ export interface UpdateState {
   mandatory?: boolean
 }
 
+export interface WorkbenchKnowledgeSpace {
+  id: string
+  slug: string
+  name: string
+  permission: 'read' | 'maintain'
+  syncPolicy: 'auto' | 'optional'
+  subscribed: boolean
+  allowContributions?: boolean
+  allowDownload?: boolean
+  manifestRevision?: number
+  manifestHash?: string
+  status: 'idle' | 'syncing' | 'synced' | 'error' | 'locked' | 'auth_error'
+  fileCount: number
+  totalBytes: number
+  syncedFiles: number
+  lastError?: string
+}
+
+export interface WorkbenchKnowledgeDocument {
+  id: string
+  spaceId: string
+  slug: string
+  relPath: string
+  name: string
+  title: string
+  sizeBytes: number
+  version: number
+  mimeType: string
+  sha256: string
+  updatedAt: string
+  tags: string[]
+}
+
+export interface WorkbenchKnowledgePreview {
+  kind: 'markdown' | 'csv' | 'text' | 'image' | 'pdf' | 'unsupported'
+  fileName: string
+  relPath: string
+  mimeType: string
+  sizeBytes: number
+  version?: number
+  text?: string
+  dataUrl?: string
+  reason?: 'too_large' | 'binary'
+  allowDownload: boolean
+}
+
+export interface WorkbenchKnowledgeDownload {
+  fileName: string
+  relPath: string
+  mimeType: string
+  sizeBytes: number
+  base64: string
+}
+
+export interface WorkbenchKnowledgeSnapshot {
+  enabled: boolean
+  knowledgeDir: string
+  syncing: boolean
+  authError?: string
+  spaces: WorkbenchKnowledgeSpace[]
+  updatedAt: number
+}
+
+export interface WorkbenchKnowledgeActions {
+  syncNow(): Promise<{ ok: boolean; error?: string }>
+  setSubscription(spaceId: string, subscribed: boolean): Promise<{ ok: boolean; error?: string }>
+  listSpaceDocuments(spaceId: string): Promise<{ ok: boolean; documents?: WorkbenchKnowledgeDocument[]; error?: string }>
+  previewDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; preview?: WorkbenchKnowledgePreview; error?: string }>
+  downloadDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
+}
+
 export interface WorkbenchNavigatePayload {
   target: 'workbench' | 'settings'
-  tab?: 'overview' | 'skills' | 'mcps' | 'plugins' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
+  tab?: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
 }
 
 export interface DesktopBridge {
@@ -264,6 +335,23 @@ export interface CordisClientContext {
   slots: {
     inject(key: string, callback: () => () => void): () => void
     register(options: Record<string, unknown>, component: unknown): () => void
+  }
+  remote?: {
+    $stream?<T>(options: {
+      name: string
+      open: (signal: AbortSignal) => AsyncIterable<T>
+      ended: (accepted: boolean) => Error
+      carrierFailed?: (error: unknown) => void
+    }): AsyncIterable<{ value: T; accept(): void }> & { dispose(): Promise<void> | void }
+    knowledge?: {
+      getSnapshot(signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSnapshot } | { ok: false; error: { message?: string; code?: string } }>
+      watch(signal: AbortSignal): AsyncIterable<WorkbenchKnowledgeSnapshot>
+      syncNow(signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSnapshot } | { ok: false; error: { message?: string; code?: string } }>
+      setSubscription(spaceId: string, subscribed: boolean, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSnapshot } | { ok: false; error: { message?: string; code?: string } }>
+      listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDocument[] } | { ok: false; error: { message?: string; code?: string } }>
+      previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgePreview } | { ok: false; error: { message?: string; code?: string } }>
+      downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDownload } | { ok: false; error: { message?: string; code?: string } }>
+    }
   }
 }
 

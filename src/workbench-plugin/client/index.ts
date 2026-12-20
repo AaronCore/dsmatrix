@@ -5,7 +5,7 @@ import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from '
 import { en, zh } from './locales.ts'
 import { rewriteBrandTitle } from './shared/brand-title.ts'
 import { adoptStyles } from './styles.ts'
-import type { ConnectionStatus, CordisClientContext } from './types.ts'
+import type { ConnectionStatus, CordisClientContext, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
 
 const NS = 'dsmatrixWorkbench'
 export const WORKBENCH_PANEL_ID = 'dsmatrix-workbench'
@@ -82,6 +82,140 @@ export function apply(ctx: CordisClientContext): void {
     }, 60)
   }
 
+  const applyKnowledgeSnapshot = (snap: WorkbenchKnowledgeSnapshot): void => {
+    controller.store.patch({
+      knowledgeAvailable: true,
+      knowledgeSyncing: snap.syncing,
+      knowledgeAuthError: snap.authError ?? null,
+      knowledgeSpaces: Array.isArray(snap.spaces) ? snap.spaces : [],
+    })
+  }
+
+  let liveKnowledgeActions: WorkbenchKnowledgeActions | undefined
+  let refreshKnowledgeSnapshot: (() => Promise<void>) | undefined
+  let lastKnowledgeMode: string | undefined
+  let lastKnowledgeRevision: number | undefined
+
+  const knowledgeError = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+  const knowledgeActionsFacade: WorkbenchKnowledgeActions = {
+    async syncNow() {
+      if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.syncNow() } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async setSubscription(spaceId, subscribed) {
+      if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.setSubscription(spaceId, subscribed) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async listSpaceDocuments(spaceId) {
+      if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.listSpaceDocuments(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async previewDocument(spaceId, relPath) {
+      if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.previewDocument(spaceId, relPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async downloadDocument(spaceId, relPath) {
+      if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.downloadDocument(spaceId, relPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+  }
+
+  const formatRemoteError = (error: { message?: string; code?: string } | undefined): string => {
+    const code = error?.code
+    const message = error?.message
+    if (typeof code === 'string' && code !== '' && typeof message === 'string' && message !== '' && !message.includes(code)) {
+      return `${code}: ${message}`
+    }
+    return message ?? code ?? 'Request failed'
+  }
+
+  ctx.inject(['remote', 'remote.knowledge'], (kbCtx) => {
+    const remoteKnowledge = kbCtx.remote?.knowledge
+    if (remoteKnowledge === undefined) return
+    let stopped = false
+    let streamDispose: (() => Promise<void> | void) | undefined
+
+    liveKnowledgeActions = {
+      async syncNow() {
+        const res = await remoteKnowledge.syncNow()
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        applyKnowledgeSnapshot(res.value)
+        return { ok: true }
+      },
+      async setSubscription(spaceId, subscribed) {
+        const res = await remoteKnowledge.setSubscription(spaceId, subscribed)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        applyKnowledgeSnapshot(res.value)
+        return { ok: true }
+      },
+      async listSpaceDocuments(spaceId) {
+        const res = await remoteKnowledge.listSpaceDocuments(spaceId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, documents: res.value }
+      },
+      async previewDocument(spaceId, relPath) {
+        const res = await remoteKnowledge.previewDocument(spaceId, relPath)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, preview: res.value }
+      },
+      async downloadDocument(spaceId, relPath) {
+        const res = await remoteKnowledge.downloadDocument(spaceId, relPath)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, file: res.value }
+      },
+    }
+
+    controller.store.patch({ knowledgeAvailable: true })
+
+    refreshKnowledgeSnapshot = async () => {
+      try {
+        const snap = await remoteKnowledge.getSnapshot()
+        if (stopped) return
+        if (snap.ok) applyKnowledgeSnapshot(snap.value)
+      } catch {
+        // Leave existing state untouched on transient snapshot errors.
+      }
+    }
+
+    void (async () => {
+      await refreshKnowledgeSnapshot?.()
+      if (stopped || typeof kbCtx.remote?.$stream !== 'function') return
+      const stream = kbCtx.remote.$stream({
+        name: 'workbench-knowledge-watch',
+        open: (signal) => remoteKnowledge.watch(signal),
+        ended: () => {
+          const err = new Error('knowledge stream ended') as Error & { code: string }
+          err.code = 'gateway/carrier-lost'
+          return err
+        },
+      })
+      streamDispose = () => stream.dispose()
+      try {
+        for await (const item of stream) {
+          if (stopped) break
+          item.accept()
+          applyKnowledgeSnapshot(item.value)
+        }
+      } catch {
+        // Stream terminated during unload or reconnect.
+      }
+    })()
+
+    return () => {
+      stopped = true
+      liveKnowledgeActions = undefined
+      refreshKnowledgeSnapshot = undefined
+      void streamDispose?.()
+      controller.store.patch({
+        knowledgeAvailable: false,
+        knowledgeSyncing: false,
+        knowledgeAuthError: null,
+        knowledgeSpaces: [],
+      })
+    }
+  })
+
   const openWorkbench = (tab?: WorkbenchTabId): void => {
     const targetTab = tab ?? controller.store.getSnapshot().activeTab
     if (tab !== undefined) {
@@ -90,6 +224,9 @@ export function apply(ctx: CordisClientContext): void {
       void controller.loadQuotas()
     } else if (targetTab === 'plugins') {
       void controller.loadPlugins()
+    }
+    if (targetTab === 'knowledge' && refreshKnowledgeSnapshot !== undefined) {
+      void refreshKnowledgeSnapshot()
     }
     ctx.layout.selectPanel(currentPanelId)
   }
@@ -174,6 +311,7 @@ export function apply(ctx: CordisClientContext): void {
       return res
     },
     onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out') => bridge.connection.enterpriseAction(action),
+    knowledgeActions: knowledgeActionsFacade,
     bridge,
   })
 
@@ -245,6 +383,17 @@ export function apply(ctx: CordisClientContext): void {
   const syncSlotsFromStatus = (status: ConnectionStatus | null): void => {
     const ent = status?.enterprise
     const isEnterprise = ent !== undefined && ent.mode !== 'personal'
+    const currentMode = ent?.mode
+    const currentRevision = ent?.revision
+    if (
+      currentMode === 'server'
+      && (lastKnowledgeMode !== 'server' || lastKnowledgeRevision !== currentRevision)
+      && refreshKnowledgeSnapshot !== undefined
+    ) {
+      void refreshKnowledgeSnapshot()
+    }
+    lastKnowledgeMode = currentMode
+    lastKnowledgeRevision = currentRevision
     const navTitle = ent?.branding?.workbenchTitle ?? ''
     const sidebarKey = status === null ? 'loading' : isEnterprise ? `ent:${navTitle}` : 'personal'
 

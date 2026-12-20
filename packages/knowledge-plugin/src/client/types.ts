@@ -1,4 +1,12 @@
-import type { KnowledgeAttachmentRef, KnowledgeEntryItem, KnowledgeSnapshot, KnowledgeSubmissionView } from '../shared/types.ts'
+import type {
+  KnowledgeAttachmentRef,
+  KnowledgeDocumentDownload,
+  KnowledgeDocumentItem,
+  KnowledgeDocumentPreview,
+  KnowledgeEntryItem,
+  KnowledgeSnapshot,
+  KnowledgeSubmissionView,
+} from '../shared/types.ts'
 
 export interface RemoteResult<T> {
   readonly ok: true
@@ -16,6 +24,9 @@ export interface KnowledgeRemoteClient {
   getSnapshot(signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSnapshot>>
   watch(signal: AbortSignal): AsyncIterable<KnowledgeSnapshot>
   listEntries(spaceId: string, prefix?: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
+  listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentItem[]>>
+  previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentPreview>>
+  downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentDownload>>
   searchFiles(query: string, limit?: number, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
   syncNow(signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSnapshot>>
   abortUpload(uploadId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>

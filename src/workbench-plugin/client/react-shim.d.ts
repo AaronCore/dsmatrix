@@ -27,6 +27,16 @@ declare namespace React {
     stopPropagation(): void
     currentTarget: T
   }
+  interface KeyboardEvent<T = Element> {
+    key: string
+    shiftKey?: boolean
+    metaKey?: boolean
+    ctrlKey?: boolean
+    target: EventTarget | null
+    currentTarget: T
+    preventDefault(): void
+    stopPropagation(): void
+  }
   interface HTMLAttributes<T> {
     key?: React.Key
     className?: string
@@ -34,14 +44,18 @@ declare namespace React {
     title?: string
     role?: string
     hidden?: boolean
+    draggable?: boolean
     tabIndex?: number
     dangerouslySetInnerHTML?: { __html: string }
     style?: Record<string, string | number | undefined>
     children?: ReactNode
     onClick?: (event: MouseEvent<T>) => void
+    onContextMenu?: (event: MouseEvent<T>) => void
+    onKeyDown?: (event: KeyboardEvent<T>) => void
     'aria-label'?: string
     'aria-hidden'?: boolean | 'true' | 'false'
     'aria-selected'?: boolean | 'true' | 'false'
+    'aria-expanded'?: boolean | 'true' | 'false'
     'aria-checked'?: boolean | 'true' | 'false'
     'aria-pressed'?: boolean | 'true' | 'false'
     'aria-current'?: string | boolean
@@ -111,7 +125,21 @@ declare namespace JSX {
     h4: React.HTMLAttributes<HTMLHeadingElement>
     header: React.HTMLAttributes<HTMLElement>
     section: React.HTMLAttributes<HTMLElement>
+    aside: React.HTMLAttributes<HTMLElement>
+    nav: React.HTMLAttributes<HTMLElement>
     footer: React.HTMLAttributes<HTMLElement>
+    ul: React.HTMLAttributes<HTMLUListElement>
+    li: React.HTMLAttributes<HTMLLIElement>
+    code: React.HTMLAttributes<HTMLElement>
+    strong: React.HTMLAttributes<HTMLElement>
+    pre: React.HTMLAttributes<HTMLPreElement>
+    table: React.HTMLAttributes<HTMLTableElement>
+    thead: React.HTMLAttributes<HTMLTableSectionElement>
+    tbody: React.HTMLAttributes<HTMLTableSectionElement>
+    tr: React.HTMLAttributes<HTMLTableRowElement>
+    th: React.HTMLAttributes<HTMLTableCellElement>
+    td: React.HTMLAttributes<HTMLTableCellElement>
+    iframe: React.HTMLAttributes<HTMLIFrameElement> & { src?: string }
     form: React.HTMLAttributes<HTMLFormElement> & { onSubmit?: (event: React.FormEvent<HTMLFormElement>) => void }
     label: React.HTMLAttributes<HTMLLabelElement>
     button: React.ButtonHTMLAttributes<HTMLButtonElement> & { ref?: React.RefObject<HTMLButtonElement | null> }
@@ -133,6 +161,7 @@ declare namespace JSX {
 }
 
 declare module 'react' {
+  export type ReactNode = React.ReactNode
   export function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T

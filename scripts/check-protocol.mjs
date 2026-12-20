@@ -217,8 +217,35 @@ assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
 assert.equal(validateProfileSpec(arMerged).ok, true)
 console.log('✓ agentRuntime policy validation and profile merge rules verified')
 
-// Mandatory client update policy validation & protocol v9
-assert.equal(PROTOCOL_VERSION, 9)
+// Mandatory client update policy validation & protocol v10
+assert.equal(PROTOCOL_VERSION, 10)
+const kbDownloadDoc = validateDesiredState({
+  ...base,
+  knowledge: {
+    serverUrl: 'https://kb.example',
+    credential: 'DSMATRIX_KB_TOKEN',
+    spaces: [
+      { id: 'kbs_1', slug: 'specs', name: 'Specs', permission: 'read', syncPolicy: 'auto', subscribed: true, allowDownload: false },
+      { id: 'kbs_2', slug: 'docs', name: 'Docs', permission: 'read', syncPolicy: 'auto', subscribed: true, allowDownload: true },
+    ],
+  },
+})
+assert.equal(kbDownloadDoc.ok, true)
+assert.equal(kbDownloadDoc.value.knowledge?.spaces[0]?.allowDownload, false)
+assert.equal(kbDownloadDoc.value.knowledge?.spaces[1]?.allowDownload, true)
+const kbDownloadBad = validateDesiredState({
+  ...base,
+  knowledge: {
+    serverUrl: 'https://kb.example',
+    credential: 'DSMATRIX_KB_TOKEN',
+    spaces: [
+      { id: 'kbs_1', slug: 'specs', name: 'Specs', permission: 'read', syncPolicy: 'auto', subscribed: true, allowDownload: 'no' },
+    ],
+  },
+})
+assert.equal(kbDownloadBad.ok, false)
+assert.equal(kbDownloadBad.path, '$.knowledge.spaces[0].allowDownload')
+console.log('✓ protocol v10 knowledge allowDownload validation verified')
 const mandatoryDoc = validateDesiredState({
   ...base,
   updates: { feedUrl: 'https://intranet.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },

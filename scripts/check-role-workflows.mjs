@@ -526,6 +526,7 @@ try {
   const regs = []
   exported.apply({
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    inject: () => () => {},
     locale: { register: () => () => {}, bind: () => (k) => k, getSnapshot: () => ({ active: 'zh', revision: 1 }), subscribe: () => () => {} },
     layout: { selectPanel: () => {}, panelInfo: { getSnapshot: () => ({ activePanel: 'dsmatrix-workbench' }), subscribe: () => () => {} } },
     slots: { inject: (_k, cb) => cb(), register: (options, component) => { regs.push({ options, component }); return () => {} } },

@@ -296,8 +296,55 @@ try {
   let currentLocale = { active: 'zh', revision: 1 }
   const registrations = []
   const events = []
+  let fakeRemoteKnowledge = {
+    getSnapshot: async () => ({
+      ok: true,
+      value: {
+        enabled: true,
+        knowledgeDir: '/tmp/kb',
+        syncing: false,
+        updatedAt: Date.now(),
+        spaces: [{
+          id: 'kbs_viewonly',
+          slug: 'confidential',
+          name: 'Confidential Docs',
+          permission: 'read',
+          syncPolicy: 'auto',
+          subscribed: true,
+          allowDownload: false,
+          status: 'synced',
+          fileCount: 1,
+          totalBytes: 12,
+          syncedFiles: 1,
+        }],
+      },
+    }),
+    watch: async function * () {},
+    syncNow: async () => ({
+      ok: true,
+      value: { enabled: true, knowledgeDir: '/tmp/kb', syncing: false, updatedAt: Date.now(), spaces: [] },
+    }),
+    setSubscription: async () => ({
+      ok: true,
+      value: { enabled: true, knowledgeDir: '/tmp/kb', syncing: false, updatedAt: Date.now(), spaces: [] },
+    }),
+    listSpaceDocuments: async () => ({ ok: true, value: [] }),
+    previewDocument: async () => ({
+      ok: true,
+      value: { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 12, text: '# Secret', allowDownload: false },
+    }),
+    downloadDocument: async () => ({ ok: false, error: { code: 'kb_download_disabled', message: 'kb_download_disabled' } }),
+  }
+  let deferredKbMount
   const fakeCtx = {
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    inject: (deps, cb) => {
+      if (deps.includes('remote.knowledge')) {
+        deferredKbMount = () => cb({ ...fakeCtx, remote: { knowledge: fakeRemoteKnowledge } })
+        return () => {}
+      }
+      return cb(fakeCtx)
+    },
     locale: {
       register: () => () => {},
       bind: () => (key) => key,
@@ -371,6 +418,14 @@ try {
 
   const mainProps = mainReg.options.inject()
   assert.equal(typeof mainProps.onRepinToSidebar, 'function')
+  assert.equal(typeof mainProps.knowledgeActions?.listSpaceDocuments, 'function', 'knowledgeActions facade exists before remote.knowledge resolves')
+  const beforeKbMount = await mainProps.knowledgeActions.listSpaceDocuments('kbs_viewonly')
+  assert.equal(beforeKbMount.ok, false, 'facade returns unavailable before remote.knowledge mounts')
+  assert.equal(typeof deferredKbMount, 'function', 'expected deferred remote.knowledge injection callback')
+  deferredKbMount()
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  const afterKbMount = await mainProps.knowledgeActions.listSpaceDocuments('kbs_viewonly')
+  assert.equal(afterKbMount.ok, true, 'cached facade delegates to live knowledgeActions after delayed mount')
   assert.equal(mainProps.hooks.workbench.getSnapshot().sidebarPinned, true)
   // Switching to quotas / overview tab and navigating back refreshes /v1/quotas and deduplicates concurrent calls.
   const callsBeforeTab = quotasCallCount
@@ -1344,7 +1399,100 @@ try {
   assert.ok(zhPluginKeys.length >= 20)
   assert.deepEqual(zhPluginKeys, enPluginKeys, 'plugin workbench zh and en dictionary keys match')
 
-  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding & ConfirmModal)')
+  const zhKbKeys = Object.keys(localeDictionaries.zh).filter(k => k.startsWith('wb.kb.') || k.startsWith('wb.kpi.knowledge') || k === 'wb.tab.knowledge').sort()
+  const enKbKeys = Object.keys(localeDictionaries.en).filter(k => k.startsWith('wb.kb.') || k.startsWith('wb.kpi.knowledge') || k === 'wb.tab.knowledge').sort()
+  assert.ok(zhKbKeys.length >= 30, 'expected full knowledge workbench dictionary keys')
+  assert.deepEqual(zhKbKeys, enKbKeys, 'knowledge workbench zh and en dictionary keys match')
+
+  assert.ok(clientBundle.includes('kb_download_disabled'), 'built workbench client handles kb_download_disabled')
+  assert.ok(!/require\(["'](?:node:|electron)/.test(clientBundle), 'built workbench client has no node:* or electron requires')
+
+  // Verify Enterprise workbench renders Knowledge tab & Overview KPI card and respects allowDownload=false
+  statusListener(enterpriseStatus)
+  await new Promise((resolve) => { setTimeout(resolve, 20) })
+  mainProps.hooks.workbench.patch({ activeTab: 'overview' })
+  const overviewWithKb = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(overviewWithKb.includes('wb.kpi.knowledge') && overviewWithKb.includes('wb.kpi.knowledgeViewOnly'), 'overview KPI renders knowledge view-only summary')
+  mainProps.hooks.workbench.patch({ activeTab: 'knowledge' })
+  const kbTabJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(kbTabJson.includes('Confidential Docs') && kbTabJson.includes('wb.kb.viewOnly') && kbTabJson.includes('wb.kb.downloadDisabledHint'), 'knowledge tab renders view-only badge and hint')
+  assert.ok(kbTabJson.includes('dsh_wb_input has-icon'), 'knowledge search input includes has-icon class')
+
+  // Real non-empty KnowledgeTab assertions (both allowDownload=false and allowDownload=true, row + preview modal)
+  const kbTabOut = join(tempDir, 'knowledge-tab.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeTab.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react-kb',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react-kb' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-kb' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : `
+              export const useEffect = () => {};
+              export const useRef = (v) => ({ current: v });
+              export const useMemo = (fn) => fn();
+              export const useState = (v) => {
+                const idx = globalThis.__kbStateIdx++;
+                const preset = globalThis.__kbStatePresets;
+                const val = preset && idx in preset ? preset[idx] : (typeof v === 'function' ? v() : v);
+                return [val, () => {}];
+              };
+            `,
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: kbTabOut,
+    logLevel: 'silent',
+  })
+  const kbTabMod = await import(pathToFileURL(kbTabOut).href)
+  const sampleDocs = [{
+    id: 'kbd_1', spaceId: 'kbs_1', slug: 'docs', relPath: 'secret.md', name: 'secret.md',
+    title: 'Secret Guide', sizeBytes: 42, version: 1, mimeType: 'text/markdown',
+    sha256: 'a'.repeat(64), updatedAt: '2026-12-20T00:00:00Z', tags: [],
+  }]
+  const renderKbWithState = (allowDownload, previewOpen) => {
+    globalThis.__kbStateIdx = 0
+    globalThis.__kbStatePresets = {
+      1: sampleDocs,
+      11: previewOpen,
+      14: previewOpen ? { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 42, text: '# Hi', allowDownload } : null,
+      15: previewOpen ? 'kbs_1' : null,
+    }
+    try {
+      return JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+        available: true,
+        syncing: false,
+        authError: null,
+        spaces: [{
+          id: 'kbs_1', slug: 'docs', name: 'Docs', permission: 'read', syncPolicy: 'auto',
+          subscribed: true, allowDownload, status: 'synced', fileCount: 1, totalBytes: 42, syncedFiles: 1,
+        }],
+        actions: mainProps.knowledgeActions,
+        t: (k) => k,
+      })))
+    } finally {
+      delete globalThis.__kbStateIdx
+      delete globalThis.__kbStatePresets
+    }
+  }
+  const viewOnlyListJson = renderKbWithState(false, false)
+  assert.ok(viewOnlyListJson.includes('Secret Guide') && viewOnlyListJson.includes('wb.kb.viewOnly'), 'non-empty view-only row renders doc and badge')
+  assert.ok(!viewOnlyListJson.includes('"wb.kb.download"'), 'non-empty view-only row hides download button')
+  const viewOnlyModalJson = renderKbWithState(false, true)
+  assert.ok(viewOnlyModalJson.includes('role":"dialog"') && viewOnlyModalJson.includes('wb.kb.downloadDisabledHint'), 'view-only preview modal renders dialog role and restriction hint')
+  assert.ok(!viewOnlyModalJson.includes('"wb.kb.download"'), 'view-only preview modal hides download button')
+  const downloadableModalJson = renderKbWithState(true, true)
+  assert.ok(downloadableModalJson.includes('"wb.kb.download"'), 'downloadable row and preview modal show download button')
+
+  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab & ConfirmModal)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })
 }

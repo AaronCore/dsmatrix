@@ -18,6 +18,7 @@ export interface KnowledgeSpaceState {
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
+  allowDownload?: boolean
   maintainPrefixes?: string[]
   manifestRevision?: number
   manifestHash?: string
@@ -76,6 +77,42 @@ export interface KnowledgeSubmissionView {
   reviewNote?: string
   createdAt: string
   reviewedAt?: string
+}
+
+export interface KnowledgeDocumentItem {
+  id: string
+  spaceId: string
+  slug: string
+  relPath: string
+  name: string
+  title: string
+  sizeBytes: number
+  version: number
+  mimeType: string
+  sha256: string
+  updatedAt: string
+  tags: string[]
+}
+
+export interface KnowledgeDocumentPreview {
+  kind: 'markdown' | 'csv' | 'text' | 'image' | 'pdf' | 'unsupported'
+  fileName: string
+  relPath: string
+  mimeType: string
+  sizeBytes: number
+  version?: number
+  text?: string
+  dataUrl?: string
+  reason?: 'too_large' | 'binary'
+  allowDownload: boolean
+}
+
+export interface KnowledgeDocumentDownload {
+  fileName: string
+  relPath: string
+  mimeType: string
+  sizeBytes: number
+  base64: string
 }
 
 export interface KnowledgePluginConfig {
@@ -240,6 +277,9 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   getSnapshot: { mode: 'direct', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   watch: { mode: 'stream', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   listEntries: { mode: 'direct', parameters: [pStr('spaceId'), pStr('prefix', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
+  listSpaceDocuments: { mode: 'direct', parameters: [pStr('spaceId')], hasSignal: true, resultSymbol: 'kb:Documents' },
+  previewDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentPreview' },
+  downloadDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentDownload' },
   searchFiles: { mode: 'direct', parameters: [pStr('query'), pNum('limit', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
   syncNow: { mode: 'direct', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   abortUpload: { mode: 'direct', parameters: [pStr('uploadId')], hasSignal: true, resultSymbol: 'kb:Ok' },

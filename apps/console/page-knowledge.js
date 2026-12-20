@@ -520,13 +520,16 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
         ['optional', t('员工自选（员工按需开启本地同步）')],
       ], 'auto', () => {}, t('同步策略'))
       const contribCheck = h('input', { type: 'checkbox', checked: true })
+      const downloadCheck = h('input', { type: 'checkbox', checked: true })
       return {
         body: [
           field(t('空间名称'), nameInput, null, nameErr),
           field(t('空间标识（slug）'), slugInput, t('根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'), slugErr),
           field(t('简介'), descInput),
           field(t('默认同步策略'), syncSel),
-          h('label', { class: 'check-inline' }, contribCheck, t('允许获授权成员提交文档共享审核')),
+          h('div', { class: 'kb-check-group' },
+            h('label', { class: 'check-inline' }, contribCheck, t('允许获授权成员提交文档共享审核')),
+            h('label', { class: 'check-inline' }, downloadCheck, t('允许客户端下载文档'))),
         ],
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -543,6 +546,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
               description: descInput.value.trim(),
               syncPolicy: syncSel.value,
               allowContributions: contribCheck.checked,
+              allowDownload: downloadCheck.checked,
             })
             toast(t('已创建知识空间'))
             close(true)
@@ -786,7 +790,9 @@ export async function renderList(ctx) {
             h('div', { class: 'cell-sub kb-space-sub' },
               h('span', { class: 'mono' }, space.slug),
               space.description ? [' · ', space.description] : null))) },
-        { label: t('同步策略'), cell: (space) => badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain') },
+        { label: t('同步策略'), cell: (space) => h('div', { class: 'kb-badge-group' },
+          badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain'),
+          space.allowDownload === false && badge(t('禁止下载'), 'warn plain')) },
         { label: t('文件数'), className: 'right num', cell: (space) => full(space.fileCount) },
         { label: t('逻辑容量'), className: 'right num', cell: (space) => bytes(space.logicalBytes) },
         { label: t('触达人数'), className: 'right num', cell: (space) => tf('{n} 人', { n: full(space.reachCount) }) },
@@ -1839,6 +1845,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
     ], space.syncPolicy, () => {}, t('默认同步策略'))
     if (!writable) syncSel.disabled = true
     const contribCheck = h('input', { type: 'checkbox', checked: space.allowContributions, disabled: !writable })
+    const downloadCheck = h('input', { type: 'checkbox', checked: space.allowDownload !== false, disabled: !writable })
     body = [
       panel({
         title: t('基础设置'),
@@ -1848,6 +1855,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
             description: descInput.value.trim(),
             syncPolicy: syncSel.value,
             allowContributions: contribCheck.checked,
+            allowDownload: downloadCheck.checked,
           })
           toast(t('已保存空间设置'))
           ctx.refresh()
@@ -1857,7 +1865,10 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           field(t('空间标识（slug）'), h('div', { class: 'mono muted' }, space.slug)),
           field(t('简介'), descInput),
           field(t('默认同步策略'), syncSel, t('切换为自动同步将清理该空间的员工自选订阅记录')),
-          h('label', { class: 'check-inline' }, contribCheck, t('允许获授权成员提交文档共享审核')),
+          h('div', { class: 'kb-check-group' },
+            h('label', { class: 'check-inline' }, contribCheck, t('允许获授权成员提交文档共享审核')),
+            h('label', { class: 'check-inline' }, downloadCheck, t('允许客户端下载文档')),
+            h('div', { class: 'help' }, t('关闭后，员工在客户端仅可在线查看文档，无法下载或导出副本'))),
         ],
       }),
       ctx.canWrite() && panel({
@@ -1896,6 +1907,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
       badges: [
         badge(space.slug, 'plain'),
         badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain'),
+        space.allowDownload === false && badge(t('禁止下载'), 'warn plain'),
         space.archivedAt !== null && badge(t('已归档'), 'warn plain'),
       ].filter(Boolean),
     }),

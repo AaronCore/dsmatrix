@@ -9,9 +9,10 @@ import type {
   EnterpriseAccountOverview,
   SnapshotSource,
   UpdateState,
+  WorkbenchKnowledgeSpace,
 } from './types.ts'
 
-export type WorkbenchTabId = 'overview' | 'skills' | 'mcps' | 'plugins' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
+export type WorkbenchTabId = 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
 
 export interface WorkbenchStoreState {
   status: ConnectionStatus | null
@@ -41,6 +42,10 @@ export interface WorkbenchStoreState {
   account: EnterpriseAccountOverview | null
   accountLoading: boolean
   accountError: string | null
+  knowledgeAvailable: boolean
+  knowledgeSyncing: boolean
+  knowledgeAuthError: string | null
+  knowledgeSpaces: WorkbenchKnowledgeSpace[]
 }
 
 function createStore<T>(initial: T): SnapshotSource<T> & { set(next: T): void; patch(partial: Partial<T>): void } {
@@ -104,6 +109,10 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     account: null,
     accountLoading: false,
     accountError: null,
+    knowledgeAvailable: false,
+    knowledgeSyncing: false,
+    knowledgeAuthError: null,
+    knowledgeSpaces: [],
   })
 
   let disposed = false
@@ -302,6 +311,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
           quotas: [], quotasLoading: false, quotasLoaded: false, quotasError: null,
           account: null, accountLoading: false, accountError: null,
           skillSubmissions: [], skillSubmissionsLoaded: false,
+          knowledgeSyncing: false, knowledgeAuthError: null, knowledgeSpaces: [],
         })
       }
       return

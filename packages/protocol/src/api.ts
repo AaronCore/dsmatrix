@@ -12,8 +12,8 @@
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { EnterpriseBranding, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. */
-export const PROTOCOL_VERSION = 9
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: knowledge space allowDownload control. */
+export const PROTOCOL_VERSION = 10
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -260,6 +260,7 @@ export interface KnowledgeSpaceSummary {
   effectiveSyncMode: 'auto' | 'optional'
   subscribed: boolean
   allowContributions: boolean
+  allowDownload: boolean
   manifestRevision: number
   manifestHash: string
   fileCount: number

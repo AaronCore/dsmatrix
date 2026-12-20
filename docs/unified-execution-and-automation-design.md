@@ -156,7 +156,7 @@ flowchart TB
 
 在常驻 `web` 与 `desktop` 节点上启用上游 `@deepseek-ai/dsh-schedule`、`@deepseek-ai/dsh-tool-schedule` 与 `@deepseek-ai/dsh-client-ui-schedule`。
 
-- 监听 `'schedule/changed'` 事件，调用无分页的 `ctx.schedule.catalog()`（替代默认 `limit = 100` 的 `list()` 防止遗漏）采集全部 7 类规则（`'after' | 'at' | 'every' | 'daily' | 'weekly' | 'cron' | 'rrule'`）及 `lastDelivery` 回执，增量同步至管理服务端 `scheduled_jobs`（标记 `source_kind = 'personal_synced'`）。
+- 监听 `'schedule/changed'` 事件，调用无分页的 `ctx.schedule.catalog()`（替代默认 `limit = 100` 的 `list()` 防止遗漏）采集全部 7 类规则（`'after' | 'at' | 'every' | 'daily' | 'weekly' | 'cron' | 'rrule'`）、下一次触发毫秒时间戳 `next_run_at` 及 `lastDelivery` 回执，增量同步至管理服务端 `scheduled_jobs`（标记 `source_kind = 'personal_synced'`），供管理服务端在容器休眠期间执行定时唤醒。
 - 收到管理员在管理控制台发起的紧急停用指令时，调用 `ctx.schedule.edit({ id, action: 'update', patch: { active: false } })`，显式检查返回对象是否包含 `code` 错误字段（如 `schedule_not_found` 或 `schedule_conflict`），并将执行结果回写审计状态。
 
 #### 7. `@dsmatrix/plugin-remote-approval`（`packages/remote-approval-plugin`）
@@ -197,9 +197,9 @@ flowchart TB
 
 - **步骤 2.1（Linux 无桌面服务端 CLI）**：发布 Linux 版 `dsmatrix` CLI，支持在无 GUI 的服务器上执行 `dsmatrix login`（设备码或浏览器授权链接接入，经 `systemd-creds` / `libsecret` / 外部主密钥密封凭据）与 `dsmatrix web`（启动受 `@dsmatrix/runtime-reconciler` 与 `@dsmatrix/plugin-auth-enterprise` 托管的 `dsh --profile web` 实例）。
 - **步骤 2.2（中心化按需容器托管网关）**：
-  - **编排特权隔离**：管理服务端不直接挂载 `/var/run/docker.sock`，通过独立的最小权限编排代理服务（`packages/orchestrator`，白名单限定镜像、内部网络与持久卷前缀）或 Kubernetes API 动态启停单用户 `dsmatrix web` 容器。
+  - **编排特权隔离与可配置 OCI Runtime**：管理服务端不直接挂载 `/var/run/docker.sock`，通过独立的最小权限编排代理服务（`packages/orchestrator`，白名单限定镜像、内部网络与持久卷前缀）或 Kubernetes API 动态启停单用户 `dsmatrix web` 容器。编排代理支持可配置 OCI Runtime 参数 `DSMATRIX_CONTAINER_RUNTIME`（默认 `runc`，多员工共享宿主机生产环境推荐配置为 `runsc` 即 `gVisor` 用户态内核），在保持容器密度与免嵌套虚拟化的前提下，隔离网页 Prompt Injection 或不可信代码触发共享宿主机内核逃逸的风险。
   - **持久卷配额前提**：单用户持久卷默认配额 `2–5 GiB`（`disk_quota_bytes`）；Docker 部署环境要求底层存储启用 XFS `pquota` 或对应块存储配额，Kubernetes 部署使用带容量上限的 PVC，同时由编排代理定期巡检目录用量并对超限工作区执行写入告警与停机保护。
-  - **静默回收**：实例连续静默超时后自动停止容器并保留持久化磁盘卷，下次登录时按需重建唤醒（Scale-to-Zero）。
+  - **静默回收与事件驱动唤醒**：实例连续静默超时且无活跃 `TaskRun`、未处于定时唤醒窗口期时，自动停止容器并保留持久化磁盘卷（状态置为 `sleeping`），下次用户登录时按需重建唤醒（Scale-to-Zero）。由于容器停止后进程内 `ctx.schedule` 计时器与直连 IM 连接随之停止，管理服务端调度器定期扫描 `scheduled_jobs`（复用 `scheduled_jobs_due` 与 `web_workspaces_user` 索引），对关联 `sleeping` 工作区且 `source_kind = 'personal_synced'`、距离到期 `30–60` 秒以内的任务，以及由控制面统一接收的外部 IM/Webhook 事件，主动调用 `packages/orchestrator` 唤醒对应用户容器，使容器内 `ctx.schedule` 完成到期补偿投递或接收转发事件。
   - **`/app/:workspaceId/*` 反向代理 6 项硬性规则**（对齐上游 `public-deployments.md` 与 `webserver` 约束）：
     1. 转发至容器前剥离 `/app/:workspaceId` 路径前缀，容器内部仅接收 `/`、`/api`、`/api/remote.mux`、`/plugins` 等根路径；
     2. 浏览器访问裸路径 `/app/:workspaceId`（无末尾 `/`）时返回 `308` 重定向至 `/app/:workspaceId/`，确保 `<base href="./">` 正确解析静态资源与接口路径；
@@ -218,7 +218,7 @@ flowchart TB
 
 ### 3.5 自主电脑节点双形态与桌面接管合规设计
 
-1. **云端标准 Linux 虚拟桌面容器**：统一维护单套基础镜像（推荐单实例 `1–2 vCPU / 2–4 GiB RAM`），运行 `dsh --profile web`（具备完整 `webServer`、`sessionController` 与 `ui-schedule` 能力），内置 Ubuntu、Xvfb、轻量窗口管理器、持久化 Chromium Profile、LibreOffice、`Python 3.12` 与 Node 办公依赖、预装 `@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp`、仅监听 `127.0.0.1` 的 X11VNC/websockify 以及 `@dsmatrix/runner`。
+1. **云端标准 Linux 虚拟桌面容器**：统一维护单套基础镜像（推荐单实例 `1–2 vCPU / 2–4 GiB RAM`），复用 `packages/orchestrator` 的 `DSMATRIX_CONTAINER_RUNTIME` 配置（生产环境推荐 `runsc`），运行 `dsh --profile web`（具备完整 `webServer`、`sessionController` 与 `ui-schedule` 能力），内置 Ubuntu、Xvfb、轻量窗口管理器、持久化 Chromium Profile、LibreOffice、`Python 3.12` 与 Node 办公依赖、预装 `@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp`、仅监听 `127.0.0.1` 的 X11VNC/websockify 以及 `@dsmatrix/runner`。
 2. **存量 Windows/macOS 主机接入**：对于依赖 Windows 或 macOS 原生客户端软件的业务场景，在企业闲置物理机或已有云桌面虚拟机上安装 DSMatrix 客户端（`profiles/desktop`）并开启「专职执行节点模式」，沿用宿主原有内网权限与办公材料，调用上游 `cua-windows` / `cua-macos`。若在员工日常办公电脑启用远程任务执行，强制使用 `approval-required` 策略、启用上游 `cua-animations` 受控窗口边框提示，并提供本地全局快捷键一键中断执行。
 3. **GUI 串行互斥与人工介入安全闭环**：
    - 每个图形桌面节点同一时刻仅允许执行单个 CUA 任务，其余任务进入该节点的 FIFO 串行队列。
@@ -484,7 +484,7 @@ CREATE INDEX IF NOT EXISTS approval_requests_screenshot
 | `packages/run-telemetry-plugin` | Cordis Host 插件 | 阶段一 | 直接监听会话事件流、`'session-telemetry/record'` 脱敏瀑布、本地磁盘队列与 `artifact_blobs` 交付物上传 |
 | `packages/workbench-plugin` | Cordis Host+Client 插件 | 阶段二 | 重构 `src/workbench-plugin` 为双端 Typert 插件，Host 经本地控制桥访问父进程 |
 | `packages/auth-enterprise-plugin` | Cordis Host 插件 | 阶段二 | 对接 `'connection.authentication'`、`'webserver/request'` 与 `ctx.deviceHub`，支持 CLI OAuth 与反向代理票据 |
-| `packages/orchestrator` | 独立最小权限代理服务 | 阶段二 | 隔离容器运行时特权，按白名单镜像、网络与卷配额启停单用户 Web 与虚拟桌面容器 |
+| `packages/orchestrator` | 独立最小权限代理服务 | 阶段二 | 隔离容器运行时特权，按白名单镜像、网络、卷配额与可配置 OCI Runtime（`runc` / `runsc`）启停单用户 Web 与虚拟桌面容器 |
 | `packages/schedule-sync-plugin` | Cordis Host 插件 | 阶段二 / 三 | 对接 `ctx.schedule.catalog()` 与 `edit()`，同步 7 类定时任务与投递回执至管理台 |
 | `packages/remote-approval-plugin` | Cordis Host 插件 | 阶段三 | 挂载 `'approval/request'` 与 `'user-questions/request'` 瀑布，提供 `request_human_takeover` 工具与合规指令注入 |
 | `deploy/Dockerfile.runner` | 容器镜像 | 阶段一 | 基于应用 7 份 `upstream-patches/` 的 `dsh` 构建产物打包（配独立 `deploy/Dockerfile.runner.dockerignore`），锁定安装 `Python 3.12`（`requirements.lock`）与 Node 办公依赖（`package.json` + `pnpm-lock.yaml`，配置 `NODE_PATH`） |
@@ -498,7 +498,7 @@ CREATE INDEX IF NOT EXISTS approval_requests_screenshot
 |---|---|---|
 | **阶段一：定时调度与无头执行链路** | 1. Migration 27 与 `PROTOCOL_VERSION = 10`（含 `runners`、`artifact_blobs`、`proxy_keys/gateway_requests/mcp_requests.run_id` 与服务账号全链路过滤）；<br>2. 管理台服务账号、Runner 令牌、定时任务与运行记录视图；<br>3. `packages/runtime-reconciler`、`packages/runner`、`packages/run-telemetry-plugin`；<br>4. `deploy/Dockerfile.runner`（含 Python + Node 双栈办公依赖）并合入 `deploy/docker-compose.yml`；<br>5. 交付物上传至 `artifact_blobs`（可选按日期/`run_id` 前缀发布至知识空间）与 `on_failure` IM 告警。 | 无桌面客户端在线时，管理台创建绑定服务账号的 Cron 任务，隔离的 `dsmatrix-runner` 容器经 `runners` 表拉取任务并执行带 `- insert:` MCP/`present`/办公插件的 `dsh --profile headless`，模型与 MCP 调用按 `run_id` 精确归因至 `task_runs` 并计入服务账号额度；超时终止经 `SIGTERM` 排空后正确标记 `timed_out`；运行交付物在知识库 1 小时 GC 后仍可鉴权下载。 |
 | **阶段二（2.1）：无桌面服务器 Web CLI** | 1. Migration 28 中 `user_preferences` 与 `PROTOCOL_VERSION = 11`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. `packages/workbench-plugin`（经父进程控制桥通讯）、`packages/auth-enterprise-plugin`；<br>4. 桌面客户端接入 `user_preferences` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，通过浏览器完成企业身份验证进入官方 Web UI 与原生「企业工作台」；并发操作订阅切换与刷新令牌时不触发 `session.refresh_reused`；同一账号桌面端与 Web 端配置实时收敛。 |
-| **阶段二（2.2）：中心化按需托管 Web 平台** | 1. Migration 28 中 `web_workspaces` 与 `packages/orchestrator` 最小权限编排代理；<br>2. `/app/:workspaceId/*` 认证反向代理（满足 6 项路径、头、Cookie 与监听约束）；<br>3. 单用户持久卷配额与静默超时 Scale-to-Zero 回收；<br>4. 挂载 `packages/schedule-sync-plugin` 同步全部 7 类个人定时任务。 | 管理服务端不挂载 `docker.sock`，员工经 SSO 登录后自动拉起隔离的 `dsh --profile web` 容器并挂载配额持久卷；子路径访问、WebSocket 长连接与同域多用户 Cookie 均隔离正常；闲置超期停止容器保留磁盘数据，重新访问可恢复进入工作区。 |
+| **阶段二（2.2）：中心化按需托管 Web 平台** | 1. Migration 28 中 `web_workspaces` 与 `packages/orchestrator` 最小权限编排代理（支持 `DSMATRIX_CONTAINER_RUNTIME` 配置 `runc` / `runsc`）；<br>2. `/app/:workspaceId/*` 认证反向代理（满足 6 项路径、头、Cookie 与监听约束）；<br>3. 单用户持久卷配额、静默超时 Scale-to-Zero 回收及休眠工作区定时/IM 主动唤醒联动；<br>4. 挂载 `packages/schedule-sync-plugin` 同步全部 7 类个人定时任务及 `next_run_at`。 | 管理服务端不挂载 `docker.sock`，员工经 SSO 登录后自动拉起隔离的 `dsh --profile web` 容器（支持切换 `runsc` 运行时校验）并挂载配额持久卷；子路径访问、WebSocket 长连接与同域多用户 Cookie 均隔离正常；闲置超期停止容器保留磁盘数据，重新访问可恢复进入工作区；工作区处于 `sleeping` 休眠态时，服务端依据 `personal_synced` 的 `next_run_at` 与外部 IM 事件自动唤醒容器并完成定时任务投递。 |
 | **阶段三：自主电脑节点与人工审批接管** | 1. Migration 29 与 `PROTOCOL_VERSION = 12`（含 `cua.mode` 兼容裁剪）；<br>2. `deploy/Dockerfile.virtual-desktop`（`profiles/web` + `cua-driver-mcp`）与鉴权审计 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」与日常办公机保护策略；<br>4. `packages/remote-approval-plugin` 与 Web/IM 带截图审批卡片。 | 用户向云端 Linux 虚拟桌面容器或绑定的 Windows/macOS 主机下发多步骤任务或例行任务，关闭网页后云端节点持续执行；高危工具与原生 CUA 权限确认挂起并在 Web/IM 推送带参数及截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，经鉴权 noVNC 人工完成后恢复执行并强制断开画面流、落盘审计记录。 |
 
 ### 5.3 自动化测试与上游升级门禁
@@ -509,14 +509,14 @@ CREATE INDEX IF NOT EXISTS approval_requests_screenshot
 2. **架构边界静态检查（扩展 `scripts/check-architecture-boundaries.mjs`）**：将新增 `packages/*` 纳入扫描范围，强制校验纯 Node 模块零 `electron` 引用、Client 模块零 `node:*` 引用、Host 模块零 `@deepseek-ai/*` 与 `zod` 静态导入，以及 `upstream-patches/` 目标文件与行数预算未变动。
 3. **文档驱动端到端（E2E）验收**：
    - 阶段一：启动真实 PostgreSQL、`apps/server` 与 `dsmatrix-runner`，验证：① 服务账号在认证、目录同步、`recover-admin` 与 `member_default` 配额中的隔离行为；② 并发 Worker `read_committed` 抢占与 `lease_token` 防覆写；③ `headless` 下 `- insert:` 的 MCP 与 `present` 正常执行、`task_runs` 按 `run_id` 精确统计、`SIGTERM` 超时准确标记 `timed_out`；④ `task_run_events` 同时兼容 `ledger` 与无序号 `ops` 记录；⑤ 知识库 `runRetention` GC 跑完后 `artifact_blobs` 仍可鉴权下载。
-   - 阶段二：启动真实 `dsmatrix web` 容器与桌面端协调器，验证无密钥环凭据密封、父子进程控制桥并发订阅切换不触发 Refresh Token 重放熔断、`/app/:workspaceId/*` 6 项反向代理约束（含 `308` 跳转、Cookie `Path` 隔离与 WebSocket 联通）及 `user_preferences` 跨端收敛。
+   - 阶段二：启动真实 `dsmatrix web` 容器与桌面端协调器，验证无密钥环凭据密封、父子进程控制桥并发订阅切换不触发 Refresh Token 重放熔断、`/app/:workspaceId/*` 6 项反向代理约束（含 `308` 跳转、Cookie `Path` 隔离与 WebSocket 联通）、`user_preferences` 跨端收敛、`packages/orchestrator` 的 `DSMATRIX_CONTAINER_RUNTIME`（`runc` / `runsc`）透传，以及 `web_workspaces` 进入 `sleeping` 态后服务端按 `personal_synced` 的 `next_run_at` 自动唤醒容器并完成定时任务投递。
    - 阶段三：在真实 `Dockerfile.virtual-desktop` 容器中运行多步骤任务，验证 Linux 下无 `cuaEnabled` 激活 `cua-driver-mcp`、GUI 互斥队列、挂起期间心跳保活不触发重跑、双瀑布审批与 `request_human_takeover` 接管期间 noVNC WebSocket 鉴权开闭与审计落库。
 
 ---
 
 ## 6. 前提条件、安全边界与工程风险
 
-1. **上游 `dsh web` 单进程单用户隔离与容器编排特权边界**：`@deepseek-ai/dsh-web-app` 单进程绑定单一 `$DSH_HOME` 并持有宿主机进程级文件与命令执行权限，多用户共享中心化 Web 入口时必须按用户分配独立容器与持久卷；容器编排须通过独立最小权限代理（`packages/orchestrator`）或 Kubernetes API 执行，禁止向持有 `DSMATRIX_SERVER_SECRET` 的管理服务端挂载 `/var/run/docker.sock`；持久卷硬配额依赖底层 XFS `pquota` 或 Kubernetes PVC 容量限制。
+1. **上游 `dsh web` 单进程单用户隔离、容器内核边界与休眠唤醒边界**：`@deepseek-ai/dsh-web-app` 单进程绑定单一 `$DSH_HOME` 并持有宿主机进程级文件与命令执行权限，多用户共享中心化 Web 入口时必须按用户分配独立容器与持久卷；容器编排须通过独立最小权限代理（`packages/orchestrator`）或 Kubernetes API 执行，禁止向持有 `DSMATRIX_SERVER_SECRET` 的管理服务端挂载 `/var/run/docker.sock`；持久卷硬配额依赖底层 XFS `pquota` 或 Kubernetes PVC 容量限制。多员工共享宿主机运行默认 `runc` 容器时共用宿主机 Linux 内核，生产环境建议配置 `DSMATRIX_CONTAINER_RUNTIME=runsc`（`gVisor`）降低不可信代码与 Prompt Injection 带来的内核逃逸风险。容器进入 `sleeping` 态后进程内计时器与直连 IM 连接停止，休眠态个人定时任务与外部消息唤醒依赖管理服务端统一调度器及控制面事件入口。
 2. **Linux 双栈办公运行时与无密钥环凭据密封**：既有离线运行时包（[ADR-0010](adr/0010-agent-runtime-pack.md)）仅覆盖 `win-x64` 与 `mac-arm64`。Linux 服务端与虚拟桌面容器镜像必须在构建阶段锁定安装 `Python 3.12`（`runtime-packs/agent/requirements.lock`）以及办公 Node 依赖（`runtime-packs/agent/package.json` 与 `pnpm-lock.yaml`，配置 `NODE_PATH`）。无图形桌面 Linux 环境缺少 OS 密钥环，服务端/容器节点须通过外部注入主密钥或 `systemd-creds` 密封凭据，运行级短期凭据仅保留在内存与 `0600` 临时目录。
 3. **GUI 并发互斥、强制人工接管与 noVNC 审计边界**：单个图形桌面同一时刻仅允许单一 CUA 会话操控焦点窗口，由节点调度器实施串行队列控制；由于上游 `computer-use.md` 默认允许模型直接操作图形验证码，企业插件必须通过高优先级系统提示与 `request_human_takeover` 显式工具强制覆盖，遇验证码、双因素认证或登录挑战立即挂起至 `awaiting_takeover` 交由人工完成；noVNC 代理仅在接管窗口期内对授权操作人开放并全程写入哈希链审计，禁止将第三方系统明文凭据写入对话上下文。
 4. **双 CAS 存储池生命周期隔离**：运行交付物及审批截图存储于 `artifact_blobs` 并随运行记录保留周期清理，企业知识文档存储于 `kb_blobs` 并受 `kb_storage_quota_bytes` 与 1 小时孤儿 GC 管控；两者仅在显式配置“归档至知识空间”时发生受控复制登记，避免跨业务清理误删。

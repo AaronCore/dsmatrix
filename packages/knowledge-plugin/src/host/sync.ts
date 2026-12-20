@@ -6,11 +6,21 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, type FSWatcher } from 'node:fs'
+import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from 'node:fs'
 import { open, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
-import { normalizePosixPath, type KnowledgeEntryItem, type KnowledgePluginConfig, type KnowledgeSnapshot, type KnowledgeSpaceState, type KnowledgeSubmissionView } from '../shared/types.ts'
+import {
+  normalizePosixPath,
+  type KnowledgeDocumentDownload,
+  type KnowledgeDocumentItem,
+  type KnowledgeDocumentPreview,
+  type KnowledgeEntryItem,
+  type KnowledgePluginConfig,
+  type KnowledgeSnapshot,
+  type KnowledgeSpaceState,
+  type KnowledgeSubmissionView,
+} from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
 
 export const DESIRED_SPACES_FILENAME = '.desired-spaces.json'
@@ -21,6 +31,25 @@ const DOWNLOAD_CONCURRENCY = 3
 const LOCK_RETRY_DELAYS_MS = [50, 150, 350]
 const LOCKED_SPACE_RETRY_MS = 10_000
 const WATCHER_RESTART_MS = 2_000
+const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
+const PREVIEW_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+const PREVIEW_PDF_MAX_BYTES = 15 * 1024 * 1024
+const DOWNLOAD_RPC_MAX_BYTES = 50 * 1024 * 1024
+const PREVIEW_IMAGE_MIMES: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+}
+const PREVIEW_TEXT_EXTS = new Set([
+  '.md', '.markdown', '.txt', '.log', '.csv', '.tsv', '.json', '.jsonl',
+  '.yaml', '.yml', '.toml', '.ini', '.conf', '.env', '.cfg',
+  '.html', '.htm', '.svg', '.xml', '.xhtml', '.mhtml',
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.scss',
+  '.py', '.go', '.rs', '.java', '.kt', '.c', '.h', '.cpp', '.hpp',
+  '.rb', '.php', '.sh', '.bash', '.zsh', '.ps1', '.sql', '.graphql',
+])
 const SHA256_RE = /^[0-9a-f]{64}$/
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const RESERVED_SLUGS = new Set(['objects', 'ledger', 'attachments', 'desired-spaces'])
@@ -35,6 +64,44 @@ function isValidSlug(value: string): boolean {
 
 function isSafeSize(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+interface PreviewErrorMeta {
+  mimeType?: string
+  sizeBytes?: number
+  version?: number
+}
+
+function createTooLargeError(meta?: PreviewErrorMeta): Error & { meta?: PreviewErrorMeta } {
+  const err = new Error('kb_file_too_large') as Error & { meta?: PreviewErrorMeta }
+  if (meta !== undefined) err.meta = meta
+  return err
+}
+
+function matchesPdfMagic(bytes: Buffer): boolean {
+  return bytes.byteLength >= 5 && bytes.subarray(0, 5).toString('ascii') === '%PDF-'
+}
+
+function matchesImageMagic(ext: string, bytes: Buffer): boolean {
+  if (ext === '.png') {
+    return bytes.byteLength >= 8
+      && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+  }
+  if (ext === '.gif') {
+    if (bytes.byteLength < 6) return false
+    const header = bytes.subarray(0, 6).toString('ascii')
+    return header === 'GIF87a' || header === 'GIF89a'
+  }
+  if (ext === '.webp') {
+    return bytes.byteLength >= 12
+      && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+      && bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+  }
+  return false
 }
 
 function isInsideDir(root: string, candidate: string): boolean {
@@ -80,6 +147,7 @@ export interface DesiredSpaceSummary {
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
+  allowDownload?: boolean
   manifestRevision?: number
   manifestHash?: string
   maintainPrefixes?: string[]
@@ -471,6 +539,7 @@ export class KnowledgeSyncEngine {
         syncPolicy: space.syncPolicy,
         subscribed: space.subscribed,
         ...(space.allowContributions !== undefined ? { allowContributions: space.allowContributions } : {}),
+        allowDownload: space.allowDownload ?? true,
         ...(space.manifestRevision !== undefined ? { manifestRevision: space.manifestRevision } : {}),
         ...(space.manifestHash !== undefined ? { manifestHash: space.manifestHash } : {}),
         ...(space.maintainPrefixes !== undefined ? { maintainPrefixes: space.maintainPrefixes } : {}),
@@ -672,7 +741,7 @@ export class KnowledgeSyncEngine {
     this.snapshot = { ...this.snapshot, syncing: true }
     const desired = this.refreshSpacesFromDesired()
     const ledger = this.readLedgerSync()
-    const activeIds = new Set(desired.filter(s => isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
+    const activeIds = new Set(desired.filter(s => isValidSlug(s.slug) && s.allowDownload !== false && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
     let sawAuthError = false
     let sawLockedSpace = false
 
@@ -698,7 +767,13 @@ export class KnowledgeSyncEngine {
           continue
         }
         if (!activeIds.has(space.id)) {
-          this.updateSpaceState(space.id, { status: 'idle', fileCount: 0, totalBytes: 0, syncedFiles: 0, lastError: undefined })
+          this.updateSpaceState(space.id, {
+            status: space.allowDownload === false ? 'synced' : 'idle',
+            fileCount: 0,
+            totalBytes: 0,
+            syncedFiles: 0,
+            lastError: undefined,
+          })
           continue
         }
         const led = ledger.spaces[space.id]
@@ -964,6 +1039,8 @@ export class KnowledgeSyncEngine {
   }
 
   listEntries(spaceId: string, prefix = ''): KnowledgeEntryItem[] {
+    const state = this.snapshot.spaces.find(s => s.id === spaceId)
+    if (state?.allowDownload === false) return []
     const ledger = this.readLedgerSync()
     const space = ledger.spaces[spaceId]
     if (space === undefined) return []
@@ -1010,9 +1087,11 @@ export class KnowledgeSyncEngine {
 
   searchFiles(query: string, limit = 50): KnowledgeEntryItem[] {
     const ledger = this.readLedgerSync()
+    const blockedIds = new Set(this.snapshot.spaces.filter(s => s.allowDownload === false).map(s => s.id))
     const q = query.trim().toLowerCase()
     const out: KnowledgeEntryItem[] = []
     for (const space of Object.values(ledger.spaces)) {
+      if (blockedIds.has(space.id)) continue
       for (const file of Object.values(space.files)) {
         const haystack = (space.slug + '/' + file.relPath).toLowerCase()
         if (q !== '' && !haystack.includes(q)) continue
@@ -1034,6 +1113,407 @@ export class KnowledgeSyncEngine {
       }
     }
     return out
+  }
+
+  private normalizeSafeRelPath(rawRelPath: string): string {
+    const cleaned = normalizePosixPath(rawRelPath).replace(/^\/+/, '')
+    if (cleaned === '' || cleaned.includes('\0') || /^[a-zA-Z]:/.test(cleaned)) {
+      throw new Error('invalid document path')
+    }
+    const parts = cleaned.split('/')
+    if (parts.some(part => part === '' || part === '.' || part === '..')) {
+      throw new Error('invalid document path')
+    }
+    return parts.join('/')
+  }
+
+  private async fetchManifest(spaceId: string, signal?: AbortSignal): Promise<ManifestResponse> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/manifest`,
+      { method: 'GET' },
+      signal,
+    )
+    if (!res.ok) {
+      throw Object.assign(new Error(`manifest request failed (${res.status})`), { status: res.status })
+    }
+    return await res.json() as ManifestResponse
+  }
+
+  private async fetchBlobBytes(sha256: string, maxBytes: number, signal?: AbortSignal, meta?: PreviewErrorMeta): Promise<Buffer> {
+    if (!isValidSha256(sha256)) throw new Error('invalid blob sha256')
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/blobs/${encodeURIComponent(sha256)}`,
+      { method: 'GET' },
+      signal,
+    )
+    if (!res.ok) {
+      throw Object.assign(new Error(`blob request failed (${res.status})`), { status: res.status })
+    }
+    const contentLengthHeader = res.headers.get('content-length')
+    if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
+      const declared = Number(contentLengthHeader.trim())
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await res.body?.cancel().catch(() => undefined)
+        throw createTooLargeError({ ...meta, sizeBytes: declared })
+      }
+    }
+    if (res.body === null) {
+      const arrayBuf = await res.arrayBuffer()
+      if (arrayBuf.byteLength > maxBytes) {
+        throw createTooLargeError({ ...meta, sizeBytes: arrayBuf.byteLength })
+      }
+      const buf = Buffer.from(arrayBuf)
+      const digest = createHash('sha256').update(buf).digest('hex')
+      if (digest !== sha256) throw new Error(`blob sha256 mismatch: expected ${sha256}, got ${digest}`)
+      return buf
+    }
+    const reader = res.body.getReader()
+    const hash = createHash('sha256')
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw createTooLargeError({ ...meta, sizeBytes: totalBytes })
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+      hash.update(chunk)
+      chunks.push(chunk)
+    }
+    const digest = hash.digest('hex')
+    if (digest !== sha256) throw new Error(`blob sha256 mismatch: expected ${sha256}, got ${digest}`)
+    return Buffer.concat(chunks, totalBytes)
+  }
+
+  private async readLocalSpaceFile(slug: string, relPath: string, maxBytes: number): Promise<Buffer | undefined> {
+    if (!isValidSlug(slug)) return undefined
+    let candidate: string
+    try {
+      candidate = this.safeSpaceFilePath(slug, relPath)
+    } catch {
+      return undefined
+    }
+    const spaceRoot = resolve(this.knowledgeDir, slug)
+    try {
+      const realRoot = realpathSync(spaceRoot)
+      const realCandidate = realpathSync(candidate)
+      if (!isInsideDir(realRoot, realCandidate)) return undefined
+      const info = lstatSync(candidate)
+      if (info.isSymbolicLink() || !info.isFile() || info.size > maxBytes) return undefined
+      const openFlags = process.platform === 'win32'
+        ? constants.O_RDONLY
+        : (constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const fh = await open(candidate, openFlags)
+      try {
+        const fhStat = await fh.stat()
+        if (!fhStat.isFile() || fhStat.size > maxBytes) return undefined
+        return await fh.readFile()
+      } finally {
+        await fh.close().catch(() => undefined)
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async resolveLiveAllowDownload(space: KnowledgeSpaceState, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
+    }
+    let token: string | undefined
+    try {
+      token = await this.resolveToken(this.credentialName)
+    } catch {
+      token = undefined
+    }
+    if (token === undefined || token === '') return false
+    try {
+      const res = await this.fetchWithAuth('/v1/knowledge/spaces', { method: 'GET' }, signal)
+      if (res.ok) {
+        const payload = await res.json() as { spaces?: Array<{ id?: string; allowDownload?: unknown }> }
+        const remoteSpace = (payload.spaces ?? []).find(item => item.id === space.id)
+        if (remoteSpace === undefined) {
+          throw new Error('kb_forbidden')
+        }
+        const allowed = remoteSpace.allowDownload !== false
+        if (space.allowDownload !== allowed) {
+          this.snapshot = {
+            ...this.snapshot,
+            spaces: this.snapshot.spaces.map(item => (item.id === space.id ? { ...item, allowDownload: allowed } : item)),
+          }
+          this.emit()
+        }
+        if (!allowed) {
+          const ledger = this.readLedgerSync()
+          const led = ledger.spaces[space.id]
+          if (led !== undefined) {
+            if (this.removeSpaceDirectory(led.slug)) {
+              Reflect.deleteProperty(ledger.spaces, space.id)
+              await this.writeLedgerAtomic(ledger).catch(() => undefined)
+            }
+          }
+        }
+        return allowed
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new Error('kb_forbidden')
+      }
+      return false
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error instanceof Error && (error.message === 'kb_forbidden' || error.name === 'AbortError')) throw error
+      return false
+    }
+  }
+
+  async listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<KnowledgeDocumentItem[]> {
+    const space = this.snapshot.spaces.find(s => s.id === spaceId)
+    if (space === undefined) throw new Error('kb_forbidden')
+    try {
+      const manifest = await this.fetchManifest(spaceId, signal)
+      return (manifest.documents ?? [])
+        .map((doc): KnowledgeDocumentItem => ({
+          id: doc.id,
+          spaceId: space.id,
+          slug: manifest.slug || space.slug,
+          relPath: doc.relPath,
+          name: doc.relPath.split('/').at(-1) ?? doc.relPath,
+          title: doc.title || (doc.relPath.split('/').at(-1) ?? doc.relPath),
+          sizeBytes: doc.sizeBytes,
+          version: doc.version,
+          mimeType: doc.mimeType,
+          sha256: doc.sha256,
+          updatedAt: doc.updatedAt,
+          tags: Array.isArray(doc.tags) ? doc.tags : [],
+        }))
+        .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      const status = (error as { status?: number }).status
+      if (status === 401 || status === 403) throw error
+      if (space.allowDownload === false) throw error
+      const ledSpace = this.readLedgerSync().spaces[spaceId]
+      if (ledSpace !== undefined && Object.keys(ledSpace.files).length > 0) {
+        return Object.values(ledSpace.files)
+          .map((file): KnowledgeDocumentItem => ({
+            id: file.id,
+            spaceId: space.id,
+            slug: space.slug,
+            relPath: file.relPath,
+            name: file.relPath.split('/').at(-1) ?? file.relPath,
+            title: file.relPath.split('/').at(-1) ?? file.relPath,
+            sizeBytes: file.sizeBytes,
+            version: file.version,
+            mimeType: file.mimeType,
+            sha256: file.sha256,
+            updatedAt: Number.isFinite(file.mtimeMs) ? new Date(file.mtimeMs).toISOString() : new Date(0).toISOString(),
+            tags: [],
+          }))
+          .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+      }
+      throw error
+    }
+  }
+
+  private async resolveDocumentSource(
+    space: KnowledgeSpaceState,
+    relPath: string,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<{ meta: { relPath: string; fileName: string; mimeType: string; sizeBytes: number; version?: number; sha256: string }; bytes: Buffer }> {
+    const ledger = this.readLedgerSync()
+    const ledSpace = ledger.spaces[space.id]
+    const ledFile = ledSpace !== undefined ? ledSpace.files[relPath] : undefined
+    if (ledFile !== undefined && space.allowDownload !== false) {
+      const meta: PreviewErrorMeta = { mimeType: ledFile.mimeType, sizeBytes: ledFile.sizeBytes, version: ledFile.version }
+      if (ledFile.sizeBytes > maxBytes) {
+        throw createTooLargeError(meta)
+      }
+      const localBytes = await this.readLocalSpaceFile(space.slug, relPath, maxBytes)
+      if (localBytes !== undefined) {
+        return {
+          meta: {
+            relPath,
+            fileName: relPath.split('/').at(-1) ?? relPath,
+            mimeType: ledFile.mimeType || 'application/octet-stream',
+            sizeBytes: localBytes.byteLength,
+            version: ledFile.version,
+            sha256: ledFile.sha256,
+          },
+          bytes: localBytes,
+        }
+      }
+      const remoteBytes = await this.fetchBlobBytes(ledFile.sha256, maxBytes, signal, meta)
+      return {
+        meta: {
+          relPath,
+          fileName: relPath.split('/').at(-1) ?? relPath,
+          mimeType: ledFile.mimeType || 'application/octet-stream',
+          sizeBytes: remoteBytes.byteLength,
+          version: ledFile.version,
+          sha256: ledFile.sha256,
+        },
+        bytes: remoteBytes,
+      }
+    }
+    const manifest = await this.fetchManifest(space.id, signal)
+    const entry = (manifest.documents ?? []).find(doc => doc.relPath === relPath)
+    if (entry === undefined) throw new Error('document not found')
+    const meta: PreviewErrorMeta = { mimeType: entry.mimeType, sizeBytes: entry.sizeBytes, version: entry.version }
+    if (entry.sizeBytes > maxBytes) {
+      throw createTooLargeError(meta)
+    }
+    const remoteBytes = await this.fetchBlobBytes(entry.sha256, maxBytes, signal, meta)
+    return {
+      meta: {
+        relPath: entry.relPath,
+        fileName: entry.relPath.split('/').at(-1) ?? entry.relPath,
+        mimeType: entry.mimeType || 'application/octet-stream',
+        sizeBytes: remoteBytes.byteLength,
+        version: entry.version,
+        sha256: entry.sha256,
+      },
+      bytes: remoteBytes,
+    }
+  }
+
+  async previewDocument(spaceId: string, rawRelPath: string, signal?: AbortSignal): Promise<KnowledgeDocumentPreview> {
+    const space = this.snapshot.spaces.find(s => s.id === spaceId)
+    if (space === undefined) throw new Error('kb_forbidden')
+    const relPath = this.normalizeSafeRelPath(rawRelPath)
+    const fileName = relPath.split('/').at(-1) ?? relPath
+    const dot = fileName.lastIndexOf('.')
+    const ext = dot >= 0 ? fileName.slice(dot).toLowerCase() : ''
+    const allowDownload = await this.resolveLiveAllowDownload(space, signal)
+
+    const ledgerEntry = this.readLedgerSync().spaces[spaceId]?.files[relPath]
+    const buildUnsupported = (mimeType: string, sizeBytes: number, version: number | undefined, reason: 'too_large' | 'binary'): KnowledgeDocumentPreview => ({
+      kind: 'unsupported',
+      fileName,
+      relPath,
+      mimeType,
+      sizeBytes,
+      ...(version !== undefined ? { version } : {}),
+      reason,
+      allowDownload,
+    })
+    const metaFromError = (error: unknown, fallbackMime: string): { mimeType: string; sizeBytes: number; version?: number } => {
+      const meta = (error as { meta?: PreviewErrorMeta }).meta
+      return {
+        mimeType: meta?.mimeType ?? ledgerEntry?.mimeType ?? fallbackMime,
+        sizeBytes: meta?.sizeBytes ?? ledgerEntry?.sizeBytes ?? 0,
+        version: meta?.version ?? ledgerEntry?.version,
+      }
+    }
+
+    if (ext === '.pdf') {
+      try {
+        const { meta, bytes } = await this.resolveDocumentSource(space, relPath, PREVIEW_PDF_MAX_BYTES, signal)
+        if (!matchesPdfMagic(bytes)) {
+          return buildUnsupported(meta.mimeType, meta.sizeBytes, meta.version, 'binary')
+        }
+        return {
+          kind: 'pdf',
+          fileName: meta.fileName,
+          relPath: meta.relPath,
+          mimeType: 'application/pdf',
+          sizeBytes: meta.sizeBytes,
+          ...(meta.version !== undefined ? { version: meta.version } : {}),
+          dataUrl: `data:application/pdf;base64,${bytes.toString('base64')}`,
+          allowDownload,
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'kb_file_too_large') {
+          const info = metaFromError(error, 'application/pdf')
+          return buildUnsupported(info.mimeType, info.sizeBytes, info.version, 'too_large')
+        }
+        throw error
+      }
+    }
+
+    const imageMime = PREVIEW_IMAGE_MIMES[ext]
+    if (imageMime !== undefined) {
+      try {
+        const { meta, bytes } = await this.resolveDocumentSource(space, relPath, PREVIEW_IMAGE_MAX_BYTES, signal)
+        if (!matchesImageMagic(ext, bytes)) {
+          return buildUnsupported(meta.mimeType, meta.sizeBytes, meta.version, 'binary')
+        }
+        return {
+          kind: 'image',
+          fileName: meta.fileName,
+          relPath: meta.relPath,
+          mimeType: imageMime,
+          sizeBytes: meta.sizeBytes,
+          ...(meta.version !== undefined ? { version: meta.version } : {}),
+          dataUrl: `data:${imageMime};base64,${bytes.toString('base64')}`,
+          allowDownload,
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'kb_file_too_large') {
+          const info = metaFromError(error, imageMime)
+          return buildUnsupported(info.mimeType, info.sizeBytes, info.version, 'too_large')
+        }
+        throw error
+      }
+    }
+
+    if (PREVIEW_TEXT_EXTS.has(ext) || ext === '') {
+      try {
+        const { meta, bytes } = await this.resolveDocumentSource(space, relPath, PREVIEW_TEXT_MAX_BYTES, signal)
+        const text = bytes.toString('utf8')
+        const kind: KnowledgeDocumentPreview['kind'] = (ext === '.md' || ext === '.markdown')
+          ? 'markdown'
+          : (ext === '.csv' || ext === '.tsv')
+            ? 'csv'
+            : 'text'
+        return {
+          kind,
+          fileName: meta.fileName,
+          relPath: meta.relPath,
+          mimeType: meta.mimeType,
+          sizeBytes: meta.sizeBytes,
+          ...(meta.version !== undefined ? { version: meta.version } : {}),
+          text,
+          allowDownload,
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'kb_file_too_large') {
+          const info = metaFromError(error, 'text/plain')
+          return buildUnsupported(info.mimeType, info.sizeBytes, info.version, 'too_large')
+        }
+        throw error
+      }
+    }
+
+    if (ledgerEntry !== undefined) {
+      return buildUnsupported(ledgerEntry.mimeType || 'application/octet-stream', ledgerEntry.sizeBytes, ledgerEntry.version, 'binary')
+    }
+    const manifest = await this.fetchManifest(space.id, signal)
+    const entry = (manifest.documents ?? []).find(doc => doc.relPath === relPath)
+    if (entry === undefined) throw new Error('document not found')
+    return buildUnsupported(entry.mimeType || 'application/octet-stream', entry.sizeBytes, entry.version, 'binary')
+  }
+
+  async downloadDocument(spaceId: string, rawRelPath: string, signal?: AbortSignal): Promise<KnowledgeDocumentDownload> {
+    const space = this.snapshot.spaces.find(s => s.id === spaceId)
+    if (space === undefined) throw new Error('kb_forbidden')
+    const relPath = this.normalizeSafeRelPath(rawRelPath)
+    const allowed = await this.resolveLiveAllowDownload(space, signal)
+    if (!allowed) {
+      throw new Error('kb_download_disabled')
+    }
+    const { meta, bytes } = await this.resolveDocumentSource(space, relPath, DOWNLOAD_RPC_MAX_BYTES, signal)
+    return {
+      fileName: meta.fileName,
+      relPath: meta.relPath,
+      mimeType: meta.mimeType,
+      sizeBytes: meta.sizeBytes,
+      base64: bytes.toString('base64'),
+    }
   }
 
   async setSubscription(spaceId: string, subscribed: boolean, signal?: AbortSignal): Promise<KnowledgeSnapshot> {

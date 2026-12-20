@@ -1264,6 +1264,8 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .kb-source-lines { margin: 0; padding: 10px 8px; text-align: right; color: var(--console-ink-muted); border-right: 1px solid var(--dsw-alias-border-l2); user-select: none; }
 .kb-source-code { margin: 0; padding: 10px 12px; white-space: pre; }
 .check-inline { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.kb-check-group { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.kb-badge-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 @media (max-width: 960px) {
   .kb-browser { grid-template-columns: minmax(0, 1fr); }
   .kb-tree-sidebar { border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); max-height: 280px; }

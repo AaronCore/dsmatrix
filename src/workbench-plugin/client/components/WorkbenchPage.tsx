@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
-import type { CompanyMcpItem, CompanyPluginItemView, CompanySkillItem, DesktopBridge, TranslateFn } from '../types.ts'
+import type { CompanyMcpItem, CompanyPluginItemView, CompanySkillItem, DesktopBridge, TranslateFn, WorkbenchKnowledgeActions } from '../types.ts'
 import { EnterpriseClientSettingsTab, PersonalDesktopPage } from './DesktopSettingsTab.tsx'
+import { KnowledgeTab } from './KnowledgeTab.tsx'
 import { McpsTab } from './McpsTab.tsx'
 import { OverviewTab } from './OverviewTab.tsx'
 import { isPluginActionRequired, PluginsTab } from './PluginsTab.tsx'
@@ -31,6 +32,7 @@ export interface WorkbenchPageProps {
   onRemovePlugin?: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
   onInstallAllPlugins?: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
   onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<{ ok: boolean; error?: string }>
+  knowledgeActions?: WorkbenchKnowledgeActions
   bridge: DesktopBridge
 }
 
@@ -55,6 +57,7 @@ export function WorkbenchPage({
   onRemovePlugin,
   onInstallAllPlugins,
   onEnterpriseAction,
+  knowledgeActions,
   bridge,
 }: WorkbenchPageProps) {
   const state = useWorkbench(s => s)
@@ -118,12 +121,12 @@ export function WorkbenchPage({
     )
   }
 
-  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'plugins' | 'quotas' | 'client' =
+  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' =
     state.activeTab === 'skills'
       || state.activeTab === 'mcps'
       || state.activeTab === 'plugins'
       || state.activeTab === 'client'
-      || (state.activeTab === 'quotas' && ent.mode === 'server')
+      || ((state.activeTab === 'knowledge' || state.activeTab === 'quotas') && ent.mode === 'server')
       ? state.activeTab
       : 'overview'
 
@@ -182,14 +185,28 @@ export function WorkbenchPage({
       if (!result.ok) {
         if (action === 'sync') {
           await onRefreshStatus()
-          await Promise.all([onLoadSkills(), onLoadMcps(), onLoadPlugins?.(), onLoadQuotas(), onLoadAccount?.()])
+          await Promise.all([
+            onLoadSkills(),
+            onLoadMcps(),
+            onLoadPlugins?.(),
+            onLoadQuotas(),
+            onLoadAccount?.(),
+            state.knowledgeAvailable ? knowledgeActions?.syncNow().catch(() => ({ ok: false })) : undefined,
+          ])
         }
         if (mountedRef.current) setBanner({ text: result.error ?? 'Operation failed', isError: true })
         return
       }
       if (action === 'sync') {
         await onRefreshStatus()
-        await Promise.all([onLoadSkills(), onLoadMcps(), onLoadPlugins?.(), onLoadQuotas(), onLoadAccount?.()])
+        await Promise.all([
+          onLoadSkills(),
+          onLoadMcps(),
+          onLoadPlugins?.(),
+          onLoadQuotas(),
+          onLoadAccount?.(),
+          state.knowledgeAvailable ? knowledgeActions?.syncNow().catch(() => ({ ok: false })) : undefined,
+        ])
         if (mountedRef.current) setBanner({ text: t('wb.syncDone'), isError: false })
       } else if (action === 'diagnostics') {
         setBanner({ text: t('wb.exportDone'), isError: false })
@@ -216,6 +233,9 @@ export function WorkbenchPage({
     { id: 'skills', label: t('wb.tab.skills'), count: state.skillsLoaded ? state.skills.length : undefined },
     { id: 'mcps', label: t('wb.tab.mcps'), count: state.mcpsLoaded ? state.mcps.length : undefined },
     { id: 'plugins', label: t('wb.tab.plugins'), count: state.pluginsLoaded ? pluginsList.length : undefined, attention: pluginsAttention },
+    ...(ent.mode === 'server'
+      ? [{ id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: state.knowledgeAvailable ? state.knowledgeSpaces.length : undefined }]
+      : []),
     ...(ent.mode === 'server'
       ? [{ id: 'quotas' as const, label: t('wb.tab.quotas'), count: state.quotasLoaded ? state.quotas.length : undefined }]
       : []),
@@ -315,6 +335,8 @@ export function WorkbenchPage({
                 account={state.account}
                 accountLoading={state.accountLoading}
                 accountError={state.accountError}
+                knowledgeAvailable={state.knowledgeAvailable}
+                knowledgeSpaces={state.knowledgeSpaces}
                 chinese={chinese}
                 t={t}
                 onSelectTab={onSelectTab}
@@ -357,6 +379,16 @@ export function WorkbenchPage({
                 onInstallPlugin={onInstallPlugin ?? (async () => ({ installed: false, error: 'Unsupported' }))}
                 onRemovePlugin={onRemovePlugin ?? (async () => ({ removed: false, error: 'Unsupported' }))}
                 onInstallAllPending={onInstallAllPlugins ?? (async () => ({ attempted: 0, succeeded: 0, failed: 0, errors: [] }))}
+              />
+            )}
+            {activeEnterpriseTab === 'knowledge' && ent.mode === 'server' && (
+              <KnowledgeTab
+                available={state.knowledgeAvailable}
+                syncing={state.knowledgeSyncing}
+                authError={state.knowledgeAuthError}
+                spaces={state.knowledgeSpaces}
+                actions={knowledgeActions}
+                t={t}
               />
             )}
             {activeEnterpriseTab === 'quotas' && ent.mode === 'server' && (
