@@ -150,7 +150,10 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     assert.equal(await radios.first().isChecked(), true)
     await radios.last().check()
     const closed = application.waitForEvent('close', { timeout: 15000 })
-    await page.getByRole('button', { name: '确认同步并重启' }).click()
+    // The click relaunches the app, so Playwright may lose the page before the click action settles.
+    await page.getByRole('button', { name: '确认同步并重启' }).click().catch((error) => {
+      if (!/Target page, context or browser has been closed/.test(String(error?.message))) throw error
+    })
     await closed
     assert.equal(readPendingLegacyImport(client)?.sourceDataDir, sources[1])
     application = await launch(true)
