@@ -20,7 +20,7 @@ permissions:
 
 env:
   # Release builds use the stable typescript6 compiler; the experimental typescript7 beta hung the Linux client aggregate check in v2.0.4.
-  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: "0"
+  DSH_TYPESCRIPT_COMPILER: typescript6
 
 jobs:
   validate:
