@@ -12,11 +12,14 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-  cancel-in-progress: false
+  group: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && 'release-prerelease' || format('release-stable-{0}', github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name) }}
+  cancel-in-progress: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
 
 permissions:
   contents: read
+
+env:
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: "1"
 
 jobs:
   validate:
@@ -35,7 +38,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
-          fetch-depth: 0
+          fetch-depth: 1
           submodules: true
 
       - name: 安装 pnpm / Setup pnpm
@@ -46,6 +49,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
 
       - name: 校验 tag 并解析版本 / Validate tag and resolve version
         id: version
@@ -57,6 +63,7 @@ jobs:
             echo "无效的版本 tag / Invalid release tag: $RELEASE_TAG" >&2
             exit 1
           fi
+          git fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           if ! git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" >/dev/null; then
             echo "该引用不是已有 tag / Release ref is not an existing tag: $RELEASE_TAG" >&2
             exit 1
@@ -69,6 +76,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
+      - name: 计算上游子模块缓存指纹 / Compute upstream cache key
+        id: upstream-key
+        shell: bash
+        run: |
+          node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
+
+      - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .build/upstream-host-cache
+          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**') }}
+
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
 
@@ -79,62 +98,18 @@ jobs:
           COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
         run: corepack pnpm install --frozen-lockfile
 
-      - name: 应用并校验上游补丁 / Apply and verify upstream patches
-        run: pnpm run upstream:apply && pnpm run upstream:check
+      - name: 准备上游 Host 产物与补丁校验 / Prepare upstream host outputs
+        run: node scripts/prepare-upstream-host.mjs --cache-archive
 
-      - name: 构建上游 Host 依赖库 / Build upstream host libraries
-        working-directory: upstream/deepseek-harness
-        env:
-          CI: "true"
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
-
-      - name: 构建知识库运行时依赖 / Build knowledge runtime dependencies
-        working-directory: upstream/deepseek-harness
-        env:
-          CI: "true"
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: |
-          corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
-          corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle
-
-      - name: 校验客户端身份指纹 / Verify client identity fingerprint
-        run: pnpm run check:identity
-
-      - name: 构建 Pro 扩展产物 / Build Pro extension artifacts
-        run: pnpm run build
-
-      - name: 类型检查 / Typecheck
-        run: pnpm run typecheck
-
-      - name: 代码检查 / Lint
-        run: pnpm run lint
+      - name: 上游补丁增量 Lint / Lint patched upstream files
+        run: node scripts/lint-upstream-patched.mjs
 
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         shell: bash
         run: bash scripts/setup-linux-ci.sh
 
-      - name: 验证 Pro 扩展、企业控制与服务端 / Verify Pro extensions, enterprise controls and server
-        run: |
-          pnpm run check:pro
-          pnpm run check:legacy-import
-          pnpm run check:legacy-update-feed
-          pnpm run check:web-to-desktop-migration
-          pnpm run check:workbench-plugin
-          pnpm run check:runtime-network
-          pnpm run check:mac-folder-access
-          pnpm run check:protocol
-          pnpm run check:enterprise
-          pnpm run check:server
-          pnpm run check:gateway
-          pnpm run check:mcp-gateway
-          pnpm run check:market
-          pnpm run check:oidc
-          pnpm run check:directory
-          pnpm run check:role-workflows
-          pnpm run check:security
-          pnpm run check:console-tokens
-          pnpm run check:console
+      - name: 并行验证静态门禁、扩展与服务端 / Verify static gates, extensions and server
+        run: node scripts/run-ci-checks.mjs --suite all
 
   prepare-release:
     name: 创建草稿 Release / Create draft release
@@ -154,6 +129,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 1
+          submodules: false
           sparse-checkout: |
             CHANGELOG.md
             scripts/release-artifacts.mjs
@@ -189,7 +166,6 @@ jobs:
     name: 构建 ${{ matrix.name }} / Build ${{ matrix.name }}
     needs:
       - validate
-      - prepare-release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -205,7 +181,7 @@ jobs:
           - name: macOS Intel
             id: macos-x64
             target: mac-x64
-            os: macos-26-intel
+            os: macos-15
           - name: Windows x64
             id: windows-x64
             target: win-x64
@@ -220,6 +196,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.validate.outputs.tag }}
+          fetch-depth: 1
           submodules: true
 
       - name: 安装 pnpm / Setup pnpm
@@ -230,9 +207,17 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
 
       - name: 安装 uv / Setup uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+
+      - name: 检查并准备 Rosetta 2 / Ensure Rosetta 2 for mac-x64
+        if: matrix.target == 'mac-x64'
+        shell: bash
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
 
       - name: 写入发布版本号 / Write release version
         shell: bash
@@ -293,13 +278,15 @@ jobs:
           DSH_PRO_RELEASE: "1"
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
+          UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
           DSH_MAC_SIGN_REQUIRED: ${{ runner.os == 'macOS' && '1' || '' }}
           DSH_MAC_SIGN_P12_BASE64: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_BASE64 || '' }}
           DSH_MAC_SIGN_P12_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_SIGN_P12_PASSWORD || '' }}
 
       - name: 验证 macOS 签名身份与启动冒烟 / Verify macOS signing identity and smoke
         if: runner.os == 'macOS'
-        run: pnpm run check:mac-signature && pnpm run smoke:upstream-desktop
+        run: node scripts/check-mac-signature.mjs --target ${{ matrix.target }} && node scripts/smoke-upstream-desktop.mjs --target ${{ matrix.target }}
         env:
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
 
@@ -324,6 +311,17 @@ jobs:
             exit 1
           fi
 
+          for attempt in $(seq 1 24); do
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              break
+            fi
+            if (( attempt == 24 )); then
+              echo "等待草稿 Release $RELEASE_TAG 超时 / Timed out waiting for draft release $RELEASE_TAG" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
       - name: 上传失败构建产物 / Upload failed build artifacts
@@ -343,6 +341,7 @@ jobs:
     name: 发布 GitHub Release / Publish GitHub Release
     needs:
       - validate
+      - prepare-release
       - build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -359,6 +358,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.validate.outputs.tag }}
+          fetch-depth: 1
+          submodules: false
           sparse-checkout: |
             CHANGELOG.md
             scripts/release-artifacts.mjs

@@ -1,10 +1,23 @@
 import { build } from 'esbuild'
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const BUILD_DIR = join(ROOT_DIR, '.build')
 const UPSTREAM_DESKTOP_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop')
+
+function assertSandboxedPreloadBundle(bundlePath) {
+  const code = readFileSync(bundlePath, 'utf8')
+  const disallowed = []
+  for (const match of code.matchAll(/\b(?:require|import)\(\s*['"]([^'"]+)['"]\s*\)/gu)) {
+    if (match[1] !== 'electron') disallowed.push(match[1])
+  }
+  if (disallowed.length > 0) {
+    throw new Error(
+      `sandboxed preload bundle ${bundlePath} contains non-electron require()/import(): ${[...new Set(disallowed)].join(', ')}`,
+    )
+  }
+}
 
 export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
   mkdirSync(BUILD_DIR, { recursive: true })
@@ -39,6 +52,9 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
       outfile: join(BUILD_DIR, 'pro-shell-preload.cjs'),
     }),
   ])
+
+  assertSandboxedPreloadBundle(join(BUILD_DIR, 'pro-preload.cjs'))
+  assertSandboxedPreloadBundle(join(BUILD_DIR, 'pro-shell-preload.cjs'))
 
   const buildWorkbenchScript = join(ROOT_DIR, 'scripts', 'build-workbench-plugin.mjs')
   if (existsSync(buildWorkbenchScript)) {

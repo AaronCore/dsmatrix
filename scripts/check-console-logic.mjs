@@ -36,6 +36,9 @@ const { actionTone, deviceState } = await import('../apps/console/api.js')
 const {
   chunkSkillBatch, deriveSkillId, discoverSkillFolders, isIgnoredSkillPath, normalizeSkillId, parseSkillFrontmatter,
 } = await import('../apps/console/skill-import.js')
+const {
+  buildDirectoryTree, directoryBreadcrumbs, fileTypeIconName, suggestSpaceSlug,
+} = await import('../apps/console/page-knowledge.js')
 
 // Smart paste: curl, dotenv/OpenAI-style variables, OpenCode JSON and labelled plain text.
 const curl = parsePastedConfig('curl https://api.deepseek.com/chat/completions -H "Authorization: Bearer sk-test123456789" -d \'{"model":"deepseek-chat"}\'')
@@ -739,6 +742,105 @@ console.log('✓ usage detail status filters include success and are validated b
     assert.equal(/createElement\s*\(\s*['"`]style['"`]/u.test(text), false, `apps/console/${name} must not create <style> elements`)
   }
   console.log('✓ console HTML and scripts contain zero inline styles (CSP style-src safe)')
+}
+
+// Knowledge base directory tree builder, breadcrumbs, icon selection, and EN translations.
+{
+  const kbTree = buildDirectoryTree(
+    [
+      { id: 'd1', relPath: 'root.pdf', title: 'root.pdf' },
+      { id: 'd2', relPath: 'eng/guide.md', title: 'Guide' },
+      { id: 'd3', relPath: 'policy/2026/hr.md', title: 'HR Policy' },
+      { id: 'd4', relPath: 'policy/2026/fin.csv', title: 'Finance' },
+    ],
+    ['empty/nested'],
+    [{ pathPrefix: 'policy/2026', targetType: 'department', targetId: 'dep_1', permission: 'read' }],
+  )
+  assert.equal(kbTree.root.totalDocCount, 4)
+  assert.equal(kbTree.root.directDocs.length, 1)
+  assert.deepEqual(kbTree.root.children.map(n => n.name), ['empty', 'eng', 'policy'])
+  const policy2026 = kbTree.nodesByPath.get('policy/2026')
+  assert.equal(policy2026?.name, '2026')
+  assert.equal(policy2026?.depth, 2)
+  assert.equal(policy2026?.totalDocCount, 2)
+  assert.equal(policy2026?.hasCustomPermission, true)
+  assert.equal(policy2026?.isVirtual, false)
+  assert.equal(kbTree.nodesByPath.get('policy')?.totalDocCount, 2)
+  assert.equal(kbTree.nodesByPath.get('policy')?.hasCustomPermission, false)
+  assert.equal(kbTree.nodesByPath.get('empty/nested')?.isVirtual, true)
+  assert.equal(kbTree.nodesByPath.get('empty/nested')?.totalDocCount, 0)
+  assert.deepEqual(kbTree.ancestorPaths('policy/2026'), ['policy'])
+  assert.deepEqual(kbTree.ancestorPaths('root'), [])
+  assert.deepEqual(directoryBreadcrumbs(''), [{ path: '', name: '' }])
+  assert.deepEqual(directoryBreadcrumbs('/policy/2026/hr/'), [
+    { path: '', name: '' },
+    { path: 'policy', name: 'policy' },
+    { path: 'policy/2026', name: '2026' },
+    { path: 'policy/2026/hr', name: 'hr' },
+  ])
+  assert.equal(fileTypeIconName('a/b.png'), 'image')
+  assert.equal(fileTypeIconName('a/b.ts'), 'code')
+  assert.equal(fileTypeIconName('a/b.md'), 'fileText')
+  assert.equal(fileTypeIconName('a/b.bin'), 'file')
+
+  assert.equal(suggestSpaceSlug(''), '')
+  assert.equal(suggestSpaceSlug('测试知识库'), 'test-kb')
+  assert.equal(suggestSpaceSlug('研发工程规范'), 'eng-specs')
+  assert.equal(suggestSpaceSlug('行政与财务制度'), 'admin-finance-policy')
+  assert.equal(suggestSpaceSlug('星辰科技知识库'), 'xckj-kb')
+  assert.equal(suggestSpaceSlug('AI 研发指南 2026'), 'ai-eng-guide-2026')
+  assert.equal(suggestSpaceSlug('objects'), 'objects-space')
+  assert.equal(suggestSpaceSlug('测试知识库', ['test-kb']), 'test-kb-2')
+  assert.equal(suggestSpaceSlug('测试知识库', ['test-kb', 'test-kb-2']), 'test-kb-3')
+  assert.match(suggestSpaceSlug('!!!@@@'), /^space-[a-z0-9]{4}$/)
+  assert.ok(Object.hasOwn(EN, '根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'))
+
+  for (const key of [
+    '显示密码',
+    '隐藏密码',
+    '初始化控制台',
+    '登录控制台',
+    '首次初始化',
+    '评估模式',
+    '登录方式',
+    '初始令牌',
+    '账号登录',
+    '企业级 AI 智能体与私有化管理平台',
+    '场景包与能力分发',
+    '企业知识库协同',
+    '安全管控与审计',
+    '存储配额',
+    '目录结构',
+    '展开全部',
+    '收起全部',
+    '新建文件夹',
+    '已配置目录专项权限',
+    '目录专项权限',
+    '空目录 · 待上传',
+    '目录权限',
+    '新建子目录',
+    '重命名目录',
+    '上传到此目录',
+    '上传文件夹到此目录',
+    '列表范围',
+    '全部子文件',
+    '松开鼠标上传至「{target}」',
+    '空目录',
+    '没有匹配的文档',
+    '返回',
+    '授权',
+    '重命名文件夹',
+    '目标目录前缀',
+    '目录下的文档、目录授权和场景包引用会一起更新',
+    '已重命名文件夹',
+    '授权目录：{prefix}',
+    '已保存目录权限',
+    '子目录专项授权',
+    '文件夹前缀',
+  ]) {
+    assert.ok(Object.hasOwn(EN, key), 'missing EN translation for login/KB tree key: ' + key)
+  }
+  console.log('✓ knowledge base directory tree, breadcrumbs, file icons and login/KB EN translations verified')
 }
 
 console.log('console-logic: PASS')

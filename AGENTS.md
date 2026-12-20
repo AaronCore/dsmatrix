@@ -7,7 +7,7 @@ DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；桌�
 - **只读子模块与最小补丁（`readonly-submodule-no-upstream-pr`）**：现有 7 份桌面外壳补丁受 `upstream-patches/patch-manifest.json` 预算管控。跨端业务与 Agent 运行时能力统一通过标准 Cordis 插件或 CLI `--profile <name> --patch <overlay.yml>` 实现；仅当能力位于 Cordis 加载前、构建打包期或纯桌面操作系统原生层（托盘、防休眠、全局热键、系统权限）且插件层不可达时，说明原因并经确认后可在 `patch-manifest.json` 预算下做最小化壳层钩子或桌面专属 `PRO_IPC` 变更。
 - **优先复用上游 `packages/` 与 Cordis 服务接口**：涉及 `ctx.typert` / `ctx.remote`、`ctx.connection.authentication`、`ctx.deviceHub`、`ctx.tools.guard`、`ctx.sessionTelemetry`、`ctx.schedule`、`ctx.approval`、`ctx.computerUse`、`ctx.browserUse`、`ctx.execHosts`、`tool-present` 等能力时，优先通过标准 Cordis 插件组合接入（双端 Typert RPC 通信参考 `packages/knowledge-plugin/`）。
 - **运行时自包含与多端面隔离（`pnpm run check:architecture`、`pnpm run upstream:check`）**：插件构建产物保持自包含、运行时通过 `ctx` 服务契约交互，`src/pro/` 与插件 Host 运行时源码不静态耦合 `@deepseek-ai/*` 内部模块；允许在契约集成测试中加载上游真实 Loader 与类型做对齐，若需内联打包轻量工具库须同步更新边界检查规则。纯 Node 层（`src/pro/enterprise/`、`packages/*`）禁止引用 `electron`；浏览器层（`client/`）禁止引用 `node:*` 与 `electron`。
-- **跟随上游升级**：更新子模块后依次执行上游依赖安装、`pnpm run upstream:apply && pnpm run upstream:check`、`.github/workflows/ci.yml` 中的上游构建步骤，以及本仓构建与全套 `check:*` 真实 Loader 集成测试。
+- **跟随上游升级**：更新子模块后依次执行上游依赖安装、`pnpm run prepare:upstream-host`（封装 `upstream:apply`、`upstream:check`、`host-libraries` 构建、`@deepseek-ai/dsh-typert-registry` 与 `@deepseek-ai/dsh-api-gateway` 显式 `bundle` 及必需产物校验，`DSH_BUILD_FACE=host` 不生成 dualClient 的 Node 运行时）、`pnpm run lint:upstream:full` 与 `pnpm run check:ci` 真实 Loader 集成测试。
 
 ## 2. 仓库结构与本机同级关联项目
 
@@ -29,4 +29,5 @@ DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；桌�
 ## 5. 构建、测试与提交门禁
 
 - **模块与测试策略**：全仓 ESM（本地相对导入保留 `.ts` 后缀）；自有模块、数据库与 Loader 树禁用函数/对象级 Mock，统一在真实进程、真实 SQLite / PostgreSQL（`DSMATRIX_CHECK_DATABASE_URL`）、真实 Loader 树与 Playwright 环境联调；外部第三方云服务（IM、IdP、上游模型）与异常注入通过本地真实 HTTP 协议桩服务验证。
-- **分层验证与提交**：日常修改按改动面运行对应最小充分检查集（如定向 `oxlint` 与对应 `pnpm run check:*`，清单见 `package.json`）；跨层变更、升级上游或发版前执行 `pnpm run upstream:check && pnpm run build && pnpm run typecheck && pnpm run lint && pnpm run check:identity && pnpm run check:architecture` 及受影响模块全量检查。Git 提交须带 DCO 尾注（`git commit -s`，经 `pnpm run check:dco` 校验）。
+- **分层验证与提交**：日常修改按改动面运行对应最小充分检查集（如定向 `oxlint` 与对应 `pnpm run check:*`，清单见 `package.json`）；跨层变更、升级上游或发版前执行 `pnpm run prepare:upstream-host && pnpm run lint && pnpm run check:ci`（`check:ci` 统一并行调度 `static`、`client` 与 `server`/`console` 全量门禁，与 CI / Release 共用同一脚本；`lint:upstream` 默认仅校验补丁触达文件）。Git 提交须带 DCO 尾注（`git commit -s`，经 `pnpm run check:dco` 校验）。
+- **发版与集成断言规范**：打包产物断言须核验压缩后仍留存的真实文件、模块导入与运行时字符串（禁止用源码注释充当桥接标记）；Playwright 选择器须精确限定目标控件语义或角色（禁止用 `.first()` 掩盖多控件匹配歧义）。打 `v*` 或 `console-v*` 标签前须在本地复跑通过上一次失败的检查命令，桌面外壳或 Preload 变更须额外验证解包产物与 `pnpm run smoke:upstream-desktop`；已确认当前标签构建将失败时，立即取消仍占用 macOS runner 的旧 Release 工作流。

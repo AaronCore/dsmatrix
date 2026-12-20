@@ -50,9 +50,14 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
   }
 
   const proVersion = readProVersion()
+  const targetPlatform = target.startsWith('mac-') ? 'darwin' : target.startsWith('win-') ? 'win32' : 'linux'
+  const targetArch = target.endsWith('-arm64') ? 'arm64' : 'x64'
   const env = {
     ...process.env,
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+    DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: process.env.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER ?? '1',
+    DSH_DESKTOP_TARGET_PLATFORM: targetPlatform,
+    DSH_DESKTOP_TARGET_ARCH: targetArch,
     DSH_PRO_ROOT: ROOT_DIR,
     DSH_PRO_APP_VERSION: proVersion,
     DSH_PRO_PRODUCT_NAME: 'DSMatrix',

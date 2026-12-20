@@ -71,6 +71,15 @@ const PATHS = {
   gauge: ['M3.5 18a10 10 0 1 1 17 0', 'm12 14 4-5', 'M12 14h.01'],
   building: ['M4 21h16', 'M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16', 'M10 9h4', 'M10 13h4', 'M10 17h4'],
   folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+  folderOpen: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1H3z', 'M3 10h18l-1.5 8a2 2 0 0 1-2 1.6H6.5a2 2 0 0 1-2-1.6z'],
+  file: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6'],
+  fileText: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6', 'M8 13h8', 'M8 17h6'],
+  image: ['M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z', 'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z', 'm21 15-5-5L5 21'],
+  code: ['m16 18 6-6-6-6', 'm8 6-6 6 6 6'],
+  chevronsDown: ['m7 6 5 5 5-5', 'm7 13 5 5 5-5'],
+  chevronsUp: ['m17 11-5-5-5 5', 'm17 18-5-5-5 5'],
+  eye: ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
+  eyeOff: ['M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94', 'M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-3.16 4.19', 'M14.12 14.12a3 3 0 1 1-4.24-4.24', 'm2 2 20 20'],
   branding: ['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z', 'M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z'],
 }
 
@@ -164,7 +173,7 @@ export function table(columns, rows, { onRow, emptyState } = {}) {
       class: onRow ? 'clickable' : null,
       tabindex: onRow ? '0' : null,
       onclick: onRow ? (event) => { if (!event.target.closest('button, a, select, input')) onRow(row) } : null,
-      onkeydown: onRow ? (event) => { if (event.key === 'Enter') onRow(row) } : null,
+      onkeydown: onRow ? (event) => { if (event.key === 'Enter' && !event.target.closest('button, a, select, input')) onRow(row) } : null,
     }, columns.map(column => h('td', { class: column.className ?? null }, column.cell(row))))))))
 }
 
@@ -199,6 +208,24 @@ export function resourceCard({ leading, title, titleExtras = [], subtitle, descr
 
 export function searchBox(placeholder, oninput, value = '') {
   return h('div', { class: 'search' }, icon('search'), h('input', { type: 'search', placeholder, value, oninput: (event) => oninput(event.target.value), 'aria-label': placeholder }))
+}
+
+export function passwordInputWrap(input) {
+  let visible = false
+  const toggle = h('button', {
+    type: 'button',
+    class: 'password-toggle',
+    'aria-label': t('显示密码'),
+    'aria-pressed': 'false',
+    onclick: () => {
+      visible = !visible
+      input.type = visible ? 'text' : 'password'
+      toggle.setAttribute('aria-pressed', visible ? 'true' : 'false')
+      toggle.setAttribute('aria-label', visible ? t('隐藏密码') : t('显示密码'))
+      toggle.replaceChildren(icon(visible ? 'eyeOff' : 'eye'))
+    },
+  }, icon('eye'))
+  return h('div', { class: 'password-field' }, input, toggle)
 }
 
 export function select(options, value, onchange, label) {

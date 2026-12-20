@@ -2,7 +2,7 @@
 import { lang, setLang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL, setUnauthorizedHandler } from './api.js'
 import { sameDirtyScope } from './hash-scope.js'
-import { badge, button, callout, closeAllDialogs, confirmAction, field, h, icon, initials, openDialog, orgDisplayName, setFieldError, toast } from './ui.js'
+import { badge, button, callout, closeAllDialogs, confirmAction, field, h, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
 import * as overview from './page-overview.js'
 import * as members from './page-members.js'
 import * as profiles from './page-profiles.js'
@@ -456,7 +456,7 @@ async function login(prefetchedInfo) {
       }
       host.replaceChildren(h('form', { onsubmit: submit },
         h('div', { class: 'field' }, h('label', {}, t('邮箱')), emailInput),
-        h('div', { class: 'field' }, h('label', {}, t('密码')), pwInput, formError),
+        h('div', { class: 'field' }, h('label', {}, t('密码')), passwordInputWrap(pwInput), formError),
         submitBtn))
       return emailInput
     }
@@ -504,8 +504,8 @@ async function login(prefetchedInfo) {
       }
       host.replaceChildren(h('form', { onsubmit: submit },
         callout('info', tf('首次使用密码登录须设置新密码（{email}）', { email })),
-        h('div', { class: 'field' }, h('label', {}, t('新密码')), newInput),
-        h('div', { class: 'field' }, h('label', {}, t('确认新密码')), confirmInput, formError),
+        h('div', { class: 'field' }, h('label', {}, t('新密码')), passwordInputWrap(newInput)),
+        h('div', { class: 'field' }, h('label', {}, t('确认新密码')), passwordInputWrap(confirmInput), formError),
         submitBtn,
         button(t('返回登录'), { kind: 'ghost wide', onclick: () => { const input = renderLoginForm(); input.focus() } })))
       newInput.focus()
@@ -556,6 +556,7 @@ async function login(prefetchedInfo) {
   }
 
   const buildSignInMethods = (primary) => {
+    const host = h('div', { class: 'login-methods' })
     const items = []
     let firstInput = null
     for (const method of ssoMethods) {
@@ -565,27 +566,34 @@ async function login(prefetchedInfo) {
         href: '/admin/login?idp=' + encodeURIComponent(method.id),
       }, tf('使用{name}登录', { name })))
     }
+    const altViews = []
     if (hasPasswordLogin) {
-      const pwPrimary = primary && ssoMethods.length === 0
-      const pw = buildPasswordForm(pwPrimary)
       if (ssoMethods.length > 0 && passwordLoginMode === 'admins_only') {
-        items.push(h('details', { class: 'login-fold' },
-          h('summary', {}, t('管理员 / 审计员应急密码登录')),
-          pw.node))
+        altViews.push({
+          id: 'password',
+          label: t('管理员 / 审计员应急密码登录'),
+          node: buildPasswordForm(true).node,
+          focus: () => host.querySelector('input[type="email"]')?.focus(),
+        })
       } else {
+        const pwPrimary = primary && ssoMethods.length === 0
+        const pw = buildPasswordForm(pwPrimary)
         if (ssoMethods.length > 0) items.push(h('div', { class: 'login-or' }, t('或')))
         items.push(pw.node)
         if (pwPrimary) firstInput ??= pw.input
       }
     }
     if (hasDevLogin) {
-      const devPrimary = primary && ssoMethods.length === 0 && !hasPasswordLogin
-      const dev = buildDevForm(devPrimary)
       if (ssoMethods.length > 0 || hasPasswordLogin) {
-        items.push(h('details', { class: 'login-fold' },
-          h('summary', {}, t('评估邮箱登录（仅限试用）')),
-          dev.node))
+        altViews.push({
+          id: 'dev',
+          label: t('评估邮箱登录（仅限试用）'),
+          node: buildDevForm(true).node,
+          focus: () => host.querySelector('input[type="email"]')?.focus(),
+        })
       } else {
+        const devPrimary = primary && ssoMethods.length === 0 && !hasPasswordLogin
+        const dev = buildDevForm(devPrimary)
         items.push(dev.node)
         items.push(h('div', { class: 'login-note' }, t('尚未启用正式登录方式。登录后可在「成员与组织 → 登录与通讯录」中接入企业 SSO 或启用账号密码登录')))
         if (devPrimary) firstInput ??= dev.input
@@ -595,7 +603,37 @@ async function login(prefetchedInfo) {
     } else if (ssoMethods.length === 0 && !hasPasswordLogin) {
       items.push(h('div', { class: 'login-note' }, t('尚未配置正式登录方式。完成初始化后，可在「成员与组织 → 登录与通讯录」中接入企业 SSO（飞书、钉钉、企业微信、OIDC）或启用账号密码登录')))
     }
-    return { node: h('div', { class: 'login-methods' }, items), input: firstInput }
+
+    const renderPrimary = () => {
+      const children = [...items]
+      if (altViews.length > 0) {
+        children.push(h('div', { class: 'login-alt-list' }, altViews.map(view => h('button', {
+          type: 'button',
+          class: 'login-alt-btn',
+          'data-alt-id': view.id,
+          onclick: () => {
+            host.replaceChildren(
+              h('div', { class: 'login-alt-head' },
+                h('span', { class: 'login-alt-title' }, view.label),
+                button(t('返回'), {
+                  kind: 'ghost small',
+                  onclick: () => {
+                    renderPrimary()
+                    const trigger = host.querySelector('.login-alt-btn[data-alt-id="' + view.id + '"]')
+                    ;(trigger ?? firstInput ?? host.querySelector('a, button, input'))?.focus()
+                  },
+                })),
+              view.node,
+            )
+            view.focus()
+          },
+        }, view.label, icon('chevron')))))
+      }
+      host.replaceChildren(...children)
+    }
+
+    renderPrimary()
+    return { node: host, input: firstInput }
   }
 
   const buildTokenForm = (primary) => {
@@ -640,8 +678,8 @@ async function login(prefetchedInfo) {
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer' }, t('如何获取 ↗')))
     return {
       input: token,
-      node: h('form', { onsubmit: submit },
-        h('div', { class: 'field' }, h('label', { for: 'bootstrap-token' }, t('初始管理员令牌')), token,
+      node: h('form', { class: 'login-inline-form', onsubmit: submit },
+        h('div', { class: 'field' }, h('label', { for: 'bootstrap-token' }, t('初始管理员令牌')), passwordInputWrap(token),
           h('div', { class: 'help' }, help), error),
         submitBtn),
     }
@@ -650,41 +688,128 @@ async function login(prefetchedInfo) {
   const subtitle = needsInitialSetup
     ? t('使用初始令牌完成控制台初始化')
     : t('管理员与审计员登录')
+  const heading = needsInitialSetup ? t('初始化控制台') : t('登录控制台')
+  const subline = needsInitialSetup
+    ? subtitle
+    : (orgName ? orgName + ' · ' + subtitle : subtitle)
+
+  const statusBadges = [
+    needsInitialSetup && badge(t('首次初始化'), 'plain'),
+    hasDevLogin && badge(t('评估模式'), 'warn plain'),
+  ].filter(Boolean)
 
   const body = []
   let focusTarget = null
-  if (needsInitialSetup) {
-    const form = buildTokenForm(true)
-    focusTarget = form.input
-    body.push(
-      form.node,
-      h('details', {},
-        h('summary', {}, t('已有管理员账号？切换登录方式')),
-        buildSignInMethods(false).node),
-    )
-  } else {
-    if (missingBootstrap) {
-      body.push(callout('warn', t('当前没有活跃管理员。首次部署请配置 DSMATRIX_BOOTSTRAP_TOKEN。已完成初始化的组织请由服务端运维人员恢复管理权限。')))
+  if (missingBootstrap) {
+    body.push(callout('warn', t('当前没有活跃管理员。首次部署请配置 DSMATRIX_BOOTSTRAP_TOKEN。已完成初始化的组织请由服务端运维人员恢复管理权限。')))
+  }
+
+  if (setupOpen) {
+    const modeHost = h('div', { id: 'login-tabpanel', class: 'login-mode-body', role: 'tabpanel' })
+    const initialMode = needsInitialSetup ? 'token' : 'account'
+    let activeMode = initialMode
+    const tabOrder = needsInitialSetup
+      ? [['token', t('初始令牌')], ['account', t('账号登录')]]
+      : [['account', t('账号登录')], ['token', t('初始令牌')]]
+    const tabButtons = new Map()
+
+    const renderMode = (mode, shouldFocus) => {
+      activeMode = mode
+      modeHost.setAttribute('aria-labelledby', 'login-tab-' + mode)
+      for (const [id, btn] of tabButtons) {
+        const selected = id === mode
+        btn.classList.toggle('active', selected)
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false')
+        btn.tabIndex = selected ? 0 : -1
+      }
+      if (mode === 'token') {
+        const form = buildTokenForm(needsInitialSetup)
+        const nodes = [form.node]
+        if (!needsInitialSetup) {
+          nodes.push(h('p', { class: 'login-hint' }, t('管理员首次通过正式方式登录后，初始令牌将自动失效')))
+        }
+        modeHost.replaceChildren(...nodes)
+        if (shouldFocus) form.input.focus()
+        return form.input
+      }
+      const methodsView = buildSignInMethods(!missingBootstrap)
+      modeHost.replaceChildren(methodsView.node)
+      if (shouldFocus) methodsView.input?.focus()
+      return methodsView.input
     }
+
+    const tabList = h('div', {
+      class: 'login-tabs',
+      role: 'tablist',
+      'aria-label': t('登录方式'),
+      onkeydown: (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+        event.preventDefault()
+        const ids = tabOrder.map(([id]) => id)
+        const step = event.key === 'ArrowLeft' ? -1 : 1
+        const nextId = ids[(ids.indexOf(activeMode) + step + ids.length) % ids.length]
+        renderMode(nextId, false)
+        tabButtons.get(nextId)?.focus()
+      },
+    }, tabOrder.map(([id, label]) => {
+      const btn = h('button', {
+        type: 'button',
+        id: 'login-tab-' + id,
+        role: 'tab',
+        'aria-controls': 'login-tabpanel',
+        class: id === activeMode ? 'active' : null,
+        'aria-selected': id === activeMode ? 'true' : 'false',
+        tabindex: id === activeMode ? '0' : '-1',
+        onclick: () => { if (activeMode !== id) renderMode(id, true) },
+      }, label)
+      tabButtons.set(id, btn)
+      return btn
+    }))
+
+    focusTarget = renderMode(initialMode, false)
+    body.push(tabList, modeHost)
+  } else {
     const methodsView = buildSignInMethods(!missingBootstrap)
     focusTarget = methodsView.input
     body.push(methodsView.node)
-    if (setupOpen) {
-      const form = buildTokenForm(false)
-      body.push(
-        h('p', { class: 'login-hint' }, t('管理员首次通过正式方式登录后，初始令牌将自动失效')),
-        h('details', {},
-          h('summary', {}, t('使用初始令牌登录')),
-          form.node),
-      )
-    }
   }
 
-  root.replaceChildren(h('main', { class: 'login' }, h('div', { class: 'login-card' },
-    h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }), languageSwitch()),
-    h('h1', {}, orgName || t('DSMatrix 控制台')),
-    h('p', {}, subtitle),
-    ...body)))
+  const stage = h('aside', { class: 'login-stage' },
+    h('div', { class: 'login-brand' },
+      h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
+      h('span', { class: 'login-brand-name' }, 'DSMatrix'),
+      h('span', { class: 'login-brand-pill' }, 'Console')),
+    h('div', { class: 'login-stage-body' },
+      h('div', { class: 'login-stage-title' }, orgName || t('DSMatrix 控制台')),
+      h('p', { class: 'login-stage-desc' }, t('企业级 AI 智能体与私有化管理平台')),
+      h('ul', { class: 'login-pillars' },
+        [
+          ['layers', t('场景包与能力分发'), t('统一管控模型路由、插件市场、Skill 与 MCP 接入')],
+          ['folder', t('企业知识库协同'), t('目录级权限管理、安全预览与客户端自动同步')],
+          ['shield', t('安全管控与审计'), t('服务端密钥托管、工具策略围栏与防篡改日志')],
+        ].map(([iconName, title, desc]) => h('li', { class: 'login-pillar' },
+          h('span', { class: 'login-pillar-icon' }, icon(iconName)),
+          h('div', { class: 'login-pillar-text' },
+            h('div', { class: 'login-pillar-title' }, title),
+            h('div', { class: 'login-pillar-desc' }, desc)))))),
+    h('div', { class: 'login-stage-foot' },
+      h('span', {}, 'Apache-2.0'),
+      h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer' }, t('部署指南'))))
+
+  const mainPane = h('section', { class: 'login-main' },
+    h('div', { class: 'login-topbar' },
+      h('div', { class: 'login-mobile-brand' },
+        h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
+        h('span', { class: 'login-mobile-brand-name' }, orgName || t('DSMatrix 控制台'))),
+      languageSwitch()),
+    h('div', { class: 'login-panel' },
+      h('div', { class: 'login-header' },
+        statusBadges.length > 0 && h('div', { class: 'login-status-row' }, statusBadges),
+        h('h1', {}, heading),
+        h('p', { class: 'login-sub' }, subline)),
+      ...body))
+
+  root.replaceChildren(h('main', { class: 'login' }, stage, mainPane))
   focusTarget?.focus()
 }
 

@@ -12,11 +12,80 @@ function assert(condition, message) {
   if (!condition) throw new Error(`smoke-upstream-desktop: ${message}`)
 }
 
-function defaultAppBundle() {
+const MAC_CPU_TYPE = {
+  arm64: 0x0100000c,
+  x64: 0x01000007,
+}
+
+export function resolveSmokeTargetArch(
+  argv = process.argv.slice(2),
+  env = process.env,
+  hostArch = process.arch,
+) {
+  let raw
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--target') {
+      raw = argv[++i]
+      if (!raw) throw new Error('smoke-upstream-desktop: --target requires mac-arm64 or mac-x64')
+    } else if (arg.startsWith('--target=')) {
+      raw = arg.slice('--target='.length)
+    } else if (arg !== '--') {
+      throw new Error(`smoke-upstream-desktop: unsupported argument ${JSON.stringify(arg)}`)
+    }
+  }
+  if (raw !== undefined) {
+    if (raw === 'mac-arm64') return 'arm64'
+    if (raw === 'mac-x64') return 'x64'
+    throw new Error(`smoke-upstream-desktop: unsupported target ${JSON.stringify(raw)} (expected mac-arm64 or mac-x64)`)
+  }
+  const envArch = env.DSH_DESKTOP_TARGET_ARCH?.trim()
+  if (envArch) {
+    if (envArch === 'arm64' || envArch === 'x64') return envArch
+    throw new Error(`smoke-upstream-desktop: unsupported DSH_DESKTOP_TARGET_ARCH ${JSON.stringify(envArch)}`)
+  }
+  if (hostArch === 'arm64' || hostArch === 'x64') return hostArch
+  throw new Error(`smoke-upstream-desktop: unsupported host arch ${JSON.stringify(hostArch)}`)
+}
+
+export function assertMachOArch(binaryPath, targetArch) {
+  const expectedCpuType = MAC_CPU_TYPE[targetArch]
+  if (expectedCpuType === undefined) {
+    throw new Error(`smoke-upstream-desktop: unsupported Mach-O target arch ${JSON.stringify(targetArch)}`)
+  }
+  const buf = readFileSync(binaryPath)
+  assert(buf.length >= 8, `binary too small to inspect Mach-O header: ${binaryPath}`)
+  const magicLE = buf.readUInt32LE(0)
+  if (magicLE === 0xfeedfacf) {
+    const cpuType = buf.readUInt32LE(4)
+    assert(
+      cpuType === expectedCpuType,
+      `Mach-O arch mismatch for ${binaryPath}: expected ${targetArch} (0x${expectedCpuType.toString(16)}), got 0x${cpuType.toString(16)}`,
+    )
+    return
+  }
+  const magicBE = buf.readUInt32BE(0)
+  if (magicBE === 0xcafebabe) {
+    const nfatArch = buf.readUInt32BE(4)
+    assert(buf.length >= 8 + nfatArch * 20, `truncated Fat Mach-O header: ${binaryPath}`)
+    const cpuTypes = []
+    for (let i = 0; i < nfatArch; i++) {
+      cpuTypes.push(buf.readUInt32BE(8 + i * 20))
+    }
+    assert(
+      cpuTypes.includes(expectedCpuType),
+      `Fat Mach-O missing ${targetArch} slice (0x${expectedCpuType.toString(16)}) in ${binaryPath}; found [${cpuTypes.map((c) => `0x${c.toString(16)}`).join(', ')}]`,
+    )
+    return
+  }
+  throw new Error(`unexpected Mach-O magic in ${binaryPath}: 0x${magicLE.toString(16)}`)
+}
+
+function defaultAppBundle(targetArch) {
   const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8'))
-  const archDir = process.arch === 'arm64' ? 'mac-arm64' : 'mac'
+  const archDir = targetArch === 'arm64' ? 'mac-arm64' : 'mac'
   return {
-    appPath: join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', `mac-${process.arch}`, 'unsigned-artifacts', archDir, 'DSMatrix.app'),
+    appPath: join(UPSTREAM_DESKTOP_DIR, '.desktop-build', 'targets', `mac-${targetArch}`, 'unsigned-artifacts', archDir, 'DSMatrix.app'),
     expectedVersion: process.env.DSH_PRO_APP_VERSION?.trim() || pkg.version,
   }
 }
@@ -156,17 +225,19 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
   }
 }
 
-export async function runSmoke() {
+export async function runSmoke(argv = process.argv.slice(2)) {
   if (process.platform !== 'darwin') {
     throw new Error('smoke-upstream-desktop currently targets macOS unpacked bundle')
   }
-  const { appPath, expectedVersion } = defaultAppBundle()
+  const targetArch = resolveSmokeTargetArch(argv)
+  const { appPath, expectedVersion } = defaultAppBundle(targetArch)
   assert(existsSync(appPath), `missing app bundle at ${appPath}`)
 
   const contents = join(appPath, 'Contents')
   const resources = join(contents, 'Resources')
   const electronBin = join(contents, 'MacOS', 'DSMatrix')
   assert(existsSync(electronBin), `missing executable at ${electronBin}`)
+  assertMachOArch(electronBin, targetArch)
 
   const plist = readPlistJson(join(contents, 'Info.plist'))
   assert(plist.CFBundleIdentifier === 'app.dsmatrix.desktop', `unexpected CFBundleIdentifier: ${plist.CFBundleIdentifier}`)
@@ -179,8 +250,8 @@ export async function runSmoke() {
   const primaryRuntime = join(resources, 'runtime', 'primary-runtime')
   const dshRoot = join(resources, 'app.asar', 'dsh')
   const dshUnpackedRoot = join(resources, 'app.asar.unpacked', 'dsh')
-  const frameForwarding = join(resources, 'app.asar.unpacked', 'lib', 'native', `darwin-${process.arch}`, 'frame-forwarding.node')
-  const cuaAnimator = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-animations', 'native', 'bin', `darwin-${process.arch}`, 'dsh-cua-animator')
+  const frameForwarding = join(resources, 'app.asar.unpacked', 'lib', 'native', `darwin-${targetArch}`, 'frame-forwarding.node')
+  const cuaAnimator = join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-animations', 'native', 'bin', `darwin-${targetArch}`, 'dsh-cua-animator')
   for (const required of [
     proOverlay,
     join(resources, 'workbench-plugin', 'lib', 'index.js'),
@@ -233,7 +304,7 @@ export async function runSmoke() {
   assert(proPreloadText.includes('pro:connection:get-status'), 'app.asar lib/pro-preload.cjs missing pro:connection:get-status')
 
   await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay, workbenchEntryPath })
-  console.log(`smoke-upstream-desktop ok (app=${appPath}, version=${expectedVersion}, helpers=${helperBundles.length})`)
+  console.log(`smoke-upstream-desktop ok (app=${appPath}, arch=${targetArch}, version=${expectedVersion}, helpers=${helperBundles.length})`)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {

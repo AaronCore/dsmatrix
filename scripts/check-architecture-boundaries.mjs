@@ -99,6 +99,38 @@ export function checkArchitectureBoundaries() {
     )
   }
 
+  // 2b. Sandboxed Electron preload scripts must not import Node built-ins or emit non-electron require()/import() calls.
+  const preloadNodeRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:node:|(?:fs|path|child_process|crypto|http|https|os|net|tls|module|worker_threads|stream|util|url|events|timers|zlib|dns|buffer|assert|vm|perf_hooks|readline|tty|querystring|string_decoder|dgram|http2|inspector|async_hooks|diagnostics_channel|v8)(?:\/[^'"]+)?['"])/u
+  const preloadSources = [
+    join(ROOT_DIR, 'src', 'pro', 'preload-addon.ts'),
+    join(ROOT_DIR, 'src', 'pro', 'shell-preload.ts'),
+  ]
+  for (const preloadFile of preloadSources) {
+    const content = readNormalized(preloadFile)
+    assert.equal(
+      preloadNodeRe.test(content),
+      false,
+      `sandboxed preload source boundary violation in ${preloadFile}: must not import Node built-ins`,
+    )
+  }
+  const preloadBundles = [
+    join(ROOT_DIR, '.build', 'pro-preload.cjs'),
+    join(ROOT_DIR, '.build', 'pro-shell-preload.cjs'),
+  ]
+  for (const bundlePath of preloadBundles) {
+    if (!existsSync(bundlePath)) continue
+    const code = readNormalized(bundlePath)
+    const disallowed = []
+    for (const match of code.matchAll(/\b(?:require|import)\(\s*['"]([^'"]+)['"]\s*\)/gu)) {
+      if (match[1] !== 'electron') disallowed.push(match[1])
+    }
+    assert.deepEqual(
+      [...new Set(disallowed)],
+      [],
+      `sandboxed preload bundle violation in ${bundlePath}: non-electron require()/import()`,
+    )
+  }
+
   // 3. Host plugin entry must stay self-contained without Electron main or shell UI dependencies.
   const workbenchClientDir = join(ROOT_DIR, 'src', 'workbench-plugin', 'client')
   const hostPluginFiles = [

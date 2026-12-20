@@ -6,6 +6,12 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      full_package:
+        description: "是否强制执行全量检查与四平台打包冒烟 / Force full checks and desktop packaging"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -14,37 +20,72 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: "1"
+
 jobs:
-  dco:
-    name: DCO
-    if: github.event_name == 'pull_request'
+  scope:
+    name: 变更分流与静态门禁 / Scope and static gates
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      run_server: ${{ steps.detect.outputs.run_server }}
+      run_client_contracts: ${{ steps.detect.outputs.run_client_contracts }}
+      run_upstream_lint: ${{ steps.detect.outputs.run_upstream_lint }}
+      run_desktop_package: ${{ steps.detect.outputs.run_desktop_package }}
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          submodules: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 2 }}
+
+      - name: 安装 Node.js / Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+
       - name: 校验 Signed-off-by / Check DCO
+        if: github.event_name == 'pull_request'
         run: node scripts/check-dco.mjs --base ${{ github.event.pull_request.base.sha }} --head ${{ github.event.pull_request.head.sha }}
 
-  contracts:
-    name: 契约检查 ${{ matrix.os }} / Contracts ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-          - os: windows-latest
-          - os: macos-15
+      - name: 识别变更范围 / Detect CI scope
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            node scripts/detect-ci-scope.mjs --event pull_request --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if [[ "${{ inputs.full_package }}" == "false" ]]; then
+              node scripts/detect-ci-scope.mjs --event push --base "${{ github.sha }}^" --head "${{ github.sha }}"
+            else
+              node scripts/detect-ci-scope.mjs --event workflow_dispatch --force-full
+            fi
+          else
+            node scripts/detect-ci-scope.mjs --event push --base "${{ github.event.before }}" --head "${{ github.sha }}"
+          fi
 
+      - name: 零依赖静态门禁 / Zero-install static checks
+        run: |
+          node scripts/check-identity.mjs
+          node scripts/check-architecture-boundaries.mjs
+          node scripts/check-console-tokens.mjs
+          node scripts/check-ci-tooling.mjs
+
+  server-console:
+    name: 服务端与控制台校验 / Server and console
+    needs: scope
+    if: needs.scope.outputs.run_server == 'true' && needs.scope.outputs.run_client_contracts != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: true
+          fetch-depth: 1
 
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
@@ -54,88 +95,26 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: 安装根工作区依赖 / Install root dependencies
-        id: install
         run: pnpm install --frozen-lockfile
 
-      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
-        working-directory: upstream/deepseek-harness
-        env:
-          CI: "true"
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack pnpm install --frozen-lockfile
-
-      - name: 应用并校验上游补丁 / Apply and verify upstream patches
-        run: pnpm run upstream:apply && pnpm run upstream:check
-
-      - name: 构建上游 Host 依赖库 / Build upstream host libraries
-        working-directory: upstream/deepseek-harness
-        env:
-          CI: "true"
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
-
-      - name: 构建知识库运行时依赖 / Build knowledge runtime dependencies
-        working-directory: upstream/deepseek-harness
-        env:
-          CI: "true"
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: |
-          corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
-          corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle
-
-      - name: 构建 Pro 扩展产物 / Build Pro extension artifacts
-        run: pnpm run build
-
-      - name: 类型检查 / Typecheck
-        run: pnpm run typecheck
-
-      - name: 代码检查 / Lint
-        run: pnpm run lint
-
-      - name: 校验客户端身份指纹 / Verify client identity fingerprint
-        run: pnpm run check:identity
-
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
-        if: runner.os == 'Linux'
         shell: bash
         run: bash scripts/setup-linux-ci.sh
 
-      - name: 校验 Pro 扩展与隔离约束 / Verify Pro extensions and isolation
-        run: >-
-          pnpm run check:architecture &&
-          pnpm run check:pro &&
-          pnpm run check:legacy-import &&
-          pnpm run check:legacy-update-feed &&
-          pnpm run check:web-to-desktop-migration &&
-          pnpm run check:workbench-plugin &&
-          pnpm run check:runtime-network &&
-          pnpm run check:mac-folder-access
-
-      - name: 验证企业协议、控制面与服务端 / Verify protocol, enterprise controls and server
-        run: >-
-          pnpm run check:protocol &&
-          pnpm run check:enterprise &&
-          pnpm run check:server &&
-          pnpm run check:gateway &&
-          pnpm run check:mcp-gateway &&
-          pnpm run check:market &&
-          pnpm run check:oidc &&
-          pnpm run check:directory &&
-          pnpm run check:role-workflows &&
-          pnpm run check:security &&
-          pnpm run check:console-tokens &&
-          pnpm run check:console &&
-          pnpm run build:knowledge-plugin &&
-          pnpm run check:knowledge-server &&
-          pnpm run check:knowledge-plugin &&
-          pnpm run check:knowledge-console
+      - name: 运行静态与服务端控制台检查 / Run static and server/console suites
+        run: |
+          node scripts/run-ci-checks.mjs --suite static
+          node scripts/run-ci-checks.mjs --suite server
 
   postgres:
     name: 管理服务端 PostgreSQL / Server on PostgreSQL
+    needs: scope
+    if: needs.scope.outputs.run_server == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine
@@ -156,60 +135,128 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: true
+          fetch-depth: 1
+
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
+
       - name: 安装 Node.js / Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
           cache: pnpm
-      - name: 安装依赖 / Install dependencies
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
-      - name: 每项检查一个空数据库 / One empty database per check
+
+      - name: 批量创建隔离测试数据库 / Create isolated check databases
         run: |
-          for db in server server_migrate gateway mcp_gateway market office_catalog preset_catalog oidc directory_feishu directory_dingtalk directory_wecom knowledge; do
-            psql -h 127.0.0.1 -U dsmatrix -d dsmatrix -c "CREATE DATABASE check_$db"
-          done
-      - name: 验证服务端 / Verify server
-        run: pnpm run check:server
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U dsmatrix -d dsmatrix <<'SQL'
+          CREATE DATABASE check_server;
+          CREATE DATABASE check_server_migrate;
+          CREATE DATABASE check_gateway;
+          CREATE DATABASE check_mcp_gateway;
+          CREATE DATABASE check_market;
+          CREATE DATABASE check_office_catalog;
+          CREATE DATABASE check_preset_catalog;
+          CREATE DATABASE check_oidc;
+          CREATE DATABASE check_directory_feishu;
+          CREATE DATABASE check_directory_dingtalk;
+          CREATE DATABASE check_directory_wecom;
+          CREATE DATABASE check_knowledge;
+          SQL
+
+      - name: 并行验证 PostgreSQL 服务端 / Verify server on PostgreSQL
+        run: node scripts/run-ci-checks.mjs --suite postgres
+
+  contracts:
+    name: 契约检查 ${{ matrix.os }} / Contracts ${{ matrix.os }}
+    needs: scope
+    if: needs.scope.outputs.run_client_contracts == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          - os: macos-15
+
+    steps:
+      - name: 检出 / Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: 安装 pnpm / Setup pnpm
+        uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
+
+      - name: 安装 Node.js / Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
+
+      - name: 计算上游子模块缓存指纹 / Compute upstream cache key
+        id: upstream-key
+        shell: pwsh
+        if: runner.os == 'Windows'
+        run: |
+          node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
+
+      - name: 计算上游子模块缓存指纹 / Compute upstream cache key
+        id: upstream-key-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
+
+      - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .build/upstream-host-cache
+          key: dsmatrix-upstream-host-${{ runner.os }}-${{ runner.os == 'Windows' && steps.upstream-key.outputs.sha || steps.upstream-key-unix.outputs.sha }}-${{ hashFiles('upstream-patches/**') }}
+
+      - name: 安装根工作区依赖 / Install root dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
+        working-directory: upstream/deepseek-harness
         env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_server
-          DSMATRIX_CHECK_MIGRATE_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_server_migrate
-      - name: 验证网关 / Verify gateway
-        run: pnpm run check:gateway
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_gateway
-      - name: 验证 MCP 网关 / Verify MCP gateway
-        run: pnpm run check:mcp-gateway
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_mcp_gateway
-      - name: 验证插件市场 / Verify market
-        run: node scripts/check-market.mjs
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_market
-      - name: 验证办公 Skill 目录 / Verify Office Skill catalog
-        run: pnpm run check:office-catalog
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_office_catalog
-      - name: 验证预置 Skill 目录 / Verify Preset Skill catalog
-        run: pnpm run check:preset-catalog
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_preset_catalog
-      - name: 验证 OIDC 登录 / Verify OIDC sign-in
-        run: pnpm run check:oidc
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_oidc
-      - name: 验证身份源同步 / Verify identity sources
-        run: pnpm run check:directory
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_directory
-      - name: 验证企业知识库服务端 / Verify knowledge base server
-        run: pnpm run check:knowledge-server
-        env:
-          DSMATRIX_CHECK_DATABASE_URL: postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_knowledge
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: 准备上游 Host 产物与补丁校验 / Prepare upstream host outputs
+        run: node scripts/prepare-upstream-host.mjs --cache-archive
+
+      - name: 上游补丁增量 Lint / Lint patched upstream files
+        if: runner.os == 'Linux' && needs.scope.outputs.run_upstream_lint == 'true'
+        run: node scripts/lint-upstream-patched.mjs
+
+      - name: 准备 Linux 图形测试环境 / Prepare Linux display
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/setup-linux-ci.sh
+
+      - name: 并行执行 Linux 全量检查 / Run static and full contracts on Linux
+        if: runner.os == 'Linux'
+        run: node scripts/run-ci-checks.mjs --suite all
+
+      - name: 并行执行跨平台客户端契约检查 / Run client contracts on Windows and macOS
+        if: runner.os != 'Linux'
+        run: node scripts/run-ci-checks.mjs --suite client
 
   package-linux:
     name: Linux x64 打包冒烟 / Linux package smoke
+    needs: scope
+    if: needs.scope.outputs.run_desktop_package == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -217,6 +264,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: true
+          fetch-depth: 1
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
       - name: 安装 Node.js / Setup Node.js
@@ -224,6 +272,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
       - name: 安装 uv / Setup uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
@@ -252,11 +303,14 @@ jobs:
         env:
           DSH_DESKTOP_UNSIGNED: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
+          UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
         run: node scripts/package-desktop.mjs linux-x64 --dir
 
   package-macos:
     name: macOS ${{ matrix.arch }} 打包冒烟 / macOS package smoke
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: scope
+    if: needs.scope.outputs.run_desktop_package == 'true' && github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -265,7 +319,7 @@ jobs:
           - os: macos-15
             arch: arm64
             target: mac-arm64
-          - os: macos-26-intel
+          - os: macos-15
             arch: x64
             target: mac-x64
     timeout-minutes: 45
@@ -274,6 +328,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: true
+          fetch-depth: 1
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
       - name: 安装 Node.js / Setup Node.js
@@ -281,8 +336,15 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
       - name: 安装 uv / Setup uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - name: 检查并准备 Rosetta 2 / Ensure Rosetta 2 for mac-x64
+        if: matrix.target == 'mac-x64'
+        shell: bash
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
       - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -309,11 +371,14 @@ jobs:
         env:
           DSH_DESKTOP_UNSIGNED: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
-        run: node scripts/package-desktop.mjs ${{ matrix.target }} --dir && node scripts/smoke-upstream-desktop.mjs
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
+          UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
+        run: node scripts/package-desktop.mjs ${{ matrix.target }} --dir && node scripts/smoke-upstream-desktop.mjs --target ${{ matrix.target }}
 
   package-windows:
     name: Windows x64 打包冒烟 / Windows package smoke
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: scope
+    if: needs.scope.outputs.run_desktop_package == 'true' && github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -321,6 +386,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: true
+          fetch-depth: 1
       - name: 安装 pnpm / Setup pnpm
         uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
       - name: 安装 Node.js / Setup Node.js
@@ -328,6 +394,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
       - name: 安装 uv / Setup uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - name: 排除 Defender 实时扫描 / Exclude build paths from Defender
@@ -364,4 +433,6 @@ jobs:
         env:
           DSH_DESKTOP_UNSIGNED: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
+          UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
         run: node scripts/package-desktop.mjs win-x64 --dir

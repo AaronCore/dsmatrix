@@ -72,11 +72,15 @@ app.whenReady().then(() => {
   await page.locator('nav a[href="#/knowledge"]').click()
   await page.getByRole('heading', { name: /知识库|Knowledge base/ }).waitFor()
 
-  // Create space via UI
+  // Create space via UI (verify auto-generated slug from Chinese name, then manual override)
   await page.getByRole('button', { name: /新建知识空间|New space/ }).first().click()
   const dlg = page.locator('dialog[open]')
   await dlg.waitFor()
   await dlg.locator('input').nth(0).fill('研发知识库')
+  assert.equal(await dlg.locator('input').nth(1).inputValue(), 'eng-kb', 'slug should auto-generate from Chinese space name')
+  await dlg.locator('input').nth(1).fill('custom-eng-kb')
+  await dlg.locator('input').nth(0).fill('研发知识库二期')
+  assert.equal(await dlg.locator('input').nth(1).inputValue(), 'custom-eng-kb', 'manual slug edit must not be overwritten')
   await dlg.locator('input').nth(1).fill('eng-kb')
   await dlg.getByRole('button', { name: /创建|Create/ }).click()
   await page.waitForURL(/#\/knowledge\/kbs_/)
@@ -142,6 +146,42 @@ app.whenReady().then(() => {
   const xssTriggered = await page.evaluate(() => window.__kbXss === true)
   assert.equal(xssTriggered, false, 'HTML preview must not execute script')
   await closeDlg()
+
+  // Verify nested folder tree creation, breadcrumbs, expand/collapse, and uploading into a nested folder
+  await page.locator('.kb-tree-sidebar').getByRole('button', { name: /新建文件夹|New folder/ }).click()
+  const folderDlg = page.locator('dialog[open]')
+  await folderDlg.waitFor()
+  await folderDlg.locator('input').fill('guides/2026')
+  await folderDlg.getByRole('button', { name: /应用|Apply/ }).click()
+  await folderDlg.waitFor({ state: 'detached' })
+
+  const guidesNode = page.locator('.kb-tree-row[data-folder-path="guides"]')
+  const guides2026Node = page.locator('.kb-tree-row[data-folder-path="guides/2026"]')
+  await guidesNode.waitFor()
+  await guides2026Node.waitFor()
+  assert.match(await page.locator('.kb-breadcrumbs').innerText(), /^(根目录|Root)\s*\/\s*guides\s*\/\s*2026$/)
+
+  // Collapse & expand parent folder in the tree
+  await guidesNode.locator('.kb-tree-toggle').click()
+  assert.equal(await guides2026Node.count(), 0, 'collapsing parent folder hides nested child node')
+  await guidesNode.locator('.kb-tree-toggle').click()
+  await guides2026Node.waitFor()
+  await guides2026Node.click()
+
+  const nestedNotePath = join(work, 'release-notes.md')
+  writeFileSync(nestedNotePath, '# Release Notes 2026')
+  const [nestedChooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: /^(上传文档|Upload files)$/ }).click(),
+  ])
+  await nestedChooser.setFiles([nestedNotePath])
+  await page.locator('.kb-tree-row[data-folder-path="guides/2026"] .kb-tree-count', { hasText: '1' }).waitFor({ timeout: 15_000 })
+  await page.locator('.kb-tree-row[data-folder-path="guides"] .kb-tree-count', { hasText: '1' }).waitFor()
+  await page.locator('.kb-tree-row[data-folder-path="guides/2026"]').click()
+  await page.locator('.kb-tree-row[data-folder-path="guides/2026"] .kb-tree-toggle').click()
+  await page.locator('.kb-tree-row.kb-tree-leaf', { hasText: 'release-notes.md' }).waitFor()
+  assert.equal(await page.locator('.kb-tree-row.kb-tree-leaf', { hasText: 'release-notes.md' }).count(), 1)
+  console.log('✓ nested knowledge base folder tree, breadcrumbs, collapse/expand, and subtree upload verified')
 
   // Create auditor user & member user, then assign permission via orgTreePicker UI and save
   await page.evaluate(async () => {

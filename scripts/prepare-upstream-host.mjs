@@ -1,0 +1,209 @@
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { applyUpstreamPatches } from './upstream-apply.mjs'
+import { checkUpstream } from './upstream-check.mjs'
+
+const ROOT_DIR = resolve(import.meta.dirname, '..')
+const UPSTREAM_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness')
+const PATCHES_DIR = join(ROOT_DIR, 'upstream-patches')
+const CACHE_DIR = join(ROOT_DIR, '.build', 'upstream-host-cache')
+const STAMP_FILE = join(CACHE_DIR, 'stamp.json')
+const ARCHIVE_FILE = join(CACHE_DIR, 'upstream-host.tar.gz')
+// Relative POSIX path keeps Windows tar.exe from treating a drive letter colon as a remote host.
+const ARCHIVE_REL_FROM_UPSTREAM = '../../.build/upstream-host-cache/upstream-host.tar.gz'
+
+export const REQUIRED_UPSTREAM_OUTPUTS = [
+  'packages/boot/app-boot/lib/index.js',
+  'packages/boot/plugin-manager/lib/index.js',
+  'packages/llm/llm-pi-ai/lib/index.js',
+  'packages/util/plugin-market-index/lib/index.js',
+  'packages/typert/registry/lib/index.js',
+  'packages/api/gateway/lib/client.node.js',
+]
+
+function findMissingOutputs() {
+  return REQUIRED_UPSTREAM_OUTPUTS.filter((relPath) => !existsSync(join(UPSTREAM_DIR, relPath)))
+}
+
+function assertRequiredOutputs(contextLabel) {
+  const missing = findMissingOutputs()
+  if (missing.length > 0) {
+    throw new Error(
+      `prepare-upstream-host (${contextLabel}): missing required upstream outputs:\n  - ${missing.join('\n  - ')}`,
+    )
+  }
+}
+
+export function computeUpstreamHostStamp() {
+  const head = spawnSync('git', ['-C', UPSTREAM_DIR, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (head.status !== 0) {
+    throw new Error(`prepare-upstream-host: git rev-parse HEAD failed: ${(head.stderr || head.stdout).trim()}`)
+  }
+  const hasher = createHash('sha256')
+  const patchFiles = readdirSync(PATCHES_DIR).sort((a, b) => a.localeCompare(b))
+  for (const name of patchFiles) {
+    const content = readFileSync(join(PATCHES_DIR, name))
+    hasher.update(name)
+    hasher.update('\0')
+    hasher.update(content)
+  }
+  return {
+    schema: 1,
+    platform: process.platform,
+    submoduleCommit: head.stdout.trim(),
+    patchesSha256: hasher.digest('hex'),
+  }
+}
+
+function readCachedStamp() {
+  if (!existsSync(STAMP_FILE)) return undefined
+  try {
+    return JSON.parse(readFileSync(STAMP_FILE, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+function stampsEqual(a, b) {
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    a.schema === b.schema &&
+    a.platform === b.platform &&
+    a.submoduleCommit === b.submoduleCommit &&
+    a.patchesSha256 === b.patchesSha256
+  )
+}
+
+function tryRestoreArchive() {
+  if (!existsSync(ARCHIVE_FILE)) return false
+  const extract = spawnSync('tar', ['-xzf', ARCHIVE_REL_FROM_UPSTREAM], {
+    cwd: UPSTREAM_DIR,
+    stdio: 'inherit',
+  })
+  if (extract.status !== 0) return false
+  return findMissingOutputs().length === 0
+}
+
+function writeArchive() {
+  const ignored = spawnSync(
+    'git',
+    ['-C', UPSTREAM_DIR, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory'],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  )
+  if (ignored.status !== 0) {
+    throw new Error(`prepare-upstream-host: failed to enumerate build outputs: ${(ignored.stderr || ignored.stdout).trim()}`)
+  }
+  const entries = ignored.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((entry) => {
+      if (!entry) return false
+      if (entry === 'node_modules/' || entry.includes('/node_modules/')) return false
+      if (entry.startsWith('apps/desktop/.desktop-build/')) return false
+      if (entry.startsWith('native/system/.release/')) return false
+      if (entry.startsWith('.build/')) return false
+      if (entry.endsWith('.tsbuildinfo')) return false
+      return existsSync(join(UPSTREAM_DIR, entry))
+    })
+  if (entries.length === 0) {
+    throw new Error('prepare-upstream-host: no upstream build output directories found to archive')
+  }
+  mkdirSync(CACHE_DIR, { recursive: true })
+  const listDir = mkdtempSync(join(tmpdir(), 'dsmatrix-upstream-tar-'))
+  const listFile = join(listDir, 'entries.txt')
+  try {
+    writeFileSync(listFile, `${entries.join('\n')}\n`, 'utf8')
+    const archive = spawnSync('tar', ['-czf', ARCHIVE_REL_FROM_UPSTREAM, '-T', listFile], {
+      cwd: UPSTREAM_DIR,
+      stdio: 'inherit',
+    })
+    if (archive.status !== 0) {
+      throw new Error(`prepare-upstream-host: tar archive creation failed with status ${String(archive.status)}`)
+    }
+  } finally {
+    rmSync(listDir, { recursive: true, force: true })
+  }
+  return entries.length
+}
+
+function runCorepackPnpm(args) {
+  const result = spawnSync('corepack', ['pnpm', ...args], {
+    cwd: UPSTREAM_DIR,
+    env: {
+      ...process.env,
+      CI: process.env.CI ?? 'true',
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+      DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: process.env.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER ?? '1',
+    },
+    shell: process.platform === 'win32',
+    stdio: 'inherit',
+  })
+  if (result.status !== 0) {
+    throw new Error(`prepare-upstream-host: corepack pnpm ${args.join(' ')} exited with status ${String(result.status)}`)
+  }
+}
+
+export function prepareUpstreamHost({ cacheArchive = false } = {}) {
+  applyUpstreamPatches()
+  checkUpstream()
+
+  const currentStamp = computeUpstreamHostStamp()
+  const cachedStamp = readCachedStamp()
+  const stampMatches = stampsEqual(currentStamp, cachedStamp)
+
+  if (stampMatches && findMissingOutputs().length === 0) {
+    if (cacheArchive && !existsSync(ARCHIVE_FILE)) {
+      const archivedCount = writeArchive()
+      console.log(`prepare-upstream-host: outputs ready, created archive (${archivedCount} entries)`)
+      return { mode: 'disk-hit-archived', archivedCount }
+    }
+    console.log('prepare-upstream-host: cache stamp matches and required outputs exist')
+    return { mode: 'disk-hit' }
+  }
+
+  if (cacheArchive && stampMatches && tryRestoreArchive()) {
+    console.log('prepare-upstream-host: restored upstream host outputs from archive')
+    return { mode: 'archive-hit' }
+  }
+
+  rmSync(STAMP_FILE, { force: true })
+  rmSync(ARCHIVE_FILE, { force: true })
+
+  runCorepackPnpm(['exec', 'tsx', 'scripts/compile-referenced-projects.ts', 'host-libraries'])
+  runCorepackPnpm(['--filter', '@deepseek-ai/dsh-typert-registry', 'run', 'bundle'])
+  runCorepackPnpm(['--filter', '@deepseek-ai/dsh-api-gateway', 'run', 'bundle'])
+  assertRequiredOutputs('cold-build')
+
+  mkdirSync(CACHE_DIR, { recursive: true })
+  writeFileSync(STAMP_FILE, `${JSON.stringify(currentStamp, null, 2)}\n`, 'utf8')
+  if (cacheArchive) {
+    const archivedCount = writeArchive()
+    console.log(`prepare-upstream-host: cold build complete and archived (${archivedCount} entries)`)
+    return { mode: 'cold-build-archived', archivedCount }
+  }
+  console.log('prepare-upstream-host: cold build complete')
+  return { mode: 'cold-build' }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  const cacheArchive = process.argv.includes('--cache-archive')
+  prepareUpstreamHost({ cacheArchive })
+}

@@ -154,6 +154,8 @@ function installOfficeNodePackages(runtimeRoot, manifest) {
       ...process.env,
       npm_config_userconfig: userConfig,
       npm_config_ignore_scripts: 'true',
+      npm_config_arch: manifest.arch,
+      npm_config_platform: manifest.platform,
     }
     execFileSync(
       node,
@@ -178,11 +180,46 @@ function installOfficeNodePackages(runtimeRoot, manifest) {
     rmSync(join(nodeModules, '.modules.yaml'), { force: true })
 
     const requiredModules = Object.keys(packManifest.dependencies)
-    const verifyCode = `const { createRequire } = require('node:module'); const req = createRequire(${JSON.stringify(join(nodeModules, '_probe.js'))}); for (const name of ${JSON.stringify(requiredModules)}) { req.resolve(name); }`
+    const verifyCode = [
+      `const { createRequire } = require('node:module');`,
+      `const req = createRequire(${JSON.stringify(join(nodeModules, '_probe.js'))});`,
+      `for (const name of ${JSON.stringify(requiredModules)}) { req.resolve(name); }`,
+      `if (${JSON.stringify(requiredModules)}.includes('sharp')) { req('sharp'); }`,
+    ].join(' ')
     execFileSync(node, ['-e', verifyCode], { stdio: 'inherit' })
     return requiredModules
   } finally {
     rmSync(stageDir, { recursive: true, force: true })
+  }
+}
+
+export function canExtendRuntimeOnHost(
+  manifest,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+) {
+  if (manifest.platform === hostPlatform && manifest.arch === hostArch) {
+    return { allowed: true, viaRosetta: false }
+  }
+  if (
+    hostPlatform === 'darwin' &&
+    hostArch === 'arm64' &&
+    manifest.platform === 'darwin' &&
+    manifest.arch === 'x64'
+  ) {
+    return { allowed: true, viaRosetta: true }
+  }
+  return { allowed: false, viaRosetta: false }
+}
+
+function assertRosettaAvailable() {
+  try {
+    execFileSync('/usr/bin/arch', ['-x86_64', '/usr/bin/true'], { stdio: 'pipe' })
+  } catch (cause) {
+    throw new Error(
+      'extend-primary-runtime: mac-x64 cross-extension on Apple Silicon requires Rosetta 2 (/usr/bin/arch -x86_64 /usr/bin/true failed)',
+      { cause },
+    )
   }
 }
 
@@ -192,13 +229,17 @@ export function extendPrimaryRuntime(runtimeRoot) {
     throw new Error(`extend-primary-runtime: missing ${runtimeJsonPath}`)
   }
   const manifest = JSON.parse(readFileSync(runtimeJsonPath, 'utf8'))
-  if (manifest.platform !== process.platform || manifest.arch !== process.arch) {
+  const capability = canExtendRuntimeOnHost(manifest)
+  if (!capability.allowed) {
     if (process.env.DSH_ALLOW_SKIP_CROSS_RUNTIME_EXTEND === '1') {
       return { skipped: true, reason: `cross-target ${manifest.platform}/${manifest.arch}` }
     }
     throw new Error(
       `extend-primary-runtime: cannot extend ${manifest.platform}/${manifest.arch} runtime on ${process.platform}/${process.arch} host without native runner (set DSH_ALLOW_SKIP_CROSS_RUNTIME_EXTEND=1 only for local non-release debugging)`,
     )
+  }
+  if (capability.viaRosetta) {
+    assertRosettaAvailable()
   }
 
   const installedPython = installExtraPythonPackages(runtimeRoot, manifest)

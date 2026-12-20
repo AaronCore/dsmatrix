@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { classifyChangedFiles } from './detect-ci-scope.mjs'
+import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
+import { assertMachOArch, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
+import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
+
+assert.deepEqual(
+  classifyChangedFiles(['docs/roadmap.md', 'AGENTS.md', 'README.md']),
+  {
+    docs_only: true,
+    run_server: false,
+    run_client_contracts: false,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 3,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['NOTICE']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_client_contracts: true,
+    run_upstream_lint: false,
+    run_desktop_package: true,
+    changed_count: 1,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['apps/server/src/main.ts', 'apps/console/style.css']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_client_contracts: false,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 2,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['src/pro/extension.ts', 'packages/knowledge-plugin/src/host/index.ts']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_client_contracts: true,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 2,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['src/pro/preload-addon.ts']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_client_contracts: true,
+    run_upstream_lint: false,
+    run_desktop_package: true,
+    changed_count: 1,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['upstream-patches/03-main-and-preload-pro-hooks.patch']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_client_contracts: true,
+    run_upstream_lint: true,
+    run_desktop_package: true,
+    changed_count: 1,
+  },
+)
+
+for (const fallbackScope of [
+  classifyChangedFiles([]),
+  classifyChangedFiles(['docs/roadmap.md'], { forceFull: true }),
+]) {
+  assert.equal(fallbackScope.docs_only, false)
+  assert.equal(fallbackScope.run_server, true)
+  assert.equal(fallbackScope.run_client_contracts, true)
+  assert.equal(fallbackScope.run_upstream_lint, true)
+  assert.equal(fallbackScope.run_desktop_package, true)
+}
+
+assert.deepEqual(canExtendRuntimeOnHost({ platform: 'darwin', arch: 'arm64' }, 'darwin', 'arm64'), {
+  allowed: true,
+  viaRosetta: false,
+})
+assert.deepEqual(canExtendRuntimeOnHost({ platform: 'darwin', arch: 'x64' }, 'darwin', 'arm64'), {
+  allowed: true,
+  viaRosetta: true,
+})
+assert.deepEqual(canExtendRuntimeOnHost({ platform: 'linux', arch: 'x64' }, 'darwin', 'arm64'), {
+  allowed: false,
+  viaRosetta: false,
+})
+assert.deepEqual(canExtendRuntimeOnHost({ platform: 'darwin', arch: 'arm64' }, 'darwin', 'x64'), {
+  allowed: false,
+  viaRosetta: false,
+})
+
+assert.equal(resolveSmokeTargetArch(['--target', 'mac-x64'], {}, 'arm64'), 'x64')
+assert.equal(resolveSmokeTargetArch(['--target=mac-arm64'], {}, 'x64'), 'arm64')
+assert.equal(resolveSmokeTargetArch([], { DSH_DESKTOP_TARGET_ARCH: 'x64' }, 'arm64'), 'x64')
+assert.equal(resolveSmokeTargetArch([], {}, 'arm64'), 'arm64')
+assert.throws(() => resolveSmokeTargetArch(['--target', 'win-x64'], {}, 'arm64'))
+assert.throws(() => resolveSmokeTargetArch(['--target'], {}, 'arm64'))
+
+assert.deepEqual(resolveSignatureTargetArgs(['--target', 'mac-x64'], {}, 'arm64'), {
+  targetArch: 'x64',
+  explicitPath: undefined,
+})
+assert.deepEqual(resolveSignatureTargetArgs(['--target=mac-x64', '/tmp/DSMatrix.app'], {}, 'arm64'), {
+  targetArch: 'x64',
+  explicitPath: '/tmp/DSMatrix.app',
+})
+assert.deepEqual(resolveSignatureTargetArgs([], { DSH_DESKTOP_TARGET_ARCH: 'x64' }, 'arm64'), {
+  targetArch: 'x64',
+  explicitPath: undefined,
+})
+assert.deepEqual(resolveSignatureTargetArgs(['--', '/tmp/DSMatrix.app'], {}, 'arm64'), {
+  targetArch: 'arm64',
+  explicitPath: '/tmp/DSMatrix.app',
+})
+assert.throws(() => resolveSignatureTargetArgs(['--target', 'linux-x64'], {}, 'arm64'))
+
+const work = mkdtempSync(join(tmpdir(), 'dsmatrix-ci-tooling-'))
+try {
+  const arm64Bin = join(work, 'arm64-bin')
+  const arm64Header = Buffer.alloc(32)
+  arm64Header.writeUInt32LE(0xfeedfacf, 0)
+  arm64Header.writeUInt32LE(0x0100000c, 4)
+  writeFileSync(arm64Bin, arm64Header)
+  assertMachOArch(arm64Bin, 'arm64')
+  assert.throws(() => assertMachOArch(arm64Bin, 'x64'), /Mach-O arch mismatch/u)
+
+  const x64Bin = join(work, 'x64-bin')
+  const x64Header = Buffer.alloc(32)
+  x64Header.writeUInt32LE(0xfeedfacf, 0)
+  x64Header.writeUInt32LE(0x01000007, 4)
+  writeFileSync(x64Bin, x64Header)
+  assertMachOArch(x64Bin, 'x64')
+  assert.throws(() => assertMachOArch(x64Bin, 'arm64'), /Mach-O arch mismatch/u)
+
+  const fatBin = join(work, 'fat-bin')
+  const fatHeader = Buffer.alloc(8 + 2 * 20)
+  fatHeader.writeUInt32BE(0xcafebabe, 0)
+  fatHeader.writeUInt32BE(2, 4)
+  fatHeader.writeUInt32BE(0x0100000c, 8)
+  fatHeader.writeUInt32BE(0x01000007, 28)
+  writeFileSync(fatBin, fatHeader)
+  assertMachOArch(fatBin, 'arm64')
+  assertMachOArch(fatBin, 'x64')
+} finally {
+  rmSync(work, { recursive: true, force: true })
+}
+
+console.log('✓ check-ci-tooling passed')

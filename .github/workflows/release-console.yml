@@ -12,8 +12,8 @@ on:
         type: string
 
 concurrency:
-  group: release-console-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-  cancel-in-progress: false
+  group: ${{ (contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') || contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') || contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha')) && 'release-console-prerelease' || format('release-console-stable-{0}', github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name) }}
+  cancel-in-progress: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') || contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') || contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha') }}
 
 permissions:
   contents: read
@@ -49,7 +49,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
-          fetch-depth: 0
+          fetch-depth: 1
           submodules: true
 
       - name: 安装 pnpm / Setup pnpm
@@ -60,6 +60,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: 校验 tag 并解析版本 / Validate tag and resolve version
         id: version
@@ -71,6 +72,7 @@ jobs:
             echo "无效的控制台版本 tag / Invalid console release tag: $RELEASE_TAG" >&2
             exit 1
           fi
+          git fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           if ! git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" >/dev/null; then
             echo "该引用不是已有 tag / Release ref is not an existing tag: $RELEASE_TAG" >&2
             exit 1
@@ -94,43 +96,37 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
-      - name: 安装依赖 / Install dependencies
+      - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: 类型检查与代码检查 / Typecheck and lint
-        run: |
-          pnpm run typecheck
-          pnpm run lint
-          pnpm run check:console-tokens
+      - name: 准备 Linux 图形测试环境 / Prepare Linux display
+        shell: bash
+        run: bash scripts/setup-linux-ci.sh
 
-      - name: 验证协议、SQLite 服务端与控制台 / Verify protocol, SQLite server and console
+      - name: 并行校验静态门禁、SQLite 服务端与控制台 / Verify static, SQLite server and console
         run: |
-          pnpm run check:protocol
-          if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a pnpm run check:console
-          else
-            pnpm run check:console
-          fi
-          pnpm run check:server
-          pnpm run check:gateway
-          pnpm run check:mcp-gateway
-          pnpm run check:market
-          pnpm run check:oidc
-          pnpm run check:directory
+          node scripts/run-ci-checks.mjs --suite static
+          node scripts/run-ci-checks.mjs --suite server
 
-      - name: 验证 PostgreSQL 服务端 / Verify server on PostgreSQL
+      - name: 批量创建隔离测试数据库 / Create isolated check databases
         run: |
-          for db in server server_migrate gateway mcp_gateway market office_catalog preset_catalog oidc directory_feishu directory_dingtalk directory_wecom; do
-            psql -h 127.0.0.1 -U dsmatrix -d dsmatrix -c "CREATE DATABASE check_$db"
-          done
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_server DSMATRIX_CHECK_MIGRATE_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_server_migrate pnpm run check:server
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_gateway pnpm run check:gateway
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_mcp_gateway pnpm run check:mcp-gateway
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_market node scripts/check-market.mjs
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_office_catalog pnpm run check:office-catalog
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_preset_catalog pnpm run check:preset-catalog
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_oidc pnpm run check:oidc
-          DSMATRIX_CHECK_DATABASE_URL=postgres://dsmatrix:dsmatrix@127.0.0.1:5432/check_directory pnpm run check:directory
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U dsmatrix -d dsmatrix <<'SQL'
+          CREATE DATABASE check_server;
+          CREATE DATABASE check_server_migrate;
+          CREATE DATABASE check_gateway;
+          CREATE DATABASE check_mcp_gateway;
+          CREATE DATABASE check_market;
+          CREATE DATABASE check_office_catalog;
+          CREATE DATABASE check_preset_catalog;
+          CREATE DATABASE check_oidc;
+          CREATE DATABASE check_directory_feishu;
+          CREATE DATABASE check_directory_dingtalk;
+          CREATE DATABASE check_directory_wecom;
+          CREATE DATABASE check_knowledge;
+          SQL
+
+      - name: 并行验证 PostgreSQL 服务端 / Verify server on PostgreSQL
+        run: node scripts/run-ci-checks.mjs --suite postgres
 
   docker:
     name: 构建并推送服务端镜像 / Build & push server Docker image
@@ -151,6 +147,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 1
+          submodules: false
 
       - name: 登录 GHCR / Login to GHCR
         shell: bash
@@ -195,6 +193,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 1
+          submodules: false
           sparse-checkout: |
             apps/console/CHANGELOG.md
             scripts/write-console-release-notes.mjs
