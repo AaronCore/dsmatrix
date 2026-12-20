@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2.0.4-rc.2] - 2026-12-20
+
+- **修复桌面 preload 打包**：移除 `node:module` 在 Electron preload bundle 中的裸导入，改用 Electron preload 已提供的全局模块加载入口，修复 Linux、Windows 和 macOS 桌面构建阶段的 desktop bundle 失败。
+
 ## [2.0.4-rc.1] - 2026-12-20
 
 - **内置运行时与插件市场升级**：上游 DeepSeek Harness 更新至 `dsh-v0.3.0-rc.4`，内置 DSH Market Pro 更新至 `1.29.1`，同步更新 macOS CUA helper 与完整性校验。

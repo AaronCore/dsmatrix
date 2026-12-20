@@ -507,20 +507,19 @@ diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
 diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
 --- a/apps/desktop/src/preload-app.ts
 +++ b/apps/desktop/src/preload-app.ts
-@@ -1,11 +1,10 @@
+@@ -1,11 +1,9 @@
  import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
  /** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
 
 -import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
  import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
  import { contextBridge, ipcRenderer, webUtils } from 'electron'
-+import { createRequire } from 'node:module'
  import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
 -import { PLATFORM_IPC } from './platform-ipc.ts'
  import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
  import { syncNativeTheme } from './preload-theme.ts'
  import { syncWindowsAppearance } from './preload-windows.ts'
-@@ -68,16 +67,6 @@
+@@ -68,16 +66,6 @@
      },
      textures: createSharedTextureClientExport(ipcRenderer),
      updates: {
@@ -537,7 +536,7 @@ diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
        status: () => ipcRenderer.invoke(DESKTOP_IPC.updatesStatus) as Promise<DesktopUpdatePresentation>,
        open: () => ipcRenderer.invoke(DESKTOP_IPC.updatesOpen) as Promise<void>,
        subscribe(listener) {
-@@ -121,11 +110,6 @@
+@@ -121,11 +109,6 @@
      ready: () => ipcRenderer.invoke(DESKTOP_IPC.boot) as Promise<unknown>,
      failed: (message: string) => ipcRenderer.invoke(DESKTOP_IPC.bootFailed, message) as Promise<void>,
    })
@@ -549,13 +548,14 @@ diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
  }
 
  markDocumentPlatform()
-@@ -133,6 +117,13 @@
+@@ -133,6 +116,14 @@
  syncNativeTheme()
  // Main-process IPC also verifies the owning window and top frame.
  contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
 +if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
 +  try {
-+    (createRequire(import.meta.url)('./pro-preload.cjs') as { installProPreload?: () => void }).installProPreload?.()
++    const preloadRequire = (globalThis as unknown as { require?: (path: string) => unknown }).require
++    ;(preloadRequire?.('./pro-preload.cjs') as { installProPreload?: () => void } | undefined)?.installProPreload?.()
 +  } catch (error) {
 +    if ((error as { code?: unknown }).code !== 'MODULE_NOT_FOUND') throw error
 +  }
