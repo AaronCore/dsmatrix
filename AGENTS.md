@@ -1,0 +1,32 @@
+# AGENTS.md
+
+DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；架构背景与开发流程见 [docs/adr/](docs/adr/) 与 [docs/development.zh.md](docs/development.zh.md)。
+
+## 1. 上游独立性与“一切皆插件”原则
+
+- **只读子模块与最小补丁（`readonly-submodule-no-upstream-pr`）**：现有 7 份桌面外壳补丁受 `upstream-patches/patch-manifest.json` 预算管控。跨端业务与 Agent 运行时能力统一通过标准 Cordis 插件或 CLI `--profile <name> --patch <overlay.yml>` 实现；仅当能力位于 Cordis 加载前、构建打包期或纯桌面操作系统原生层（托盘、防休眠、全局热键、系统权限）且插件层不可达时，说明原因并经确认后可在 `patch-manifest.json` 预算下做最小化壳层钩子或桌面专属 `PRO_IPC` 变更。
+- **优先复用上游 `packages/` 与 Cordis 服务接口**：涉及 `ctx.typert` / `ctx.remote`、`ctx.connection.authentication`、`ctx.deviceHub`、`ctx.tools.guard`、`ctx.sessionTelemetry`、`ctx.schedule`、`ctx.approval`、`ctx.computerUse`、`ctx.browserUse`、`ctx.execHosts`、`tool-present` 等能力时，优先通过标准 Cordis 插件（参考 `packages/knowledge-plugin/`）组合接入。
+- **运行时自包含与多端面隔离（`pnpm run check:architecture`、`pnpm run upstream:check`）**：插件构建产物保持自包含、运行时通过 `ctx` 服务契约交互，`src/pro/` 与插件 Host 运行时源码不静态耦合 `@deepseek-ai/*` 内部模块；允许在契约集成测试中加载上游真实 Loader 与类型做对齐，若需内联打包轻量工具库须同步更新边界检查规则。纯 Node 层（`src/pro/enterprise/`、`packages/*`）禁止引用 `electron`；浏览器层（`client/`）禁止引用 `node:*` 与 `electron`。
+- **跟随上游升级**：更新子模块后依次执行上游依赖安装、`pnpm run upstream:apply && pnpm run upstream:check`、`.github/workflows/ci.yml` 中的上游构建步骤，以及本仓构建与全套 `check:*` 真实 Loader 集成测试。
+
+## 2. 仓库结构与本机同级关联项目
+
+- **单包双模式与解耦发布**：客户端支持个人模式（`~/.dsmatrix/dsh`）与企业模式（`~/.dsmatrix/enterprise/dsh`）；桌面客户端（`v*`）与管理控制台/服务端（`console-v*`，`apps/console` 与 `apps/server` 版本号保持一致）独立发布，新增 `DesiredState` 字段须经 `packages/protocol` 的 `PROTOCOL_VERSION` 与 `ComposeCapabilities` 能力门控下发。
+- **本机父目录 `../` 关联项目（只读检索对照）**：`../deepseek-harness`（上游独立源码仓）、`../dsmatrix-web`（`https://dsmatrix.app` 官方网站，版本里程碑、包名或视觉变更时评估同步）、`../dsh-market-pro`（个人模式内置市场插件）、`../awesome-dsh-plugin-pro` 与 `../dsh-market-pro-web`（精选插件目录订阅源与市场站点）。
+- **自包含约束**：本仓源码、脚本、配置与文档禁止硬编码 `../` 跨仓路径或本机绝对路径。
+
+## 3. 统一前端与 UI 设计规范
+
+- **统一设计风格**：插件浏览器端（`client/`）、管理控制台（`apps/console/`）与宿主扩展壳页（`src/pro/shell-pages/`）统一遵循 [docs/ui-design-guide.md](docs/ui-design-guide.md) 的视觉规范与 `--dsw-*` 语义令牌（颜色仅用 `--dsw-alias-*`，禁止硬编码色值及明暗主题选择器；`:hover` 置于 `@media (hover: hover)` 内；功能字重 `<= 500`；`0.5px` 描边；全量文案提供 `zh`/`en` 双语）。
+- **组件库与样式策略**：禁止引入自带成套视觉主题的第三方组件框架（如 AntD、MUI、Tailwind），无样式功能性前端库（如远程桌面画布、虚拟滚动、图表引擎）按需评估引入；插件端优先复用宿主 `@deepseek-ai/dsh-client-ui-primitives` 并允许通过内联 CSS 自定义属性传递动态数值；控制台 `apps/console/tokens.css` 须与 `src/pro/shell-pages/tokens.ts` 的 `hostTokensCss()` 保持一致（`pnpm run check:console-tokens`），并遵守 `style-src 'self'` CSP（禁止 HTML 内联 `style` 属性）。
+
+## 4. 已知边界、存储与安全约束
+
+- **不做正式商业代码签名与公证**：不做 Apple Developer ID / Notarization 公证及 Windows 商业代码签名（禁止引入依赖官方公证或 `hardenedRuntime: true` 的设计假设）。macOS 打包须保持 `DSH_DESKTOP_UNSIGNED=1`、`scripts/mac-signing-cert.sha1` 固定自签名指纹（保留 TCC 目录授权）及 `mac.signIgnore`（保护内嵌预公证 `DSH Computer Use.app` 封条）。
+- **可移植数据库（[ADR-0005](docs/adr/0005-portable-storage-tenant-id.md)）**：`apps/server/src/migrations.ts` 仅追加新迁移；租户域业务表均包含 `tenant_id`（平台级全局表除外）。基础 Schema 与常规查询保持 PostgreSQL 与 SQLite 可移植子集（`BIGINT` 毫秒时间戳、`INTEGER` 0/1 布尔值、JSON 文本列）；高并发队列锁、全文/向量索引等引擎专有能力允许在 `apps/server/src/db.ts` 存储层按方言封装等价双实现。
+- **安全管控（[ADR-0003](docs/adr/0003-signatures-and-device-proof.md)、[ADR-0004](docs/adr/0004-hard-and-soft-controls.md)）**：真实模型与远程 MCP 上游密钥加密留存服务端网关，按单设备/单节点签发 `sk-dsmatrix-*` 密钥；端侧凭据保护、插件策略 HMAC、工作区 `realpathSync` 围栏与 SVG 清洗均执行 fail-closed 默认拒绝；管理变更与拦截事件写入哈希链审计（`apps/server/src/audit.ts`）。
+
+## 5. 构建、测试与提交门禁
+
+- **模块与测试策略**：全仓 ESM（本地相对导入保留 `.ts` 后缀）；自有模块、数据库与 Loader 树禁用函数/对象级 Mock，统一在真实进程、真实 SQLite / PostgreSQL（`DSMATRIX_CHECK_DATABASE_URL`）、真实 Loader 树与 Playwright 环境联调；外部第三方云服务（IM、IdP、上游模型）与异常注入通过本地真实 HTTP 协议桩服务验证。
+- **分层验证与提交**：日常修改按改动面运行对应最小充分检查集（如定向 `oxlint` 与对应 `pnpm run check:*`，清单见 `package.json`）；跨层变更、升级上游或发版前执行 `pnpm run upstream:check && pnpm run build && pnpm run typecheck && pnpm run lint && pnpm run check:identity && pnpm run check:architecture` 及受影响模块全量检查。Git 提交须带 DCO 尾注（`git commit -s`，经 `pnpm run check:dco` 校验）。
