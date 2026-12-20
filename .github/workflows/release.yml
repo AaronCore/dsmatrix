@@ -89,6 +89,13 @@ jobs:
           COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
         run: corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
 
+      - name: 构建知识库运行时依赖 / Build knowledge runtime dependencies
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
+
       - name: 校验客户端身份指纹 / Verify client identity fingerprint
         run: pnpm run check:identity
 

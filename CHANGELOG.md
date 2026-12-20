@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2.0.4-rc.4] - 2026-12-20
+
+- **修复知识库插件运行时构建**：在 CI 和 Release 中显式构建 Typert Registry 运行时，确保知识库插件集成检查能够加载上游 Host 依赖。
+
 ## [2.0.4-rc.3] - 2026-12-20
 
 - **修复 preload smoke 检查**：保留 `pro:connection:get-status` 桥接标记，确保打包后的 Electron preload 能被桌面冒烟检查识别。
