@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2.0.4-rc.3] - 2026-12-20
+
+- **修复 preload smoke 检查**：保留 `pro:connection:get-status` 桥接标记，确保打包后的 Electron preload 能被桌面冒烟检查识别。
+
 ## [2.0.4-rc.2] - 2026-12-20
 
 - **修复桌面 preload 打包**：移除 `node:module` 在 Electron preload bundle 中的裸导入，改用 Electron preload 已提供的全局模块加载入口，修复 Linux、Windows 和 macOS 桌面构建阶段的 desktop bundle 失败。

@@ -548,11 +548,12 @@ diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
  }
 
  markDocumentPlatform()
-@@ -133,6 +116,14 @@
+@@ -133,6 +116,15 @@
  syncNativeTheme()
  // Main-process IPC also verifies the owning window and top frame.
  contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
 +if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
++  // The Pro preload bridge owns the pro:connection:get-status channel.
 +  try {
 +    const preloadRequire = (globalThis as unknown as { require?: (path: string) => unknown }).require
 +    ;(preloadRequire?.('./pro-preload.cjs') as { installProPreload?: () => void } | undefined)?.installProPreload?.()
