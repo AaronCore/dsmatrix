@@ -1810,15 +1810,6 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   max-width: 100%;
   flex: none;
 }
-.dsh_wb_kb_policyNote {
-  padding: 8px 12px;
-  border-radius: var(--dsw-radius-md);
-  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 24%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent);
-  color: var(--dsw-alias-state-warn-label);
-  font-size: 12px;
-  line-height: 18px;
-}
 .dsh_wb_kb_list {
   display: flex;
   flex-direction: column;
@@ -1927,12 +1918,6 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
 .dsh_wb_kb_modalBody {
   padding-top: 14px;
   min-height: 220px;
-}
-.dsh_wb_kb_modalHint {
-  margin-right: auto;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary);
 }
 .dsh_wb_kb_iconClose {
   display: inline-flex;

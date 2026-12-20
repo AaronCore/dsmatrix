@@ -413,6 +413,8 @@ export function EnterpriseClientSettingsTab({
   const [signOutModalOpen, setSignOutModalOpen] = useState(false)
   const [section, setSection] = useState<'all' | 'general' | 'runtime' | 'updates'>('all')
   const chinese = isChinese()
+  const releaseNotes = update?.info?.notes ?? ''
+  const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
 
   if (status === null) {
     return <div className="dsh_wb_settingsInner"><div className="dsh_wb_empty">Loading…</div></div>
@@ -548,8 +550,30 @@ export function EnterpriseClientSettingsTab({
                   )}
                 </div>
               </div>
+              {update?.phase === 'downloading' && (
+                <div className="dsh_wb_progressTrack">
+                  <div
+                    className="dsh_wb_progressFill"
+                    style={{ width: `${Math.max(4, Math.min(100, Math.round(update.progress?.percent ?? 0)))}%` }}
+                  />
+                </div>
+              )}
               {updateText !== '' && (
                 <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
+              )}
+              {releaseNotesMarkup.__html !== '' && (
+                <section>
+                  <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
+                    {t('set.update.notes')}
+                  </h3>
+                  <div
+                    className="dsh_wb_updateNotes"
+                    role="region"
+                    aria-labelledby="dsh-wb-update-notes-title"
+                    tabIndex={0}
+                    dangerouslySetInnerHTML={releaseNotesMarkup}
+                  />
+                </section>
               )}
             </div>
           </div>

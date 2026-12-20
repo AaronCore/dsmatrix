@@ -6,12 +6,13 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from 'node:fs'
+import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, watch, type FSWatcher } from 'node:fs'
 import { open, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import {
   normalizePosixPath,
+  type KnowledgeAttachmentRef,
   type KnowledgeDocumentDownload,
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
@@ -147,7 +148,6 @@ export interface DesiredSpaceSummary {
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
-  allowDownload?: boolean
   manifestRevision?: number
   manifestHash?: string
   maintainPrefixes?: string[]
@@ -539,7 +539,6 @@ export class KnowledgeSyncEngine {
         syncPolicy: space.syncPolicy,
         subscribed: space.subscribed,
         ...(space.allowContributions !== undefined ? { allowContributions: space.allowContributions } : {}),
-        allowDownload: space.allowDownload ?? true,
         ...(space.manifestRevision !== undefined ? { manifestRevision: space.manifestRevision } : {}),
         ...(space.manifestHash !== undefined ? { manifestHash: space.manifestHash } : {}),
         ...(space.maintainPrefixes !== undefined ? { maintainPrefixes: space.maintainPrefixes } : {}),
@@ -581,6 +580,223 @@ export class KnowledgeSyncEngine {
     }
     ensureSafeParentDirectories(root, target, false)
     return target
+  }
+
+  private async pruneUntrackedSpaceFiles(
+    slug: string,
+    expectedRelPaths: ReadonlySet<string>,
+  ): Promise<{ locked: string[]; failed: string[]; firstError?: string }> {
+    const locked: string[] = []
+    const failed: string[] = []
+    let firstError: string | undefined
+    if (!isValidSlug(slug)) return { locked, failed }
+    const base = resolve(this.knowledgeDir)
+    const spaceRoot = resolve(base, slug)
+    if (!isInsideDir(base, spaceRoot)) return { locked, failed }
+    let rootInfo
+    try {
+      rootInfo = lstatSync(spaceRoot)
+    } catch {
+      return { locked, failed }
+    }
+    if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return { locked, failed }
+
+    const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
+    const normalizedExpected = new Set(
+      caseInsensitive ? [...expectedRelPaths].map(p => p.toLowerCase()) : expectedRelPaths,
+    )
+    const ensureParentWritable = (parentDir: string): void => {
+      if (parentDir !== spaceRoot && !isInsideDir(spaceRoot, parentDir)) return
+      try {
+        if (!lstatSync(parentDir).isSymbolicLink()) chmodSync(parentDir, 0o755)
+      } catch {
+        // Best-effort permission recovery before retrying removal.
+      }
+    }
+    const removeSymlinkEntry = (fullPath: string): void => {
+      try {
+        rmSync(fullPath, { force: true })
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES')) {
+          rmdirSync(fullPath)
+          return
+        }
+        throw error
+      }
+    }
+
+    const walk = async (dir: string): Promise<void> => {
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch (error) {
+        let finalError: unknown = error
+        const code = (error as { code?: unknown } | null)?.code
+        if (dir !== spaceRoot && (code === 'EACCES' || code === 'EPERM')) {
+          ensureParentWritable(dir)
+          try {
+            entries = readdirSync(dir, { withFileTypes: true })
+          } catch (retryError) {
+            finalError = retryError
+          }
+        }
+        if (entries === undefined) {
+          const rel = normalizePosixPath(relative(spaceRoot, dir)) || '.'
+          if (isLockError(finalError)) locked.push(rel)
+          else {
+            failed.push(rel)
+            firstError ??= finalError instanceof Error ? finalError.message : String(finalError)
+          }
+          return
+        }
+      }
+      for (const entry of entries) {
+        const fullPath = join(dir, entry.name)
+        const relPath = normalizePosixPath(relative(spaceRoot, fullPath))
+        let info
+        try {
+          info = lstatSync(fullPath)
+        } catch (error) {
+          if ((error as { code?: string }).code === 'ENOENT') continue
+          if (isLockError(error)) locked.push(relPath)
+          else {
+            failed.push(relPath)
+            firstError ??= error instanceof Error ? error.message : String(error)
+          }
+          continue
+        }
+        if (info.isSymbolicLink()) {
+          try {
+            removeSymlinkEntry(fullPath)
+          } catch (error) {
+            let finalError: unknown = error
+            const code = (error as { code?: unknown } | null)?.code
+            if (code === 'EACCES' || code === 'EPERM') {
+              ensureParentWritable(dir)
+              try {
+                removeSymlinkEntry(fullPath)
+                continue
+              } catch (retryError) {
+                finalError = retryError
+              }
+            }
+            if (isLockError(finalError)) locked.push(relPath)
+            else {
+              failed.push(relPath)
+              firstError ??= finalError instanceof Error ? finalError.message : String(finalError)
+            }
+          }
+          continue
+        }
+        if (info.isDirectory()) {
+          await walk(fullPath)
+          try {
+            if (readdirSync(fullPath).length === 0) {
+              try {
+                rmdirSync(fullPath)
+              } catch (error) {
+                const code = (error as { code?: unknown } | null)?.code
+                if (code === 'EACCES' || code === 'EPERM') {
+                  ensureParentWritable(dir)
+                  rmdirSync(fullPath)
+                } else {
+                  throw error
+                }
+              }
+            }
+          } catch (error) {
+            const code = (error as { code?: string }).code
+            if (code === 'ENOENT' || code === 'ENOTEMPTY' || code === 'EEXIST') continue
+            if (isLockError(error)) locked.push(relPath)
+            else {
+              failed.push(relPath)
+              firstError ??= error instanceof Error ? error.message : String(error)
+            }
+          }
+          continue
+        }
+        const matchKey = caseInsensitive ? relPath.toLowerCase() : relPath
+        if (!normalizedExpected.has(matchKey)) {
+          try {
+            await makeWritableAndRemove(fullPath)
+          } catch (error) {
+            let finalError: unknown = error
+            const code = (error as { code?: unknown } | null)?.code
+            if (code === 'EACCES' || code === 'EPERM') {
+              ensureParentWritable(dir)
+              try {
+                await makeWritableAndRemove(fullPath)
+                continue
+              } catch (retryError) {
+                finalError = retryError
+              }
+            }
+            if (isLockError(finalError)) locked.push(relPath)
+            else {
+              failed.push(relPath)
+              firstError ??= finalError instanceof Error ? finalError.message : String(finalError)
+            }
+          }
+        }
+      }
+    }
+
+    await walk(spaceRoot)
+    return { locked, failed, ...(firstError !== undefined ? { firstError } : {}) }
+  }
+
+  getAttachmentSignatures(items: ReadonlyArray<KnowledgeAttachmentRef>): Map<string, string> {
+    const out = new Map<string, string>()
+    if (items.length === 0) return out
+    const ledger = this.readLedgerSync()
+    const spaceFilesCache = new Map<string, LedgerFileEntry[]>()
+    const getSortedFiles = (spaceId: string): LedgerFileEntry[] | undefined => {
+      const cached = spaceFilesCache.get(spaceId)
+      if (cached !== undefined) return cached
+      const space = ledger.spaces[spaceId]
+      if (space === undefined) return undefined
+      const sorted = Object.values(space.files).sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+      spaceFilesCache.set(spaceId, sorted)
+      return sorted
+    }
+    for (const item of items) {
+      const key = `${item.spaceId}\0${item.kind}\0${item.relPath}`
+      const space = ledger.spaces[item.spaceId]
+      if (space === undefined) continue
+      if (item.kind === 'file') {
+        const file = space.files[item.relPath]
+        if (file !== undefined) out.set(key, `v${file.version}:${file.sha256}`)
+        continue
+      }
+      const sortedFiles = getSortedFiles(item.spaceId)
+      if (sortedFiles === undefined) continue
+      if (item.kind === 'space') {
+        if (sortedFiles.length === 0) {
+          out.set(key, '')
+          continue
+        }
+        const hash = createHash('sha256')
+        for (const file of sortedFiles) hash.update(`${file.relPath}:${file.version}:${file.sha256}\n`)
+        out.set(key, hash.digest('hex'))
+        continue
+      }
+      const dirPrefix = normalizePosixPath(item.relPath).replace(/^\/+|\/+$/g, '')
+      const matched = sortedFiles.filter(file => dirPrefix === '' || file.relPath.startsWith(dirPrefix + '/'))
+      if (matched.length === 0) {
+        out.set(key, '')
+        continue
+      }
+      const hash = createHash('sha256')
+      for (const file of matched) hash.update(`${file.relPath}:${file.version}:${file.sha256}\n`)
+      out.set(key, hash.digest('hex'))
+    }
+    return out
+  }
+
+  getAttachmentSignature(item: KnowledgeAttachmentRef): string | undefined {
+    const key = `${item.spaceId}\0${item.kind}\0${item.relPath}`
+    return this.getAttachmentSignatures([item]).get(key)
   }
 
   private removeSpaceDirectory(slug: string): boolean {
@@ -741,7 +957,7 @@ export class KnowledgeSyncEngine {
     this.snapshot = { ...this.snapshot, syncing: true }
     const desired = this.refreshSpacesFromDesired()
     const ledger = this.readLedgerSync()
-    const activeIds = new Set(desired.filter(s => isValidSlug(s.slug) && s.allowDownload !== false && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
+    const activeIds = new Set(desired.filter(s => isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
     let sawAuthError = false
     let sawLockedSpace = false
 
@@ -768,7 +984,7 @@ export class KnowledgeSyncEngine {
         }
         if (!activeIds.has(space.id)) {
           this.updateSpaceState(space.id, {
-            status: space.allowDownload === false ? 'synced' : 'idle',
+            status: 'idle',
             fileCount: 0,
             totalBytes: 0,
             syncedFiles: 0,
@@ -829,17 +1045,19 @@ export class KnowledgeSyncEngine {
             }
           }
           if (led.manifestHash !== '') {
+            const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set(Object.keys(led.files)))
+            const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
             const files = Object.values(led.files)
             const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
             totalLocalBytes += spaceBytes
-            if (lockedFiles.length > 0) sawLockedSpace = true
+            if (mergedLocked.length > 0) sawLockedSpace = true
             this.updateSpaceState(space.id, {
-              status: lockedFiles.length > 0 ? 'locked' : 'synced',
+              status: pruned.failed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced'),
               fileCount: files.length,
-              syncedFiles: files.length - lockedFiles.length,
+              syncedFiles: Math.max(0, files.length - lockedFiles.length),
               totalBytes: spaceBytes,
-              lockedFiles: lockedFiles.length > 0 ? lockedFiles : undefined,
-              lastError: undefined,
+              lockedFiles: mergedLocked.length > 0 ? mergedLocked : undefined,
+              lastError: pruned.firstError,
             })
             await this.writeLedgerAtomic(ledger)
             continue
@@ -975,15 +1193,20 @@ export class KnowledgeSyncEngine {
             }
           }
         })
-        if (authFailed) break
+        if (authFailed || abort.signal.aborted || this.disposed) break
 
-        const clean = lockedFiles.length === 0 && failedFiles.length === 0 && quotaSkippedFiles.length === 0 && nextPendingDeletes.length === 0
-        if (lockedFiles.length > 0 || nextPendingDeletes.length > 0) sawLockedSpace = true
+        const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set([...desiredPaths, ...nextPendingDeletes]))
+        const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
+        const mergedFailed = [...new Set([...failedFiles, ...pruned.failed])]
+        if (pruned.firstError !== undefined) firstError ??= pruned.firstError
+
+        const docsClean = lockedFiles.length === 0 && failedFiles.length === 0 && quotaSkippedFiles.length === 0 && nextPendingDeletes.length === 0
+        if (mergedLocked.length > 0 || nextPendingDeletes.length > 0) sawLockedSpace = true
         ledger.spaces[space.id] = {
           id: space.id,
           slug: space.slug,
           manifestRevision: manifest.manifestRevision,
-          manifestHash: clean ? manifest.manifestHash : '',
+          manifestHash: docsClean ? manifest.manifestHash : '',
           files: nextFiles,
           ...(nextPendingDeletes.length > 0 ? { pendingDeletes: nextPendingDeletes } : {}),
         }
@@ -991,9 +1214,9 @@ export class KnowledgeSyncEngine {
         const syncedList = Object.values(nextFiles)
         const spaceBytes = syncedList.reduce((s, f) => s + f.sizeBytes, 0)
         totalLocalBytes += spaceBytes
-        const nextStatus: KnowledgeSpaceState['status'] = failedFiles.length > 0 || quotaSkippedFiles.length > 0
+        const nextStatus: KnowledgeSpaceState['status'] = mergedFailed.length > 0 || quotaSkippedFiles.length > 0
           ? 'error'
-          : lockedFiles.length > 0
+          : mergedLocked.length > 0
             ? 'locked'
             : 'synced'
         this.updateSpaceState(space.id, {
@@ -1003,7 +1226,7 @@ export class KnowledgeSyncEngine {
           fileCount: manifest.documents.length,
           syncedFiles: syncedList.length,
           totalBytes: spaceBytes,
-          lockedFiles: lockedFiles.length > 0 ? lockedFiles : undefined,
+          lockedFiles: mergedLocked.length > 0 ? mergedLocked : undefined,
           lastError: firstError,
         })
       }
@@ -1039,8 +1262,6 @@ export class KnowledgeSyncEngine {
   }
 
   listEntries(spaceId: string, prefix = ''): KnowledgeEntryItem[] {
-    const state = this.snapshot.spaces.find(s => s.id === spaceId)
-    if (state?.allowDownload === false) return []
     const ledger = this.readLedgerSync()
     const space = ledger.spaces[spaceId]
     if (space === undefined) return []
@@ -1087,11 +1308,9 @@ export class KnowledgeSyncEngine {
 
   searchFiles(query: string, limit = 50): KnowledgeEntryItem[] {
     const ledger = this.readLedgerSync()
-    const blockedIds = new Set(this.snapshot.spaces.filter(s => s.allowDownload === false).map(s => s.id))
     const q = query.trim().toLowerCase()
     const out: KnowledgeEntryItem[] = []
     for (const space of Object.values(ledger.spaces)) {
-      if (blockedIds.has(space.id)) continue
       for (const file of Object.values(space.files)) {
         const haystack = (space.slug + '/' + file.relPath).toLowerCase()
         if (q !== '' && !haystack.includes(q)) continue
@@ -1219,56 +1438,6 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  private async resolveLiveAllowDownload(space: KnowledgeSpaceState, signal?: AbortSignal): Promise<boolean> {
-    if (signal?.aborted) {
-      throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
-    }
-    let token: string | undefined
-    try {
-      token = await this.resolveToken(this.credentialName)
-    } catch {
-      token = undefined
-    }
-    if (token === undefined || token === '') return false
-    try {
-      const res = await this.fetchWithAuth('/v1/knowledge/spaces', { method: 'GET' }, signal)
-      if (res.ok) {
-        const payload = await res.json() as { spaces?: Array<{ id?: string; allowDownload?: unknown }> }
-        const remoteSpace = (payload.spaces ?? []).find(item => item.id === space.id)
-        if (remoteSpace === undefined) {
-          throw new Error('kb_forbidden')
-        }
-        const allowed = remoteSpace.allowDownload !== false
-        if (space.allowDownload !== allowed) {
-          this.snapshot = {
-            ...this.snapshot,
-            spaces: this.snapshot.spaces.map(item => (item.id === space.id ? { ...item, allowDownload: allowed } : item)),
-          }
-          this.emit()
-        }
-        if (!allowed) {
-          const ledger = this.readLedgerSync()
-          const led = ledger.spaces[space.id]
-          if (led !== undefined) {
-            if (this.removeSpaceDirectory(led.slug)) {
-              Reflect.deleteProperty(ledger.spaces, space.id)
-              await this.writeLedgerAtomic(ledger).catch(() => undefined)
-            }
-          }
-        }
-        return allowed
-      }
-      if (res.status === 401 || res.status === 403) {
-        throw new Error('kb_forbidden')
-      }
-      return false
-    } catch (error) {
-      if (signal?.aborted) throw error
-      if (error instanceof Error && (error.message === 'kb_forbidden' || error.name === 'AbortError')) throw error
-      return false
-    }
-  }
-
   async listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<KnowledgeDocumentItem[]> {
     const space = this.snapshot.spaces.find(s => s.id === spaceId)
     if (space === undefined) throw new Error('kb_forbidden')
@@ -1295,7 +1464,6 @@ export class KnowledgeSyncEngine {
       if (error instanceof Error && error.name === 'AbortError') throw error
       const status = (error as { status?: number }).status
       if (status === 401 || status === 403) throw error
-      if (space.allowDownload === false) throw error
       const ledSpace = this.readLedgerSync().spaces[spaceId]
       if (ledSpace !== undefined && Object.keys(ledSpace.files).length > 0) {
         return Object.values(ledSpace.files)
@@ -1328,7 +1496,7 @@ export class KnowledgeSyncEngine {
     const ledger = this.readLedgerSync()
     const ledSpace = ledger.spaces[space.id]
     const ledFile = ledSpace !== undefined ? ledSpace.files[relPath] : undefined
-    if (ledFile !== undefined && space.allowDownload !== false) {
+    if (ledFile !== undefined) {
       const meta: PreviewErrorMeta = { mimeType: ledFile.mimeType, sizeBytes: ledFile.sizeBytes, version: ledFile.version }
       if (ledFile.sizeBytes > maxBytes) {
         throw createTooLargeError(meta)
@@ -1388,8 +1556,6 @@ export class KnowledgeSyncEngine {
     const fileName = relPath.split('/').at(-1) ?? relPath
     const dot = fileName.lastIndexOf('.')
     const ext = dot >= 0 ? fileName.slice(dot).toLowerCase() : ''
-    const allowDownload = await this.resolveLiveAllowDownload(space, signal)
-
     const ledgerEntry = this.readLedgerSync().spaces[spaceId]?.files[relPath]
     const buildUnsupported = (mimeType: string, sizeBytes: number, version: number | undefined, reason: 'too_large' | 'binary'): KnowledgeDocumentPreview => ({
       kind: 'unsupported',
@@ -1399,7 +1565,6 @@ export class KnowledgeSyncEngine {
       sizeBytes,
       ...(version !== undefined ? { version } : {}),
       reason,
-      allowDownload,
     })
     const metaFromError = (error: unknown, fallbackMime: string): { mimeType: string; sizeBytes: number; version?: number } => {
       const meta = (error as { meta?: PreviewErrorMeta }).meta
@@ -1424,7 +1589,6 @@ export class KnowledgeSyncEngine {
           sizeBytes: meta.sizeBytes,
           ...(meta.version !== undefined ? { version: meta.version } : {}),
           dataUrl: `data:application/pdf;base64,${bytes.toString('base64')}`,
-          allowDownload,
         }
       } catch (error) {
         if (error instanceof Error && error.message === 'kb_file_too_large') {
@@ -1450,7 +1614,6 @@ export class KnowledgeSyncEngine {
           sizeBytes: meta.sizeBytes,
           ...(meta.version !== undefined ? { version: meta.version } : {}),
           dataUrl: `data:${imageMime};base64,${bytes.toString('base64')}`,
-          allowDownload,
         }
       } catch (error) {
         if (error instanceof Error && error.message === 'kb_file_too_large') {
@@ -1478,7 +1641,6 @@ export class KnowledgeSyncEngine {
           sizeBytes: meta.sizeBytes,
           ...(meta.version !== undefined ? { version: meta.version } : {}),
           text,
-          allowDownload,
         }
       } catch (error) {
         if (error instanceof Error && error.message === 'kb_file_too_large') {
@@ -1502,10 +1664,6 @@ export class KnowledgeSyncEngine {
     const space = this.snapshot.spaces.find(s => s.id === spaceId)
     if (space === undefined) throw new Error('kb_forbidden')
     const relPath = this.normalizeSafeRelPath(rawRelPath)
-    const allowed = await this.resolveLiveAllowDownload(space, signal)
-    if (!allowed) {
-      throw new Error('kb_download_disabled')
-    }
     const { meta, bytes } = await this.resolveDocumentSource(space, relPath, DOWNLOAD_RPC_MAX_BYTES, signal)
     return {
       fileName: meta.fileName,

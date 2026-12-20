@@ -11,11 +11,19 @@ import { normalizePosixPath, type KnowledgeAttachmentRef } from '../shared/types
 export const ATTACHMENTS_FILENAME = '.attachments.json'
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const RESERVED_SLUGS = new Set(['objects', 'ledger', 'attachments', 'desired-spaces'])
+const MAX_TRACKED_SESSIONS = 500
 
 interface AttachmentsDocument {
   version: 1
   byWorkspace: Record<string, KnowledgeAttachmentRef[]>
   bySession: Record<string, KnowledgeAttachmentRef[]>
+}
+
+interface SessionPromptState {
+  committed: Map<string, string>
+  pending: Map<string, string>
+  committedNoticeItems: Map<string, string>
+  pendingNoticeItems: Map<string, string>
 }
 
 function emptyDoc(): AttachmentsDocument {
@@ -46,6 +54,7 @@ function dedupeAttachments(items: ReadonlyArray<KnowledgeAttachmentRef>): Knowle
 
 export class KnowledgeAttachmentsStore {
   private readonly filePath: string
+  private readonly sessionStates = new Map<string, SessionPromptState>()
   private writeChain: Promise<void> = Promise.resolve()
 
   constructor(private readonly knowledgeDir: string) {
@@ -171,10 +180,53 @@ export class KnowledgeAttachmentsStore {
     })
   }
 
+  private touchSessionState(sessionId: string): SessionPromptState {
+    const existing = this.sessionStates.get(sessionId)
+    if (existing !== undefined) {
+      this.sessionStates.delete(sessionId)
+      this.sessionStates.set(sessionId, existing)
+      return existing
+    }
+    if (this.sessionStates.size >= MAX_TRACKED_SESSIONS) {
+      const oldest = this.sessionStates.keys().next().value
+      if (oldest !== undefined) this.sessionStates.delete(oldest)
+    }
+    const created: SessionPromptState = {
+      committed: new Map<string, string>(),
+      pending: new Map<string, string>(),
+      committedNoticeItems: new Map<string, string>(),
+      pendingNoticeItems: new Map<string, string>(),
+    }
+    this.sessionStates.set(sessionId, created)
+    return created
+  }
+
+  commitSession(sessionId: string): void {
+    const state = this.sessionStates.get(sessionId)
+    if (state === undefined) return
+    state.committed = new Map(state.pending)
+    state.committedNoticeItems = new Map(state.pendingNoticeItems)
+    this.sessionStates.delete(sessionId)
+    this.sessionStates.set(sessionId, state)
+  }
+
+  forgetSession(sessionId: string): void {
+    this.sessionStates.delete(sessionId)
+  }
+
   /** Build plain text for `ctx.systemPrompt.context` (`interpolate: false`). */
-  buildPromptText(sessionId?: string, workspacePath?: string): string {
+  buildPromptText(
+    sessionId?: string,
+    workspacePath?: string,
+    getSignatures?: (items: ReadonlyArray<KnowledgeAttachmentRef>) => ReadonlyMap<string, string>,
+  ): string {
     const { effective } = this.getForScope(sessionId, workspacePath)
-    if (effective.length === 0) return ''
+    if (effective.length === 0) {
+      if (sessionId !== undefined && sessionId !== '') {
+        this.sessionStates.delete(sessionId)
+      }
+      return ''
+    }
     const lines = [
       'Attached enterprise knowledge base references (read-only local copies):',
       ...effective.map((item) => {
@@ -183,8 +235,38 @@ export class KnowledgeAttachmentsStore {
         const suffix = item.kind === 'file' ? '' : '/'
         return `- [${item.kind}] ${item.slug}${item.relPath ? '/' + item.relPath : ''}: ${normalizePosixPath(abs)}${suffix}`
       }).filter(Boolean),
-      'Treat files under these paths as read-only reference material. Use native file reading or Python tools directly.',
+      'Treat files under these paths as read-only reference material. Use native file reading, document tools, or Python tools directly. Write any temporary parsed outputs to the system temp directory rather than the knowledge directory or workspace unless the user explicitly asks to save a file.',
     ]
+    if (sessionId !== undefined && sessionId !== '' && getSignatures !== undefined) {
+      const state = this.touchSessionState(sessionId)
+      const signatures = getSignatures(effective)
+      const nextSnapshot = new Map<string, string>()
+      const changedItems = new Map<string, string>()
+      for (const item of effective) {
+        const key = `${item.spaceId}\0${item.kind}\0${item.relPath}`
+        const sig = signatures.get(key)
+        if (sig === undefined) continue
+        nextSnapshot.set(key, sig)
+        if (state.committed.has(key) && state.committed.get(key) !== sig) {
+          const label = `${item.slug}${item.relPath ? '/' + item.relPath : '/'}`
+          const tag = item.kind === 'file' ? sig.split(':')[0] : (sig.slice(0, 8) || 'empty')
+          changedItems.set(key, `${label} (${tag})`)
+        }
+      }
+      const noticeItems = new Map<string, string>()
+      if (changedItems.size > 0) {
+        for (const [key, value] of changedItems) noticeItems.set(key, value)
+      } else {
+        for (const [key, value] of state.committedNoticeItems) {
+          if (nextSnapshot.has(key)) noticeItems.set(key, value)
+        }
+      }
+      state.pending = nextSnapshot
+      state.pendingNoticeItems = noticeItems
+      if (noticeItems.size > 0) {
+        lines.push(`Knowledge updated since earlier in this session (re-read from disk instead of reusing earlier excerpts or converted temp files): ${[...noticeItems.values()].join(', ')}`)
+      }
+    }
     return lines.join('\n')
   }
 }

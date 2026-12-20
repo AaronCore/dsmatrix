@@ -39,6 +39,7 @@ const {
 const {
   buildDirectoryTree, directoryBreadcrumbs, fileTypeIconName, suggestSpaceSlug,
 } = await import('../apps/console/page-knowledge.js')
+const { parseMarkdownBlocks, parseMarkdownInline } = await import('../apps/console/markdown.js')
 
 // Smart paste: curl, dotenv/OpenAI-style variables, OpenCode JSON and labelled plain text.
 const curl = parsePastedConfig('curl https://api.deepseek.com/chat/completions -H "Authorization: Bearer sk-test123456789" -d \'{"model":"deepseek-chat"}\'')
@@ -796,6 +797,7 @@ console.log('✓ usage detail status filters include success and are validated b
   assert.ok(Object.hasOwn(EN, '根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'))
 
   for (const key of [
+    '尚未填写更新说明',
     '显示密码',
     '隐藏密码',
     '初始化控制台',
@@ -841,6 +843,68 @@ console.log('✓ usage detail status filters include success and are validated b
     assert.ok(Object.hasOwn(EN, key), 'missing EN translation for login/KB tree key: ' + key)
   }
   console.log('✓ knowledge base directory tree, breadcrumbs, file icons and login/KB EN translations verified')
+}
+
+// Safe Markdown parser used by console release notes and knowledge base preview.
+{
+  const blocks = parseMarkdownBlocks([
+    '### 新功能',
+    '',
+    '> 升级前先更新服务端',
+    '',
+    '- 支持 **加粗**、`code`、[文档](https://dsmatrix.app) 与 [危险](javascript:alert(1))',
+    '  续行说明',
+    '- <script>alert(1)</script> 和 [数据](data:text/html,hi)',
+    '',
+    '1. 第一步',
+    '2. 第二步',
+    '',
+    '| 指标 | 前 | 后 |',
+    '| --- | --- | --- |',
+    '| A\\|B | 10ms |',
+    '',
+    '---',
+    '',
+    '```sh',
+    'echo ok',
+    '```',
+  ].join('\n'))
+  assert.deepEqual(blocks.map(block => block.type), ['heading', 'blockquote', 'list', 'list', 'table', 'hr', 'code'])
+  assert.equal(blocks[0].level, 3)
+  assert.equal(blocks[1].lines[0], '升级前先更新服务端')
+  assert.equal(blocks[2].ordered, false)
+  assert.equal(blocks[2].items.length, 2)
+  assert.ok(blocks[2].items[0].endsWith('续行说明'))
+  assert.equal(blocks[3].ordered, true)
+  assert.deepEqual(blocks[4].header, ['指标', '前', '后'])
+  assert.deepEqual(blocks[4].rows, [['A|B', '10ms', '']])
+  assert.equal(blocks[6].value, 'echo ok')
+
+  const inline = parseMarkdownInline('**粗体** *斜体* ~~删除~~ `代码` [链接](https://dsmatrix.app) [坏1](javascript:alert(1)) [坏2](data:text/html,x) <script>alert(1)</script>')
+  assert.ok(inline.some(node => node.type === 'strong' && node.children[0].value === '粗体'))
+  assert.ok(inline.some(node => node.type === 'em' && node.children[0].value === '斜体'))
+  assert.ok(inline.some(node => node.type === 'del' && node.children[0].value === '删除'))
+  assert.ok(inline.some(node => node.type === 'code' && node.value === '代码'))
+  assert.ok(inline.some(node => node.type === 'link' && node.href === 'https://dsmatrix.app'))
+  assert.equal(inline.filter(node => node.type === 'link').length, 1, 'unsafe link schemes must degrade to plain text')
+  assert.ok(inline.some(node => node.type === 'text' && node.value.includes('<script>alert(1)</script>')))
+
+  const nestedFence = parseMarkdownBlocks([
+    '````markdown',
+    '```sh',
+    'echo inner',
+    '```',
+    '~~~',
+    '````',
+  ].join('\n'))
+  assert.deepEqual(nestedFence, [{ type: 'code', value: '```sh\necho inner\n```\n~~~' }], 'fenced code block must only close on matching char and length')
+
+  const emptyLabelLink = parseMarkdownInline('[](https://dsmatrix.app/a_b_c*d*)')
+  assert.equal(emptyLabelLink.length, 1)
+  assert.equal(emptyLabelLink[0].type, 'link')
+  assert.deepEqual(emptyLabelLink[0].children, [{ type: 'text', value: 'https://dsmatrix.app/a_b_c*d*' }], 'empty-label link must not parse URL characters as inline formatting')
+
+  console.log('✓ console Markdown parser handles blocks, tables, formatting and rejects unsafe URLs/HTML')
 }
 
 console.log('console-logic: PASS')

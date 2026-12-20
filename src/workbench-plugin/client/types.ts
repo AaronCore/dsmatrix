@@ -186,7 +186,6 @@ export interface WorkbenchKnowledgeSpace {
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
-  allowDownload?: boolean
   manifestRevision?: number
   manifestHash?: string
   status: 'idle' | 'syncing' | 'synced' | 'error' | 'locked' | 'auth_error'
@@ -221,7 +220,6 @@ export interface WorkbenchKnowledgePreview {
   text?: string
   dataUrl?: string
   reason?: 'too_large' | 'binary'
-  allowDownload: boolean
 }
 
 export interface WorkbenchKnowledgeDownload {

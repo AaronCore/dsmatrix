@@ -3067,6 +3067,7 @@ export const EN = {
   '已更新发布说明': 'Release notes updated',
   '更新说明（Markdown）': 'Release notes (Markdown)',
   '展示在员工端更新提示窗口中': 'Shown in the desktop client update prompt',
+  '尚未填写更新说明': 'No release notes yet',
   '设为当前发布版本': 'Set as published release',
   '当前在用设备包含以下尚未上传安装包的平台：{list}。': 'Active devices include platforms without uploaded installers: {list}.',
   '当前已开启强制升级，发布后低于该版本的在线客户端将立即弹出强制升级提示。': 'Mandatory upgrades are enabled; online clients below this version will immediately receive a mandatory upgrade prompt.',
@@ -3704,7 +3705,4 @@ export const EN = {
   '已保存目录权限': 'Folder permissions saved',
   '子目录专项授权': 'Subfolder permissions',
   '文件夹前缀': 'Folder prefix',
-  '允许客户端下载文档': 'Allow clients to download documents',
-  '关闭后，员工在客户端仅可在线查看文档，无法下载或导出副本': 'When disabled, employees can only view documents in-app and cannot download or export copies',
-  '禁止下载': 'Download disabled',
 }

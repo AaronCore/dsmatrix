@@ -63,7 +63,11 @@ export function checkClientIdentity() {
     typeof manifest.version === 'string' && /^\d+\.\d+\.\d+/.test(manifest.version))
 
   try {
-    const overlay = applyProBuilderOverlay({ files: [], extraResources: [] }, { ...process.env, DSH_PRO_RELEASE: '1' })
+    const overlay = applyProBuilderOverlay(
+      { files: [], extraResources: [] },
+      { ...process.env, DSH_PRO_RELEASE: '1' },
+      { requireArtifacts: false },
+    )
     check('pro-builder-overlay appId', overlay.appId, overlay.appId === EXPECTED.appId)
     check('pro-builder-overlay productName', overlay.productName, overlay.productName === EXPECTED.productName)
     check('pro-builder-overlay extraMetadata.name', overlay.extraMetadata?.name, overlay.extraMetadata?.name === EXPECTED.name)

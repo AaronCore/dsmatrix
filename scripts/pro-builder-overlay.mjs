@@ -44,16 +44,16 @@ function normalizeExtraEntries(existing) {
   return Array.isArray(existing) ? [...existing] : []
 }
 
-export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir = BUILD_DIR } = {}) {
+export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir = BUILD_DIR, requireArtifacts } = {}) {
   const proManifest = readProPackageManifest()
   const proVersion = resolveProAppVersion(env)
   const unsigned = env.DSH_DESKTOP_UNSIGNED === '1'
   const releaseMode = env.DSH_PRO_RELEASE === '1'
-  const requireArtifacts = releaseMode || env.DSH_PRO_REQUIRE_ARTIFACTS === '1'
+  const shouldRequireArtifacts = requireArtifacts ?? (releaseMode || env.DSH_PRO_REQUIRE_ARTIFACTS === '1')
   const artifactSuffix = releaseMode || !unsigned ? '' : '-unsigned'
   const proTrayIco = join(buildDir, 'tray-pro.ico')
 
-  if (requireArtifacts) {
+  if (shouldRequireArtifacts) {
     const requiredArtifacts = [
       join(buildDir, 'pro-extension.mjs'),
       join(buildDir, 'pro-preload.cjs'),

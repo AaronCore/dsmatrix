@@ -1,11 +1,13 @@
 import { t, tf } from './i18n.js'
 import { api, apiBinary } from './api.js'
 import { full, percent, shareBar } from './format.js'
+import { renderMarkdown } from './markdown.js'
 import {
   absolute, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, icon, openDialog, pageHead, panel, select, setFieldError, table, tabs, timeCell, toast,
 } from './ui.js'
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/
+let notesFieldSerial = 0
 
 export const CLIENT_PLATFORMS = [
   { key: 'win-x64', label: 'Windows x64 (.exe)', ext: '.exe' },
@@ -199,6 +201,38 @@ export async function render(ctx) {
   }
   drawPolicy()
 
+  const markdownNotesField = ({ label, input, hint }) => {
+    if (input.id === '') input.id = 'updates-md-' + String(notesFieldSerial += 1)
+    const preview = h('div', { class: 'md-content release-notes-preview hidden' })
+    const editBtn = h('button', { type: 'button', class: 'active', 'aria-pressed': 'true' }, t('编辑'))
+    const previewBtn = h('button', { type: 'button', 'aria-pressed': 'false' }, t('预览'))
+    const setMode = (mode) => {
+      const isPreview = mode === 'preview'
+      editBtn.classList.toggle('active', !isPreview)
+      editBtn.setAttribute('aria-pressed', isPreview ? 'false' : 'true')
+      previewBtn.classList.toggle('active', isPreview)
+      previewBtn.setAttribute('aria-pressed', isPreview ? 'true' : 'false')
+      input.classList.toggle('hidden', isPreview)
+      preview.classList.toggle('hidden', !isPreview)
+      if (isPreview) {
+        if (input.value.trim() === '') {
+          preview.replaceChildren(h('p', { class: 'muted' }, t('尚未填写更新说明')))
+        } else {
+          preview.replaceChildren(renderMarkdown(input.value, { className: 'md-content' }))
+        }
+      }
+    }
+    editBtn.addEventListener('click', () => setMode('edit'))
+    previewBtn.addEventListener('click', () => setMode('preview'))
+    return h('div', { class: 'field' },
+      h('div', { class: 'md-editor-head' },
+        h('label', { class: 'field-label', for: input.id }, label),
+        h('div', { class: 'segmented small' }, editBtn, previewBtn)),
+      input,
+      preview,
+      hint && h('div', { class: 'help' }, hint))
+  }
+
   const openUploadDialog = (initialVersion = '', initialNotes = '') => {
     let chosenFile = null
     const verError = h('div', { class: 'error', role: 'alert' })
@@ -300,7 +334,7 @@ export async function render(ctx) {
             h('div', { class: 'field-row' },
               field(t('客户端版本号'), verInput, t('选择标准命名的安装包后会自动识别，也可手动填写'), verError),
               field(t('目标平台'), platformSelect, t('须与安装包格式一致'))),
-            field(t('更新说明（可选）'), notesInput),
+            markdownNotesField({ label: t('更新说明（可选）'), input: notesInput }),
           ],
           actions: [button(t('取消'), { onclick: () => close() }), uploadBtn],
         }
@@ -325,7 +359,7 @@ export async function render(ctx) {
           }),
         })
         return {
-          body: field(t('更新说明（Markdown）'), notesInput, t('展示在员工端更新提示窗口中')),
+          body: markdownNotesField({ label: t('更新说明（Markdown）'), input: notesInput, hint: t('展示在员工端更新提示窗口中') }),
           actions: [button(t('取消'), { onclick: () => close() }), save],
         }
       },
@@ -428,7 +462,7 @@ export async function render(ctx) {
               release.status === 'published' ? 'warn' : 'info',
               tf('以下在用设备平台尚未上传此版本的安装包：{list}', { list: missing.map(item => item.label + ' (' + item.count + ' ' + t('台') + ')').join('、') }),
             ),
-            release.notes && h('p', { class: 'muted' }, release.notes.length > 200 ? release.notes.slice(0, 200) + '…' : release.notes),
+            release.notes && release.notes.trim() !== '' && renderMarkdown(release.notes, { className: 'md-content release-notes-box' }),
             table([
               { label: t('平台'), cell: asset => PLATFORM_LABEL.get(asset.platform) ?? asset.platform },
               { label: t('文件名'), cell: asset => h('div', {},

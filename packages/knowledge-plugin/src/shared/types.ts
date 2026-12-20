@@ -18,7 +18,6 @@ export interface KnowledgeSpaceState {
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
-  allowDownload?: boolean
   maintainPrefixes?: string[]
   manifestRevision?: number
   manifestHash?: string
@@ -104,7 +103,6 @@ export interface KnowledgeDocumentPreview {
   text?: string
   dataUrl?: string
   reason?: 'too_large' | 'binary'
-  allowDownload: boolean
 }
 
 export interface KnowledgeDocumentDownload {

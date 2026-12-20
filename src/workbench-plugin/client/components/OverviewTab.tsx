@@ -111,7 +111,6 @@ export function OverviewTab({
   const pluginsInstalled = safePlugins.filter(p => p.installed).length
   const pluginsPending = safePlugins.filter(isPluginActionRequired).length
   const safeSpaces = Array.isArray(knowledgeSpaces) ? knowledgeSpaces : []
-  const viewOnlySpaces = safeSpaces.filter(s => s.allowDownload === false).length
   const exhaustedCount = safeQuotas.filter(q => q.spent).length
 
   const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
@@ -209,9 +208,7 @@ export function OverviewTab({
                 ? t('wb.kpi.knowledgeUnavailable')
                 : safeSpaces.length === 0
                   ? t('wb.kpi.knowledgeEmpty')
-                  : viewOnlySpaces > 0
-                    ? t('wb.kpi.knowledgeViewOnly', { total: safeSpaces.length, viewOnly: viewOnlySpaces })
-                    : t('wb.kpi.knowledgeSub', { total: safeSpaces.length })}
+                  : t('wb.kpi.knowledgeSub', { total: safeSpaces.length })}
             </span>
           </button>
         )}

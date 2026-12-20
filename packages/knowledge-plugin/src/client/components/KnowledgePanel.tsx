@@ -103,16 +103,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     }
   }
 
-  const isSpaceDownloadBlocked = (spaceId: string): boolean => {
-    const sp = snap.spaces.find(s => s.id === spaceId)
-    return sp === undefined || sp.allowDownload === false
-  }
-
   const openExternal = async (entry: KnowledgeEntryItem) => {
-    if (isSpaceDownloadBlocked(entry.spaceId)) {
-      setErrorMsg(t('browse.downloadDisabled'))
-      return
-    }
     const desktopFiles = safeGetClientService<DesktopFilesClient>(ctx, 'remote.desktopFiles')
     if (desktopFiles === undefined) {
       setErrorMsg(t('browse.openFail'))
@@ -127,10 +118,6 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   }
 
   const copyEntryPath = async (entry: KnowledgeEntryItem) => {
-    if (isSpaceDownloadBlocked(entry.spaceId)) {
-      setErrorMsg(t('browse.downloadDisabled'))
-      return
-    }
     try {
       await navigator.clipboard.writeText(entry.absPath)
       setNotice(t('browse.copied'))
@@ -299,17 +286,11 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       {fallbackEntry && (
         <div className="dsh_kb_space_card">
           <div className="dsh_kb_mono">{fallbackEntry.name} ({formatSize(fallbackEntry.sizeBytes)})</div>
-          {isSpaceDownloadBlocked(fallbackEntry.spaceId) ? (
-            <div className="dsh_kb_muted">{t('browse.downloadDisabled')}</div>
-          ) : (
-            <>
-              <div className="dsh_kb_muted dsh_kb_mono">{fallbackEntry.absPath}</div>
-              <div className="dsh_kb_head">
-                <button type="button" className="dsh_kb_btn" onClick={() => void openExternal(fallbackEntry)}>{t('browse.openSystem')}</button>
-                <button type="button" className="dsh_kb_btn" onClick={() => void copyEntryPath(fallbackEntry)}>{t('browse.copyPath')}</button>
-              </div>
-            </>
-          )}
+          <div className="dsh_kb_muted dsh_kb_mono">{fallbackEntry.absPath}</div>
+          <div className="dsh_kb_head">
+            <button type="button" className="dsh_kb_btn" onClick={() => void openExternal(fallbackEntry)}>{t('browse.openSystem')}</button>
+            <button type="button" className="dsh_kb_btn" onClick={() => void copyEntryPath(fallbackEntry)}>{t('browse.copyPath')}</button>
+          </div>
         </div>
       )}
       {snap.spaces.length === 0 ? (

@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { API, generateOrganizationKey, PROTOCOL_HEADER, signDocument } from '@dsmatrix/protocol'
+import { build } from 'esbuild'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -202,34 +203,15 @@ try {
     assert.equal(statSync(localFile).mode & 0o222, 0, 'synced file must be read-only (0o444)')
   }
 
-  // Document listing, preview, and live fail-closed download control
+  // Document listing, preview, and download
   const docList = await providedService.listSpaceDocuments(space.id)
   assert.ok(docList.some(d => d.relPath === 'guide/readme.md'), 'listSpaceDocuments returns synced document')
   const preview = await providedService.previewDocument(space.id, 'guide/readme.md')
   assert.equal(preview.kind, 'markdown')
-  assert.equal(preview.allowDownload, true)
+  assert.equal('allowDownload' in preview, false, 'previewDocument omits allowDownload')
   assert.ok(preview.text?.includes(docContent.toString('utf8').trim()))
   const dlAllowed = await providedService.downloadDocument(space.id, 'guide/readme.md')
   assert.equal(Buffer.from(dlAllowed.base64, 'base64').toString('utf8'), docContent.toString('utf8'))
-  // Admin disables downloads -> previewDocument checks live policy BEFORE downloadDocument runs
-  assert.equal((await adminCall('PATCH', `/admin/api/kb/spaces/${space.id}`, { allowDownload: false })).status, 200)
-  const previewRestricted = await providedService.previewDocument(space.id, 'guide/readme.md')
-  assert.equal(previewRestricted.allowDownload, false, 'previewDocument must check live allowDownload without waiting for downloadDocument')
-  await assert.rejects(() => providedService.downloadDocument(space.id, 'guide/readme.md'), /kb_download_disabled/)
-
-  // Scheme A: desired-state allowDownload=false clears local plaintext directory while keeping online preview working
-  writeFileSync(desiredSpacesPath, JSON.stringify({
-    version: 1,
-    spaces: ds.payload.knowledge.spaces.map(s => (s.id === space.id ? { ...s, allowDownload: false } : s)),
-  }))
-  const restrictedSnap = await providedService.syncNow()
-  assert.equal(restrictedSnap.spaces[0].status, 'synced')
-  assert.equal(existsSync(join(dshHome, KNOWLEDGE_DIRNAME, 'specs')), false, 'view-only space must remove local plaintext files')
-  const onlineDocs = await providedService.listSpaceDocuments(space.id)
-  assert.ok(onlineDocs.some(d => d.relPath === 'guide/readme.md'), 'listSpaceDocuments works online when view-only')
-  const onlinePreview = await providedService.previewDocument(space.id, 'guide/readme.md')
-  assert.equal(onlinePreview.kind, 'markdown')
-  assert.equal(onlinePreview.allowDownload, false)
 
   // Missing binary returns document not found; fake PNG magic falls back to unsupported/binary
   await assert.rejects(() => providedService.previewDocument(space.id, 'missing/no-such.zip'), /document not found/)
@@ -239,19 +221,97 @@ try {
   const fakePngPreview = await providedService.previewDocument(space.id, 'fake/pixel.png')
   assert.equal(fakePngPreview.kind, 'unsupported')
   assert.equal(fakePngPreview.reason, 'binary')
-
-  // Restore allowDownload for subsequent checks and re-sync local files
-  assert.equal((await adminCall('PATCH', `/admin/api/kb/spaces/${space.id}`, { allowDownload: true })).status, 200)
-  writeFileSync(desiredSpacesPath, JSON.stringify({ version: 1, spaces: ds.payload.knowledge.spaces }))
-  await providedService.syncNow()
-  assert.ok(existsSync(localFile), 're-enabling allowDownload restores local synced file')
-  console.log('✓ listSpaceDocuments, previewDocument (live policy + magic check), scheme-A cleanup, and fail-closed downloadDocument verified')
+  console.log('✓ listSpaceDocuments, previewDocument (magic check), and downloadDocument verified')
 
   // Tamper/delete and verify self-heal from .objects
   chmodSync(localFile, 0o644)
   rmSync(localFile)
   await providedService.syncNow()
   assert.ok(existsSync(localFile), 'missing synced file self-heals from .objects')
+
+  // Strict directory reconciliation removes untracked files, empty nested dirs, and symlinks without touching targets
+  const spaceDir = join(dshHome, KNOWLEDGE_DIRNAME, 'specs')
+  const untrackedFile = join(spaceDir, 'guide', 'parsed.tmp.md')
+  const emptyNestedDir = join(spaceDir, 'extra-empty', 'nested')
+  writeFileSync(untrackedFile, 'stale parsed output')
+  mkdirSync(emptyNestedDir, { recursive: true })
+  const outsideTargetDir = join(work, 'outside-prune-target')
+  const outsideTargetFile = join(outsideTargetDir, 'keep.txt')
+  const externalSymlink = join(spaceDir, 'linked-outside')
+  if (process.platform !== 'win32') {
+    mkdirSync(outsideTargetDir, { recursive: true })
+    writeFileSync(outsideTargetFile, 'must survive')
+    symlinkSync(outsideTargetDir, externalSymlink, 'dir')
+  }
+  await providedService.syncNow()
+  assert.equal(existsSync(untrackedFile), false, 'untracked file must be pruned during sync')
+  assert.equal(existsSync(join(spaceDir, 'extra-empty')), false, 'empty nested directories must be pruned during sync')
+  assert.ok(existsSync(localFile), 'tracked read-only file must remain intact after prune')
+  if (process.platform !== 'win32') {
+    assert.equal(existsSync(externalSymlink), false, 'symlink inside space must be removed during prune')
+    assert.equal(readFileSync(outsideTargetFile, 'utf8'), 'must survive', 'prune must never delete symlink targets')
+  }
+
+  // Exercise !needsManifest patrol branch (including POSIX read-only untracked subdirectory cleanup)
+  const patrolBundleOut = join(work, 'patrol-helpers.mjs')
+  await build({
+    stdin: {
+      contents: `
+        export { KnowledgeSyncEngine } from './packages/knowledge-plugin/src/host/sync.ts'
+        export { KnowledgeAttachmentsStore } from './packages/knowledge-plugin/src/host/attachments.ts'
+      `,
+      resolveDir: root,
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: patrolBundleOut,
+    logLevel: 'silent',
+  })
+  const { KnowledgeSyncEngine, KnowledgeAttachmentsStore } = await import(pathToFileURL(patrolBundleOut).href)
+  const patrolEngine = new KnowledgeSyncEngine(
+    {
+      enabled: true,
+      serverUrl: base,
+      credential: 'DSMATRIX_KB_TOKEN',
+      knowledgeDir: join(dshHome, KNOWLEDGE_DIRNAME),
+      desiredFile: desiredSpacesPath,
+      dshHome,
+      maxFileBytes: 10 * 1024 * 1024,
+    },
+    async () => activeToken,
+    new KnowledgeAttachmentsStore(join(dshHome, KNOWLEDGE_DIRNAME)),
+  )
+  const roUntrackedDir = join(spaceDir, 'ro-untracked')
+  const roUntrackedFile = join(roUntrackedDir, 'stale.txt')
+  const unreadableUntrackedDir = join(spaceDir, 'unreadable-untracked')
+  const unreadableUntrackedFile = join(unreadableUntrackedDir, 'hidden.txt')
+  mkdirSync(roUntrackedDir, { recursive: true })
+  writeFileSync(roUntrackedFile, 'stale read-only output')
+  if (process.platform !== 'win32') {
+    mkdirSync(unreadableUntrackedDir, { recursive: true })
+    writeFileSync(unreadableUntrackedFile, 'stale unreadable output')
+    chmodSync(roUntrackedFile, 0o444)
+    chmodSync(roUntrackedDir, 0o555)
+    chmodSync(unreadableUntrackedDir, 0o000)
+  }
+  let patrolSnap
+  try {
+    patrolSnap = await patrolEngine.syncNow({ forceManifest: false })
+  } finally {
+    patrolEngine.dispose()
+    if (process.platform !== 'win32' && existsSync(unreadableUntrackedDir)) {
+      chmodSync(unreadableUntrackedDir, 0o755)
+    }
+  }
+  assert.equal(patrolSnap.spaces[0].status, 'synced', '!needsManifest patrol must cleanly finish after pruning read-only and unreadable untracked subdirs')
+  assert.equal(existsSync(roUntrackedDir), false, '!needsManifest patrol must remove read-only untracked subdir')
+  if (process.platform !== 'win32') {
+    assert.equal(existsSync(unreadableUntrackedDir), false, '!needsManifest patrol must recover and remove unreadable (0o000) untracked subdir')
+  }
+  assert.ok(existsSync(localFile), 'tracked read-only file must remain intact after !needsManifest patrol')
+  console.log('✓ strict directory reconciliation (forceManifest and !needsManifest patrol + read-only/unreadable subdirs) verified')
 
   if (process.platform !== 'win32') {
     const outsideSyncDir = join(work, 'outside-sync')
@@ -268,11 +328,96 @@ try {
     rmSync(linkedDir, { force: true })
   }
 
-  // Attachments & prompt context
-  await providedService.setAttachments('session', 'sess-1', [{ spaceId: space.id, slug: 'specs', relPath: 'guide/readme.md', kind: 'file' }])
-  const promptText = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
-  assert.ok(promptText.includes('specs/guide/readme.md'))
-  assert.ok(promptText.includes('read-only'))
+  // Attachments & prompt context: double evaluation per step, runtime-context commit, workspace isolation, and session/disposed reset
+  await providedService.setAttachments('workspace', workspaceDir, [
+    { spaceId: space.id, slug: 'specs', relPath: 'guide/readme.md', kind: 'file' },
+    { spaceId: space.id, slug: 'specs', relPath: 'guide', kind: 'directory' },
+    { spaceId: space.id, slug: 'specs', relPath: '', kind: 'space' },
+  ])
+  const commitRuntimeContext = (sessionId) => {
+    hostCtx.emit('session/event', { id: sessionId }, { type: 'user/message', data: { source: { kind: 'runtime-context' } } })
+  }
+  // Initial step: preStep() assemble + step() refreshContext() both stay static without update notice
+  const initPass1 = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  const initPass2 = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  assert.equal(initPass1, initPass2)
+  assert.ok(initPass1.includes('specs/guide/readme.md'))
+  assert.ok(initPass1.includes('read-only'))
+  assert.ok(initPass1.includes('system temp directory'))
+  assert.equal(initPass1.includes('Knowledge updated since earlier in this session'), false, 'initial prompt must stay static without update notice')
+  commitRuntimeContext('sess-1')
+  // Initialize sess-2 baseline as well
+  assert.equal(promptEntry.text({ agent: { session: { id: 'sess-2' } } }).includes('Knowledge updated since earlier in this session'), false)
+  commitRuntimeContext('sess-2')
+
+  // Upload v2: BOTH evaluations in the next step must include the update notice (preStep must not consume it!)
+  const updatedDocV2 = Buffer.from('# Updated Guide\n\nVersion 2 content.\n')
+  assert.equal((await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, updatedDocV2, {
+    'X-KB-Rel-Path': encodeURIComponent('guide/readme.md'),
+  })).status, 200)
+  await providedService.syncNow()
+  const v2PreStep = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  const v2Refresh = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  assert.equal(v2PreStep, v2Refresh, 'preStep and refreshContext in same step must yield identical prompt text')
+  assert.ok(v2PreStep.includes('Knowledge updated since earlier in this session'), 'updated doc triggers notice on preStep')
+  assert.ok(v2Refresh.includes('specs/guide/readme.md (v2)'), 'refreshContext must still include v2 update notice before commit')
+  assert.ok(v2Refresh.includes('specs/guide ('), 'directory attachment must report updated digest')
+  assert.ok(v2Refresh.includes('specs/ ('), 'space attachment must report updated digest')
+  // A snapshot runtime-context event without dsmatrix:knowledge-attachments must NOT commit pending state
+  assert.equal(promptEntry.text({ agent: { session: { id: 'sess-suppress' } } }).includes('Knowledge updated since earlier in this session'), false)
+  hostCtx.emit('session/event', { id: 'sess-suppress' }, {
+    type: 'user/message',
+    data: {
+      source: {
+        kind: 'runtime-context',
+        form: 'snapshot',
+        sections: [{ name: 'other:context', text: 'unrelated' }],
+      },
+    },
+  })
+  // Commit sess-1 with a snapshot explicitly containing dsmatrix:knowledge-attachments
+  hostCtx.emit('session/event', { id: 'sess-1' }, {
+    type: 'user/message',
+    data: {
+      source: {
+        kind: 'runtime-context',
+        form: 'snapshot',
+        sections: [{ name: 'dsmatrix:knowledge-attachments', text: v2Refresh }],
+      },
+    },
+  })
+  const v2Settled = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  assert.equal(v2Settled, v2Refresh, 'unchanged step after commit must keep exact text for projection dedupe')
+
+  // Removing a previously noticed attachment must drop its stale entry from subsequent notices
+  await providedService.setAttachments('workspace', workspaceDir, [
+    { spaceId: space.id, slug: 'specs', relPath: 'guide', kind: 'directory' },
+    { spaceId: space.id, slug: 'specs', relPath: '', kind: 'space' },
+  ])
+  const afterDetachFile = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  assert.equal(afterDetachFile.includes('specs/guide/readme.md (v2)'), false, 'detached attachment must not linger in update notice')
+  assert.ok(afterDetachFile.includes('specs/guide (') && afterDetachFile.includes('specs/ ('), 'remaining attached entries keep their update notice')
+  // Restore file attachment for remaining sess-2 v3 assertion
+  await providedService.setAttachments('workspace', workspaceDir, [
+    { spaceId: space.id, slug: 'specs', relPath: 'guide/readme.md', kind: 'file' },
+    { spaceId: space.id, slug: 'specs', relPath: 'guide', kind: 'directory' },
+    { spaceId: space.id, slug: 'specs', relPath: '', kind: 'space' },
+  ])
+
+  // Dispose sess-1, upload v3: reused sess-1 starts silently, suppressed sess-suppress stays silent (v2 never committed), while surviving sess-2 receives v3 notice
+  hostCtx.emit('session/disposed', { id: 'sess-1' })
+  const updatedDocV3 = Buffer.from('# Updated Guide\n\nVersion 3 content.\n')
+  assert.equal((await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, updatedDocV3, {
+    'X-KB-Rel-Path': encodeURIComponent('guide/readme.md'),
+  })).status, 200)
+  await providedService.syncNow()
+  const sess1AfterDispose = promptEntry.text({ agent: { session: { id: 'sess-1' } } })
+  const sessSuppressAfterV3 = promptEntry.text({ agent: { session: { id: 'sess-suppress' } } })
+  const sess2AfterV3 = promptEntry.text({ agent: { session: { id: 'sess-2' } } })
+  assert.equal(sess1AfterDispose.includes('Knowledge updated since earlier in this session'), false, 'disposed session resets baseline')
+  assert.equal(sessSuppressAfterV3.includes('Knowledge updated since earlier in this session'), false, 'snapshot omitting dsmatrix:knowledge-attachments must not commit pending baseline')
+  assert.ok(sess2AfterV3.includes('Knowledge updated since earlier in this session') && sess2AfterV3.includes('specs/guide/readme.md (v3)'), 'other active session still receives v3 update notice')
+  console.log('✓ prompt temp-output guidance, double-eval commit semantics, dir/space digests, workspace isolation, and session/disposed reset verified')
 
   // Workspace confinement rejects outside path, symlink escape, and .credentials.yaml
   await assert.rejects(() => providedService.submitDocumentFromSession('sess-1', outsideFile, space.id, 'bad/out.txt'))

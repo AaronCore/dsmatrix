@@ -305,13 +305,12 @@ try {
         syncing: false,
         updatedAt: Date.now(),
         spaces: [{
-          id: 'kbs_viewonly',
-          slug: 'confidential',
-          name: 'Confidential Docs',
+          id: 'kbs_docs',
+          slug: 'docs',
+          name: 'Engineering Docs',
           permission: 'read',
           syncPolicy: 'auto',
           subscribed: true,
-          allowDownload: false,
           status: 'synced',
           fileCount: 1,
           totalBytes: 12,
@@ -331,9 +330,12 @@ try {
     listSpaceDocuments: async () => ({ ok: true, value: [] }),
     previewDocument: async () => ({
       ok: true,
-      value: { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 12, text: '# Secret', allowDownload: false },
+      value: { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 12, text: '# Secret' },
     }),
-    downloadDocument: async () => ({ ok: false, error: { code: 'kb_download_disabled', message: 'kb_download_disabled' } }),
+    downloadDocument: async () => ({
+      ok: true,
+      value: { fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 12, base64: 'IyBTZWNyZXQ=' },
+    }),
   }
   let deferredKbMount
   const fakeCtx = {
@@ -1401,24 +1403,23 @@ try {
 
   const zhKbKeys = Object.keys(localeDictionaries.zh).filter(k => k.startsWith('wb.kb.') || k.startsWith('wb.kpi.knowledge') || k === 'wb.tab.knowledge').sort()
   const enKbKeys = Object.keys(localeDictionaries.en).filter(k => k.startsWith('wb.kb.') || k.startsWith('wb.kpi.knowledge') || k === 'wb.tab.knowledge').sort()
-  assert.ok(zhKbKeys.length >= 30, 'expected full knowledge workbench dictionary keys')
+  assert.ok(zhKbKeys.length >= 25, 'expected full knowledge workbench dictionary keys')
   assert.deepEqual(zhKbKeys, enKbKeys, 'knowledge workbench zh and en dictionary keys match')
 
-  assert.ok(clientBundle.includes('kb_download_disabled'), 'built workbench client handles kb_download_disabled')
   assert.ok(!/require\(["'](?:node:|electron)/.test(clientBundle), 'built workbench client has no node:* or electron requires')
 
-  // Verify Enterprise workbench renders Knowledge tab & Overview KPI card and respects allowDownload=false
+  // Verify Enterprise workbench renders Knowledge tab & Overview KPI card
   statusListener(enterpriseStatus)
   await new Promise((resolve) => { setTimeout(resolve, 20) })
   mainProps.hooks.workbench.patch({ activeTab: 'overview' })
   const overviewWithKb = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
-  assert.ok(overviewWithKb.includes('wb.kpi.knowledge') && overviewWithKb.includes('wb.kpi.knowledgeViewOnly'), 'overview KPI renders knowledge view-only summary')
+  assert.ok(overviewWithKb.includes('wb.kpi.knowledge') && overviewWithKb.includes('wb.kpi.knowledgeSub'), 'overview KPI renders knowledge summary')
   mainProps.hooks.workbench.patch({ activeTab: 'knowledge' })
   const kbTabJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
-  assert.ok(kbTabJson.includes('Confidential Docs') && kbTabJson.includes('wb.kb.viewOnly') && kbTabJson.includes('wb.kb.downloadDisabledHint'), 'knowledge tab renders view-only badge and hint')
+  assert.ok(kbTabJson.includes('Engineering Docs') && !kbTabJson.includes('wb.kb.viewOnly'), 'knowledge tab renders space without view-only badge')
   assert.ok(kbTabJson.includes('dsh_wb_input has-icon'), 'knowledge search input includes has-icon class')
 
-  // Real non-empty KnowledgeTab assertions (both allowDownload=false and allowDownload=true, row + preview modal)
+  // Real non-empty KnowledgeTab assertions (row + preview modal with download button)
   const kbTabOut = join(tempDir, 'knowledge-tab.mjs')
   await build({
     entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeTab.tsx')],
@@ -1458,12 +1459,12 @@ try {
     title: 'Secret Guide', sizeBytes: 42, version: 1, mimeType: 'text/markdown',
     sha256: 'a'.repeat(64), updatedAt: '2026-12-20T00:00:00Z', tags: [],
   }]
-  const renderKbWithState = (allowDownload, previewOpen) => {
+  const renderKbWithState = (previewOpen) => {
     globalThis.__kbStateIdx = 0
     globalThis.__kbStatePresets = {
       1: sampleDocs,
       11: previewOpen,
-      14: previewOpen ? { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 42, text: '# Hi', allowDownload } : null,
+      14: previewOpen ? { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 42, text: '# Hi' } : null,
       15: previewOpen ? 'kbs_1' : null,
     }
     try {
@@ -1473,7 +1474,7 @@ try {
         authError: null,
         spaces: [{
           id: 'kbs_1', slug: 'docs', name: 'Docs', permission: 'read', syncPolicy: 'auto',
-          subscribed: true, allowDownload, status: 'synced', fileCount: 1, totalBytes: 42, syncedFiles: 1,
+          subscribed: true, status: 'synced', fileCount: 1, totalBytes: 42, syncedFiles: 1,
         }],
         actions: mainProps.knowledgeActions,
         t: (k) => k,
@@ -1483,14 +1484,10 @@ try {
       delete globalThis.__kbStatePresets
     }
   }
-  const viewOnlyListJson = renderKbWithState(false, false)
-  assert.ok(viewOnlyListJson.includes('Secret Guide') && viewOnlyListJson.includes('wb.kb.viewOnly'), 'non-empty view-only row renders doc and badge')
-  assert.ok(!viewOnlyListJson.includes('"wb.kb.download"'), 'non-empty view-only row hides download button')
-  const viewOnlyModalJson = renderKbWithState(false, true)
-  assert.ok(viewOnlyModalJson.includes('role":"dialog"') && viewOnlyModalJson.includes('wb.kb.downloadDisabledHint'), 'view-only preview modal renders dialog role and restriction hint')
-  assert.ok(!viewOnlyModalJson.includes('"wb.kb.download"'), 'view-only preview modal hides download button')
-  const downloadableModalJson = renderKbWithState(true, true)
-  assert.ok(downloadableModalJson.includes('"wb.kb.download"'), 'downloadable row and preview modal show download button')
+  const listJson = renderKbWithState(false)
+  assert.ok(listJson.includes('Secret Guide') && listJson.includes('"wb.kb.download"'), 'non-empty row renders doc and download button')
+  const modalJson = renderKbWithState(true)
+  assert.ok(modalJson.includes('role":"dialog"') && modalJson.includes('"wb.kb.download"'), 'preview modal renders dialog role and download button')
 
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab & ConfirmModal)')
 } finally {

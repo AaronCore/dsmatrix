@@ -435,6 +435,21 @@ try {
     /missing required Pro packaging artifacts/u,
     'pro-builder-overlay must fail fast when required Pro artifacts are missing',
   )
+  assert.throws(
+    () => applyProBuilderOverlay(
+      { files: ['lib/main.js'], extraResources: [] },
+      { ...process.env, DSH_PRO_RELEASE: '1' },
+      { buildDir: emptyBuildDir },
+    ),
+    /missing required Pro packaging artifacts/u,
+    'pro-builder-overlay must still fail fast in release mode by default',
+  )
+  const metadataOnlyOverlay = applyProBuilderOverlay(
+    { files: ['lib/main.js'], extraResources: [] },
+    { ...process.env, DSH_PRO_RELEASE: '1' },
+    { buildDir: emptyBuildDir, requireArtifacts: false },
+  )
+  assert.equal(metadataOnlyOverlay.appId, 'app.dsmatrix.desktop', 'metadata-only overlay evaluation must succeed without packaging artifacts')
   assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSMatrix/resources/package-type')))
   assert.ok(
     overlayApplied.deb.fpm.some((rule) => rule.includes('dsmatrix-deb.apparmor=/opt/DSMatrix/resources/apparmor-profile')),

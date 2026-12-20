@@ -464,13 +464,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
         closePreview()
         return
       }
-      if ((event.metaKey || event.ctrlKey) && previewData !== null && !previewData.allowDownload) {
-        const lower = event.key.toLowerCase()
-        if (lower === 's' || lower === 'p') {
-          event.preventDefault()
-          return
-        }
-      }
       if (event.key !== 'Tab' || typeof document === 'undefined') return
       const container = modalRef.current as unknown as ContainerLike | null
       if (container === null || typeof container.querySelectorAll !== 'function') return
@@ -497,7 +490,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
     }
     window.addEventListener('keydown', onKeyDown)
     return () => { window.removeEventListener('keydown', onKeyDown) }
-  }, [previewOpen, previewData])
+  }, [previewOpen])
 
   const tree = useMemo(() => buildWorkbenchKbTree(docs), [docs])
 
@@ -606,17 +599,13 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
       const res = await actions.downloadDocument(spaceId, relPath)
       if (!mountedRef.current) return
       if (!res.ok || res.file === undefined) {
-        const msg = res.error?.includes('kb_download_disabled')
-          ? t('wb.kb.downloadDisabledHint')
-          : (res.error ?? t('wb.kb.downloadFail'))
-        setFeedback({ text: msg, isError: true })
+        setFeedback({ text: res.error ?? t('wb.kb.downloadFail'), isError: true })
         return
       }
       triggerBrowserDownload(res.file.fileName, res.file.base64, res.file.mimeType)
     } catch (err) {
       if (!mountedRef.current) return
-      const raw = err instanceof Error ? err.message : String(err)
-      setFeedback({ text: raw.includes('kb_download_disabled') ? t('wb.kb.downloadDisabledHint') : raw, isError: true })
+      setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
     } finally {
       if (mountedRef.current) setBusyDownloadPath(null)
     }
@@ -729,8 +718,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
     )
   }
 
-  const canDownloadActive = activeSpace?.allowDownload !== false
-
   return (
     <div className="dsh_wb_kb_wrap">
       {authError !== null && <div className="dsh_wb_notice is-err" role="alert">{authError}</div>}
@@ -752,7 +739,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
           <div className="dsh_wb_kb_spaceList">
             {spaces.map((space) => {
               const selected = activeSpace?.id === space.id
-              const allowDl = space.allowDownload !== false
               return (
                 <div key={space.id} className={`dsh_wb_kb_spaceItem ${selected ? 'is-active' : ''}`}>
                   <button
@@ -770,9 +756,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                   >
                     <div className="dsh_wb_kb_spaceTop">
                       <span className="dsh_wb_kb_spaceName">{space.name}</span>
-                      <span className={`dsh_wb_badge ${allowDl ? '' : 'is-warn'}`}>
-                        {allowDl ? t('wb.kb.downloadable') : t('wb.kb.viewOnly')}
-                      </span>
                     </div>
                     <div className="dsh_wb_kb_spaceMeta">
                       <span className="dsh_wb_mono">{space.slug}</span>
@@ -833,10 +816,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
             </div>
           </div>
 
-          {!canDownloadActive && (
-            <div className="dsh_wb_kb_policyNote">{t('wb.kb.downloadDisabledHint')}</div>
-          )}
-
           {docsError !== null && (
             <div className="dsh_wb_notice is-err" role="alert">{docsError}</div>
           )}
@@ -886,18 +865,14 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                     >
                       {t('wb.kb.view')}
                     </button>
-                    {canDownloadActive ? (
-                      <button
-                        type="button"
-                        className="dsh_wb_btn"
-                        disabled={busyDownloadPath === doc.relPath}
-                        onClick={() => { if (activeSpace !== null) void handleDownload(activeSpace.id, doc.relPath) }}
-                      >
-                        {busyDownloadPath === doc.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
-                      </button>
-                    ) : (
-                      <span className="dsh_wb_badge is-warn">{t('wb.kb.viewOnly')}</span>
-                    )}
+                    <button
+                      type="button"
+                      className="dsh_wb_btn"
+                      disabled={busyDownloadPath === doc.relPath}
+                      onClick={() => { if (activeSpace !== null) void handleDownload(activeSpace.id, doc.relPath) }}
+                    >
+                      {busyDownloadPath === doc.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
+                    </button>
                   </div>
                 </div>
               ))}
@@ -934,12 +909,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                 <CloseGlyph />
               </button>
             </div>
-            <div
-              className="dsh_wb_modalBody dsh_wb_kb_modalBody"
-              onContextMenu={(e) => {
-                if (previewData !== null && !previewData.allowDownload) e.preventDefault()
-              }}
-            >
+            <div className="dsh_wb_modalBody dsh_wb_kb_modalBody">
               {previewLoading && <div className="dsh_wb_empty">{t('wb.kpi.loading')}</div>}
               {!previewLoading && previewError !== null && (
                 <div className="dsh_wb_notice is-err" role="alert">{previewError}</div>
@@ -986,10 +956,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                     className="dsh_wb_kb_image"
                     src={previewData.dataUrl}
                     alt={previewData.fileName}
-                    draggable={previewData.allowDownload}
-                    onContextMenu={(e) => {
-                      if (!previewData.allowDownload) e.preventDefault()
-                    }}
                   />
                 </div>
               )}
@@ -997,7 +963,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                 <iframe
                   className="dsh_wb_kb_pdf"
                   title={previewData.fileName}
-                  src={previewData.allowDownload ? pdfBlobUrl : `${pdfBlobUrl}#toolbar=0&navpanes=0`}
+                  src={pdfBlobUrl}
                 />
               )}
               {!previewLoading && previewData !== null && previewData.kind === 'unsupported' && (
@@ -1008,7 +974,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
               )}
             </div>
             <div className="dsh_wb_modalActions">
-              {previewData !== null && previewData.allowDownload && previewSpaceId !== null && (
+              {previewData !== null && previewSpaceId !== null && (
                 <button
                   type="button"
                   className="dsh_wb_btn is-primary"
@@ -1017,9 +983,6 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                 >
                   {busyDownloadPath === previewData.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
                 </button>
-              )}
-              {previewData !== null && !previewData.allowDownload && (
-                <span className="dsh_wb_kb_modalHint">{t('wb.kb.downloadDisabledHint')}</span>
               )}
               <button type="button" className="dsh_wb_btn" onClick={closePreview}>
                 {t('wb.kb.close')}

@@ -39,7 +39,7 @@ interface HostContextLike {
   sessions?: { get?(id: string): { id: string } | undefined }
   sessionPersistence?: { stat?(id: string, options?: { signal?: AbortSignal }): Promise<{ header: { cwd?: string } } | undefined> }
   sessionProjections?: { getProjectionsFromCache?(header: { cwd?: string }, keys: readonly string[]): { values?: { workingDirectory?: string } } | undefined }
-  on?(event: string, listener: (arg: unknown) => void): () => void
+  on?(event: string, listener: (...args: unknown[]) => void): () => void
   effect?(fn: () => void | (() => void), label?: string): () => void
   inject?(services: readonly string[], callback: (child: HostContextLike) => void | (() => void)): unknown
 }
@@ -115,6 +115,8 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
     },
   )
 
+  const KNOWLEDGE_CONTEXT_NAME = 'dsmatrix:knowledge-attachments'
+
   const registerLifecycle = (hostCtx: HostContextLike): (() => void) => {
     const disposers: Array<() => void> = []
     if (hostCtx.on !== undefined) {
@@ -122,6 +124,25 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
         if (typeof ref === 'string') sync.onCredentialUpdated(ref)
       })
       if (typeof unsubCred === 'function') disposers.push(unsubCred)
+      const unsubSession = hostCtx.on('session/disposed', (session) => {
+        const id = (session as { id?: unknown } | undefined)?.id
+        if (typeof id === 'string' && id !== '') attachments.forgetSession(id)
+      })
+      if (typeof unsubSession === 'function') disposers.push(unsubSession)
+      const unsubSessionEvent = hostCtx.on('session/event', (subject, event) => {
+        const sessionId = (subject as { id?: unknown } | undefined)?.id
+        const ev = event as { type?: unknown; data?: { source?: { kind?: unknown; form?: unknown; sections?: unknown } } } | undefined
+        const source = ev?.data?.source
+        if (typeof sessionId !== 'string' || sessionId === '' || ev?.type !== 'user/message' || source?.kind !== 'runtime-context') {
+          return
+        }
+        if (source.form === 'snapshot' && Array.isArray(source.sections)) {
+          const includesKnowledge = source.sections.some(section => (section as { name?: unknown } | null)?.name === KNOWLEDGE_CONTEXT_NAME)
+          if (!includesKnowledge) return
+        }
+        attachments.commitSession(sessionId)
+      })
+      if (typeof unsubSessionEvent === 'function') disposers.push(unsubSessionEvent)
     }
     sync.start()
     disposers.push(() => {
@@ -166,7 +187,7 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       const wdSvc = safeGet<HostContextLike['workingDirectory']>(child, 'workingDirectory')
       if (promptSvc?.context === undefined) return
       return promptSvc.context({
-        name: 'dsmatrix:knowledge-attachments',
+        name: KNOWLEDGE_CONTEXT_NAME,
         order: 230,
         required: false,
         interpolate: false,
@@ -175,7 +196,7 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
           if (session === undefined) return ''
           let cwd: string | undefined
           try { cwd = wdSvc?.get(session) } catch { cwd = undefined }
-          return attachments.buildPromptText(session.id, cwd)
+          return attachments.buildPromptText(session.id, cwd, (items) => sync.getAttachmentSignatures(items))
         },
       })
     })

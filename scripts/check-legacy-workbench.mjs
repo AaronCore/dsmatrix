@@ -40,10 +40,15 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
         import { adoptStyles } from './styles.ts'
         adoptStyles()
         const root = createRoot(document.getElementById('test'))
+        let currentUpdate = null
+        window.__setTestUpdate = (nextUpdate) => {
+          currentUpdate = nextUpdate
+          void refresh()
+        }
         async function refresh() {
           const status = await window.desktop.connection.getStatus()
           const props = {
-            useWorkbench: selector => selector({ status, quotas: [], update: null }),
+            useWorkbench: selector => selector({ status, quotas: [], update: currentUpdate }),
             bridge: window.desktop, t: key => zh[key] ?? key, isChinese: () => true, onRefreshStatus: refresh,
             onDismissRemovedPlugins: () => window.desktop.connection.dismissRemovedPlugins(),
           }
@@ -164,6 +169,22 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     assert.equal(readPendingLegacyImport(client), null)
     assert.equal(readFileSync(join(enterprise, 'dsh', 'sessions', 'source'), 'utf8'), '1')
     assert.equal(existsSync(join(client, 'dsh', 'sessions', 'source')), false)
+    await restarted.evaluate(() => window.__setTestUpdate({
+      phase: 'available',
+      currentVersion: '2.0.4',
+      info: {
+        availableVersion: '2.0.5',
+        notes: '### 新功能\n\n- **加粗说明** 与 [文档](https://dsmatrix.app)\n- <script>window.__xss = true</script>\n\n| 指标 | 前 | 后 |\n| --- | --- | --- |\n| 耗时 | 10ms | 5ms |',
+      },
+    }))
+    const notesRegion = restarted.locator('.dsh_wb_updateNotes')
+    await notesRegion.waitFor()
+    assert.equal(await notesRegion.locator('h5').textContent(), '新功能')
+    assert.equal(await notesRegion.locator('strong').textContent(), '加粗说明')
+    assert.equal(await notesRegion.locator('a').getAttribute('href'), 'https://dsmatrix.app')
+    assert.equal(await notesRegion.locator('table td').count(), 3)
+    assert.equal(await notesRegion.locator('script').count(), 0)
+    assert.equal(await restarted.evaluate(() => window.__xss === true), false)
     await application.close()
     rmSync(join(managed, 'managed.json'))
     writeFileSync(join(legacy, 'settings.json'), '{"dshDataMode":"isolated"}')
