@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2.0.4-rc.5] - 2026-12-20
+
+- **补齐知识库插件运行时依赖**：在 CI 和 Release 中显式构建 Typert Registry 与 API Gateway 的 Node 运行时，确保知识库插件集成检查能够加载全部上游依赖。
+
 ## [2.0.4-rc.4] - 2026-12-20
 
 - **修复知识库插件运行时构建**：在 CI 和 Release 中显式构建 Typert Registry 运行时，确保知识库插件集成检查能够加载上游 Host 依赖。

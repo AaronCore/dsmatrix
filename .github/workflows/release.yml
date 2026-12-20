@@ -94,7 +94,9 @@ jobs:
         env:
           CI: "true"
           COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
+        run: |
+          corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
+          corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle
 
       - name: 校验客户端身份指纹 / Verify client identity fingerprint
         run: pnpm run check:identity

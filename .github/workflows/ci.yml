@@ -81,7 +81,9 @@ jobs:
         env:
           CI: "true"
           COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
+        run: |
+          corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle
+          corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle
 
       - name: 构建 Pro 扩展产物 / Build Pro extension artifacts
         run: pnpm run build
