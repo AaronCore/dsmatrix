@@ -39,3 +39,8 @@
 - 「下发」「应用」两类审计只在指纹或结果变化时记录，不再每次拉取都记。
 
 指纹只在服务端计算和保存，不进签名文档，协议不变。
+
+## 修订（2.0）
+
+- 对账器代码位置迁至 `src/pro/enterprise/reconcile.ts`。
+- 除更新 `cordis.patch.yml` 末尾托管块外，同步生成只读 `enterprise-locked.patch.yml` 覆盖文件以及带会话 HMAC-SHA256 签名的 `DSH_DESKTOP_PLUGIN_POLICY` 插件策略缓存。

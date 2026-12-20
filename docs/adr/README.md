@@ -9,10 +9,10 @@
 | [0003](0003-signatures-and-device-proof.md) | 组织签名、密钥固定与设备证明 |
 | [0004](0004-hard-and-soft-controls.md) | 硬管控在网关，软管控在客户端 |
 | [0005](0005-portable-storage-tenant-id.md) | 可移植 SQL、全表 `tenant_id`、单仓库 monorepo |
-| [0006](0006-open-source-apache.md) | 全部开源，Apache-2.0，不做商业版 |
-| [0007](0007-paid-support.md) | 可持续方式：付费支持，代码仍全部开源 |
+| [0006](0006-open-source-apache.md) | （已停用）历史开源许可证记录 |
+| [0007](0007-paid-support.md) | （已停用）历史技术支持模式记录 |
 | [0008](0008-identity-sources.md) | 身份源：飞书、钉钉、企业微信、OIDC 的登录与通讯录同步用同一个模型 |
 | [0009](0009-join-from-settings.md) | 员工从客户端设置加入组织：先登录，再拿组织公钥 |
 | [0010](0010-agent-runtime-pack.md) | Agent 离线运行时包（Python + 办公库） |
 
-0002、0003、0004、0005 在 0.7.0-beta.3 有修订，见各文末尾。
+0001–0005、0008、0010 在 2.0 有修订；0006、0007 已停用，见各文说明。

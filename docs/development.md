@@ -19,10 +19,13 @@ pnpm install --frozen-lockfile
 
 pnpm run upstream:apply
 pnpm run upstream:check
+(cd upstream/deepseek-harness && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries)
+(cd upstream/deepseek-harness && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle)
 pnpm run build
+pnpm run build:knowledge-plugin
 ```
 
-If upstream source packages (`packages/boot/plugin-manager`, `apps/desktop`, etc.) need rebuilding after applying `upstream-patches/`:
+If upstream desktop packages in the submodule need rebuilding after patch changes before packaging:
 
 ```sh
 (cd upstream/deepseek-harness && CI=true corepack pnpm run build)
@@ -31,9 +34,10 @@ If upstream source packages (`packages/boot/plugin-manager`, `apps/desktop`, etc
 ## Repository structure
 
 - `upstream/deepseek-harness`: pinned upstream `deepseek-harness` submodule (`apps/desktop`, `apps/desktop-host`, official runtime packages).
-- `upstream-patches/`: ordered minimal integration patches (`01-desktop-host-pro-hooks.patch` through `04-packaging-pro-overlay.patch`) applied by `scripts/upstream-apply.mjs` and verified by `scripts/upstream-check.mjs` (including IPC contract alignment and the `<= 50` line diff budget on `apps/desktop/src/main.ts`).
+- `upstream-patches/`: 7 ordered minimal integration patches (`01-desktop-host-pro-hooks.patch` through `07-desktop-welcome-optional-account.patch`) governed by `upstream-patches/patch-manifest.json`, applied by `scripts/upstream-apply.mjs` and verified by `scripts/upstream-check.mjs` (reversibility, IPC contract, allowed targets, per-patch added-line budget, and `<= 180` line diff budget on `apps/desktop/src/main.ts`).
 - `src/pro/`: standalone Pro main/preload/enterprise/security/migration extensions compiled with `esbuild` via `scripts/build-pro.mjs` into `.build/`. `src/pro/` never statically imports `upstream/deepseek-harness` or `@deepseek-ai/*` internals.
 - `src/workbench-plugin/`: unified Enterprise Workbench & Desktop Settings UI plugin built via `scripts/build-workbench-plugin.mjs` into `.build/workbench-plugin`.
+- `packages/knowledge-plugin/`: standard Cordis Host + Client knowledge base plugin built via `scripts/build-knowledge-plugin.mjs` into `.build/knowledge-plugin`.
 - `packages/protocol/`, `apps/server/`, `apps/console/`: shared enterprise desire-state protocol (including optional `cua.disabled` policy), management server, LLM/MCP proxy, and Web Admin Console.
 
 ## Verification
@@ -42,12 +46,16 @@ If upstream source packages (`packages/boot/plugin-manager`, `apps/desktop`, etc
 pnpm run upstream:apply                 # apply patches into upstream/deepseek-harness
 pnpm run upstream:check                 # verify patches, IPC contract, and diff budget
 pnpm run build                          # compile Pro extensions and workbench plugin
+pnpm run build:knowledge-plugin         # compile enterprise knowledge base Cordis plugin
 pnpm run typecheck                      # TypeScript check across server, console, pro, workbench
-pnpm run lint                           # oxlint check across scripts and source
+pnpm run lint                           # root oxlint and upstream lint:upstream checks
 
+pnpm run check:dco                      # verify DCO 1.1 Signed-off-by commit trailer
 pnpm run check:identity                 # appId, productName, NOTICE / license alignment
+pnpm run check:architecture             # verify surface isolation and upstream-patches budget
 pnpm run check:pro                      # Pro extension static boundary and behavior checks
 pnpm run check:web-to-desktop-migration # idempotent profiles/web -> profiles/desktop migration
+pnpm run check:legacy-update-feed       # legacy update feed compatibility checks
 pnpm run check:workbench-plugin         # workbench plugin UI, locales, and capabilities
 pnpm run check:runtime-network          # upstream/enterprise network override and bypass list
 pnpm run check:mac-folder-access        # macOS folder access check helpers
@@ -67,6 +75,9 @@ pnpm run check:role-workflows           # role workflow templates tests
 pnpm run check:security                 # security controls & enterprise policy plugin tests
 pnpm run check:console-tokens           # console UI tokens tests
 pnpm run check:console                  # admin console build & integration tests
+pnpm run check:knowledge-server         # enterprise knowledge base server & permissions suite
+pnpm run check:knowledge-plugin         # enterprise knowledge base real Loader plugin suite
+pnpm run check:knowledge-console        # enterprise knowledge base console UI checks
 ```
 
 ## Packaging and smoke verification
@@ -98,4 +109,5 @@ pnpm run check:mac-signature
 
 ## Releasing a version
 
-Push a `v*` tag to trigger `.github/workflows/release.yml`, which validates the tag, builds and tests all four targets (`mac-arm64`, `mac-x64`, `win-x64`, `linux-x64`) using `node scripts/package-desktop.mjs <target> --release`, generates `SHA256SUMS.txt` and `dsmatrix-latest.json`, and publishes the GitHub Release.
+- **Desktop client (`v*`)**: Push a `v*` tag to trigger `.github/workflows/release.yml`, which validates the tag, builds and tests all four targets (`mac-arm64`, `mac-x64`, `win-x64`, `linux-x64`) using `node scripts/package-desktop.mjs <target> --release`, generates `SHA256SUMS.txt` and `dsmatrix-latest.json`, and publishes the GitHub Release.
+- **Management console and server (`console-v*`)**: Keep `apps/server/package.json` and `apps/console/package.json` at the same version and push a `console-v*` tag to trigger `.github/workflows/release-console.yml`, which runs server and gateway checks against PostgreSQL before publishing the `ghcr.io/bruc3van/dsmatrix-server` container image and GitHub Release.

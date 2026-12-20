@@ -19,4 +19,10 @@
 
 正式部署只支持 PostgreSQL。SQLite 保留给单机试用、演示和自动检查，不承诺升级路径、并发和备份恢复。CI 新增 PostgreSQL 任务，服务端的四组检查（`check:server`、`check:gateway`、`check:market`、`check:oidc`）在真实的 PostgreSQL 上各用一个空库跑一遍；此前这些检查只在 SQLite 上跑过，而 Docker 部署默认用的是 PostgreSQL。
 
-数据不再无限增长：逐请求的网关记录默认保留 400 天（`DSH_REQUEST_RETENTION_DAYS`），过期的登录残留每小时清理；审计日志默认永久保留，设置 `DSH_AUDIT_RETENTION_DAYS` 后清理旧事件，并把最后一条被删事件的哈希记为检查点，完整性校验从检查点开始，所以不留检查点地截掉开头仍会被发现。
+数据不再无限增长：逐请求的网关记录默认保留 400 天（`DSMATRIX_REQUEST_RETENTION_DAYS`），过期的登录残留每小时清理；审计日志默认永久保留，设置 `DSMATRIX_AUDIT_RETENTION_DAYS` 后清理旧事件，并把最后一条被删事件的哈希记为检查点，完整性校验从检查点开始，所以不留检查点地截掉开头仍会被发现。
+
+## 修订（2.0）
+
+- 桌面客户端架构迁移至只读子模块 `upstream/deepseek-harness`（`apps/desktop` 与 `apps/desktop-host`），配合 `upstream-patches/` 与 `src/pro/` 扩展层（详见 [桌面客户端架构](../desktop-client-architecture.zh.md)）。
+- `tenant_id` 列要求限定于租户域业务表，跨租户平台级全局表除外。
+- 基础 Schema 与常规查询保持 PostgreSQL 与 SQLite 可移植子集；高并发任务队列锁、全文或向量索引等数据库专有能力允许在 `apps/server/src/db.ts` 存储层按方言封装等价双实现。

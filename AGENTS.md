@@ -1,24 +1,24 @@
 # AGENTS.md
 
-DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；架构背景与开发流程见 [docs/adr/](docs/adr/) 与 [docs/development.zh.md](docs/development.zh.md)。
+DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；桌面扩展架构、历史架构决策与开发流程见 [docs/desktop-client-architecture.zh.md](docs/desktop-client-architecture.zh.md)、[docs/adr/](docs/adr/) 与 [docs/development.zh.md](docs/development.zh.md)。
 
 ## 1. 上游独立性与“一切皆插件”原则
 
 - **只读子模块与最小补丁（`readonly-submodule-no-upstream-pr`）**：现有 7 份桌面外壳补丁受 `upstream-patches/patch-manifest.json` 预算管控。跨端业务与 Agent 运行时能力统一通过标准 Cordis 插件或 CLI `--profile <name> --patch <overlay.yml>` 实现；仅当能力位于 Cordis 加载前、构建打包期或纯桌面操作系统原生层（托盘、防休眠、全局热键、系统权限）且插件层不可达时，说明原因并经确认后可在 `patch-manifest.json` 预算下做最小化壳层钩子或桌面专属 `PRO_IPC` 变更。
-- **优先复用上游 `packages/` 与 Cordis 服务接口**：涉及 `ctx.typert` / `ctx.remote`、`ctx.connection.authentication`、`ctx.deviceHub`、`ctx.tools.guard`、`ctx.sessionTelemetry`、`ctx.schedule`、`ctx.approval`、`ctx.computerUse`、`ctx.browserUse`、`ctx.execHosts`、`tool-present` 等能力时，优先通过标准 Cordis 插件（参考 `packages/knowledge-plugin/`）组合接入。
+- **优先复用上游 `packages/` 与 Cordis 服务接口**：涉及 `ctx.typert` / `ctx.remote`、`ctx.connection.authentication`、`ctx.deviceHub`、`ctx.tools.guard`、`ctx.sessionTelemetry`、`ctx.schedule`、`ctx.approval`、`ctx.computerUse`、`ctx.browserUse`、`ctx.execHosts`、`tool-present` 等能力时，优先通过标准 Cordis 插件组合接入（双端 Typert RPC 通信参考 `packages/knowledge-plugin/`）。
 - **运行时自包含与多端面隔离（`pnpm run check:architecture`、`pnpm run upstream:check`）**：插件构建产物保持自包含、运行时通过 `ctx` 服务契约交互，`src/pro/` 与插件 Host 运行时源码不静态耦合 `@deepseek-ai/*` 内部模块；允许在契约集成测试中加载上游真实 Loader 与类型做对齐，若需内联打包轻量工具库须同步更新边界检查规则。纯 Node 层（`src/pro/enterprise/`、`packages/*`）禁止引用 `electron`；浏览器层（`client/`）禁止引用 `node:*` 与 `electron`。
 - **跟随上游升级**：更新子模块后依次执行上游依赖安装、`pnpm run upstream:apply && pnpm run upstream:check`、`.github/workflows/ci.yml` 中的上游构建步骤，以及本仓构建与全套 `check:*` 真实 Loader 集成测试。
 
 ## 2. 仓库结构与本机同级关联项目
 
-- **单包双模式与解耦发布**：客户端支持个人模式（`~/.dsmatrix/dsh`）与企业模式（`~/.dsmatrix/enterprise/dsh`）；桌面客户端（`v*`）与管理控制台/服务端（`console-v*`，`apps/console` 与 `apps/server` 版本号保持一致）独立发布，新增 `DesiredState` 字段须经 `packages/protocol` 的 `PROTOCOL_VERSION` 与 `ComposeCapabilities` 能力门控下发。
+- **单包双模式与解耦发布**：客户端支持个人模式（`~/.dsmatrix/dsh`）与企业模式（`~/.dsmatrix/enterprise/dsh`）；桌面客户端（`v*`）与管理控制台/服务端（`console-v*`，`apps/console` 与 `apps/server` 版本号保持一致）独立发布，新增 `DesiredState` 字段须经 `packages/protocol` 的 `PROTOCOL_VERSION` 与 `apps/server/src/compose.ts` 的 `ComposeCapabilities` 能力门控下发。
 - **本机父目录 `../` 关联项目（只读检索对照）**：`../deepseek-harness`（上游独立源码仓）、`../dsmatrix-web`（`https://dsmatrix.app` 官方网站，版本里程碑、包名或视觉变更时评估同步）、`../dsh-market-pro`（个人模式内置市场插件）、`../awesome-dsh-plugin-pro` 与 `../dsh-market-pro-web`（精选插件目录订阅源与市场站点）。
 - **自包含约束**：本仓源码、脚本、配置与文档禁止硬编码 `../` 跨仓路径或本机绝对路径。
 
 ## 3. 统一前端与 UI 设计规范
 
 - **统一设计风格**：插件浏览器端（`client/`）、管理控制台（`apps/console/`）与宿主扩展壳页（`src/pro/shell-pages/`）统一遵循 [docs/ui-design-guide.md](docs/ui-design-guide.md) 的视觉规范与 `--dsw-*` 语义令牌（颜色仅用 `--dsw-alias-*`，禁止硬编码色值及明暗主题选择器；`:hover` 置于 `@media (hover: hover)` 内；功能字重 `<= 500`；`0.5px` 描边；全量文案提供 `zh`/`en` 双语）。
-- **组件库与样式策略**：禁止引入自带成套视觉主题的第三方组件框架（如 AntD、MUI、Tailwind），无样式功能性前端库（如远程桌面画布、虚拟滚动、图表引擎）按需评估引入；插件端优先复用宿主 `@deepseek-ai/dsh-client-ui-primitives` 并允许通过内联 CSS 自定义属性传递动态数值；控制台 `apps/console/tokens.css` 须与 `src/pro/shell-pages/tokens.ts` 的 `hostTokensCss()` 保持一致（`pnpm run check:console-tokens`），并遵守 `style-src 'self'` CSP（禁止 HTML 内联 `style` 属性）。
+- **组件库与样式策略**：禁止引入自带成套视觉主题的第三方组件框架（如 AntD、MUI、Tailwind），无样式功能性前端库（如远程桌面画布、虚拟滚动、图表引擎）按需评估引入；独立打包的客户端插件采用带前缀作用域样式（令牌样式参考 `src/workbench-plugin/client/styles.ts`）并允许通过内联 CSS 自定义属性传递动态数值；控制台采用 `apps/console/tokens.css`（须与 `src/pro/shell-pages/tokens.ts` 的 `hostTokensCss()` 保持一致，经 `pnpm run check:console-tokens` 校验）与 `apps/console/style.css`，并遵守 `style-src 'self'` CSP（禁止 HTML 内联 `style` 属性）。
 
 ## 4. 已知边界、存储与安全约束
 

@@ -19,10 +19,13 @@ pnpm install --frozen-lockfile
 
 pnpm run upstream:apply
 pnpm run upstream:check
+(cd upstream/deepseek-harness && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries)
+(cd upstream/deepseek-harness && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle)
 pnpm run build
+pnpm run build:knowledge-plugin
 ```
 
-当上游包（如 `packages/boot/plugin-manager` 或 `apps/desktop`）包含补丁改动或首次打包前需要编译产物时，执行：
+打包桌面客户端前若子模块内的上游桌面包包含补丁改动，执行：
 
 ```sh
 (cd upstream/deepseek-harness && CI=true corepack pnpm run build)
@@ -31,9 +34,10 @@ pnpm run build
 ## 目录与职责边界
 
 - `upstream/deepseek-harness`：固定 commit 的上游 `deepseek-harness` 子模块（包含 `apps/desktop`、`apps/desktop-host` 及官方运行时包）。
-- `upstream-patches/`：按序号维护的最小化补丁层（`01-desktop-host-pro-hooks.patch` 至 `04-packaging-pro-overlay.patch`），由 `scripts/upstream-apply.mjs` 幂等应用，并由 `scripts/upstream-check.mjs` 校验 IPC 契约及 `apps/desktop/src/main.ts` 改动上限（<= 50 行）。
+- `upstream-patches/`：按序号维护的 7 份最小化补丁层（`01-desktop-host-pro-hooks.patch` 至 `07-desktop-welcome-optional-account.patch`），受 `upstream-patches/patch-manifest.json` 管控，由 `scripts/upstream-apply.mjs` 幂等应用，并由 `scripts/upstream-check.mjs` 校验补丁可逆性、IPC 契约、目标文件白名单、单补丁新增行数预算及 `apps/desktop/src/main.ts` 改动上限（`<= 180` 行）。
 - `src/pro/`：独立的 Pro 主进程、Preload、企业模式、安全校验与数据迁移扩展，由 `scripts/build-pro.mjs` 使用 `esbuild` 编译至 `.build/`。`src/pro/` 禁止静态导入 `upstream/deepseek-harness` 或 `@deepseek-ai/*` 模块。
 - `src/workbench-plugin/`：统一的企业工作台与桌面设置插件，由 `scripts/build-workbench-plugin.mjs` 构建至 `.build/workbench-plugin`。
+- `packages/knowledge-plugin/`：企业知识库标准 Cordis Host + Client 双端插件，由 `scripts/build-knowledge-plugin.mjs` 构建至 `.build/knowledge-plugin`。
 - `packages/protocol/`、`apps/server/`、`apps/console/`：客户端与服务端共享的企业期望状态协议（含 `cua.disabled` 策略）、管理服务端、模型/MCP 代理网关及 Web 管理控制台。
 
 ## 验证命令
@@ -42,12 +46,16 @@ pnpm run build
 pnpm run upstream:apply                 # 应用上游补丁至子模块
 pnpm run upstream:check                 # 校验补丁状态、IPC 契约与 main.ts diff 预算
 pnpm run build                          # 编译 Pro 扩展与 workbench 插件
+pnpm run build:knowledge-plugin         # 编译企业知识库 Cordis 双端插件
 pnpm run typecheck                      # 全仓 TypeScript 类型检查
-pnpm run lint                           # 全仓 oxlint 检查
+pnpm run lint                           # 全仓 oxlint 与上游 lint:upstream 检查
 
+pnpm run check:dco                      # 校验提交的 DCO 1.1 Signed-off-by 尾注
 pnpm run check:identity                 # 校验 appId、productName 与 NOTICE/文档身份约定
+pnpm run check:architecture             # 校验多端面隔离与 upstream-patches 预算
 pnpm run check:pro                      # 校验 Pro 扩展静态隔离与核心行为
 pnpm run check:web-to-desktop-migration # 验证 profiles/web -> profiles/desktop 幂等迁移
+pnpm run check:legacy-update-feed       # 验证旧版更新清单兼容逻辑
 pnpm run check:workbench-plugin         # 验证 workbench 插件交互、文案与能力开关
 pnpm run check:runtime-network          # 验证网络环境变量叠加与 NO_PROXY 规则
 pnpm run check:mac-folder-access        # 验证 macOS 文件夹权限检查辅助逻辑
@@ -67,6 +75,9 @@ pnpm run check:role-workflows           # 岗位工作流模板测试
 pnpm run check:security                 # 安全控制与企业策略插件测试
 pnpm run check:console-tokens           # 控制台令牌测试
 pnpm run check:console                  # Web 管理控制台构建与集成测试
+pnpm run check:knowledge-server         # 企业知识库服务端与权限集成测试
+pnpm run check:knowledge-plugin         # 企业知识库插件真实 Loader 集成测试
+pnpm run check:knowledge-console        # 企业知识库控制台交互测试
 ```
 
 ## 打包与冒烟验证
@@ -98,4 +109,5 @@ pnpm run check:mac-signature
 
 ## 版本发布
 
-推送 `v*` 标签将触发 `.github/workflows/release.yml`：自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。
+- **桌面客户端（`v*`）**：推送 `v*` 标签将触发 `.github/workflows/release.yml`，自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟测试、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。
+- **管理控制台与服务端（`console-v*`）**：保持 `apps/server/package.json` 与 `apps/console/package.json` 版本号一致，推送 `console-v*` 标签将触发 `.github/workflows/release-console.yml`，在真实 PostgreSQL 环境完成服务端与网关校验后，构建发布 `ghcr.io/bruc3van/dsmatrix-server` 容器镜像与对应 GitHub Release。

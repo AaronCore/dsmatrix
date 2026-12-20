@@ -9,7 +9,7 @@
 
 ## 决定
 
-1. **主安装包内置运行时 zip，按需导入到数据目录**：Windows x64 与 macOS arm64 的客户端安装包在 `resources/agent-runtime/` 下原样携带对应平台的运行时 zip，不提前解压（macOS 上随应用身份整体封装，不逐个重签 Mach-O；Windows 更新只覆盖单个压缩包而不重写数千个小文件）。客户端启动、窗口呈现后在后台使用零依赖流式 ZIP 解析器（`src/main/agent-runtime-zip.ts`）解压导入到用户数据目录 `<clientHome>/runtimes/agent/`。
+1. **主安装包内置运行时 zip，按需导入到数据目录**：Windows x64 与 macOS arm64 的客户端安装包在 `resources/agent-runtime/` 下原样携带对应平台的运行时 zip，不提前解压（macOS 上随应用身份整体封装，不逐个重签 Mach-O；Windows 更新只覆盖单个压缩包而不重写数千个小文件）。客户端启动、窗口呈现后在后台使用零依赖流式 ZIP 解析器（`src/pro/agent-runtime/index.ts`）解压导入到用户数据目录 `<clientHome>/runtimes/agent/`。
 2. **企业模式默认强制内置，缺失时不回退**：企业模式下 `agentRuntime.python` 默认为 `'bundled'`，运行时未就绪时在 `<clientHome>/runtimes/agent-missing/` 放置报错入口，不静默回退到本机 Python；个人模式下默认 `'local-first'`，仅当本机无可用 Python 3.10+（或仅有系统占位符）时自动导入，且可在设置页切换或移除。
 3. **Python 目录是唯一前置到 PATH 的例外**：为压制 Windows `WindowsApps` 与 macOS `/usr/bin/python3` 占位符并保证企业环境一致性，`ensureShims` 仍只将 `node`/`dsh`/`pnpm` 所在的 `bin` 目录**追加**到 PATH 末尾，而 `runtimes/agent/current`（及企业强制模式下的 `runtimes/agent-missing`）作为唯一例外**前置**到 PATH 头部。
 4. **通过固定路径做到导入后不用重启**：子进程 PATH 指向固定符号链接/目录联接 `<clientHome>/runtimes/agent/current`。后台导入或版本升级先在临时目录完成解压与校验，再原子切换 `current`，Agent 下一条命令立即生效。
