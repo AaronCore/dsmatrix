@@ -6,23 +6,25 @@
 
 ## [2.0.5] - 2026-12-20
 
-本版本为桌面客户端（`v*`）独立补丁发布，仅涉及桌面外壳、预加载脚本、品牌资源、工作台插件与构建/冒烟/CI 脚本，未改动 `apps/server`、`apps/console` 与 `packages/protocol`；管理服务端与控制台保持在 `console-v2.0.4`。
+本版本为从 `v2.0.3` 演进至今的 `2.0.5` 正式发布（原 `2.0.4` 正式版已撤回，本版本整合自 `2.0.4-rc.1`–`2.0.4-rc.8` 以来的全部桌面端有效改动）。企业知识库依赖配套服务端 `console-v2.0.5`（协议 v9），企业模式部署须先升级服务端，再升级桌面客户端。
 
-- **修复沙盒预加载桥接失效导致的品牌与桌面设置缺失**：将 `upstream-patches/03-main-and-preload-pro-hooks.patch` 中 `preload-app.ts` 对 `./pro-preload.cjs` 的调用恢复为静态 `require('./pro-preload.cjs')`，由 `tsdown` 静态内联至沙盒 `preload-app.cjs`，恢复 `window.desktop`、左上角 DSMatrix 品牌与「桌面设置」入口；从 `app.asar` 移除不再引用的独立 `lib/pro-preload.cjs`；新增真实沙盒 Electron 探针校验（`scripts/lib/verify-sandboxed-preload.mjs`），并在 `check:pro` 与全平台桌面冒烟检查中执行。
-- **补齐启动页品牌替换与侧栏品牌插槽优先级**：构建期生成 `.build/welcome-brand.svg` 并在打包配置中替换上游 `renderer/assets/welcome-brand.svg`，打包阶段启用必需产物缺失即失败校验；将 `workbench-plugin` 的 `sidebar.brand.logo` 与 `sidebar.brand.title` 插槽优先级调整为 `-5`，避免与上游 `liveshare-viewer-brand` 同优先级冲突。
-- **优化 macOS 钥匙串授权时机与跨平台凭据异常处理**：在 `beforeBoot` 接触 `session.defaultSession` 前完成 macOS 钥匙串前置授权，避免与 Chromium `OSCryptAsync` 并发弹出两次系统授权框；为启动闪屏窗口配置独立内存分区（`partition: 'dsmatrix-boot-splash'`）并在重启前清理闪屏与保活状态；引导文案明确提示点按「始终允许」；在非交互启动与 `signOut()` 中捕获 `CredentialEncryptionError`，按 `MacKeychainAccessError` 与通用 `CredentialEncryptionError` 区分弹窗标题，并在未完成会话初始化时仍可清理残留 `session.json` 与 `device.json`。
-- **完善三平台桌面冒烟与发布流水线**：统一默认使用 `DSH_TYPESCRIPT_COMPILER=typescript6`；将 `smoke-upstream-desktop.mjs` 扩展至 macOS / Windows / Linux 并接入 CI 与 Release 打包任务；修复 Windows 冒烟测试子进程退出竞态、`USERPROFILE` 隔离、`matplotlib` 临时目录隔离与探针 JSON 文件回传，并适配无头 Linux 环境；在 `prepare-upstream-host.mjs` 中补充 `apps/desktop/lib/types/preload-app.js` 必需产物校验。
+### 新功能
 
-## [2.0.4] - 2026-12-20
+- **企业知识库客户端插件（协议 v9）**：新增独立插件 `@dsmatrix/plugin-knowledge`（`packages/knowledge-plugin`），按服务端下发的空间与目录授权将文档增量同步至本地只读目录，支持「自动同步 / 员工自选」订阅、工作区逻辑附加、`@` 引用与附件选择、在线预览以及员工产出物提交共享审核。
+- **企业工作台「知识库」页签**：展示已授权知识空间的同步状态、订阅开关与手动同步，支持目录树浏览、文档搜索、Markdown、文本、CSV、图片与 PDF 在线预览及文档下载；「概览」页新增知识库指标卡，显示已授权空间数量。
 
-本版本为从 `v2.0.3` 演进至今的 `2.0.4` 正式发布（整合 `2.0.4-rc.1`–`2.0.4-rc.8` 全部改动及其后的知识库与发布流水线改进）。企业知识库依赖服务端 `console-v2.0.4`（协议 v10），企业模式部署须先升级服务端，再升级桌面客户端。
+### 改进
 
-- **企业知识库客户端插件（协议 v9–v10）**：新增独立 DSH 插件 `@dsmatrix/plugin-knowledge`（`packages/knowledge-plugin`），通过 Typert RPC 与 `ctx.credentials` 接入，不新增 Electron `PRO_IPC` 通道与上游补丁；按服务端下发的空间与目录授权将文档增量同步至本地只读目录，支持「自动同步 / 员工自选」订阅、工作区逻辑附加、`@` 引用与附件选择、在线预览以及员工产出物提交共享审核。空间设置「禁止下载」时，插件拒绝下载与导出副本（`kb_download_disabled`），仅保留应用内查看。
-- **企业工作台新增「知识库」页签**：工作台展示已授权知识空间的同步状态、订阅开关与手动同步，支持目录树浏览、文档搜索、Markdown、文本、CSV、图片与 PDF 在线预览与按空间权限下载；「概览」页新增知识库指标卡，显示空间总数与仅查看空间数量。
+- **知识库同步目录对账与会话更新提醒**：增量同步完成后自动清理空间目录中不在清单内的未受管文件、符号链接与空子目录（兼容大小写不敏感文件系统以及只读、不可读的未跟踪子目录）；上下文注入引导模型将临时解析产物写入系统临时目录，在已挂载文件版本更新后向受影响会话发送重新读取提醒，并避免快照抑制或取消挂载后残留过期提醒。
+- **企业客户端更新进度与说明展示**：企业模式「客户端设置」的更新区块新增下载进度条与安全 Markdown 格式的更新说明展示。
 - **内置运行时与插件市场升级**：上游 DeepSeek Harness 更新至 `dsh-v0.3.0-rc.4`，内置 DSH Market Pro 更新至 `1.29.1`，同步更新 macOS CUA helper 与完整性校验。
-- **Windows 卸载与 CUA 暂存修复**：升级过程中清理仍指向当前安装目录的旧版 `dsh://` 协议注册；CUA helper 在签名和 notarization 校验全部通过后才写入工作树，避免校验失败留下残留文件。
-- **桌面 preload 打包修复**：移除 Electron preload bundle 中 `node:module` 的裸导入，改用 preload 环境提供的全局模块加载入口，修复三平台 desktop bundle 构建失败；冒烟检查改为核验打包后 `preload-app.cjs` 加载 `pro-preload.cjs` 且其中包含 `pro:connection:get-status`，不再依赖会被压缩移除的注释标记，并新增 preload 沙箱校验。
-- **CI 与发布流水线提速**：新增按改动路径路由的 CI 作用域检测、上游补丁触达文件定向 lint、带缓存的上游 Host 构建脚本（`prepare:upstream-host`，显式构建 Typert Registry 与 API Gateway 运行时）与并行检查调度器（`check:ci`）；macOS Apple Silicon 构建与契约检查统一使用 `macos-15`，`mac-x64` 保持原生 Intel 节点打包；并行检查前预先下载 Electron 二进制以消除并发启动竞争；根仓库 lint 纳入上游补丁目录并修复补丁引入的格式、类型安全与 CommonJS 加载问题。
+- **macOS 钥匙串授权时机与跨平台凭据异常处理**：在初始化应用会话前完成 macOS 钥匙串前置授权，避免并发弹出两次系统授权框；启动闪屏窗口使用独立内存分区，并在重启前清理闪屏与保活状态；引导文案提示点按「始终允许」；非交互启动与退出登录时按钥匙串拒绝与通用加密异常区分弹窗标题，并支持在未完成会话初始化时清理残留凭据文件。
+
+### 错误修复
+
+- **修复沙盒预加载桥接失效导致的品牌与桌面设置缺失**：将预加载脚本改为静态内联至沙盒 `preload-app.cjs`，恢复 `window.desktop`、左上角 DSMatrix 品牌与「桌面设置」入口；移除安装包内不再引用的独立预加载产物，并补充真实沙盒 Electron 探针校验。
+- **修复启动页品牌替换与侧栏品牌插槽优先级**：构建期生成并替换欢迎页品牌标识，打包阶段启用必需产物缺失即失败校验；调整侧栏品牌图标与标题插槽优先级，避免与上游查看器品牌冲突。
+- **修复桌面打包、Windows 卸载与 CUA 暂存问题**：移除 preload 打包产物中对 `node:module` 的裸导入；升级时清理仍指向当前安装目录的旧版 `dsh://` 协议注册；macOS CUA helper 在签名与校验全部通过后才写入工作树，避免残留文件。
 
 ## [2.0.4-rc.8] - 2026-12-20
 
