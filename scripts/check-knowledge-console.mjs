@@ -64,6 +64,14 @@ app.whenReady().then(() => {
   page.on('pageerror', (err) => { pageErrors.push(err) })
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  const forcedLang = process.env.DSMATRIX_CONSOLE_LANG
+  if (forcedLang === 'zh' || forcedLang === 'en') {
+    await page.evaluate((code) => {
+      localStorage.setItem('dsmatrix-console-lang', code)
+    }, forcedLang)
+    await page.reload()
+    await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  }
   await page.locator('#bootstrap-token').fill('boot-kb-e2e')
   await page.getByRole('button', { name: /登录并开始初始化|Sign in to start setup/ }).click()
   await page.locator('.shell').waitFor()
@@ -194,7 +202,7 @@ app.whenReady().then(() => {
   })
   await page.locator(`a[href="#/knowledge/${spaceId}/permissions"]`).click()
   await page.locator('.org-picker').first().waitFor()
-  await page.locator('section.panel', { hasText: /访问权限|Access permissions/ }).locator('.org-picker-row.root').click()
+  await page.locator('section.panel', { has: page.locator('.panel-head h2', { hasText: /访问权限|Read permission/ }) }).locator('.org-picker-row.root').click()
   await page.getByRole('button', { name: /保存权限设置|Save permissions/ }).click()
   await page.getByText(/已保存权限设置|Permissions saved/).waitFor()
 

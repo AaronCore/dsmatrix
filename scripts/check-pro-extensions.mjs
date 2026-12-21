@@ -632,8 +632,11 @@ try {
     })
     await new Promise((r) => localUpdateServer.listen(0, '127.0.0.1', r))
     localServerOrigin = `http://127.0.0.1:${String(localUpdateServer.address().port)}`
+    // Linux hands off verified installers for manual installation and transitions directly to restartRequired.
+    const expectedPostDownloadPhase = process.platform === 'linux' ? 'restartRequired' : 'downloaded'
     try {
       const localDownloadDir = join(scratch, 'real-http-updates')
+      const realPhases = []
       const realUpdater = new proUpdaterMod.ProUpdater({
         currentVersion: '2.0.5',
         downloadDir: localDownloadDir,
@@ -644,13 +647,15 @@ try {
         hostControl: () => ({ updateTasks: async () => true }),
         stopRuntimeForUpdate: async () => undefined,
         chinese: () => true,
+        onStateChange: (state) => { realPhases.push(state.phase) },
         fetchImpl: fetch,
       })
       const realCheck = await realUpdater.checkForUpdates(true)
       assert.equal(realCheck.phase, 'available', realCheck.error ?? '')
       assert.equal(realCheck.info?.verifiedByOrgSignature, true)
       await realUpdater.downloadAndInstall()
-      assert.equal(realUpdater.getState().phase, 'downloaded')
+      assert.ok(realPhases.includes('downloaded'))
+      assert.equal(realUpdater.getState().phase, expectedPostDownloadPhase)
       assert.deepEqual(readFileSync(join(localDownloadDir, 'dsmatrix-2.0.6.bin')), installerBytes)
     } finally {
       await new Promise((r) => localUpdateServer.close(r))
@@ -663,6 +668,7 @@ try {
       }
       return new Response(installerBytes, { status: 200 })
     }
+    const intranetPhases = []
     const intranetUpdater = new proUpdaterMod.ProUpdater({
       currentVersion: '2.0.5',
       downloadDir: join(scratch, 'intranet-updates'),
@@ -673,6 +679,7 @@ try {
       hostControl: () => ({ updateTasks: async () => true }),
       stopRuntimeForUpdate: async () => undefined,
       chinese: () => true,
+      onStateChange: (state) => { intranetPhases.push(state.phase) },
       fetchImpl: fakeOriginFetch,
     })
     const okCheck = await intranetUpdater.checkForUpdates(true)
@@ -680,7 +687,8 @@ try {
     assert.equal(okCheck.info?.verifiedByOrgSignature, true)
     assert.equal(okCheck.mandatory, true)
     await intranetUpdater.downloadAndInstall()
-    assert.equal(intranetUpdater.getState().phase, 'downloaded')
+    assert.ok(intranetPhases.includes('downloaded'))
+    assert.equal(intranetUpdater.getState().phase, expectedPostDownloadPhase)
     assert.deepEqual(readFileSync(join(scratch, 'intranet-updates', 'dsmatrix-2.0.6.bin')), installerBytes)
 
     // Replay of lower revision manifest over intranet HTTP must be rejected.
