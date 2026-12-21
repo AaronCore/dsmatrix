@@ -4,15 +4,45 @@
 
 ## [Unreleased]
 
-升级兼容性说明：本版本保持协议版本 `PROTOCOL_VERSION = 9` 与既有 `enrollment.json` / `DesiredState` 结构不变，无新增数据库迁移。既有 `v2.0.0`–`v2.0.5` 客户端可继续正常连接；内网 HTTP 签名更新与免导系统库的应用内企业 CA 信任需搭配桌面客户端 `v2.0.6` 及以上版本使用（先升级服务端，再升级客户端）。
+## [2.0.7] - 2026-12-21
+
+升级兼容性说明：本版本保持协议版本 `PROTOCOL_VERSION = 9` 与既有 `enrollment.json` / `DesiredState` 结构不变，新增增量数据库迁移 **Migration 27**（向 `kb_spaces`、`users`、`tenants` 追加 6 个含安全默认值的列，兼容 SQLite 与 PostgreSQL；升级不改动既有数据卷，启动时自动执行）。既有 `v2.0.0`–`v2.0.5` 客户端可继续正常连接并解析更新清单；内网 HTTP 签名更新、应用内企业 CA 信任与单文件维护权限上传需搭配桌面客户端 `v2.0.6` 及以上版本使用（须先升级服务端，再升级客户端）。若跳过 `console-v2.0.6` 从 `console-v2.0.5` 直接升级，PostgreSQL 容器镜像已将 `DSMATRIX_KNOWLEDGE_DIR` 默认指向 `/data/knowledge-blobs`，原有容器若曾将知识库文件写入相对路径 `./data/knowledge-blobs`，升级前须先迁移目录或显式保持原环境变量。未启用三员分立且未配置知识库空间管理员（`manage`）权限时可直接回滚至 `console-v2.0.6`；若已启用上述能力，回滚前须先在数据库中将 `sysadmin` / `secadmin` 还原为 `admin` 并清理 `kb_permissions` 中的 `manage` 记录。
 
 ### 新功能
 
-- **更新清单 Ed25519 签名与企业 CA 下发接口**：`GET /v1/client-updates/dsmatrix-latest.json` 自动附带组织 Ed25519 `signature` 字段（兼容旧端忽略未知字段）；新增环境变量 `DSMATRIX_TLS_CA_FILE`（启动时校验 PEM 格式与证书有效性）、签名 CA 分发端点 `GET /v1/tls-ca` 及管理员下载接口 `GET /admin/api/tls-ca.pem`，并扩展 `GET /admin/api/join-address` 与 `GET /admin/api/client-updates` 的传输状态元数据。
+#### 知识库
+
+- **单空间配额与自动过期留存策略**：支持为知识空间配置独立存储配额（`quota_bytes`，上传阶段按并发预占计算）与文档自动过期天数（`retention_days`，范围 1–3650，`NULL` 或 `0` 保持永久保留）；后台清理任务按更新时间软删除过期文档、同步删除精确路径权限并写入 `kb.document.expired` 审计。
+- **单文件级 ACL 与委派空间管理**：知识库权限规则支持精确至单文件级 `path_prefix`，文档移动、重命名或删除时联动维护对应权限记录；新增空间管理员（`manage`）委派权限与成员自助创建知识空间开关（`can_create_kb_space`）、每人创建上限（`kb_max_spaces_per_creator`，默认 `10`）及跨部门授权控制开关（`kb_space_manager_cross_dept`，默认关闭），受委派成员可登录仅展示「知识库」模块的受限控制台。
+- **外挂盘 / NAS 存储卷余量监控**：服务端通过 `statfs` 读取 `DSMATRIX_KNOWLEDGE_DIR` 所在挂载卷容量并在控制台展示，可用空间低于 10% 或 1 GB 时提示告警。
+
+#### 身份与安全
+
+- **可选三员分立治理模式**：新增组织级开关 `three_admin_mode`（默认关闭，沿用既有单管理员模式），支持将管理员职责拆分为系统管理员（`sysadmin`）、安全保密管理员（`secadmin`）与安全审计员（`auditor`）；开启前校验无残留活跃 `admin` 且三类角色各至少 1 名活跃成员；通讯录同步防误删校验适配三类角色；应急命令扩展为 `recover-admin <成员ID> [admin|sysadmin|secadmin]`（三员分立模式下默认恢复 `sysadmin`）。
+
+#### 场景包与分发
+
+- **更新清单 Ed25519 签名与企业 CA 下发接口**：`GET /v1/client-updates/dsmatrix-latest.json` 自动附带 `server`、`organizationId`、`revision`、`issuedAt` 与组织 Ed25519 `signature` 字段（兼容旧端忽略未知字段）；新增环境变量 `DSMATRIX_TLS_CA_FILE`（启动时校验 PEM 格式、证书数量上限 16、大小上限 256 KiB、当前有效期及 CA 或自签名属性，校验失败终止启动）、签名 CA 分发端点 `GET /v1/tls-ca` 及管理员下载接口 `GET /admin/api/tls-ca.pem`，并扩展 `GET /admin/api/join-address` 与 `GET /admin/api/client-updates` 的传输状态元数据。
 
 ### 改进
 
-- **控制台内网 HTTP 与企业 CA 提示**：「客户端更新」页在内网 HTTP 托管源下提示 `v2.0.6+` 签名更新支持与存量 `<= v2.0.5` 客户端台数及过渡方案；「员工接入」页在配置 `DSMATRIX_TLS_CA_FILE` 时展示自助加入免导系统 CA 说明并提供 MDM `ca.pem` 下载入口；场景包「客户端更新源」字段在填入非回环 `http://` 地址时给出提醒。
+#### 网关与模型
+
+- **流式网关计量口径与 MCP 代理超时背压加固**：内置模型网关将已产生输出的中断（`stream_interrupted`）和上游超时（`upstream_timeout`）流式请求计入 Token 与费用配额统计，上游 SSE 缺少 `usage` 字段时按流式输出字节估算 Token（升级后配额与费用汇总可能较 `console-v2.0.6` 偏高）；MCP 代理网关补齐流式空闲超时、背压 `drain` 等待与迭代器清理。
+
+#### 知识库
+
+- **临时文件与孤儿 Blob 清理收敛**：上传中断残留临时文件（`.tmp-*`）的孤儿清理宽限期由 24 小时调整为 1 小时（与 Blob GC 宽限期对齐）；Blob 与磁盘孤儿文件 GC 改为单条事务复核后删除，消除并发上传与清理竞态。
+
+#### 控制台界面
+
+- **治理、知识库与内网传输提示完善**：「客户端更新」页在内网 HTTP 托管源下提示 `v2.0.6+` 签名更新支持、存量 `<= v2.0.5` 客户端台数及过渡方案；「员工接入」页在配置 `DSMATRIX_TLS_CA_FILE` 时展示自助加入免导系统 CA 说明并提供 MDM `ca.pem` 下载入口；场景包「客户端更新源」字段在填入非回环 `http://` 地址时给出提醒；「知识库」「成员与组织」「员工接入」同步新增空间配额/留存期/单文件权限/存储卷余量条、三员分立切换向导与受限空间管理员导航视图。
+
+### 安全加固
+
+- **特权账号跨身份源认领隔离**：已绑定任一外部身份源的非普通成员账号（`admin`、`sysadmin`、`secadmin`、`auditor`）禁止经其他身份源按邮箱或属性自动认领，拒绝时返回 `identity_conflict` 并写入 `privileged_cross_provider_claim` 审计。
+- **管理员应急密码范围收紧**：`passwordLoginMode` 设为 `admins_only` 时仅放行 `admin`、`sysadmin`、`secadmin` 使用本地密码登录控制台，拒绝 `auditor` 与委托空间管理员使用密码登录。
+- **三员分立职责隔离与高危审计扩展**：修改成员邮箱、敏感扩展属性及强制触发通讯录同步收归安全保密管理员权限（返回 `security_role_required`）；开启三员分立后安全保密管理员不可读取全局知识库内容及待审核计数，审计日志仅对安全审计员开放；将 `organization.three_admin_updated`、`kb.permissions.updated`、`kb.delegation.updated` 纳入高危审计筛选。
 
 ## [2.0.6] - 2026-12-21
 
