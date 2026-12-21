@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [2.0.6] - 2026-12-21
+
+本版本为管理控制台与服务端的独立维护发布，桌面客户端保持 `v2.0.5`（协议版本 `PROTOCOL_VERSION = 9`，无新增数据库迁移）。既有部署直接拉取新镜像并重启服务端即可生效，无需修改已有 `docker-compose.yml` 或升级桌面客户端。
+
+### 错误修复
+
+- **知识库存储目录默认配置与权限诊断**：在 `apps/server/Dockerfile` 与 `deploy/docker-compose.yml` 中补齐 `DSMATRIX_KNOWLEDGE_DIR=/data/knowledge-blobs`（并在镜像 `ENV` 中同步声明 `DSMATRIX_RUNTIME_PACKS_DIR` 与 `DSMATRIX_CLIENT_RELEASES_DIR`），修复 PostgreSQL / Docker Compose 部署下默认路径回落至只读容器目录导致上传文档返回 HTTP 500 的问题；存储目录遇到 `EACCES`、`EPERM` 或 `EROFS` 时输出包含目录路径的诊断日志并返回 `kb_storage_unwritable` 错误码及对应控制台提示。
+
 ## [2.0.5] - 2026-12-20
 
 本版本为自 `console-v2.0.3` 升级的正式发布（原 `console-v2.0.4` 已撤回），配套桌面客户端 `v2.0.5`（协议版本 `PROTOCOL_VERSION = 9`，包含数据库迁移 Migration 25–26）。跨版本升级须先升级管理服务端，再升级桌面客户端；升级不改动既有数据卷，启动时自动执行增量迁移。
