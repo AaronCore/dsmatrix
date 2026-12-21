@@ -169,9 +169,9 @@ export function createKnowledgeRemoteService(
       return sync.downloadDocument(spaceId, relPath, signal)
     },
 
-    async searchFiles(query: string, limit?: number, signal?: AbortSignal): Promise<KnowledgeEntryItem[]> {
+    async searchFiles(query: string, limit?: number, spaceId?: string, signal?: AbortSignal): Promise<KnowledgeEntryItem[]> {
       void signal
-      return sync.searchFiles(query, limit ?? 50)
+      return sync.searchFiles(query, limit ?? 50, spaceId)
     },
 
     async syncNow(signal?: AbortSignal): Promise<KnowledgeSnapshot> {

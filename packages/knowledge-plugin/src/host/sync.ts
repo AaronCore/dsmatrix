@@ -1306,11 +1306,12 @@ export class KnowledgeSyncEngine {
     return out.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)))
   }
 
-  searchFiles(query: string, limit = 50): KnowledgeEntryItem[] {
+  searchFiles(query: string, limit = 50, spaceId?: string): KnowledgeEntryItem[] {
     const ledger = this.readLedgerSync()
     const q = query.trim().toLowerCase()
     const out: KnowledgeEntryItem[] = []
     for (const space of Object.values(ledger.spaces)) {
+      if (spaceId !== undefined && spaceId !== '' && space.id !== spaceId) continue
       for (const file of Object.values(space.files)) {
         const haystack = (space.slug + '/' + file.relPath).toLowerCase()
         if (q !== '' && !haystack.includes(q)) continue

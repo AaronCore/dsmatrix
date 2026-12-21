@@ -278,7 +278,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   listSpaceDocuments: { mode: 'direct', parameters: [pStr('spaceId')], hasSignal: true, resultSymbol: 'kb:Documents' },
   previewDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentPreview' },
   downloadDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentDownload' },
-  searchFiles: { mode: 'direct', parameters: [pStr('query'), pNum('limit', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
+  searchFiles: { mode: 'direct', parameters: [pStr('query'), pNum('limit', true), pStr('spaceId', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
   syncNow: { mode: 'direct', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   abortUpload: { mode: 'direct', parameters: [pStr('uploadId')], hasSignal: true, resultSymbol: 'kb:Ok' },
   setSubscription: { mode: 'direct', parameters: [pStr('spaceId'), pBool('subscribed')], hasSignal: true, resultSymbol: 'kb:Snapshot' },

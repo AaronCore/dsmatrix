@@ -1,11 +1,51 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import {
-  KNOWLEDGE_PREVIEW_LIMIT_BYTES, sessionFileAddress,
   canMaintainKnowledgePath,
-  type KnowledgeEntryItem, type KnowledgeSubmissionView,
+  KNOWLEDGE_PREVIEW_LIMIT_BYTES,
+  sessionFileAddress,
+  type KnowledgeAttachmentRef,
+  type KnowledgeEntryItem,
+  type KnowledgeSpaceState,
+  type KnowledgeSubmissionView,
 } from '../../shared/types.ts'
-import { safeGetClientService, type KnowledgeClientStore } from '../store.ts'
+import { depthStyle, formatSize, formatText, parentDirOf } from '../format.ts'
+import {
+  BookIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  FileIcon,
+  FolderIcon,
+  InboxIcon,
+  PinIcon,
+  RefreshIcon,
+  SearchIcon,
+  SlidersIcon,
+  TrashIcon,
+  UploadIcon,
+} from '../icons.tsx'
+import {
+  getNodeCheckState,
+  nodeStorageKey,
+  normalizeRelPath,
+  toAttachmentMap,
+} from '../selection.ts'
+import {
+  resolveSessionWorkspace,
+  safeGetClientService,
+  toggleQuickAttachment,
+  type KnowledgeClientStore,
+} from '../store.ts'
 import type { DesktopFilesClient, KnowledgeClientContext, TranslateFn } from '../types.ts'
+import { Tooltip } from './Tooltip.tsx'
+
+export function KnowledgeTabTitle({ t }: { t: TranslateFn }) {
+  return (
+    <span className="dsh_kb_tabTitle">
+      <BookIcon size={15} className="dsh_kb_tabTitleIcon" />
+      <span>{t('panel.title')}</span>
+    </span>
+  )
+}
 
 export interface KnowledgePanelProps {
   ctx: KnowledgeClientContext
@@ -17,6 +57,8 @@ export interface KnowledgePanelProps {
 
 const CHUNK_BYTES = 256 * 1024
 const BASE64_SLICE = 8192
+const SEARCH_DEBOUNCE_MS = 150
+const NOOP_UNSUB = () => {}
 
 function remoteErrorMessage(error: { code?: string; message?: string }, fallback: string, t: TranslateFn): string {
   return error.code === 'kb_forbidden' ? t('browse.rangeForbidden') : (error.message ?? fallback)
@@ -31,56 +73,159 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(parts.join(''))
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+function canUploadToPrefix(space: KnowledgeSpaceState, prefix: string): boolean {
+  const norm = normalizeRelPath(prefix)
+  const probe = norm === '' ? '.upload-probe' : `${norm}/.upload-probe`
+  return canMaintainKnowledgePath(space, probe) || space.allowContributions === true
+}
+
+function defaultUploadPrefixOf(space: KnowledgeSpaceState | undefined): string | null {
+  if (space === undefined) return null
+  if (canMaintainKnowledgePath(space, '.upload-probe') || space.allowContributions === true) return ''
+  const firstPrefix = (space.maintainPrefixes ?? []).map(p => normalizeRelPath(p)).find(p => p !== '')
+  if (firstPrefix !== undefined && canMaintainKnowledgePath(space, `${firstPrefix}/.upload-probe`)) {
+    return firstPrefix
+  }
+  return null
 }
 
 export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTabInfo }: KnowledgePanelProps) {
   const tabInfo = useTabInfo?.()
   const snap = useSyncExternalStore(store.subscribe, store.getSnapshot)
+  const attachVersion = useSyncExternalStore(store.subscribe, store.getAttachmentsVersion)
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null)
-  const [prefix, setPrefix] = useState('')
+  const [entriesByNode, setEntriesByNode] = useState<Record<string, KnowledgeEntryItem[]>>({})
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(new Set())
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set())
+  const [searchOpen, setSearchOpen] = useState(false)
   const [search, setSearch] = useState('')
-  const [entries, setEntries] = useState<KnowledgeEntryItem[]>([])
+  const [searchResults, setSearchResults] = useState<KnowledgeEntryItem[]>([])
+  const [searching, setSearching] = useState(false)
+  const [effectiveMap, setEffectiveMap] = useState<Map<string, KnowledgeAttachmentRef>>(new Map())
   const [submissions, setSubmissions] = useState<KnowledgeSubmissionView[]>([])
   const [showReviews, setShowReviews] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState('')
+  const [pendingDeleteKey, setPendingDeleteKey] = useState<string | null>(null)
   const [fallbackEntry, setFallbackEntry] = useState<KnowledgeEntryItem | null>(null)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const activeUploadIdRef = useRef<string | null>(null)
 
-  const activeSpace = snap.spaces.find(s => s.id === selectedSpaceId) ?? snap.spaces[0]
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const activeUploadIdRef = useRef<string | null>(null)
+  const uploadTargetPrefixRef = useRef<string>('')
+  const searchSeqRef = useRef(0)
+
+  const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
+  const subscribeMounted = useCallback((listener: () => void) => {
+    if (propSessionId !== undefined && propSessionId !== '') return NOOP_UNSUB
+    return sidebarRightSvc?.mounted.subscribe?.(listener) ?? NOOP_UNSUB
+  }, [propSessionId, sidebarRightSvc])
+  const getMountedSession = useCallback(() => {
+    if (propSessionId !== undefined && propSessionId !== '') return propSessionId
+    return sidebarRightSvc?.mounted.getSnapshot()
+  }, [propSessionId, sidebarRightSvc])
+  const activeSessionId = useSyncExternalStore(subscribeMounted, getMountedSession)
+
+  const activeSpace: KnowledgeSpaceState | undefined = snap.spaces.find(s => s.id === selectedSpaceId) ?? snap.spaces[0]
+  const activeSpaceSynced = activeSpace !== undefined && (activeSpace.syncPolicy === 'auto' || activeSpace.subscribed)
 
   useEffect(() => {
     const remote = ctx.remote.knowledge
-    if (remote === undefined || activeSpace === undefined) {
-      setEntries([])
+    if (remote === undefined || activeSessionId === undefined) {
+      setEffectiveMap(new Map())
       return
     }
     let alive = true
-    const run = search.trim() !== ''
-      ? remote.searchFiles(search.trim(), 50)
-      : remote.listEntries(activeSpace.id, prefix)
-    void run.then((res) => {
-      if (!alive) return
-      if (res.ok) {
-        setEntries(res.value)
-      } else {
-        setEntries([])
-        setErrorMsg(remoteErrorMessage(res.error, t('browse.syncFail'), t))
-      }
-    }).catch((error: unknown) => {
-      if (!alive) return
-      setEntries([])
-      setErrorMsg(error instanceof Error ? error.message : t('browse.syncFail'))
-    })
+    const ws = resolveSessionWorkspace(ctx, activeSessionId)
+    void remote.getAttachments(activeSessionId, ws).then((res) => {
+      if (!alive || !res.ok) return
+      setEffectiveMap(toAttachmentMap(res.value.effective))
+      store.setEffectiveCount(activeSessionId, res.value.effective.length)
+    }).catch(() => undefined)
     return () => { alive = false }
-  }, [activeSpace, ctx.remote.knowledge, prefix, search, snap.updatedAt, t])
+  }, [activeSessionId, attachVersion, ctx, snap.updatedAt, store])
+
+  const loadDir = useCallback(async (spaceId: string, relPath: string): Promise<KnowledgeEntryItem[] | undefined> => {
+    const remote = ctx.remote.knowledge
+    if (remote === undefined) return undefined
+    const key = nodeStorageKey(spaceId, relPath)
+    setLoadingDirs(prev => new Set(prev).add(key))
+    try {
+      const res = await remote.listEntries(spaceId, relPath)
+      if (res.ok) {
+        setEntriesByNode(prev => ({ ...prev, [key]: res.value }))
+        return res.value
+      }
+      setErrorMsg(remoteErrorMessage(res.error, t('browse.syncFail'), t))
+      return undefined
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('browse.syncFail'))
+      return undefined
+    } finally {
+      setLoadingDirs((prev) => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
+      })
+    }
+  }, [ctx.remote.knowledge, t])
+
+  const activeSpaceId = activeSpace?.id
+  const expandedDirsRef = useRef(expandedDirs)
+  expandedDirsRef.current = expandedDirs
+
+  useEffect(() => {
+    if (activeSpaceId === undefined || !activeSpaceSynced) return
+    void loadDir(activeSpaceId, '')
+    for (const dirKey of expandedDirsRef.current) {
+      if (dirKey.startsWith(`${activeSpaceId}:`)) {
+        const rel = dirKey.slice(activeSpaceId.length + 1)
+        if (rel !== '') void loadDir(activeSpaceId, rel)
+      }
+    }
+  }, [activeSpaceId, activeSpaceSynced, loadDir, snap.updatedAt])
+
+  useEffect(() => {
+    if (!searchOpen) return
+    const timer = setTimeout(() => {
+      searchInputRef.current?.focus?.()
+    }, 0)
+    return () => clearTimeout(timer)
+  }, [searchOpen])
+
+  useEffect(() => {
+    const trimmed = search.trim()
+    if (trimmed === '') {
+      searchSeqRef.current += 1
+      setSearchResults([])
+      setSearching(false)
+      return
+    }
+    const remote = ctx.remote.knowledge
+    if (remote === undefined) return
+    const seq = ++searchSeqRef.current
+    setSearching(true)
+    const timer = setTimeout(() => {
+      void remote.searchFiles(trimmed, 50, activeSpaceId).then((res) => {
+        if (seq !== searchSeqRef.current) return
+        if (res.ok) {
+          setSearchResults(res.value)
+        } else {
+          setSearchResults([])
+          setErrorMsg(remoteErrorMessage(res.error, t('browse.syncFail'), t))
+        }
+        setSearching(false)
+      }).catch((error: unknown) => {
+        if (seq !== searchSeqRef.current) return
+        setSearchResults([])
+        setErrorMsg(error instanceof Error ? error.message : t('browse.syncFail'))
+        setSearching(false)
+      })
+    }, SEARCH_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [activeSpaceId, ctx.remote.knowledge, search, snap.updatedAt, t])
 
   useEffect(() => () => {
     const uploadId = activeUploadIdRef.current
@@ -126,16 +271,28 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     }
   }
 
+  const toggleDirExpand = (spaceId: string, relPath: string) => {
+    const key = nodeStorageKey(spaceId, relPath)
+    if (expandedDirs.has(key)) {
+      setExpandedDirs((prev) => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
+      })
+      return
+    }
+    setExpandedDirs(prev => new Set(prev).add(key))
+    if (entriesByNode[key] === undefined) {
+      void loadDir(spaceId, relPath)
+    }
+  }
+
   const openPreview = async (entry: KnowledgeEntryItem) => {
     if (entry.kind === 'directory') {
-      setSearch('')
-      setPrefix(entry.relPath)
-      setFallbackEntry(null)
+      toggleDirExpand(entry.spaceId, entry.relPath)
       return
     }
     setErrorMsg(null)
-    const sidebarRight = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
-    const activeSessionId = propSessionId ?? sidebarRight?.mounted.getSnapshot()
     if (entry.sizeBytes > KNOWLEDGE_PREVIEW_LIMIT_BYTES) {
       setFallbackEntry(entry)
       setNotice(t('browse.largeHint'))
@@ -148,8 +305,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         setFallbackEntry(null)
         return
       }
-      if (sidebarRight !== undefined) {
-        sidebarRight.openResource(address)
+      if (sidebarRightSvc !== undefined) {
+        sidebarRightSvc.openResource(address)
         setFallbackEntry(null)
         return
       }
@@ -157,14 +314,38 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     setFallbackEntry(entry)
   }
 
-  const uploadBrowserFile = async (file: File) => {
+  const handleToggleAttach = async (ref: KnowledgeAttachmentRef, space: KnowledgeSpaceState) => {
+    if (activeSessionId === undefined) return
+    setErrorMsg(null)
+    const res = await toggleQuickAttachment(
+      ctx,
+      store,
+      activeSessionId,
+      ref,
+      { id: space.id, slug: space.slug },
+      entriesByNode,
+    )
+    if (!res.ok) {
+      setErrorMsg(res.error ?? t('browse.saveFail'))
+    }
+  }
+
+  const triggerUpload = (targetPrefix: string) => {
+    if (uploading) return
+    uploadTargetPrefixRef.current = normalizeRelPath(targetPrefix)
+    fileInputRef.current?.click()
+  }
+
+  const uploadBrowserFile = async (file: File, targetPrefix: string) => {
     const remote = ctx.remote.knowledge
     if (remote === undefined || activeSpace === undefined || uploading) return
     setUploading(true)
     setErrorMsg(null)
     setNotice(null)
-    setUploadProgress(`0%`)
-    const relPath = prefix ? `${prefix}/${file.name}` : file.name
+    setUploadProgress('0%')
+    const normalizedPrefix = normalizeRelPath(targetPrefix)
+    const relPath = normalizedPrefix !== '' ? `${normalizedPrefix}/${file.name}` : file.name
+    const maintained = canMaintainKnowledgePath(activeSpace, relPath)
     let uploadId: string | null = null
     try {
       const started = await remote.beginUpload(activeSpace.id, relPath, file.name, undefined, file.size)
@@ -195,7 +376,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         setErrorMsg(remoteErrorMessage(finished.error, t('browse.saveFail'), t))
         return
       }
-      setNotice(file.name)
+      setNotice(formatText(t, maintained ? 'browse.uploaded' : 'browse.submitted', { name: relPath }))
       const synced = await remote.syncNow()
       if (!synced.ok) setErrorMsg(remoteErrorMessage(synced.error, t('browse.syncFail'), t))
     } catch (error) {
@@ -203,7 +384,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         await remote.abortUpload(uploadId)
         activeUploadIdRef.current = null
       }
-      setErrorMsg(error instanceof Error ? error.message : 'upload failed')
+      setErrorMsg(error instanceof Error ? error.message : t('browse.saveFail'))
     } finally {
       setUploading(false)
       setUploadProgress('')
@@ -239,6 +420,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     const remote = ctx.remote.knowledge
     if (remote === undefined || activeSpace === undefined || entry.id === undefined) return
     setErrorMsg(null)
+    setPendingDeleteKey(null)
     try {
       const res = await remote.deleteDocument(activeSpace.id, entry.id)
       if (!res.ok) {
@@ -268,145 +450,604 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     }
   }
 
-  const uploadProbePath = prefix === '' ? '.upload-probe' : `${prefix}/.upload-probe`
-  const canMaintainCurrentFolder = activeSpace !== undefined && canMaintainKnowledgePath(activeSpace, uploadProbePath)
-  const canUpload = canMaintainCurrentFolder || (activeSpace?.allowContributions === true)
+  const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Escape') {
+      if (search !== '') setSearch('')
+      else setSearchOpen(false)
+    }
+  }
 
-  return (
-    <div className="dsh_kb_panel">
-      <div className="dsh_kb_head">
-        <h3>{t('panel.title')}</h3>
-        <button type="button" className="dsh_kb_btn" disabled={snap.syncing} onClick={() => void handleSyncNow()}>
-          {snap.syncing ? t('sync.syncing') : t('sync.now')}
-        </button>
-      </div>
-      {snap.authError && <div className="dsh_kb_badge is-err">{t('sync.authError')}</div>}
-      {errorMsg && <div className="dsh_kb_badge is-err">{errorMsg}</div>}
-      {notice && <div className="dsh_kb_muted">{notice}</div>}
-      {fallbackEntry && (
-        <div className="dsh_kb_space_card">
-          <div className="dsh_kb_mono">{fallbackEntry.name} ({formatSize(fallbackEntry.sizeBytes)})</div>
-          <div className="dsh_kb_muted dsh_kb_mono">{fallbackEntry.absPath}</div>
-          <div className="dsh_kb_head">
-            <button type="button" className="dsh_kb_btn" onClick={() => void openExternal(fallbackEntry)}>{t('browse.openSystem')}</button>
-            <button type="button" className="dsh_kb_btn" onClick={() => void copyEntryPath(fallbackEntry)}>{t('browse.copyPath')}</button>
+  const selectSpace = (spaceId: string) => {
+    setSelectedSpaceId(spaceId)
+    setSearch('')
+    setSearchResults([])
+    setFallbackEntry(null)
+    setPendingDeleteKey(null)
+    setShowReviews(false)
+  }
+
+  const defaultUploadPrefix = activeSpaceSynced ? defaultUploadPrefixOf(activeSpace) : null
+  const toolbarUploadLabel = activeSpace !== undefined && defaultUploadPrefix !== null
+    ? (canMaintainKnowledgePath(activeSpace, defaultUploadPrefix === '' ? '.upload-probe' : `${defaultUploadPrefix}/.upload-probe`)
+      ? t('browse.upload')
+      : t('browse.submitUpload'))
+    : ''
+  const hasSyncedSpaces = useMemo(
+    () => snap.spaces.some(space => space.syncPolicy === 'auto' || space.subscribed),
+    [snap.spaces],
+  )
+  const spaceCheckState = activeSpace !== undefined
+    ? getNodeCheckState({ spaceId: activeSpace.id, slug: activeSpace.slug, relPath: '', kind: 'space' }, effectiveMap)
+    : 'unchecked'
+
+  const renderTreeEntries = (space: KnowledgeSpaceState, prefix: string, depth: number) => {
+    const key = nodeStorageKey(space.id, prefix)
+    const entries = entriesByNode[key]
+    if (loadingDirs.has(key) && entries === undefined) {
+      return (
+        <div className="dsh_kb_skelList">
+          <div className="dsh_kb_skelRow" style={depthStyle(depth)}>
+            <span className="dsh_kb_skelBar is-icon" />
+            <span className="dsh_kb_skelBar is-short" />
+          </div>
+          <div className="dsh_kb_skelRow" style={depthStyle(depth)}>
+            <span className="dsh_kb_skelBar is-icon" />
+            <span className="dsh_kb_skelBar is-mid" />
           </div>
         </div>
-      )}
-      {snap.spaces.length === 0 ? (
-        <p className="dsh_kb_muted">{t('space.empty')}</p>
-      ) : (
-        <>
-          <div className="dsh_kb_modal_list">
-            {snap.spaces.map(space => (
-              <div key={space.id} className="dsh_kb_space_card">
-                <div className="dsh_kb_head">
-                  <button type="button" className="dsh_kb_btn" onClick={() => {
-                    setSelectedSpaceId(space.id)
-                    setPrefix('')
-                    setSearch('')
-                    setEntries([])
-                    setFallbackEntry(null)
-                    setShowReviews(false)
-                  }}>
-                    {space.name}
-                  </button>
-                  <span className={`dsh_kb_badge ${space.status === 'synced' ? 'is-ok' : space.status === 'error' || space.status === 'auth_error' ? 'is-err' : ''}`}>
-                    {t(`status.${space.status}`)}
-                  </span>
-                </div>
-                <div className="dsh_kb_head dsh_kb_muted">
-                  <span className="dsh_kb_mono">{space.slug} · {t(`perm.${space.permission}`)}</span>
-                  {space.syncPolicy === 'optional' && (
-                    <button type="button" className="dsh_kb_btn" onClick={() => void handleSubscription(space.id, !space.subscribed)}>
-                      {space.subscribed ? t('sync.unsubscribe') : t('sync.subscribe')}
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
+      )
+    }
+    if (entries === undefined) return null
+    if (entries.length === 0) {
+      return (
+        <div className="dsh_kb_treeEmpty" style={depthStyle(depth)}>
+          {depth === 0 ? t('browse.empty') : t('attach.folderEmpty')}
+        </div>
+      )
+    }
 
-          {activeSpace && (
-            <div className="dsh_kb_space_card">
-              <div className="dsh_kb_head">
-                <input
-                  className="dsh_kb_input"
-                  value={search}
-                  placeholder={t('browse.search')}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-                {canUpload && (
-                  <>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      hidden
-                      onChange={(e) => {
-                        const file = (e.target as unknown as { files?: FileList | null }).files?.[0]
-                        if (file !== undefined) void uploadBrowserFile(file)
-                      }}
-                    />
-                    <button type="button" className="dsh_kb_btn" disabled={uploading} onClick={() => fileInputRef.current?.click()}>
-                      {uploading ? `${t('browse.uploading')} ${uploadProgress}` : (canMaintainCurrentFolder ? t('browse.upload') : t('browse.submitUpload'))}
-                    </button>
-                  </>
-                )}
-                {activeSpace.permission === 'maintain' && (
-                  <button type="button" className="dsh_kb_btn" onClick={() => {
-                    const next = !showReviews
-                    setShowReviews(next)
-                    if (next) void loadReviews()
-                  }}>
-                    {t('browse.submissions')}
-                  </button>
-                )}
-              </div>
-              {prefix !== '' && (
-                <button type="button" className="dsh_kb_btn" onClick={() => {
-                  const parts = prefix.split('/')
-                  parts.pop()
-                  setPrefix(parts.join('/'))
-                }}>
-                  {t('browse.back')} ({prefix})
-                </button>
-              )}
-              {showReviews ? (
-                <div className="dsh_kb_modal_list">
-                  {submissions.map(sub => (
-                    <div key={sub.id} className="dsh_kb_row">
-                      <span>{sub.title}</span>
-                      <span className="dsh_kb_muted dsh_kb_mono">{sub.relPath}</span>
-                      {sub.status === 'pending' && activeSpace.permission === 'maintain' && (
-                        <>
-                          <button type="button" className="dsh_kb_btn" onClick={() => void handleReview(sub.id, 'approve')}>{t('browse.approve')}</button>
-                          <button type="button" className="dsh_kb_btn" onClick={() => void handleReview(sub.id, 'reject')}>{t('browse.reject')}</button>
-                        </>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              ) : entries.length === 0 ? (
-                <p className="dsh_kb_muted">{t('browse.empty')}</p>
-              ) : (
-                <div className="dsh_kb_modal_list">
-                  {entries.map(entry => (
-                    <div key={`${entry.kind}:${entry.spaceId}:${entry.relPath}`} className="dsh_kb_row">
-                      <button type="button" className="dsh_kb_btn" onClick={() => void openPreview(entry)}>
-                        {entry.kind === 'directory' ? `${entry.name}/` : entry.name}
+    return entries.map((entry) => {
+      const ref: KnowledgeAttachmentRef = {
+        spaceId: space.id,
+        slug: space.slug,
+        relPath: entry.relPath,
+        kind: entry.kind,
+      }
+      const rowKey = `${entry.kind}:${space.id}:${entry.relPath}`
+      const dirKey = nodeStorageKey(space.id, entry.relPath)
+      const isExpanded = expandedDirs.has(dirKey)
+      const checkState = getNodeCheckState(ref, effectiveMap)
+      const isAttached = checkState === 'checked'
+      const isMixed = checkState === 'indeterminate'
+      const canUploadDir = entry.kind === 'directory' && activeSpaceSynced && canUploadToPrefix(space, entry.relPath)
+      const canDelete = entry.kind === 'file' && entry.id !== undefined && canMaintainKnowledgePath(space, entry.relPath)
+      const confirmingDelete = pendingDeleteKey === rowKey
+
+      if (entry.kind === 'directory') {
+        return (
+          <div key={rowKey}>
+            <div
+              className={`dsh_kb_panelRow ${isAttached ? 'is-attached' : isMixed ? 'is-mixed' : ''}`}
+              style={depthStyle(depth)}
+              data-kb-panel-node={`dir:${space.id}:${entry.relPath}`}
+            >
+              <button
+                type="button"
+                className="dsh_kb_panelRowMain"
+                aria-expanded={isExpanded}
+                onClick={() => toggleDirExpand(space.id, entry.relPath)}
+              >
+                <span className={`dsh_kb_treeChevron ${isExpanded ? 'is-expanded' : ''}`}>
+                  <ChevronRightIcon size={14} />
+                </span>
+                <span className="dsh_kb_treeIcon">
+                  <FolderIcon size={16} open={isExpanded} />
+                </span>
+                <span className="dsh_kb_treeName" title={entry.relPath}>{entry.name}</span>
+              </button>
+              {(canUploadDir || activeSessionId !== undefined) && (
+                <div className="dsh_kb_panelRowActions">
+                  {canUploadDir && (
+                    <Tooltip label={t('panel.uploadToFolder')} side="top">
+                      <button
+                        type="button"
+                        className="dsh_kb_rowActBtn"
+                        aria-label={`${t('panel.uploadToFolder')}: ${entry.name}`}
+                        disabled={uploading}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          triggerUpload(entry.relPath)
+                        }}
+                      >
+                        <UploadIcon size={13} />
                       </button>
-                      <span className="dsh_kb_muted dsh_kb_mono">{entry.relPath}</span>
-                      {entry.kind === 'file' && entry.id !== undefined && canMaintainKnowledgePath(activeSpace, entry.relPath) && (
-                        <button type="button" className="dsh_kb_btn" onClick={() => void handleDeleteDocument(entry)}>{t('browse.delete')}</button>
-                      )}
-                    </div>
-                  ))}
+                    </Tooltip>
+                  )}
+                  {activeSessionId !== undefined && (
+                    <Tooltip label={isAttached ? t('panel.detachRow') : t('panel.attachRow')} side="top">
+                      <button
+                        type="button"
+                        className={`dsh_kb_rowActBtn ${isAttached ? 'is-active' : ''}`}
+                        aria-label={`${isAttached ? t('panel.detachRow') : t('panel.attachRow')}: ${entry.name}`}
+                        aria-pressed={isAttached}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleToggleAttach(ref, space)
+                        }}
+                      >
+                        <PinIcon size={13} />
+                      </button>
+                    </Tooltip>
+                  )}
                 </div>
               )}
             </div>
+            {isExpanded && renderTreeEntries(space, entry.relPath, depth + 1)}
+          </div>
+        )
+      }
+
+      return (
+        <div
+          key={rowKey}
+          className={`dsh_kb_panelRow is-file ${isAttached ? 'is-attached' : ''}`}
+          style={depthStyle(depth)}
+          data-kb-panel-node={`file:${space.id}:${entry.relPath}`}
+        >
+          <button
+            type="button"
+            className="dsh_kb_panelRowMain"
+            title={entry.relPath}
+            onClick={() => void openPreview(entry)}
+          >
+            <span className="dsh_kb_panelFileSpacer" aria-hidden="true" />
+            <span className="dsh_kb_treeIcon">
+              <FileIcon size={16} />
+            </span>
+            <span className="dsh_kb_treeName">{entry.name}</span>
+          </button>
+          {confirmingDelete ? (
+            <div className="dsh_kb_inlineConfirm">
+              <button
+                type="button"
+                className="dsh_kb_confirmBtn is-danger"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void handleDeleteDocument(entry)
+                }}
+              >
+                {t('panel.confirmDelete')}
+              </button>
+              <button
+                type="button"
+                className="dsh_kb_confirmBtn"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setPendingDeleteKey(null)
+                }}
+              >
+                {t('attach.cancel')}
+              </button>
+            </div>
+          ) : (
+            <>
+              <span className="dsh_kb_panelRowMeta">
+                {isAttached && <span className="dsh_kb_attachDot" title={t('panel.attached')} />}
+                {entry.sizeBytes > 0 ? formatSize(entry.sizeBytes) : ''}
+              </span>
+              <div className="dsh_kb_panelRowActions">
+                {activeSessionId !== undefined && (
+                  <Tooltip label={isAttached ? t('panel.detachRow') : t('panel.attachRow')} side="top">
+                    <button
+                      type="button"
+                      className={`dsh_kb_rowActBtn ${isAttached ? 'is-active' : ''}`}
+                      aria-label={`${isAttached ? t('panel.detachRow') : t('panel.attachRow')}: ${entry.name}`}
+                      aria-pressed={isAttached}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleToggleAttach(ref, space)
+                      }}
+                    >
+                      <PinIcon size={13} />
+                    </button>
+                  </Tooltip>
+                )}
+                {canDelete && (
+                  <Tooltip label={t('browse.delete')} side="top">
+                    <button
+                      type="button"
+                      className="dsh_kb_rowActBtn is-danger"
+                      aria-label={`${t('browse.delete')}: ${entry.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setPendingDeleteKey(rowKey)
+                      }}
+                    >
+                      <TrashIcon size={13} />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            </>
           )}
-        </>
+        </div>
+      )
+    })
+  }
+
+  const renderContent = () => {
+    if (snap.spaces.length === 0) {
+      return <div className="dsh_kb_emptyState">{t('space.empty')}</div>
+    }
+    if (activeSpace === undefined) return null
+
+    if (showReviews) {
+      if (submissions.length === 0) {
+        return <div className="dsh_kb_emptyState">{t('panel.submissionsEmpty')}</div>
+      }
+      return (
+        <div className="dsh_kb_subList">
+          {submissions.map(sub => (
+            <div key={sub.id} className="dsh_kb_subCard">
+              <div className="dsh_kb_subHead">
+                <span className="dsh_kb_subTitle" title={sub.title}>{sub.title}</span>
+                <span className={`dsh_kb_badge ${sub.status === 'approved' ? 'is-ok' : sub.status === 'rejected' ? 'is-err' : ''}`}>
+                  {sub.status}
+                </span>
+              </div>
+              <div className="dsh_kb_muted dsh_kb_mono" title={sub.relPath}>{sub.relPath}</div>
+              {sub.status === 'pending' && activeSpace.permission === 'maintain' && (
+                <div className="dsh_kb_subActions">
+                  <button type="button" className="dsh_kb_btn" onClick={() => void handleReview(sub.id, 'reject')}>
+                    {t('browse.reject')}
+                  </button>
+                  <button type="button" className="dsh_kb_btn is-primary" onClick={() => void handleReview(sub.id, 'approve')}>
+                    {t('browse.approve')}
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )
+    }
+
+    if (!activeSpaceSynced) {
+      return (
+        <div className="dsh_kb_emptyState">
+          <span>{t('panel.notSubscribed')}</span>
+          <button type="button" className="dsh_kb_btn" onClick={() => void handleSubscription(activeSpace.id, true)}>
+            {t('sync.subscribe')}
+          </button>
+        </div>
+      )
+    }
+
+    const trimmedSearch = search.trim()
+    if (trimmedSearch !== '') {
+      if (searching && searchResults.length === 0) {
+        return (
+          <div className="dsh_kb_skelList" aria-busy="true">
+            <div className="dsh_kb_skelRow">
+              <span className="dsh_kb_skelBar is-icon" />
+              <span className="dsh_kb_skelBar is-long" />
+            </div>
+            <div className="dsh_kb_skelRow">
+              <span className="dsh_kb_skelBar is-icon" />
+              <span className="dsh_kb_skelBar is-mid" />
+            </div>
+          </div>
+        )
+      }
+      if (searchResults.length === 0) {
+        return <div className="dsh_kb_emptyState">{t('attach.searchEmpty')}</div>
+      }
+      return (
+        <div className="dsh_kb_treeList">
+          {searchResults.map((entry) => {
+            const ref: KnowledgeAttachmentRef = {
+              spaceId: entry.spaceId,
+              slug: entry.slug,
+              relPath: entry.relPath,
+              kind: 'file',
+            }
+            const isAttached = getNodeCheckState(ref, effectiveMap) === 'checked'
+            const crumb = parentDirOf(entry.relPath)
+            return (
+              <div
+                key={`search:${entry.spaceId}:${entry.relPath}`}
+                className={`dsh_kb_panelRow is-file ${isAttached ? 'is-attached' : ''}`}
+                data-kb-search-node={`${entry.spaceId}:${entry.relPath}`}
+              >
+                <button
+                  type="button"
+                  className="dsh_kb_panelRowMain"
+                  title={entry.relPath}
+                  onClick={() => void openPreview(entry)}
+                >
+                  <span className="dsh_kb_treeIcon"><FileIcon size={16} /></span>
+                  <span className="dsh_kb_searchText">
+                    <span className="dsh_kb_treeName">{entry.name}</span>
+                    {crumb !== '' && <span className="dsh_kb_treeSub">{crumb}</span>}
+                  </span>
+                </button>
+                <span className="dsh_kb_panelRowMeta">
+                  {isAttached && <span className="dsh_kb_attachDot" title={t('panel.attached')} />}
+                </span>
+                {activeSessionId !== undefined && (
+                  <div className="dsh_kb_panelRowActions">
+                    <Tooltip label={isAttached ? t('panel.detachRow') : t('panel.attachRow')} side="top">
+                      <button
+                        type="button"
+                        className={`dsh_kb_rowActBtn ${isAttached ? 'is-active' : ''}`}
+                        aria-label={`${isAttached ? t('panel.detachRow') : t('panel.attachRow')}: ${entry.name}`}
+                        aria-pressed={isAttached}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleToggleAttach(ref, activeSpace)
+                        }}
+                      >
+                        <PinIcon size={13} />
+                      </button>
+                    </Tooltip>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )
+    }
+
+    return (
+      <div className="dsh_kb_treeList">
+        {renderTreeEntries(activeSpace, '', 0)}
+      </div>
+    )
+  }
+
+  const headerTitle = snap.spaces.length === 1 && activeSpace !== undefined ? activeSpace.name : t('panel.title')
+  const statusKind = activeSpace?.status === 'synced'
+    ? 'is-ok'
+    : activeSpace?.status === 'error' || activeSpace?.status === 'auth_error'
+      ? 'is-err'
+      : activeSpace?.status === 'syncing'
+        ? 'is-warn'
+        : ''
+
+  return (
+    <div className="dsh_kb_panel">
+      <input
+        ref={fileInputRef}
+        type="file"
+        hidden
+        onChange={(e) => {
+          const file = (e.target as unknown as { files?: FileList | null }).files?.[0]
+          if (file !== undefined) void uploadBrowserFile(file, uploadTargetPrefixRef.current)
+        }}
+      />
+      <div className="dsh_kb_panelHeader">
+        <div className="dsh_kb_panelTitleWrap">
+          <span className="dsh_kb_treeIcon"><BookIcon size={16} /></span>
+          <span className="dsh_kb_panelTitle" title={headerTitle}>{headerTitle}</span>
+          {activeSpace !== undefined && (
+            <span className={`dsh_kb_statusDot ${statusKind}`} title={t(`status.${activeSpace.status}`)} />
+          )}
+        </div>
+        <div className="dsh_kb_panelTools">
+          {activeSpaceSynced && (
+            <Tooltip label={t('panel.searchToggle')} side="bottom">
+              <button
+                type="button"
+                className={`dsh_kb_iconTool ${searchOpen ? 'is-active' : ''}`}
+                aria-label={t('panel.searchToggle')}
+                aria-expanded={searchOpen}
+                onClick={() => {
+                  setShowReviews(false)
+                  setSearchOpen((prev) => {
+                    if (prev) setSearch('')
+                    return !prev
+                  })
+                }}
+              >
+                <SearchIcon size={15} />
+              </button>
+            </Tooltip>
+          )}
+          {defaultUploadPrefix !== null && (
+            <Tooltip label={toolbarUploadLabel} side="bottom">
+              <button
+                type="button"
+                className="dsh_kb_iconTool"
+                aria-label={toolbarUploadLabel}
+                disabled={uploading}
+                onClick={() => triggerUpload(defaultUploadPrefix)}
+              >
+                <UploadIcon size={15} />
+              </button>
+            </Tooltip>
+          )}
+          {activeSpace?.permission === 'maintain' && (
+            <Tooltip label={t('browse.submissions')} side="bottom">
+              <button
+                type="button"
+                className={`dsh_kb_iconTool ${showReviews ? 'is-active' : ''}`}
+                aria-label={t('browse.submissions')}
+                aria-pressed={showReviews}
+                onClick={() => {
+                  const next = !showReviews
+                  setShowReviews(next)
+                  if (next) void loadReviews()
+                }}
+              >
+                <InboxIcon size={15} />
+              </button>
+            </Tooltip>
+          )}
+          {hasSyncedSpaces && activeSessionId !== undefined && (
+            <Tooltip label={t('panel.manageAttach')} side="bottom">
+              <button
+                type="button"
+                className="dsh_kb_iconTool"
+                aria-label={t('panel.manageAttach')}
+                onClick={(e) => store.openAttachModal(activeSessionId, e.currentTarget as unknown as { focus?: () => void; isConnected?: boolean })}
+              >
+                <SlidersIcon size={15} />
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip label={snap.syncing ? t('sync.syncing') : t('sync.now')} side="bottom">
+            <button
+              type="button"
+              className="dsh_kb_iconTool"
+              aria-label={snap.syncing ? t('sync.syncing') : t('sync.now')}
+              disabled={snap.syncing}
+              onClick={() => void handleSyncNow()}
+            >
+              <RefreshIcon size={15} className={snap.syncing ? 'dsh_kb_spin' : undefined} />
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+
+      {snap.spaces.length > 1 && (
+        <div className="dsh_kb_spaceStrip" role="tablist" aria-label={t('panel.title')}>
+          {snap.spaces.map((space) => {
+            const active = space.id === activeSpace?.id
+            return (
+              <button
+                key={space.id}
+                type="button"
+                role="tab"
+                className={`dsh_kb_spacePill ${active ? 'is-active' : ''}`}
+                aria-selected={active}
+                onClick={() => selectSpace(space.id)}
+              >
+                <span className="dsh_kb_spacePillName">{space.name}</span>
+                {space.syncPolicy === 'optional' && !space.subscribed && (
+                  <span className="dsh_kb_spacePillDot" title={t('status.idle')} />
+                )}
+              </button>
+            )
+          })}
+        </div>
       )}
+
+      {activeSpace !== undefined && (
+        <div className="dsh_kb_spaceMeta">
+          <span className="dsh_kb_spaceMetaText">
+            {activeSpace.slug} · {t(`perm.${activeSpace.permission}`)} · {formatText(t, 'attach.fileCount', { count: activeSpace.fileCount })}
+          </span>
+          <div className="dsh_kb_spaceMetaActions">
+            {activeSpaceSynced && activeSessionId !== undefined && (
+              <button
+                type="button"
+                className={`dsh_kb_miniBtn ${spaceCheckState === 'checked' ? 'is-active' : ''}`}
+                onClick={() => void handleToggleAttach(
+                  { spaceId: activeSpace.id, slug: activeSpace.slug, relPath: '', kind: 'space' },
+                  activeSpace,
+                )}
+              >
+                {spaceCheckState === 'checked' ? t('panel.detachSpace') : t('panel.attachSpace')}
+              </button>
+            )}
+            {activeSpace.syncPolicy === 'optional' && (
+              <button
+                type="button"
+                className="dsh_kb_miniBtn"
+                onClick={() => void handleSubscription(activeSpace.id, !activeSpace.subscribed)}
+              >
+                {activeSpace.subscribed ? t('sync.unsubscribe') : t('sync.subscribe')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {searchOpen && !showReviews && activeSpaceSynced && (
+        <div className="dsh_kb_panelSearch">
+          <div className="dsh_kb_searchWrap">
+            <span className="dsh_kb_searchIcon" aria-hidden="true">
+              <SearchIcon size={14} />
+            </span>
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="dsh_kb_searchInput"
+              value={search}
+              placeholder={t('browse.search')}
+              aria-label={t('browse.search')}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={onSearchKeyDown}
+            />
+            {search !== '' && (
+              <button
+                type="button"
+                className="dsh_kb_searchClear"
+                aria-label={t('attach.clearSearch')}
+                onClick={() => setSearch('')}
+              >
+                <CloseIcon size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {uploading && (
+        <div className="dsh_kb_noticeBar" role="status">
+          <span>{t('browse.uploading')} {uploadProgress}</span>
+        </div>
+      )}
+      {snap.authError && (
+        <div className="dsh_kb_panelAlert is-err" role="alert">
+          <span>{t('sync.authError')}</span>
+        </div>
+      )}
+      {errorMsg && (
+        <div className="dsh_kb_panelAlert is-err" role="alert">
+          <span className="dsh_kb_inlineErrorText">{errorMsg}</span>
+          <button
+            type="button"
+            className="dsh_kb_alertClose"
+            aria-label={t('panel.dismiss')}
+            onClick={() => setErrorMsg(null)}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="dsh_kb_noticeBar" role="status">
+          <span className="dsh_kb_inlineErrorText">{notice}</span>
+          <button
+            type="button"
+            className="dsh_kb_alertClose"
+            aria-label={t('panel.dismiss')}
+            onClick={() => setNotice(null)}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      )}
+      {fallbackEntry && (
+        <div className="dsh_kb_fallbackCard">
+          <div className="dsh_kb_fallbackTitle">{fallbackEntry.name} ({formatSize(fallbackEntry.sizeBytes)})</div>
+          <div className="dsh_kb_muted dsh_kb_mono" title={fallbackEntry.absPath}>{fallbackEntry.absPath}</div>
+          <div className="dsh_kb_subActions">
+            <button type="button" className="dsh_kb_btn" onClick={() => void openExternal(fallbackEntry)}>
+              {t('browse.openSystem')}
+            </button>
+            <button type="button" className="dsh_kb_btn" onClick={() => void copyEntryPath(fallbackEntry)}>
+              {t('browse.copyPath')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="dsh_kb_panelBody">
+        {renderContent()}
+      </div>
     </div>
   )
 }

@@ -5,12 +5,16 @@
 
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { API, generateOrganizationKey, PROTOCOL_HEADER, signDocument } from '@dsmatrix/protocol'
 import { build } from 'esbuild'
+import { _electron as electron } from 'playwright-core'
+import { sanitizedElectronEnv } from './lib/electron-env.mjs'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -35,6 +39,9 @@ assert.ok(existsSync(join(pluginDir, 'lib', 'client.js')), 'missing .build/knowl
 const manifest = JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8'))
 assert.equal(manifest.name, '@dsmatrix/plugin-knowledge')
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-gateway'))
+assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'))
+assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout'))
+assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-session-panel'))
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'))
 
 const hostSource = readFileSync(join(pluginDir, 'lib', 'index.js'), 'utf8')
@@ -43,7 +50,45 @@ assert.ok(hostSource.includes('submitDocumentFromSession(sessionId,filePath,spac
 
 const clientSource = readFileSync(join(pluginDir, 'lib', 'client.js'), 'utf8')
 assert.match(clientSource, /^window\.__ModuleLoader__\.load\(\{\s*id:\s*['"]@dsmatrix\/plugin-knowledge['"]/)
-console.log('✓ .build/knowledge-plugin manifest, ModuleLoader handshake, and minifyIdentifiers: false verified')
+
+// CSS static guardrails for knowledge-plugin client styles (docs/ui-design-guide.md)
+const stylesSource = readFileSync(join(root, 'packages', 'knowledge-plugin', 'src', 'client', 'styles.ts'), 'utf8')
+const cssMatch = /const CSS = `([\s\S]*?)`/u.exec(stylesSource)
+assert.ok(cssMatch !== null, 'styles.ts must define CSS template literal')
+const rawCss = cssMatch[1]
+assert.doesNotMatch(rawCss, /#[0-9a-fA-F]{3,8}\b/, 'styles.ts must not contain hardcoded hex colors')
+assert.doesNotMatch(rawCss, /\brgba?\s*\(/i, 'styles.ts must not contain hardcoded rgb/rgba colors')
+assert.doesNotMatch(rawCss, /--dsw-static-/i, 'styles.ts must not reference --dsw-static-*')
+assert.doesNotMatch(rawCss, /data-ds-dark-theme|\.dark\b/i, 'styles.ts must not contain dark theme selectors')
+assert.doesNotMatch(rawCss, /::-webkit-scrollbar/i, 'styles.ts must not customize ::-webkit-scrollbar')
+assert.doesNotMatch(rawCss, /--(?:border-subtle|bg-elevated|bg-hover|bg-subtle|fg-primary)\b/, 'styles.ts must not use non-DSW legacy variables')
+for (const m of rawCss.matchAll(/font-weight\s*:\s*(\d+)/gi)) {
+  assert.ok(Number(m[1]) <= 500, `styles.ts font-weight must be <= 500, found ${m[1]}`)
+}
+{
+  // Strip @media (hover: hover) { ... } blocks and verify zero bare :hover remain.
+  let stripped = ''
+  let i = 0
+  while (i < rawCss.length) {
+    const idx = rawCss.indexOf('@media (hover: hover)', i)
+    if (idx === -1) { stripped += rawCss.slice(i); break }
+    stripped += rawCss.slice(i, idx)
+    const open = rawCss.indexOf('{', idx)
+    if (open === -1) break
+    let depth = 0
+    let j = open
+    for (; j < rawCss.length; j += 1) {
+      if (rawCss[j] === '{') depth += 1
+      else if (rawCss[j] === '}') {
+        depth -= 1
+        if (depth === 0) { j += 1; break }
+      }
+    }
+    i = j
+  }
+  assert.doesNotMatch(stripped, /:hover\b/, 'all :hover rules in styles.ts must be wrapped inside @media (hover: hover)')
+}
+console.log('✓ .build/knowledge-plugin manifest, ModuleLoader handshake, minifyIdentifiers: false, and CSS guardrails verified')
 
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-kb-plugin-'))
 let db
@@ -164,7 +209,17 @@ try {
   const wsFile = join(workspaceDir, 'report.md')
   writeFileSync(wsFile, '# Output Report\n')
   const escapeLink = join(workspaceDir, 'escape.md')
-  symlinkSync(outsideFile, escapeLink)
+  let canTestSymlink = true
+  try {
+    symlinkSync(outsideFile, escapeLink)
+  } catch (error) {
+    if (process.platform === 'win32' && error?.code === 'EPERM') {
+      canTestSymlink = false
+      console.log('! skipping symlink escape check on Windows without symlink privilege (EPERM)')
+    } else {
+      throw error
+    }
+  }
 
   let promptEntry
   let activeToken = kbToken
@@ -421,7 +476,9 @@ try {
 
   // Workspace confinement rejects outside path, symlink escape, and .credentials.yaml
   await assert.rejects(() => providedService.submitDocumentFromSession('sess-1', outsideFile, space.id, 'bad/out.txt'))
-  await assert.rejects(() => providedService.submitDocumentFromSession('sess-1', escapeLink, space.id, 'bad/link.txt'))
+  if (canTestSymlink) {
+    await assert.rejects(() => providedService.submitDocumentFromSession('sess-1', escapeLink, space.id, 'bad/link.txt'))
+  }
   const credFile = join(workspaceDir, '.credentials.yaml')
   writeFileSync(credFile, 'refs: {}')
   await assert.rejects(() => providedService.submitDocumentFromSession('sess-1', credFile, space.id, 'bad/cred.yaml'))
@@ -459,7 +516,15 @@ try {
   const fakeWin = { __ModuleLoader__: { load: (m) => { loadedClient = m } } }
   vm.runInNewContext(clientSource, { window: fakeWin, globalThis: fakeWin })
   const clientMod = loadedClient.factory((id) => {
-    if (id === 'react') return { useState: x => [x, () => {}], useEffect: () => {}, useRef: x => ({ current: x }), useSyncExternalStore: (_s, g) => g() }
+    if (id === 'react') return {
+      useId: () => 'kb-id',
+      useState: x => [typeof x === 'function' ? x() : x, () => {}],
+      useEffect: () => {},
+      useRef: x => ({ current: x }),
+      useCallback: fn => fn,
+      useMemo: fn => fn(),
+      useSyncExternalStore: (_s, g) => g(),
+    }
     if (id === 'react-dom') return { createPortal: (c) => c }
     if (id === 'react/jsx-runtime') return { jsx: (t, p) => ({ t, p }), jsxs: (t, p) => ({ t, p }), Fragment: Symbol('F') }
     return {}
@@ -503,10 +568,11 @@ try {
   })
   clientCtx.plugin(GatewayClient)
 
-  const registered = { at: null, menu: null, tab: null, slots: [] }
+  const registered = { at: null, menu: null, tab: null, cmd: null, slots: [] }
   clientCtx.provide('locale', { register: () => () => {}, bind: () => (k) => k })
   clientCtx.provide('slots', { inject: (_k, cb) => cb(), register: (opts) => { registered.slots.push(opts.name); return () => {} } })
   clientCtx.provide('inputTriggers', { registerSource: (src) => { registered.at = src; return () => {} } })
+  clientCtx.provide('commandUi', { register: (c) => { registered.cmd = c; return () => {} } })
   clientCtx.provide('contextMenus', { register: (m) => { registered.menu = m; return () => {} }, notify: () => {} })
   clientCtx.provide('sidebarRightTabs', { register: (t) => { registered.tab = t; return () => {} } })
   clientCtx.provide('sidebarRight', { mounted: { getSnapshot: () => 'sess-1' }, openResource: () => {}, openTab: () => {} })
@@ -520,10 +586,20 @@ try {
   await new Promise(r => setTimeout(r, 80))
   assert.ok(registered.at, 'inputTriggers source registered under real Cordis')
   assert.equal(registered.at.name, 'knowledge')
+  assert.ok(registered.cmd, 'commandUi knowledge action registered under real Cordis')
+  assert.equal(registered.cmd.name, 'knowledge')
+  assert.equal(registered.cmd.ui.kind, 'action')
+  assert.ok(registered.slots.includes('conversation.input.left'))
+  assert.ok(registered.slots.includes('shell.overlay'))
+  assert.ok(registered.slots.includes('conversation.session.panel.section'))
+  assert.ok(registered.slots.includes('conversation.session.panel.section.actions'))
+  assert.equal(registered.slots.includes('conversation.input.dock'), false, 'conversation.input.dock must not be registered under Plan A')
   assert.equal(registered.tab.kind, 'knowledge')
   assert.equal(typeof registered.tab.guide[0].id, 'string', 'guide entry must define id')
   assert.equal(typeof registered.tab.guide[0].order, 'number', 'guide entry must define order')
   assert.equal(typeof registered.tab.guide[0].title, 'function', 'guide entry must define title()')
+  assert.equal(typeof registered.tab.guide[0].description, 'function', 'guide entry must define description()')
+  assert.equal(typeof registered.tab.guide[0].icon, 'function', 'guide entry must define icon')
 
   // Verify @ candidates shape & onPick({ candidate }) contract
   const cands = await registered.at.candidates({}, { query: 'readme' })
@@ -543,6 +619,11 @@ try {
   const remoteKb = clientCtx.get('remote.knowledge')
   assert.ok(remoteKb && typeof remoteKb.abortUpload === 'function')
   await assert.rejects(() => remoteKb.reviewSubmission('x', 'approve'), /expected 3 business argument/)
+  await assert.rejects(() => remoteKb.searchFiles('readme'), /expected 3 business argument/)
+  const filteredSearch = await remoteKb.searchFiles('readme', 50, space.id)
+  assert.ok(filteredSearch.ok && filteredSearch.value.length >= 1, 'searchFiles filters matching spaceId')
+  const emptySpaceSearch = await remoteKb.searchFiles('readme', 50, 'no-such-space')
+  assert.ok(emptySpaceSearch.ok && emptySpaceSearch.value.length === 0, 'searchFiles excludes non-matching spaces')
 
   // Dispose & hot remount cleanly (verifies Fiber disposal and remote $mount cleanup)
   await clientFiber1.dispose()
@@ -629,6 +710,487 @@ try {
   assert.equal(cleanupPendingKnowledgeWipe(ctrl.dshHome()), false)
   ctrl.stop()
   console.log('✓ controller beforeWipe ordering, managed-boot cleanup, and .knowledge-wipe-pending recovery verified')
+
+  // 5. Hierarchical selection pure logic tests
+  const selectionMod = await import('../packages/knowledge-plugin/src/client/selection.ts')
+  {
+    const spaceMeta = { id: 'sp-1', slug: 'product-c1' }
+    const spaceRef = { spaceId: 'sp-1', slug: 'product-c1', relPath: '', kind: 'space' }
+    const dirRef = { spaceId: 'sp-1', slug: 'product-c1', relPath: '国标', kind: 'directory' }
+    const f1Ref = { spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GB 45438-2025.pdf', kind: 'file' }
+    const f2Ref = { spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GBT 45652-2025.pdf', kind: 'file' }
+    const f3Ref = { spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GBT 45654-2025.pdf', kind: 'file' }
+    const entriesByNode = {
+      'sp-1:': [{ kind: 'directory', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标', absPath: '/k/国标', name: '国标', sizeBytes: 0 }],
+      'sp-1:国标': [
+        { kind: 'file', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GB 45438-2025.pdf', absPath: '/k/国标/1', name: 'GB 45438-2025.pdf', sizeBytes: 1024 },
+        { kind: 'file', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GBT 45652-2025.pdf', absPath: '/k/国标/2', name: 'GBT 45652-2025.pdf', sizeBytes: 2048 },
+        { kind: 'file', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GBT 45654-2025.pdf', absPath: '/k/国标/3', name: 'GBT 45654-2025.pdf', sizeBytes: 3072 },
+      ],
+    }
+
+    // Selecting root marks root, dir, and all descendant files checked.
+    let sel = selectionMod.toggleSelectionNode(new Map(), spaceRef, spaceMeta, entriesByNode)
+    assert.equal(selectionMod.getNodeCheckState(spaceRef, sel), 'checked')
+    assert.equal(selectionMod.getNodeCheckState(dirRef, sel), 'checked')
+    assert.equal(selectionMod.getNodeCheckState(f1Ref, sel), 'checked')
+    assert.equal(selectionMod.getNodeCheckState(f2Ref, sel), 'checked')
+
+    // Missing ancestor dirs detection when splitting without loaded entries.
+    const missing = selectionMod.getMissingAncestorDirsForSplit(f1Ref, sel, {})
+    assert.deepEqual(missing, [
+      { spaceId: 'sp-1', relPath: '' },
+      { spaceId: 'sp-1', relPath: '国标' },
+    ])
+
+    // Unchecking one file splits space/dir into siblings and marks ancestors indeterminate.
+    sel = selectionMod.toggleSelectionNode(sel, f1Ref, spaceMeta, entriesByNode)
+    assert.equal(selectionMod.getNodeCheckState(spaceRef, sel), 'indeterminate')
+    assert.equal(selectionMod.getNodeCheckState(dirRef, sel), 'indeterminate')
+    assert.equal(selectionMod.getNodeCheckState(f1Ref, sel), 'unchecked')
+    assert.equal(selectionMod.getNodeCheckState(f2Ref, sel), 'checked')
+    assert.equal(selectionMod.getNodeCheckState(f3Ref, sel), 'checked')
+
+    // Re-checking the last missing file rolls back up to the space root.
+    sel = selectionMod.toggleSelectionNode(sel, f1Ref, spaceMeta, entriesByNode)
+    assert.equal(sel.size, 1)
+    assert.equal(selectionMod.getNodeCheckState(spaceRef, sel), 'checked')
+    assert.equal(sel.has(selectionMod.attachmentKey(spaceRef)), true)
+
+    // Ancestor dir paths resolve ordered parents for auto-expand.
+    const dirs = selectionMod.getAncestorDirPaths([{ spaceId: 'sp-1', slug: 'product-c1', relPath: 'a/b/c.pdf', kind: 'file' }])
+    assert.deepEqual(dirs, [
+      { spaceId: 'sp-1', relPath: 'a' },
+      { spaceId: 'sp-1', relPath: 'a/b' },
+    ])
+    assert.equal(selectionMod.areAttachmentMapsEqual(sel, new Map(sel)), true)
+    assert.equal(selectionMod.areAttachmentMapsEqual(sel, new Map()), false)
+
+    // Cross-bucket / indeterminate detach clears descendant references without touching unrelated entries.
+    const unrelatedFile = { spaceId: 'sp-2', slug: 'specs', relPath: 'a.md', kind: 'file' }
+    const indetMap = selectionMod.toAttachmentMap([f1Ref, unrelatedFile])
+    assert.equal(selectionMod.getNodeCheckState(dirRef, indetMap), 'indeterminate')
+    const afterDetachIndet = selectionMod.detachNodeFromBucket(indetMap, dirRef, spaceMeta, entriesByNode)
+    assert.equal(afterDetachIndet.has(selectionMod.attachmentKey(f1Ref)), false)
+    assert.equal(afterDetachIndet.has(selectionMod.attachmentKey(unrelatedFile)), true)
+
+    // Direct detach on checked child of a covering ancestor splits into siblings.
+    const rootSel = selectionMod.toAttachmentMap([spaceRef])
+    const afterSplitDetach = selectionMod.detachNodeFromBucket(rootSel, f1Ref, spaceMeta, entriesByNode)
+    assert.equal(selectionMod.getNodeCheckState(f1Ref, afterSplitDetach), 'unchecked')
+    assert.equal(selectionMod.getNodeCheckState(f2Ref, afterSplitDetach), 'checked')
+  }
+  console.log('✓ hierarchical selection logic (root cascade, split/indeterminate, roll-up, ancestor expand, detachNodeFromBucket) verified')
+
+  // 5b. Store consistency tests: failed split preserves selection, partial bucket save notifies, cross-bucket detach clears both
+  {
+    const storeMod = await import('../packages/knowledge-plugin/src/client/store.ts')
+    const spaceMeta = { id: 'sp-1', slug: 'product-c1' }
+    const spaceRef = { spaceId: 'sp-1', slug: 'product-c1', relPath: '', kind: 'space' }
+    const dirRef = { spaceId: 'sp-1', slug: 'product-c1', relPath: '国标', kind: 'directory' }
+    const f1Ref = { spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/a.pdf', kind: 'file' }
+    const wsKey = '/repo/store-test'
+    const buckets = { ws: [spaceRef], sess: [] }
+    let failSessionWrite = false
+    let failList = true
+    const makeCtx = () => ({
+      effect: () => () => {},
+      inject: () => () => {},
+      sessions: { list: { getSnapshot: () => ({ ids: ['s-1'], byId: { 's-1': { cwd: wsKey } }, projectionsBySession: {} }) } },
+      remote: {
+        $mount: async () => async () => {},
+        $stream: () => ({ dispose() {}, async *[Symbol.asyncIterator]() {} }),
+        knowledge: {
+          listEntries: async () => (failList
+            ? { ok: false, error: { message: 'boom listEntries' } }
+            : { ok: true, value: [{ kind: 'file', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/a.pdf', absPath: '/k/a.pdf', name: 'a.pdf', sizeBytes: 1 }] }),
+          getAttachments: async () => ({
+            ok: true,
+            value: { workspace: [...buckets.ws], session: [...buckets.sess], effective: [...buckets.ws, ...buckets.sess] },
+          }),
+          setAttachments: async (scope, _key, items) => {
+            if (scope === 'session' && failSessionWrite) return { ok: false, error: { message: 'session save failed' } }
+            if (scope === 'workspace') buckets.ws = [...items]
+            else buckets.sess = [...items]
+            return { ok: true, value: [...items] }
+          },
+        },
+      },
+    })
+    const testCtx = makeCtx()
+    const testStore = new storeMod.KnowledgeClientStore(testCtx)
+    // Failed split keeps original root selection intact
+    const splitFail = await storeMod.toggleQuickAttachment(testCtx, testStore, 's-1', f1Ref, spaceMeta, {})
+    assert.equal(splitFail.ok, false)
+    assert.equal(buckets.ws.length, 1)
+    assert.equal(buckets.ws[0].kind, 'space')
+
+    // Cross-bucket detach clears workspace dir AND session child file; partial save still bumps attachmentsVersion
+    buckets.ws = [dirRef]
+    buckets.sess = [f1Ref]
+    failList = false
+    failSessionWrite = true
+    const beforeVer = testStore.getAttachmentsVersion()
+    const partialRes = await storeMod.toggleQuickAttachment(testCtx, testStore, 's-1', dirRef, spaceMeta, {})
+    assert.equal(partialRes.ok, false)
+    assert.equal(buckets.ws.length, 0, 'workspace bucket cleared')
+    assert.equal(buckets.sess.length, 1, 'session bucket unchanged on failure')
+    assert.equal(testStore.getAttachmentsVersion(), beforeVer + 1, 'attachmentsVersion must bump after partial save')
+
+    failSessionWrite = false
+    buckets.ws = [dirRef]
+    const fullRes = await storeMod.toggleQuickAttachment(testCtx, testStore, 's-1', dirRef, spaceMeta, {})
+    assert.equal(fullRes.ok, true)
+    assert.equal(buckets.ws.length, 0)
+    assert.equal(buckets.sess.length, 0, 'cross-bucket indeterminate child file must be cleared')
+  }
+  console.log('✓ store consistency (split failure preservation, partial save notification, cross-bucket detach) verified')
+
+  // 6. Real Electron + Playwright E2E UI test for Plan A (commandUi -> modal -> active chip -> SessionPanel section -> KnowledgePanel quick-attach)
+  {
+    const uiThemeDir = join(root, 'upstream', 'deepseek-harness', 'packages', 'client', 'ui-theme', 'src', 'styles')
+    const themeCss = ['base.css', 'design-platform.css', 'corner-shape.css', 'focus.css', 'scrollbar.css']
+      .map(name => readFileSync(join(uiThemeDir, name), 'utf8'))
+      .join('\n')
+    const sessionPanelCss = readFileSync(
+      join(root, 'upstream', 'deepseek-harness', 'packages', 'client', 'ui-session-panel', 'src', 'client', 'SessionPanel.module.css'),
+      'utf8',
+    )
+    const upstreamReq = createRequire(join(root, 'upstream', 'deepseek-harness', 'packages', 'client', 'ui-primitives', 'package.json'))
+    const reactEntry = upstreamReq.resolve('react')
+    const reactDomEntry = upstreamReq.resolve('react-dom')
+    const reactDomClientEntry = upstreamReq.resolve('react-dom/client')
+    const reactJsxRuntimeEntry = upstreamReq.resolve('react/jsx-runtime')
+    const uiBundleOut = join(work, 'kb-ui-harness.js')
+    await build({
+      stdin: {
+        contents: `
+          import React, { useMemo } from 'react'
+          import { createRoot } from 'react-dom/client'
+          import { AttachModal } from './packages/knowledge-plugin/src/client/components/AttachModal.tsx'
+          import { AttachPicker } from './packages/knowledge-plugin/src/client/components/AttachPicker.tsx'
+          import { KnowledgePanel } from './packages/knowledge-plugin/src/client/components/KnowledgePanel.tsx'
+          import { SessionKnowledgeSection, SessionKnowledgeSectionActions } from './packages/knowledge-plugin/src/client/components/SessionKnowledgeSection.tsx'
+          import { ensureStyles } from './packages/knowledge-plugin/src/client/styles.ts'
+          import { KnowledgeClientStore } from './packages/knowledge-plugin/src/client/store.ts'
+          import { zh } from './packages/knowledge-plugin/src/client/locales.ts'
+
+          ensureStyles()
+          const spaces = [
+            {
+              id: 'sp-1',
+              slug: 'product-c1',
+              name: '产品材料',
+              permission: 'maintain',
+              syncPolicy: 'auto',
+              subscribed: true,
+              status: 'synced',
+              fileCount: 4,
+              totalBytes: 68000000,
+              syncedFiles: 4,
+            },
+            {
+              id: 'sp-2',
+              slug: 'specs',
+              name: '研发规范',
+              permission: 'read',
+              syncPolicy: 'auto',
+              subscribed: true,
+              allowContributions: false,
+              maintainPrefixes: ['backend'],
+              status: 'synced',
+              fileCount: 55,
+              totalBytes: 1200000,
+              syncedFiles: 55,
+            },
+          ]
+          const noiseEntries = Array.from({ length: 55 }, (_, idx) => ({
+            kind: 'file',
+            id: 'd-noise-' + idx,
+            spaceId: 'sp-2',
+            slug: 'specs',
+            relPath: 'backend/spec-45652-' + idx + '.md',
+            absPath: '/kb/specs/backend/spec-45652-' + idx + '.md',
+            name: 'spec-45652-' + idx + '.md',
+            sizeBytes: 1024,
+          }))
+          const tree = {
+            'sp-1:': [
+              { kind: 'directory', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标', absPath: '/kb/product-c1/国标', name: '国标', sizeBytes: 0 },
+              { kind: 'file', id: 'd-wp', spaceId: 'sp-1', slug: 'product-c1', relPath: '产品白皮书.pdf', absPath: '/kb/product-c1/产品白皮书.pdf', name: '产品白皮书.pdf', sizeBytes: 2457600 },
+            ],
+            'sp-1:国标': [
+              { kind: 'file', id: 'd-1', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GB 45438-2025《网络安全技术 人工智能生成合成内容标识办法》.pdf', absPath: '/kb/product-c1/国标/1.pdf', name: 'GB 45438-2025《网络安全技术 人工智能生成合成内容标识办法》.pdf', sizeBytes: 15400000 },
+              { kind: 'file', id: 'd-2', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GBT 45652-2025《网络安全技术 生成式人工智能预训练和优化训练数据安全规范》.pdf', absPath: '/kb/product-c1/国标/2.pdf', name: 'GBT 45652-2025《网络安全技术 生成式人工智能预训练和优化训练数据安全规范》.pdf', sizeBytes: 560000 },
+              { kind: 'file', id: 'd-3', spaceId: 'sp-1', slug: 'product-c1', relPath: '国标/GBT 45654-2025《网络安全技术 生成式人工智能服务安全基本要求》.pdf', absPath: '/kb/product-c1/国标/3.pdf', name: 'GBT 45654-2025《网络安全技术 生成式人工智能服务安全基本要求》.pdf', sizeBytes: 38800000 },
+            ],
+            'sp-2:': [
+              { kind: 'directory', spaceId: 'sp-2', slug: 'specs', relPath: 'backend', absPath: '/kb/specs/backend', name: 'backend', sizeBytes: 0 },
+            ],
+            'sp-2:backend': noiseEntries.slice(0, 5),
+          }
+          const db = { workspace: new Map(), session: new Map() }
+          const dedupe = (items) => {
+            const seen = new Map()
+            for (const item of items) seen.set(item.spaceId + '\\0' + item.kind + '\\0' + item.relPath, item)
+            return [...seen.values()]
+          }
+          const t = (key, params) => {
+            let text = zh[key] ?? key
+            if (params) {
+              for (const [k, v] of Object.entries(params)) text = text.replaceAll('{' + k + '}', String(v))
+            }
+            return text
+          }
+          const snapshot = { enabled: true, knowledgeDir: '/kb', syncing: false, spaces, updatedAt: 1 }
+          const remote = {
+            getSnapshot: async () => ({ ok: true, value: snapshot }),
+            watch: async function* () { yield snapshot },
+            listEntries: async (spaceId, prefix = '') => ({ ok: true, value: tree[spaceId + ':' + prefix] ?? [] }),
+            listSubmissions: async () => ({ ok: true, value: [] }),
+            searchFiles: async (q, limit = 50, spaceId) => {
+              const ql = q.toLowerCase()
+              const all = [...noiseEntries, ...tree['sp-1:'].filter(e => e.kind === 'file'), ...tree['sp-1:国标']]
+              return {
+                ok: true,
+                value: all
+                  .filter(e => (!spaceId || e.spaceId === spaceId) && (e.name.toLowerCase().includes(ql) || e.relPath.toLowerCase().includes(ql)))
+                  .slice(0, limit),
+              }
+            },
+            getAttachments: async (sid, ws) => {
+              const w = ws ? (db.workspace.get(ws) ?? []) : []
+              const s = sid ? (db.session.get(sid) ?? []) : []
+              return { ok: true, value: { workspace: w, session: s, effective: dedupe([...w, ...s]) } }
+            },
+            setAttachments: async (scope, key, items) => {
+              const bucket = scope === 'workspace' ? db.workspace : db.session
+              if (items.length === 0) bucket.delete(key)
+              else bucket.set(key, items)
+              return { ok: true, value: items }
+            },
+          }
+          const ctx = {
+            remote: { knowledge: remote, $stream: () => ({ dispose() {}, async *[Symbol.asyncIterator]() {} }) },
+            sessions: { list: { getSnapshot: () => ({ ids: ['s-1'], byId: { 's-1': { cwd: '/repo/demo' } }, projectionsBySession: {} }) } },
+            sidebarRight: { openResource: () => {}, mounted: { getSnapshot: () => 's-1' } },
+          }
+          const store = new KnowledgeClientStore(ctx)
+          void store.start()
+          function App() {
+            const stableCtx = useMemo(() => ctx, [])
+            return (
+              <div className="host-layout">
+                <div className="host-main">
+                  <aside className="panel" data-session-panel="docked">
+                    <section className="section" data-session-panel-section="environment">
+                      <div className="head"><h2 className="titleHeading"><span className="title">环境</span></h2></div>
+                      <div className="body"><div data-slot="env"><div data-session-panel-row=""><span data-row-part="body"><span data-row-part="content">demo</span></span></div></div></div>
+                    </section>
+                    <section className="section" data-session-panel-section="dsmatrix-knowledge">
+                      <div className="head">
+                        <h2 className="titleHeading"><span className="title">{t('section.title')}</span></h2>
+                        <div className="actions"><div data-slot="actions"><SessionKnowledgeSectionActions sessionId="s-1" ctx={stableCtx} store={store} t={t} /></div></div>
+                        <span className="grip" aria-hidden="true" data-session-panel-grip="">≡</span>
+                      </div>
+                      <div className="body">
+                        <div data-slot="kb"><SessionKnowledgeSection sessionId="s-1" ctx={stableCtx} store={store} t={t} /></div>
+                      </div>
+                    </section>
+                    <section className="section" data-session-panel-section="subagents">
+                      <div className="head">
+                        <h2 className="titleHeading"><span className="title">Subagents</span></h2>
+                        <span className="grip" aria-hidden="true" data-session-panel-grip="">≡</span>
+                      </div>
+                      <div className="body">
+                        <div data-session-panel-activities=""><div data-session-panel-row=""><span data-row-part="body"><span data-row-part="content">worker-1</span></span></div></div>
+                      </div>
+                    </section>
+                  </aside>
+                  <div className="composer-bar">
+                    <div className="composer-tools">
+                      <button type="button" className="composer-plus" aria-label="添加命令" onClick={() => store.openAttachModal('s-1')}>+</button>
+                      <span className="composer-fake-pill">工作区内修改</span>
+                      <AttachPicker sessionId="s-1" ctx={stableCtx} store={store} t={t} />
+                    </div>
+                  </div>
+                </div>
+                <div className="host-rightbar">
+                  <KnowledgePanel sessionId="s-1" ctx={stableCtx} store={store} t={t} />
+                </div>
+                <AttachModal ctx={stableCtx} store={store} t={t} />
+              </div>
+            )
+          }
+          createRoot(document.getElementById('root')).render(<App />)
+        `,
+        resolveDir: root,
+        loader: 'tsx',
+      },
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      jsx: 'automatic',
+      alias: {
+        react: reactEntry,
+        'react-dom': reactDomEntry,
+        'react-dom/client': reactDomClientEntry,
+        'react/jsx-runtime': reactJsxRuntimeEntry,
+      },
+      outfile: uiBundleOut,
+      logLevel: 'silent',
+    })
+    const uiJs = readFileSync(uiBundleOut, 'utf8')
+    const html = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><style>${themeCss}
+${sessionPanelCss}
+body { margin: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-family); }
+.host-layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; height: 100vh; width: 100vw; overflow: hidden; }
+.host-main { position: relative; display: flex; flex-direction: column; justify-content: flex-end; padding: 20px; background: var(--dsw-alias-bg-base); }
+.host-main .panel { position: absolute; top: 16px; right: 16px; width: 300px; max-height: calc(100vh - 160px); }
+.host-rightbar { border-left: 0.5px solid var(--dsw-alias-border-l3); height: 100vh; overflow: hidden; background: var(--dsw-alias-bg-base); }
+.composer-bar { border-radius: var(--dsw-radius-panel); background: var(--dsw-specific-input-major); box-shadow: var(--dsw-elevation-soft); padding: 44px 14px 10px; }
+.composer-tools { display: flex; align-items: center; gap: 10px; container-type: inline-size; }
+.composer-plus { width: 32px; height: 32px; border: 0; border-radius: 999px; corner-shape: round; background: var(--dsw-specific-selector); color: var(--dsw-alias-label-primary); font-size: 16px; cursor: pointer; }
+.composer-fake-pill { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-secondary); padding: 4px 8px; }
+</style></head><body><div id="root"></div><script>${uiJs}</script></body></html>`
+    const uiServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(html)
+    })
+    await new Promise(resolveFn => uiServer.listen(0, '127.0.0.1', resolveFn))
+    const uiPort = uiServer.address().port
+    const mainScript = join(work, 'kb-ui-main.cjs')
+    writeFileSync(mainScript, `const { app, BrowserWindow } = require('electron');
+app.setPath('userData', ${JSON.stringify(join(work, 'kb-ui-chromium'))});
+app.whenReady().then(() => {
+  const win = new BrowserWindow({
+    width: 1280, height: 800, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  win.loadURL(${JSON.stringify(`http://127.0.0.1:${uiPort}/`)});
+});
+`)
+    let uiBrowser
+    try {
+      const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+      uiBrowser = await electron.launch({
+        args: headlessLinux ? ['--ozone-platform=headless', mainScript] : [mainScript],
+        env: sanitizedElectronEnv({}),
+        cwd: root,
+      })
+      const page = await uiBrowser.firstWindow()
+      const pageErrors = []
+      page.on('pageerror', err => pageErrors.push(err))
+
+      const plusBtn = page.getByRole('button', { name: '添加命令' })
+      await plusBtn.waitFor({ timeout: 20_000 })
+
+      // Initial state: zero references -> NO button in input.left, NO rows in session panel
+      assert.equal(await page.getByRole('button', { name: '附加企业知识库引用' }).count(), 0, 'input.left must render nothing when 0 references are attached')
+      assert.equal(await page.locator('[data-kb-panel-row]').count(), 0, 'session panel section must render no rows when empty')
+
+      // Open modal via command menu entry -> select root -> expand 国标 -> uncheck 1 -> session scope add 产品白皮书.pdf -> apply
+      await plusBtn.click()
+      const dialog = page.getByRole('dialog', { name: '附加知识库引用' })
+      await dialog.waitFor()
+      const spaceCb = dialog.getByRole('checkbox', { name: '产品材料' })
+      await spaceCb.waitFor()
+      await spaceCb.check()
+      await dialog.locator('[data-kb-node="dir:sp-1:国标"]').getByRole('button', { name: '展开' }).click()
+      const gb1Cb = dialog.getByRole('checkbox', { name: 'GB 45438-2025《网络安全技术 人工智能生成合成内容标识办法》.pdf' })
+      await gb1Cb.waitFor()
+      await gb1Cb.uncheck()
+      await dialog.getByRole('tab', { name: /仅当前会话/ }).click()
+      await dialog.getByRole('checkbox', { name: '产品白皮书.pdf' }).check()
+      await dialog.getByRole('button', { name: '应用附加' }).click()
+      await dialog.waitFor({ state: 'hidden' })
+
+      // Active-state chip appears with deduped count 3, session panel shows 3 native rows + read-only count 3
+      const activeChip = page.getByRole('button', { name: '附加企业知识库引用' })
+      await activeChip.waitFor()
+      assert.equal(await activeChip.locator('[data-kb-count]').textContent(), '3')
+      await page.locator('[data-kb-panel-row]').nth(2).waitFor()
+      assert.equal(await page.locator('[data-kb-panel-row]').count(), 3)
+      assert.equal(await page.locator('[data-kb-section-count]').textContent(), '3')
+
+      // Verify hovering section header hides read-only .actions in multi-section panel while bottom manage row stays visible & clickable
+      const kbSection = page.locator('[data-session-panel-section="dsmatrix-knowledge"]')
+      await kbSection.locator('.head').hover()
+      const actionsVisibility = await kbSection.locator('.actions').evaluate(el => getComputedStyle(el).visibility)
+      assert.equal(actionsVisibility, 'hidden', 'upstream SessionPanel hides .actions on hover when multiple sortable sections exist')
+      assert.equal(await kbSection.locator('[data-kb-panel-manage] button').isVisible(), true, 'bottom manage row stays reachable on hover')
+
+      // Remove one item from SessionPanel -> chip count updates to 2
+      await page.getByRole('button', { name: '移除引用: 产品材料/产品白皮书.pdf' }).click()
+      await page.waitForFunction(() => document.querySelector('[data-kb-count]')?.textContent === '2')
+      assert.equal(await page.locator('[data-kb-panel-row]').count(), 2)
+      assert.equal(await page.locator('[data-kb-section-count]').textContent(), '2')
+
+      // Right sidebar KnowledgePanel: expand 国标, verify folder upload button & quick-attach GB 45438-2025 -> rolls up all 3 files under 国标 into 1 directory ref
+      const rightbar = page.locator('.host-rightbar')
+      await rightbar.locator('[data-kb-panel-node="dir:sp-1:国标"]').getByRole('button', { name: '国标', exact: true }).click()
+      const folderUploadBtn = rightbar.getByRole('button', { name: '上传到此目录: 国标' })
+      await folderUploadBtn.waitFor()
+      const quickAttachBtn = rightbar.getByRole('button', { name: '附加到当前对话: GB 45438-2025《网络安全技术 人工智能生成合成内容标识办法》.pdf' })
+      await quickAttachBtn.waitFor()
+
+      // Verify self-contained Tooltip renders on hover of pure icon button
+      const searchToggleBtn = rightbar.getByRole('button', { name: '搜索文档' })
+      await searchToggleBtn.hover()
+      const tooltipEl = page.getByRole('tooltip', { name: '搜索文档' })
+      await tooltipEl.waitFor()
+
+      // Save optional screenshots showing active chip, populated SessionPanel, and attached/unattached KnowledgePanel rows
+      const shotsDir = process.env.DSMATRIX_KB_UI_SHOTS_DIR
+      if (shotsDir) {
+        mkdirSync(shotsDir, { recursive: true })
+        await page.waitForTimeout(200)
+        await page.screenshot({ path: join(shotsDir, 'kb-plan-a-light.png') })
+        await page.evaluate(() => { document.body.setAttribute('data-ds-dark-theme', '') })
+        await page.waitForTimeout(200)
+        await page.screenshot({ path: join(shotsDir, 'kb-plan-a-dark.png') })
+        await page.evaluate(() => { document.body.removeAttribute('data-ds-dark-theme') })
+      }
+
+      await quickAttachBtn.click()
+      await page.waitForFunction(() => document.querySelector('[data-kb-count]')?.textContent === '1')
+      assert.equal(await page.locator('[data-kb-panel-row]').count(), 1)
+      assert.ok((await page.locator('[data-kb-panel-row]').textContent())?.includes('国标'))
+
+      // Right sidebar inline search filters by activeSpaceId (finds sp-1 result even though sp-2 has 55 matching files)
+      await searchToggleBtn.click()
+      const rightSearch = rightbar.getByRole('textbox', { name: '搜索文档…' })
+      await rightSearch.fill('45652')
+      await rightbar.locator('[data-kb-search-node="sp-1:国标/GBT 45652-2025《网络安全技术 生成式人工智能预训练和优化训练数据安全规范》.pdf"] .dsh_kb_panelRowMain').waitFor()
+      await rightbar.getByRole('button', { name: '清空搜索' }).click()
+      await searchToggleBtn.click()
+
+      // Verify maintainPrefixes-only read space (sp-2) still exposes toolbar upload button
+      await rightbar.getByRole('tab', { name: '研发规范' }).click()
+      await rightbar.getByRole('button', { name: '上传文档' }).waitFor()
+
+      // Open modal via SessionPanel bottom manage row, verify drag-out release does not close, then Escape closes
+      await kbSection.locator('[data-kb-panel-manage]').getByRole('button', { name: '管理知识库引用' }).click()
+      await dialog.waitFor()
+      const overflow = await dialog.evaluate(el => el.scrollWidth > el.clientWidth + 1)
+      assert.equal(overflow, false, 'attach modal must not overflow horizontally')
+      const box = await dialog.boundingBox()
+      assert.ok(box !== null)
+      await page.mouse.move(box.x + box.width / 2, box.y + 24)
+      await page.mouse.down()
+      await page.mouse.move(4, 4)
+      await page.mouse.up()
+      assert.equal(await dialog.isVisible(), true, 'dragging from inside modal to backdrop must not close modal')
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+
+      assert.equal(pageErrors.length, 0, `unexpected UI page errors: ${pageErrors.map(e => e.message).join('; ')}`)
+    } finally {
+      await uiBrowser?.close()
+      await new Promise(resolveFn => uiServer.close(resolveFn))
+    }
+  }
+  console.log('✓ Playwright E2E UI test (Plan A: commandUi, active chip, SessionPanel section, KnowledgePanel quick-attach & search) verified')
 } finally {
   if (app !== undefined) await app.close()
   else if (db !== undefined) await db.close()

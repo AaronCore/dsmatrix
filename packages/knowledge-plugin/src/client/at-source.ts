@@ -25,7 +25,7 @@ export function registerKnowledgeAtSource(ctx: KnowledgeClientContext): () => vo
     async candidates(_session: unknown, req: { query?: string; signal?: AbortSignal }) {
       const remote = ctx.remote.knowledge
       if (remote === undefined) return []
-      const res = await remote.searchFiles(req.query ?? '', 40, req.signal)
+      const res = await remote.searchFiles(req.query ?? '', 40, undefined, req.signal)
       if (!res.ok) return []
       return res.value.map((item) => {
         const normAbs = normalizePosixPath(item.absPath).replace(/\/+$/, '')

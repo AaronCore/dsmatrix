@@ -27,7 +27,7 @@ export interface KnowledgeRemoteClient {
   listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentItem[]>>
   previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentPreview>>
   downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentDownload>>
-  searchFiles(query: string, limit?: number, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
+  searchFiles(query: string, limit?: number, spaceId?: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
   syncNow(signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSnapshot>>
   abortUpload(uploadId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
   setSubscription(spaceId: string, subscribed: boolean, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSnapshot>>
@@ -59,7 +59,7 @@ export type FiberLike = (() => void | Promise<void>) | { dispose(): void | Promi
 
 export interface SessionListSnapshotLike {
   ids?: readonly string[]
-  byId?: Record<string, { projectionValues?: { workingDirectory?: string } } | undefined>
+  byId?: Record<string, { cwd?: string; projectionValues?: { workingDirectory?: string } } | undefined>
   projectionsBySession?: Record<string, { values?: { workingDirectory?: string } } | undefined>
 }
 
@@ -93,6 +93,16 @@ export interface KnowledgeClientContext {
   inputTriggers?: {
     registerSource(source: Record<string, unknown>): () => void
   }
+  commandUi?: {
+    register(contribution: {
+      name: string
+      label?(): string
+      description?(): string
+      icon?: unknown
+      available(session: { sessionId: string }): boolean
+      ui: { kind: 'action'; run(session: { sessionId: string }): void }
+    }): () => void
+  }
   contextMenus?: {
     register(contribution: Record<string, unknown>): () => void
     notify?(message: string, ok?: boolean): void
@@ -101,7 +111,7 @@ export interface KnowledgeClientContext {
     register(def: Record<string, unknown>): () => void
   }
   sidebarRight?: {
-    mounted: { getSnapshot(): string | undefined }
+    mounted: { getSnapshot(): string | undefined; subscribe?(listener: () => void): () => void }
     openResource(address: string, options?: Record<string, unknown>): void
     openTab(kind: string, options?: Record<string, unknown>): void
   }
