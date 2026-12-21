@@ -412,6 +412,85 @@ try {
   const outsider = await signIn(wc.base)
   assert.deepEqual([outsider.signedIn, outsider.error, outsider.errorDescription], [false, 'access_denied', 'wrong_organization'], 'a non-member (openid, no userid) is refused')
   console.log('✓ wecom: the organisation root is not a department; main departments, statuses and non-members are handled')
+
+  // S2-2 & S4-1: three-admin mode blocks sysadmin force-sync and recovers split roles properly.
+  {
+    const ta = await startServer({
+      DSMATRIX_DIRECTORY: 'feishu', FEISHU_APP_ID: 'cli_test', FEISHU_APP_SECRET: 'feishu-secret',
+      FEISHU_API_URL: feishuApi.url, FEISHU_ACCOUNTS_URL: feishuAccounts.url,
+    }, 'three-admin-dir')
+    servers.push(ta.app)
+    const taSys = await ta.app.store.createUser({ name: 'Sys', email: 'sys@ta.example', role: 'sysadmin' })
+    const taSec = await ta.app.store.createUser({ name: 'Sec', email: 'sec@ta.example', role: 'secadmin' })
+    const taAud = await ta.app.store.createUser({ name: 'Aud', email: 'aud@ta.example', role: 'auditor' })
+    const taMember = await ta.app.store.createUser({ name: 'Member1', email: 'm1@ta.example', role: 'member' })
+    const taMember2 = await ta.app.store.createUser({ name: 'Member2', email: 'm2@ta.example', role: 'member' })
+    const taMember3 = await ta.app.store.createUser({ name: 'Member3', email: 'm3@ta.example', role: 'member' })
+    const taSysCookie = 'dsmatrix_console=' + await ta.app.auth.consoleSession(taSys)
+    const taSecCookie = 'dsmatrix_console=' + await ta.app.auth.consoleSession(taSec)
+    const taApi = async (cookie, method, path, body) => {
+      const res = await fetch(ta.base + path, {
+        method,
+        headers: { cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+    assert.equal((await taApi(taSecCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: true })).status, 200)
+    // Sync initial Feishu directory users, then simulate mass removal so I35 blocks sync.
+    const savedFeishuUsers = feishu.users
+    feishu.users = {
+      'on-zhang': { union_id: 'on-zhang', name: '张三', email: 'sys@ta.example', department_ids: ['od-platform'], status: {} },
+      'on-li': { union_id: 'on-li', name: '李四', email: 'sec@ta.example', department_ids: ['od-platform'], status: {} },
+      'on-wang': { union_id: 'on-wang', name: '王五', email: 'm1@ta.example', department_ids: ['od-platform'], status: {} },
+    }
+    assert.equal((await taApi(taSysCookie, 'POST', '/admin/api/identity/directory/sync', {})).body.status, 'applied')
+    feishu.users = {}
+    const sysForce = await taApi(taSysCookie, 'POST', '/admin/api/identity/directory/sync', { force: true })
+    assert.equal(sysForce.status, 403, 'sysadmin cannot force directory sync in three-admin mode')
+    assert.equal(sysForce.body.error, 'security_role_required')
+    assert.equal((await ta.app.store.user(taSec.id)).status, 'active')
+    // Restore active list except last sysadmin to verify removesLastAdmin + recoverAdmin('sysadmin').
+    feishu.users = {
+      'on-li': { union_id: 'on-li', name: '李四', email: 'sec@ta.example', department_ids: ['od-platform'], status: {} },
+      'on-wang': { union_id: 'on-wang', name: '王五', email: 'm1@ta.example', department_ids: ['od-platform'], status: {} },
+    }
+    const taPreview = await ta.app.directory.preview()
+    assert.equal(taPreview.removesLastAdmin, true, 'removing last sysadmin must set removesLastAdmin=true in three-admin mode')
+    await assert.rejects(ta.app.store.recoverAdmin(taMember2.id), { code: 'active_admin_exists' })
+    await assert.rejects(ta.app.store.recoverAdmin(taMember2.id, 'admin'), { code: 'admin_role_disabled_in_three_admin_mode' })
+    assert.equal((await taApi(taSysCookie, 'POST', '/admin/api/identity/directory/sync', {})).body.status, 'applied')
+    assert.equal((await ta.app.store.user(taSys.id)).status, 'disabled')
+    const recoveredRole = await ta.app.store.recoverAdmin(taMember2.id)
+    assert.equal(recoveredRole, 'sysadmin', 'default recoverAdmin in three-admin mode grants sysadmin, not legacy admin')
+    assert.equal((await ta.app.store.user(taMember2.id)).role, 'sysadmin')
+    const recoveredSysCookie = 'dsmatrix_console=' + await ta.app.auth.consoleSession(await ta.app.store.user(taMember2.id))
+    assert.equal((await taApi(recoveredSysCookie, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 15 * 1024 * 1024 })).status, 200, 'recovered sysadmin can perform system writes')
+    // Recover secadmin after secadmin is disabled (and verify secadmin can execute force sync when I35 blocks).
+    assert.ok(taAud.id && taMember.id && taMember3.id)
+    feishu.users = {}
+    assert.equal((await taApi(recoveredSysCookie, 'POST', '/admin/api/identity/directory/sync', {})).body.status, 'blocked')
+    await assert.rejects(ta.app.store.recoverAdmin(taMember3.id, 'secadmin'), { code: 'active_admin_exists' })
+    const secForce = await taApi(taSecCookie, 'POST', '/admin/api/identity/directory/sync', { force: true })
+    assert.equal(secForce.status, 200, 'secadmin can execute force sync when I35 blocks')
+    assert.equal(secForce.body.status, 'applied')
+    assert.equal((await ta.app.store.user(taSec.id)).status, 'disabled')
+    assert.equal(await ta.app.store.recoverAdmin(taMember3.id, 'secadmin'), 'secadmin')
+    const recoveredSecCookie = 'dsmatrix_console=' + await ta.app.auth.consoleSession(await ta.app.store.user(taMember3.id))
+    assert.equal((await taApi(recoveredSecCookie, 'PATCH', `/admin/api/users/${taAud.id}`, { canCreateKbSpace: true })).status, 200, 'recovered secadmin can perform security writes')
+    // Non-three-admin mode rejects split-role recoverAdmin to prevent losing security administration.
+    const std = await startServer({
+      DSMATRIX_DIRECTORY: 'feishu', FEISHU_APP_ID: 'cli_test', FEISHU_APP_SECRET: 'feishu-secret',
+      FEISHU_API_URL: feishuApi.url, FEISHU_ACCOUNTS_URL: feishuAccounts.url,
+    }, 'std-recover')
+    servers.push(std.app)
+    const stdMember = await std.app.store.createUser({ name: 'StdMember', email: 'std@ta.example', role: 'member' })
+    await assert.rejects(std.app.store.recoverAdmin(stdMember.id, 'sysadmin'), { code: 'split_role_requires_three_admin_mode' })
+    assert.equal(await std.app.store.recoverAdmin(stdMember.id), 'admin')
+    assert.equal((await std.app.store.user(stdMember.id)).role, 'admin')
+    feishu.users = savedFeishuUsers
+    console.log('✓ three-admin mode: sysadmin force-sync blocked, removesLastAdmin & recoverAdmin grant split roles')
+  }
 } finally {
   for (const server of servers) await (server.close.length === 0 && typeof server.listen === 'function' && 'store' in server ? server.close() : new Promise(resolve => { server.close(() => resolve()) }))
   rmSync(work, { recursive: true, force: true })

@@ -30,7 +30,7 @@ import { retryTransaction } from './db.ts'
 import { HttpError } from './http.ts'
 import { IdentityError, type SignedInIdentity, type SignInConnector } from './identity/types.ts'
 import { hashPassword, validatePasswordStrength, verifyPassword } from './password.ts'
-import { passwordLoginModeOf, type PasswordLoginMode, type Store, type User } from './store.ts'
+import { isFullOrSplitAdminRole, passwordLoginModeOf, type PasswordLoginMode, type Store, type User } from './store.ts'
 
 const FLOW_TTL_MS = 10 * 60 * 1000
 const CODE_TTL_MS = 2 * 60 * 1000
@@ -336,6 +336,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, ...detail } })
         throw new HttpError(403, 'identity_conflict', 'This member is already linked to another sign-in account. Ask your IT administrator.')
       }
+      if (candidate.role !== 'member' && await store.hasAnyIdentity(candidate.id)) {
+        await store.audit({ actorType: 'system', action: 'login.refused', target: candidate.id, detail: { provider, reason: 'privileged_cross_provider_claim' } })
+        throw new HttpError(403, 'identity_conflict', 'This privileged member is already linked to another identity provider. Ask your security administrator.')
+      }
       return candidate
     }
     if (person === undefined && email !== undefined) {
@@ -441,6 +445,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       if (current.kind === 'console' && !(await allowedInConsole(record.user))) {
         throw new HttpError(403, 'not_an_administrator', 'Only administrators, auditors, and delegated knowledge base managers can open the console.')
       }
+      if (mode === 'admins_only' && !isFullOrSplitAdminRole(record.user.role)) {
+        await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'password_login_admins_only' } })
+        throw new HttpError(403, 'password_login_disabled', 'Password sign-in is restricted to administrators.')
+      }
       if (record.must_change_password !== 0) {
         await store.db.run('UPDATE login_flows SET pending_user_id = $1, expires_at = $2 WHERE id = $3', [record.user.id, now + FLOW_TTL_MS, current.id])
         return { kind: 'must_change_password', flow: { ...current, pending_user_id: record.user.id }, person: record.user }
@@ -463,6 +471,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     if (record.user.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
     if (current.kind === 'console' && !(await allowedInConsole(record.user))) {
       throw new HttpError(403, 'not_an_administrator', 'Only administrators, auditors, and delegated knowledge base managers can open the console.')
+    }
+    if (mode === 'admins_only' && !isFullOrSplitAdminRole(record.user.role)) {
+      await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'password_login_admins_only' } })
+      throw new HttpError(403, 'password_login_disabled', 'Password sign-in is restricted to administrators.')
     }
     if (newPassword !== confirmPassword) {
       return { kind: 'retry', flow: current, person: record.user, errorCode: 'password_mismatch' }

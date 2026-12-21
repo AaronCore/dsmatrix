@@ -19,6 +19,7 @@ import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { resolveShareTargetPath } from '../packages/knowledge-plugin/src/client/context-menu.ts'
+import { canMaintainKnowledgePath, canUploadToKnowledgePrefix, defaultKnowledgeUploadPrefix } from '../packages/knowledge-plugin/src/shared/types.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
 import { prepareManagedDesktopProfile } from '../src/pro/enterprise/managed-boot.ts'
 import {
@@ -95,6 +96,14 @@ assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: 
 assert.equal(resolveShareTargetPath({ permission: 'read', maintainPrefixes: [] }, 'report.xlsx'), 'shared/report.xlsx')
 assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: ['reports/spec.md'] }, 'report.xlsx', new Set(['reports/spec.md'])), 'shared/report.xlsx')
 assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: ['reports/spec.md', 'finance/daily'] }, 'report.xlsx', new Set(['reports/spec.md'])), 'finance/daily/report.xlsx')
+// C5-2: single-file maintainPrefixes must not become default upload directory or subtree maintain root
+const singleFileSpace = { permission: 'read', maintainPrefixes: ['reports/spec.md'], allowContributions: false }
+const knownSingleFiles = new Set(['reports/spec.md'])
+assert.equal(canMaintainKnowledgePath(singleFileSpace, 'reports/spec.md', knownSingleFiles), true)
+assert.equal(canMaintainKnowledgePath(singleFileSpace, 'reports/spec.md/child.txt', knownSingleFiles), false)
+assert.equal(canUploadToKnowledgePrefix(singleFileSpace, 'reports/spec.md', knownSingleFiles), false)
+assert.equal(defaultKnowledgeUploadPrefix(singleFileSpace, knownSingleFiles), null)
+assert.equal(defaultKnowledgeUploadPrefix({ permission: 'read', maintainPrefixes: ['reports/spec.md', 'finance/daily'], allowContributions: false }, knownSingleFiles), 'finance/daily')
 
 console.log('✓ .build/knowledge-plugin manifest, ModuleLoader handshake, minifyIdentifiers: false, and CSS guardrails verified')
 
@@ -276,7 +285,7 @@ try {
   const dlAllowed = await providedService.downloadDocument(space.id, 'guide/readme.md')
   assert.equal(Buffer.from(dlAllowed.base64, 'base64').toString('utf8'), docContent.toString('utf8'))
 
-  // Missing binary returns document not found; fake PNG magic falls back to unsupported/binary
+  // Missing binary returns document not found; fake PNG magic falls back to unsupported/binary; real PDF returns valid data URL (C5-1)
   await assert.rejects(() => providedService.previewDocument(space.id, 'missing/no-such.zip'), /document not found/)
   await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, Buffer.from('not a real png image'), {
     'X-KB-Rel-Path': encodeURIComponent('fake/pixel.png'),
@@ -284,7 +293,21 @@ try {
   const fakePngPreview = await providedService.previewDocument(space.id, 'fake/pixel.png')
   assert.equal(fakePngPreview.kind, 'unsupported')
   assert.equal(fakePngPreview.reason, 'binary')
-  console.log('✓ listSpaceDocuments, previewDocument (magic check), and downloadDocument verified')
+  const pdfContent = Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n')
+  await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, pdfContent, {
+    'X-KB-Rel-Path': encodeURIComponent('docs/sample.pdf'),
+  })
+  const pdfPreview = await providedService.previewDocument(space.id, 'docs/sample.pdf')
+  assert.equal(pdfPreview.kind, 'pdf')
+  assert.ok(pdfPreview.dataUrl?.startsWith('data:application/pdf;base64,'), 'C5-1: PDF preview.dataUrl must be a valid application/pdf data URL')
+  assert.deepEqual(Buffer.from(pdfPreview.dataUrl.slice('data:application/pdf;base64,'.length), 'base64'), pdfContent)
+  await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, Buffer.from('not a pdf'), {
+    'X-KB-Rel-Path': encodeURIComponent('fake/bad.pdf'),
+  })
+  const fakePdfPreview = await providedService.previewDocument(space.id, 'fake/bad.pdf')
+  assert.equal(fakePdfPreview.kind, 'unsupported')
+  assert.equal(fakePdfPreview.reason, 'binary')
+  console.log('✓ listSpaceDocuments, previewDocument (magic check + PDF dataUrl), and downloadDocument verified')
 
   // Tamper/delete and verify self-heal from .objects
   chmodSync(localFile, 0o644)
@@ -911,6 +934,20 @@ try {
               totalBytes: 1200000,
               syncedFiles: 55,
             },
+            {
+              id: 'sp-3',
+              slug: 'single-acl',
+              name: '单文件授权',
+              permission: 'read',
+              syncPolicy: 'auto',
+              subscribed: true,
+              allowContributions: false,
+              maintainPrefixes: ['reports/spec.md'],
+              status: 'synced',
+              fileCount: 1,
+              totalBytes: 256,
+              syncedFiles: 1,
+            },
           ]
           const noiseEntries = Array.from({ length: 55 }, (_, idx) => ({
             kind: 'file',
@@ -936,6 +973,12 @@ try {
               { kind: 'directory', spaceId: 'sp-2', slug: 'specs', relPath: 'backend', absPath: '/kb/specs/backend', name: 'backend', sizeBytes: 0 },
             ],
             'sp-2:backend': noiseEntries.slice(0, 5),
+            'sp-3:': [
+              { kind: 'directory', spaceId: 'sp-3', slug: 'single-acl', relPath: 'reports', absPath: '/kb/single-acl/reports', name: 'reports', sizeBytes: 0 },
+            ],
+            'sp-3:reports': [
+              { kind: 'file', id: 'd-single', spaceId: 'sp-3', slug: 'single-acl', relPath: 'reports/spec.md', absPath: '/kb/single-acl/reports/spec.md', name: 'spec.md', sizeBytes: 256 },
+            ],
           }
           const db = { workspace: new Map(), session: new Map() }
           const dedupe = (items) => {
@@ -955,6 +998,12 @@ try {
             getSnapshot: async () => ({ ok: true, value: snapshot }),
             watch: async function* () { yield snapshot },
             listEntries: async (spaceId, prefix = '') => ({ ok: true, value: tree[spaceId + ':' + prefix] ?? [] }),
+            listSpaceDocuments: async (spaceId) => ({
+              ok: true,
+              value: spaceId === 'sp-3'
+                ? [{ id: 'd-single', relPath: 'reports/spec.md', title: 'spec.md', mimeType: 'text/markdown', sizeBytes: 256, version: 1 }]
+                : [],
+            }),
             listSubmissions: async () => ({ ok: true, value: [] }),
             searchFiles: async (q, limit = 50, spaceId) => {
               const ql = q.toLowerCase()
@@ -1178,6 +1227,11 @@ app.whenReady().then(() => {
       await rightbar.getByRole('button', { name: '上传文档' }).waitFor()
       const fileInputMultiple = await rightbar.locator('input[type="file"]').getAttribute('multiple')
       assert.notEqual(fileInputMultiple, null, 'knowledge panel file input must allow multiple files')
+
+      // C5-2: single-file maintainPrefixes (sp-3: reports/spec.md) must NOT expose toolbar upload button
+      await rightbar.getByRole('tab', { name: '单文件授权' }).click()
+      await rightbar.locator('[data-kb-panel-node="dir:sp-3:reports"]').waitFor()
+      assert.equal(await rightbar.getByRole('button', { name: '上传文档' }).count(), 0, 'C5-2: single-file maintainPrefixes must not become default upload directory')
 
       // Open modal via SessionPanel bottom manage row, verify drag-out release does not close, then Escape closes
       await kbSection.locator('[data-kb-panel-manage]').getByRole('button', { name: '管理知识库引用' }).click()

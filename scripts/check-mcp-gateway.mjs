@@ -605,6 +605,111 @@ try {
   const afterCount = (await app.store.db.get('SELECT COUNT(*) AS n FROM mcp_requests WHERE tenant_id = $1', [app.store.tenantId])).n
   assert.equal(afterCount, 0)
   console.log('✓ retention prunes expired mcp_requests')
+
+  // S3-2: MCP stream idle timeout interrupts stalled POST/GET SSE streams and frees concurrency slots.
+  {
+    const hangMcp = createServer((req, res) => {
+      req.resume()
+      if (req.url === '/ok') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'slot-free' }] } }))
+        return
+      }
+      if (req.method === 'GET' || req.url === '/hang-sse') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n')
+      }
+      // Keep connection stalled with no further bytes until client aborts.
+      const keep = setTimeout(() => { if (!res.writableEnded) res.end() }, 10_000)
+      keep.unref()
+      res.on('close', () => { clearTimeout(keep); if (!res.writableEnded) res.end() })
+    })
+    await new Promise(resolve => hangMcp.listen(0, '127.0.0.1', resolve))
+    const hangBase = 'http://127.0.0.1:' + hangMcp.address().port
+    const idleCfg = loadConfig({
+      PORT: '0',
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+      DSMATRIX_SERVER_SECRET: 'm'.repeat(40),
+      DSMATRIX_TENANT_ID: 'mcp-idle-org',
+      DSMATRIX_DEV_LOGIN: '1',
+      DSMATRIX_GATEWAY: 'direct',
+      DSMATRIX_GATEWAY_MAX_CONCURRENT: '1',
+      DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS: '250',
+      DSMATRIX_UPSTREAM_URL: hangBase,
+      DSMATRIX_UPSTREAM_KEY: 'sk-upstream-idle',
+    })
+    const idleDb = await openDb('sqlite:' + join(work, 'mcp-idle.sqlite'))
+    const idleApp = await createApp({ config: idleCfg, db: idleDb })
+    try {
+      const idleBase = await idleApp.listen()
+      idleCfg.publicUrl = idleBase
+      await idleApp.store.createUser({ email: 'idle@acme.example', name: 'Idle', role: 'admin' })
+      const idleLogin = await fetch(idleBase + '/admin/api/login/dev', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'idle@acme.example' }),
+      })
+      const idleCookie = idleLogin.headers.get('set-cookie').split(';')[0]
+      const idleAdmin = async (method, path, body) => {
+        const res = await fetch(idleBase + path, {
+          method, headers: { cookie: idleCookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        })
+        return { status: res.status, body: await res.json().catch(() => null) }
+      }
+      await idleAdmin('PUT', '/admin/api/mcps/hang-sse', {
+        title: 'Hang SSE', distribution: 'everyone', proxy: true,
+        config: { transport: 'streamable-http', url: hangBase + '/hang-sse', enabled: true },
+      })
+      await idleAdmin('PUT', '/admin/api/mcps/ok-mcp', {
+        title: 'OK MCP', distribution: 'everyone', proxy: true,
+        config: { transport: 'streamable-http', url: hangBase + '/ok', enabled: true },
+      })
+      const idleEnroll = await (await fetch(idleBase + '/admin/api/enrollment', { headers: { cookie: idleCookie } })).json()
+      const idleSession = new ServerSession({
+        enrollment: idleEnroll, home: join(work, 'idle-client'), secrets: PLAIN_CODEC,
+        openBrowser: async (url) => {
+          const init = await fetch(url, { redirect: 'manual' })
+          const flow = /name="flow" value="([^"]+)"/.exec(await init.text())[1]
+          const flowCookie = init.headers.getSetCookie().map(c => c.split(';')[0]).find(c => c.startsWith('dsmatrix_auth_flow='))
+          const done = await fetch(idleBase + '/v1/auth/dev', {
+            method: 'POST', redirect: 'manual', headers: { cookie: flowCookie },
+            body: new URLSearchParams({ flow, email: 'idle@acme.example' }),
+          })
+          await fetch(done.headers.get('location'))
+        },
+        clientVersion: '1.0.0', signInTimeoutMs: 3000,
+      })
+      await idleSession.signIn()
+      const idleKey = (await idleSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
+      const postHang = await fetch(idleBase + '/mcp/hang-sse', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + idleKey, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hang_tool', arguments: {} } }),
+      })
+      assert.equal(postHang.status, 200)
+      await postHang.text()
+      const hangRow = (await idleAdmin('GET', '/admin/api/usage/mcp/requests?limit=1')).body[0]
+      assert.equal(hangRow.error, 'upstream_timeout', 'S3-2: stalled MCP POST SSE must record upstream_timeout')
+      const getHang = await fetch(idleBase + '/mcp/hang-sse', {
+        method: 'GET',
+        headers: { authorization: 'Bearer ' + idleKey, accept: 'text/event-stream' },
+      })
+      assert.equal(getHang.status, 200)
+      await getHang.text()
+      const okAfter = await fetch(idleBase + '/mcp/ok-mcp', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + idleKey, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ok_tool', arguments: {} } }),
+      })
+      assert.equal(okAfter.status, 200, 'S3-2: concurrency slot must be released after MCP idle timeout')
+      assert.match(await okAfter.text(), /slot-free/)
+      console.log('✓ MCP stream idle timeout interrupts stalled POST/GET SSE and releases concurrency slots (S3-2)')
+    } finally {
+      await idleApp.close()
+      hangMcp.closeAllConnections()
+      hangMcp.close()
+    }
+  }
 } finally {
   await app.close()
   upstreamMcp.close()

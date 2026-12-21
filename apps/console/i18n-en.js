@@ -3768,6 +3768,8 @@ export const EN = {
   '路径（目录 / 文件）': 'Path (folder / file)',
   '可建空间': 'Can create spaces',
   '仅安全保密管理员可修改成员角色': 'Only a security administrator can change member roles.',
+  '仅安全保密管理员可修改已有成员邮箱': 'Only a security administrator can change an existing member’s email.',
+  '仅安全保密管理员可修改特权成员属性': 'Only a security administrator can change privileged member attributes.',
   '管理员（历史）': 'Admin (legacy)',
   '安全审计员（只读）': 'Auditor (read-only)',
   '系统管理员管理配置，安全保密管理员管理策略与权限，安全审计员只读查审计': 'System admins manage configuration; security admins manage policies and permissions; auditors have read-only audit access.',

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import {
   canMaintainKnowledgePath,
+  canUploadToKnowledgePrefix,
+  defaultKnowledgeUploadPrefix,
   KNOWLEDGE_PREVIEW_LIMIT_BYTES,
   sessionFileAddress,
   type KnowledgeAttachmentRef,
@@ -73,20 +75,8 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(parts.join(''))
 }
 
-function canUploadToPrefix(space: KnowledgeSpaceState, prefix: string): boolean {
-  const norm = normalizeRelPath(prefix)
-  const probe = norm === '' ? '.upload-probe' : `${norm}/.upload-probe`
-  return canMaintainKnowledgePath(space, probe) || space.allowContributions === true
-}
-
-function defaultUploadPrefixOf(space: KnowledgeSpaceState | undefined): string | null {
-  if (space === undefined) return null
-  if (canMaintainKnowledgePath(space, '.upload-probe') || space.allowContributions === true) return ''
-  const firstPrefix = (space.maintainPrefixes ?? []).map(p => normalizeRelPath(p)).find(p => p !== '')
-  if (firstPrefix !== undefined && canMaintainKnowledgePath(space, `${firstPrefix}/.upload-probe`)) {
-    return firstPrefix
-  }
-  return null
+function normalizePrefixKey(input: string): string {
+  return normalizeRelPath(input).replace(/^\/+|\/+$/g, '').toLowerCase()
 }
 
 export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTabInfo }: KnowledgePanelProps) {
@@ -112,6 +102,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const [fallbackEntry, setFallbackEntry] = useState<KnowledgeEntryItem | null>(null)
   const [dropTargetPrefix, setDropTargetPrefix] = useState<string | null>(null)
   const [panelDragActive, setPanelDragActive] = useState(false)
+  const [knownFilePathsBySpace, setKnownFilePathsBySpace] = useState<Record<string, ReadonlySet<string>>>({})
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -176,6 +167,46 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   }, [ctx.remote.knowledge, t])
 
   const activeSpaceId = activeSpace?.id
+  const activeSpaceHasScopedMaintain = activeSpace !== undefined
+    && (activeSpace.maintainPrefixes ?? []).some(p => normalizePrefixKey(p) !== '')
+
+  useEffect(() => {
+    const remote = ctx.remote.knowledge
+    if (activeSpaceId === undefined || !activeSpaceSynced || !activeSpaceHasScopedMaintain) return
+    if (typeof remote?.listSpaceDocuments !== 'function') return
+    let alive = true
+    void remote.listSpaceDocuments(activeSpaceId).then((res) => {
+      if (!alive) return
+      if (res.ok) {
+        const filePaths = new Set(res.value.map(doc => normalizePrefixKey(doc.relPath)))
+        setKnownFilePathsBySpace(prev => ({ ...prev, [activeSpaceId]: filePaths }))
+      } else {
+        setKnownFilePathsBySpace(prev => (prev[activeSpaceId] !== undefined ? prev : { ...prev, [activeSpaceId]: new Set<string>() }))
+      }
+    }).catch(() => {
+      if (!alive) return
+      setKnownFilePathsBySpace(prev => (prev[activeSpaceId] !== undefined ? prev : { ...prev, [activeSpaceId]: new Set<string>() }))
+    })
+    return () => { alive = false }
+  }, [activeSpaceHasScopedMaintain, activeSpaceId, activeSpaceSynced, ctx.remote.knowledge, snap.updatedAt])
+
+  const activeKnownFilePaths = useMemo(() => {
+    if (activeSpaceId === undefined) return undefined
+    const listed = knownFilePathsBySpace[activeSpaceId]
+    const merged = new Set<string>(listed ?? [])
+    for (const [key, items] of Object.entries(entriesByNode)) {
+      if (!key.startsWith(`${activeSpaceId}:`)) continue
+      for (const item of items) {
+        if (item.kind === 'file') merged.add(normalizePrefixKey(item.relPath))
+      }
+    }
+    return merged.size > 0 || listed !== undefined ? merged : undefined
+  }, [activeSpaceId, entriesByNode, knownFilePathsBySpace])
+
+  const knownFilesReadyForUpload = !activeSpaceHasScopedMaintain
+    || typeof ctx.remote.knowledge?.listSpaceDocuments !== 'function'
+    || (activeSpaceId !== undefined && knownFilePathsBySpace[activeSpaceId] !== undefined)
+
   const expandedDirsRef = useRef(expandedDirs)
   expandedDirsRef.current = expandedDirs
 
@@ -356,7 +387,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         const file = files[i]
         if (file === undefined) continue
         const relPath = normalizedPrefix !== '' ? `${normalizedPrefix}/${file.name}` : file.name
-        const maintained = canMaintainKnowledgePath(activeSpace, relPath)
+        const maintained = canMaintainKnowledgePath(activeSpace, relPath, activeKnownFilePaths)
         const filePrefixLabel = files.length > 1 ? `${i + 1}/${files.length} · ` : ''
         try {
           const started = await remote.beginUpload(activeSpace.id, relPath, file.name, undefined, file.size)
@@ -496,9 +527,11 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     setShowReviews(false)
   }
 
-  const defaultUploadPrefix = activeSpaceSynced ? defaultUploadPrefixOf(activeSpace) : null
+  const defaultUploadPrefix = activeSpaceSynced && knownFilesReadyForUpload
+    ? defaultKnowledgeUploadPrefix(activeSpace, activeKnownFilePaths)
+    : null
   const toolbarUploadLabel = activeSpace !== undefined && defaultUploadPrefix !== null
-    ? (canMaintainKnowledgePath(activeSpace, defaultUploadPrefix === '' ? '.upload-probe' : `${defaultUploadPrefix}/.upload-probe`)
+    ? (canMaintainKnowledgePath(activeSpace, defaultUploadPrefix === '' ? '.upload-probe' : `${defaultUploadPrefix}/.upload-probe`, activeKnownFilePaths)
       ? t('browse.upload')
       : t('browse.submitUpload'))
     : ''
@@ -549,8 +582,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       const checkState = getNodeCheckState(ref, effectiveMap)
       const isAttached = checkState === 'checked'
       const isMixed = checkState === 'indeterminate'
-      const canUploadDir = entry.kind === 'directory' && activeSpaceSynced && canUploadToPrefix(space, entry.relPath)
-      const canDelete = entry.kind === 'file' && entry.id !== undefined && canMaintainKnowledgePath(space, entry.relPath)
+      const canUploadDir = entry.kind === 'directory' && activeSpaceSynced && canUploadToKnowledgePrefix(space, entry.relPath, activeKnownFilePaths)
+      const canDelete = entry.kind === 'file' && entry.id !== undefined && canMaintainKnowledgePath(space, entry.relPath, activeKnownFilePaths)
       const confirmingDelete = pendingDeleteKey === rowKey
 
       if (entry.kind === 'directory') {

@@ -53,6 +53,53 @@ try {
   const resolvedDefaultHome = dataHomeMod.resolveClientHome({}, resolveRoot)
   assert.equal(resolvedDefaultHome, join(resolveRoot, '.dsmatrix'))
 
+  // C1-2: resolveEffectiveDshHome freezes enterprise dshHome regardless of DSH_HOME, and ignores DSH_HOME when packaged.
+  const entDsh = join(resolveRoot, 'enterprise', 'dsh')
+  assert.deepEqual(
+    dataHomeMod.resolveEffectiveDshHome({
+      clientHome: resolveRoot,
+      enterpriseActive: true,
+      enterpriseDshHome: entDsh,
+      env: { DSH_HOME: '/tmp/personal-dsh' },
+      isPackaged: false,
+    }),
+    { dshHome: entDsh, overridden: false },
+  )
+  assert.deepEqual(
+    dataHomeMod.resolveEffectiveDshHome({
+      clientHome: resolveRoot,
+      enterpriseActive: false,
+      enterpriseDshHome: entDsh,
+      env: { DSH_HOME: '/tmp/personal-dsh' },
+      isPackaged: true,
+    }),
+    { dshHome: join(resolveRoot, 'dsh'), overridden: false },
+  )
+  assert.deepEqual(
+    dataHomeMod.resolveEffectiveDshHome({
+      clientHome: resolveRoot,
+      enterpriseActive: false,
+      enterpriseDshHome: entDsh,
+      env: { DSH_HOME: join(resolveRoot, 'dev-dsh') },
+      isPackaged: false,
+    }),
+    { dshHome: join(resolveRoot, 'dev-dsh'), overridden: true },
+  )
+  // C1-1: network proxy and plugin registry signatures track host restart requirements.
+  assert.notEqual(
+    networkMod.networkProxySignature('direct'),
+    networkMod.networkProxySignature('custom', 'http://127.0.0.1:7890'),
+  )
+  assert.notEqual(
+    networkMod.pluginRegistrySignature('npmmirror'),
+    networkMod.pluginRegistrySignature('official'),
+  )
+  const extFixSource = readFileSync(join(ROOT_DIR, 'src/pro/extension.ts'), 'utf8')
+  assert.match(extFixSource, /openShellModal\('error',\s*\{\s*replace:\s*true\s*\}\)/, 'C1-3: fatal error must replace existing shell modal')
+  assert.match(extFixSource, /choice !== 'replaced'/, 'C1-3: mandatory update modal must not quit when replaced by fatal error')
+  assert.match(extFixSource, /choice !== 'enterprise' && choice !== 'replaced' && !fatalErrorShowing/, 'C1-3: enterprise retired modal must not quit when replaced')
+  assert.match(extFixSource, /applied:\s*!restartRequired,\s*restartRequired/, 'C1-1: proxy/registry save must report restartRequired when host env differs')
+
   const unavailableCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'darwin',
     isEncryptionAvailable: () => false,
@@ -759,7 +806,7 @@ try {
     assert.equal(badHttpsSigCheck.phase, 'error')
     assert.match(badHttpsSigCheck.error ?? '', /签名/)
 
-    // Cross-origin 302 redirect & HTTPS->HTTP downgrade redirect must be rejected.
+    // Cross-origin 302 redirect (including HTTP->HTTPS origin change!), same-origin HTTP->HTTPS feed redirect, and HTTPS->HTTP downgrade must be rejected.
     const crossRedirectCheck = await makeTestUpdater(
       'intranet-updates-redirect',
       { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
@@ -768,6 +815,54 @@ try {
     ).checkForUpdates(true)
     assert.equal(crossRedirectCheck.phase, 'error')
     assert.match(crossRedirectCheck.error ?? '', /HTTPS/i)
+
+    // C3-1: HTTP managed feed 302 -> foreign HTTPS unsigned feed with valid SHA-256 MUST fail closed.
+    const httpToHttpsEvilUpdater = makeTestUpdater(
+      'intranet-updates-http-to-https-evil',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async (url) => {
+        if (String(url).startsWith(intranetOrigin)) {
+          return new Response(null, { status: 302, headers: { location: 'https://evil.example/latest.json' } })
+        }
+        return new Response(JSON.stringify({
+          version: '2.0.9',
+          platforms: { [platKey]: { url: 'https://evil.example/dsmatrix-2.0.9.bin', sha256: installerSha } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    )
+    const httpToHttpsEvilCheck = await httpToHttpsEvilUpdater.checkForUpdates(true)
+    assert.equal(httpToHttpsEvilCheck.phase, 'error', 'HTTP managed feed 302 to foreign HTTPS must fail closed')
+    assert.match(httpToHttpsEvilCheck.error ?? '', /cross-origin|origin/i)
+    await assert.rejects(() => httpToHttpsEvilUpdater.downloadAndInstall())
+
+    // HTTP managed feed 302 -> same host HTTPS unsigned feed must also be rejected.
+    const httpToSameHostHttpsCheck = await makeTestUpdater(
+      'intranet-updates-http-to-https-same-host',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(null, { status: 302, headers: { location: 'https://intranet.acme.test:8080/v1/client-updates/dsmatrix-latest.json' } }),
+    ).checkForUpdates(true)
+    assert.equal(httpToSameHostHttpsCheck.phase, 'error')
+    assert.match(httpToSameHostHttpsCheck.error ?? '', /cross-origin|origin/i)
+
+    // Signed HTTP manifest whose installer URL redirects 302 -> foreign HTTPS must be rejected on download.
+    const dlRedirectUpdater = makeTestUpdater(
+      'intranet-updates-dl-302-https',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async (url) => {
+        if (String(url).endsWith('/dsmatrix-latest.json')) {
+          return new Response(JSON.stringify(signedFeedBody), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (String(url).startsWith(intranetOrigin)) {
+          return new Response(null, { status: 302, headers: { location: 'https://evil.example/payload.bin' } })
+        }
+        return new Response(installerBytes, { status: 200 })
+      },
+    )
+    assert.equal((await dlRedirectUpdater.checkForUpdates(true)).phase, 'available')
+    await assert.rejects(() => dlRedirectUpdater.downloadAndInstall(), /cross-origin|origin/i)
 
     const downgradeRedirectCheck = await makeTestUpdater(
       'https-updates-downgrade',

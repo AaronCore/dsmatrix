@@ -23,7 +23,7 @@ import type { ServerConfig } from './config.ts'
 import { readText, type Context, type Router } from './http.ts'
 import type { LibraryMcp, Market } from './market.ts'
 import type { McpRequestRecord, Metering } from './metering.ts'
-import { authenticateDeviceKey, clientName, PERIOD_TEXT } from './proxy.ts'
+import { authenticateDeviceKey, clientName, createIdleTimer, PERIOD_TEXT } from './proxy.ts'
 import type { Store, User } from './store.ts'
 
 export const MCP_PROXY_PREFIX = '/mcp'
@@ -206,7 +206,12 @@ function buildUpstreamHeaders(
   return { headers }
 }
 
-async function streamUpstreamResponse(ctx: Context, upstream: Response): Promise<{ tail: string; cut: boolean; type: string }> {
+async function streamUpstreamResponse(
+  ctx: Context,
+  upstream: Response,
+  abort: AbortController,
+  idle: ReturnType<typeof createIdleTimer>,
+): Promise<{ tail: string; cut: boolean; type: string }> {
   const type = upstream.headers.get('content-type') ?? 'application/json'
   const sessionId = upstream.headers.get('mcp-session-id')
   ctx.res.writeHead(upstream.status, {
@@ -217,16 +222,41 @@ async function streamUpstreamResponse(ctx: Context, upstream: Response): Promise
   let tail = ''
   let cut = false
   if (upstream.body !== null) {
+    const iterator = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream<Uint8Array>)[Symbol.asyncIterator]()
+    const waitForDrain = (): Promise<void> => new Promise<void>((resolve, reject) => {
+      const cleanup = (): void => {
+        ctx.res.off('drain', onReady)
+        ctx.res.off('close', onReady)
+        abort.signal.removeEventListener('abort', onAbort)
+      }
+      const onReady = (): void => { cleanup(); resolve() }
+      const onAbort = (): void => { cleanup(); reject(new Error('stream_aborted')) }
+      if (abort.signal.aborted) { onAbort(); return }
+      ctx.res.once('drain', onReady)
+      ctx.res.once('close', onReady)
+      abort.signal.addEventListener('abort', onAbort, { once: true })
+    })
     try {
-      for await (const chunk of Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream<Uint8Array>)) {
-        tail = (tail + Buffer.from(chunk as Uint8Array).toString('utf8')).slice(-24_000)
+      while (true) {
+        idle.arm()
+        const next = await iterator.next()
+        idle.disarm()
+        if (next.done) break
+        const chunk = next.value as Uint8Array
+        tail = (tail + Buffer.from(chunk).toString('utf8')).slice(-24_000)
         if (!ctx.res.write(chunk)) {
-          await new Promise<void>((resolve) => { ctx.res.once('drain', resolve); ctx.res.once('close', resolve) })
+          idle.arm()
+          try { await waitForDrain() } finally { idle.disarm() }
         }
       }
     } catch {
       cut = true
+    } finally {
+      idle.dispose()
+      await iterator.return?.().catch(() => undefined)
     }
+  } else {
+    idle.dispose()
   }
   return { tail, cut, type }
 }
@@ -340,20 +370,30 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       }
       const abort = new AbortController()
       ctx.res.on('close', () => { if (!ctx.res.writableFinished) abort.abort() })
+      const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
       let upstream: Response
       try {
+        idle.arm()
         upstream = await fetchImpl(item.config.url as string, {
           method,
           headers: built.headers,
           signal: abort.signal,
         })
       } catch (error) {
+        if (idle.hasTimedOut()) {
+          idle.dispose()
+          sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
+          return
+        }
+        idle.dispose()
         const message = error instanceof Error ? error.message : String(error)
         sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
         return
+      } finally {
+        idle.disarm()
       }
-      await streamUpstreamResponse(ctx, upstream)
-      ctx.res.end()
+      await streamUpstreamResponse(ctx, upstream, abort, idle)
+      if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
       if (method === 'GET') {
         const left = (sseInFlight.get(person.id) ?? 1) - 1
@@ -433,8 +473,10 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
 
       const abort = new AbortController()
       ctx.res.on('close', () => { if (!ctx.res.writableFinished) abort.abort() })
+      const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
       let upstream: Response
       try {
+        idle.arm()
         upstream = await fetchImpl(item.config.url as string, {
           method: 'POST',
           headers: built.headers,
@@ -442,19 +484,28 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           signal: abort.signal,
         })
       } catch (error) {
+        if (idle.hasTimedOut()) {
+          idle.dispose()
+          if (parsed.toolCalls.length > 0) await recordCalls('error', 504, 'upstream_timeout')
+          sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
+          return
+        }
+        idle.dispose()
         const message = error instanceof Error ? error.message : String(error)
         if (parsed.toolCalls.length > 0) await recordCalls('error', 502, 'upstream_unreachable')
         sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
         return
+      } finally {
+        idle.disarm()
       }
 
-      const { tail, cut, type } = await streamUpstreamResponse(ctx, upstream)
+      const { tail, cut, type } = await streamUpstreamResponse(ctx, upstream, abort, idle)
       if (parsed.toolCalls.length > 0) {
         const expectedIds = parsed.toolCalls.map(call => call.id).filter((id): id is string | number | null => id !== undefined)
         const rpc = readRpcReply(tail, type, expectedIds)
         const interrupted = cut && !rpc.completed
         const ok = upstream.ok && !interrupted && rpc.error === null
-        const error = ok ? null : interrupted ? 'stream_interrupted' : rpc.error ?? 'upstream_' + String(upstream.status)
+        const error = ok ? null : idle.hasTimedOut() ? 'upstream_timeout' : interrupted ? 'stream_interrupted' : rpc.error ?? 'upstream_' + String(upstream.status)
         await recordCalls(ok ? 'ok' : 'error', upstream.status, error)
       }
       if (!ctx.res.writableEnded) ctx.res.end()

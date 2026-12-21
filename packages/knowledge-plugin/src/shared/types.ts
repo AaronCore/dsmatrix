@@ -132,18 +132,48 @@ function normalizeKnowledgePrefix(input: string): string {
   return normalizePosixPath(input).replace(/^\/+|\/+$/g, '').toLowerCase()
 }
 
-export function matchesKnowledgePathPrefix(relPath: string, prefix: string): boolean {
+export function matchesKnowledgePathPrefix(relPath: string, prefix: string, knownFilePaths?: ReadonlySet<string>): boolean {
   const path = normalizeKnowledgePrefix(relPath)
   const normalizedPrefix = normalizeKnowledgePrefix(prefix)
-  return normalizedPrefix === '' || path === normalizedPrefix || path.startsWith(normalizedPrefix + '/')
+  if (normalizedPrefix === '') return true
+  if (path === normalizedPrefix) return true
+  if (knownFilePaths?.has(normalizedPrefix) === true) return false
+  return path.startsWith(normalizedPrefix + '/')
 }
 
 export function canMaintainKnowledgePath(
   space: Pick<KnowledgeSpaceState, 'permission' | 'maintainPrefixes'>,
   relPath: string,
+  knownFilePaths?: ReadonlySet<string>,
 ): boolean {
   const prefixes = space.maintainPrefixes ?? (space.permission === 'maintain' ? [''] : [])
-  return prefixes.some(prefix => matchesKnowledgePathPrefix(relPath, prefix))
+  return prefixes.some(prefix => matchesKnowledgePathPrefix(relPath, prefix, knownFilePaths))
+}
+
+export function canUploadToKnowledgePrefix(
+  space: Pick<KnowledgeSpaceState, 'permission' | 'maintainPrefixes' | 'allowContributions'>,
+  prefix: string,
+  knownFilePaths?: ReadonlySet<string>,
+): boolean {
+  const normalized = normalizeKnowledgePrefix(prefix)
+  if (normalized !== '' && knownFilePaths?.has(normalized) === true) return false
+  const probe = normalized === '' ? '.upload-probe' : `${normalized}/.upload-probe`
+  return canMaintainKnowledgePath(space, probe, knownFilePaths) || space.allowContributions === true
+}
+
+export function defaultKnowledgeUploadPrefix(
+  space: Pick<KnowledgeSpaceState, 'permission' | 'maintainPrefixes' | 'allowContributions'> | undefined,
+  knownFilePaths?: ReadonlySet<string>,
+): string | null {
+  if (space === undefined) return null
+  if (canMaintainKnowledgePath(space, '.upload-probe', knownFilePaths) || space.allowContributions === true) return ''
+  const firstDirPrefix = (space.maintainPrefixes ?? [])
+    .map(prefix => normalizePosixPath(prefix).replace(/^\/+|\/+$/g, ''))
+    .find(prefix => prefix !== '' && knownFilePaths?.has(normalizeKnowledgePrefix(prefix)) !== true)
+  if (firstDirPrefix !== undefined && canMaintainKnowledgePath(space, `${firstDirPrefix}/.upload-probe`, knownFilePaths)) {
+    return firstDirPrefix
+  }
+  return null
 }
 
 function hasUnsafeMentionChar(value: string): boolean {

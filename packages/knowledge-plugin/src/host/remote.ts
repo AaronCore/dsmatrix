@@ -11,12 +11,14 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   KNOWLEDGE_NAMESPACE, KNOWLEDGE_SERVICE_KEY,
   canMaintainKnowledgePath,
+  normalizePosixPath,
   type KnowledgeAttachmentRef,
   type KnowledgeDocumentDownload,
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
   type KnowledgeSnapshot,
+  type KnowledgeSpaceState,
   type KnowledgeSubmissionView,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
@@ -118,6 +120,21 @@ export function createKnowledgeRemoteService(
     }
   }
   cleanupUploadDir()
+
+  const resolveKnownFilePathsForUpload = async (
+    space: KnowledgeSpaceState,
+    relPath: string,
+    signal?: AbortSignal,
+  ): Promise<ReadonlySet<string> | undefined> => {
+    const scopedPrefixes = (space.maintainPrefixes ?? [])
+      .map(p => normalizePosixPath(p).replace(/^\/+|\/+$/g, '').toLowerCase())
+      .filter(p => p !== '')
+    if (scopedPrefixes.length === 0) return undefined
+    const normalizedTarget = normalizePosixPath(relPath).replace(/^\/+|\/+$/g, '').toLowerCase()
+    if (scopedPrefixes.includes(normalizedTarget)) return undefined
+    const docs = await sync.listSpaceDocuments(space.id, signal)
+    return new Set(docs.map(doc => normalizePosixPath(doc.relPath).replace(/^\/+|\/+$/g, '').toLowerCase()))
+  }
 
   const service = {
     typertRemote: null as unknown as { service: unknown; serviceKey: string; namespace: string },
@@ -241,7 +258,8 @@ export function createKnowledgeRemoteService(
       }
       const space = sync.getSnapshot().spaces.find(s => s.id === spaceId)
       if (space === undefined) throw new Error('target knowledge space is unavailable')
-      const asSubmission = !canMaintainKnowledgePath(space, targetRelPath)
+      const knownFilePaths = await resolveKnownFilePathsForUpload(space, targetRelPath, signal)
+      const asSubmission = !canMaintainKnowledgePath(space, targetRelPath, knownFilePaths)
       return sync.uploadFileStream({
         spaceId,
         relPath: targetRelPath,
@@ -333,7 +351,8 @@ export function createKnowledgeRemoteService(
         }
         const space = sync.getSnapshot().spaces.find(s => s.id === session.spaceId)
         if (space === undefined) throw new Error('target knowledge space is unavailable')
-        const asSubmission = !canMaintainKnowledgePath(space, session.relPath)
+        const knownFilePaths = await resolveKnownFilePathsForUpload(space, session.relPath, signal)
+        const asSubmission = !canMaintainKnowledgePath(space, session.relPath, knownFilePaths)
         return await sync.uploadFileStream({
           spaceId: session.spaceId,
           relPath: session.relPath,

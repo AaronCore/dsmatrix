@@ -495,7 +495,15 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
   const nameError = h('div', { class: 'error', role: 'alert' })
   const emailError = h('div', { class: 'error', role: 'alert' })
   const name = h('input', { value: person?.name ?? '', autocomplete: 'off', disabled: managed !== null || (!canSys && !canSec), oninput: () => setFieldError(name, nameError, '') })
-  const email = h('input', { type: 'email', value: person?.email ?? '', autocomplete: 'off', disabled: managed !== null || (!canSys && !canSec), oninput: () => setFieldError(email, emailError, '') })
+  const emailLocked = managed !== null || (person !== undefined ? !canSec : (!canSys && !canSec))
+  const email = h('input', {
+    type: 'email',
+    value: person?.email ?? '',
+    autocomplete: 'off',
+    disabled: emailLocked,
+    ...person !== undefined && managed === null && !canSec && { title: t('仅安全保密管理员可修改已有成员邮箱') },
+    oninput: () => setFieldError(email, emailError, ''),
+  })
   const initialDept = person?.department_id ?? initialDepartmentId ?? ''
   let selectedDepartmentId = initialDept
   const departmentControl = managed !== null
@@ -538,8 +546,11 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
   const canCreateKbCheck = h('input', { type: 'checkbox', checked: initialCanCreateKb, disabled: !canSec })
   const initialAttrsText = attrsToText(person?.attributes)
   const attrsError = h('div', { class: 'error', role: 'alert' })
+  const attrsLocked = (!canSys && !canSec) || (person !== undefined && person.role !== 'member' && !canSec)
   const attrsInput = h('textarea', {
     rows: 2, class: 'mono', value: initialAttrsText,
+    disabled: attrsLocked,
+    ...person !== undefined && person.role !== 'member' && !canSec && { title: t('仅安全保密管理员可修改特权成员属性') },
     placeholder: 'employee_id=E10086',
     oninput: () => setFieldError(attrsInput, attrsError, ''),
   })

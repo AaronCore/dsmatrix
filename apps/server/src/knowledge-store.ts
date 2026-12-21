@@ -9,7 +9,6 @@ import { createWriteStream } from 'node:fs'
 import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
-import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { KB_SLUG, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
@@ -24,7 +23,9 @@ const DAY_MS = 86_400_000
 const KB_DEVICE_TOKEN_TTL_MS = 30 * DAY_MS
 const HOUR_MS = 3_600_000
 const BLOB_GC_GRACE_MS = HOUR_MS
-const TMP_ORPHAN_AGE_MS = DAY_MS
+const TMP_ORPHAN_AGE_MS = BLOB_GC_GRACE_MS
+const MIN_VOLUME_FREE_BYTES = 64 * 1024 * 1024
+const CHUNKED_RESERVE_STEP_BYTES = 256 * 1024
 const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
 const SUBMISSION_USER_PENDING_MAX = 10
 const SUBMISSION_USER_PENDING_BYTES_MAX = 500 * 1024 * 1024
@@ -250,6 +251,7 @@ export interface StagedBlob {
   finalPath?: string
   ownsFinalPath?: boolean
   committed?: boolean
+  releaseReservation?: () => void
 }
 
 export interface KbPreviewClassification {
@@ -600,9 +602,13 @@ function isIgnorableStreamError(error: unknown): boolean {
   return code === 'ERR_STREAM_PREMATURE_CLOSE' || code === 'ECONNRESET' || code === 'EPIPE'
 }
 
+function isStorageFullError(error: NodeJS.ErrnoException): boolean {
+  return error.code === 'ENOSPC' || error.code === 'EDQUOT'
+}
+
 function isStorageWriteError(error: unknown): error is NodeJS.ErrnoException {
   const code = (error as NodeJS.ErrnoException | null)?.code
-  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS'
+  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS' || code === 'ENOSPC' || code === 'EDQUOT'
 }
 
 export function createKnowledgeStore(store: Store, config: ServerConfig, sealer: Sealer) {
@@ -617,8 +623,26 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   const blobPath = storage.blobPath
 
   function storageUnwritableError(error: NodeJS.ErrnoException): HttpError {
+    if (isStorageFullError(error)) {
+      console.error('[kb] knowledge storage volume is full (' + tenantRoot + '): ' + (error.code ?? error.message))
+      return new HttpError(507, 'kb_storage_full', 'knowledge base storage volume has insufficient free space')
+    }
     console.error('[kb] knowledge storage directory is not writable (' + tenantRoot + '): ' + (error.code ?? error.message) + '; verify DSMATRIX_KNOWLEDGE_DIR and directory permissions')
     return new HttpError(500, 'kb_storage_unwritable', 'knowledge storage directory is not writable')
+  }
+
+  let reserveChain: Promise<void> = Promise.resolve()
+  let inFlightTenantBytes = 0
+  const inFlightSpaceBytes = new Map<string, number>()
+  const inFlightDocKeys = new Set<string>()
+  let inFlightSubmissionCount = 0
+  const inFlightUserSubmissionCount = new Map<string, number>()
+  const inFlightUserSubmissionBytes = new Map<string, number>()
+
+  function withReserveLock<T>(work: () => Promise<T>): Promise<T> {
+    const next = reserveChain.then(work)
+    reserveChain = next.then(() => undefined, () => undefined)
+    return next
   }
 
   const ensureTenantRoot = storage.ensureRoot
@@ -796,61 +820,327 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     )
   }
 
-  async function stageStreamToTemp(req: IncomingMessage, options?: { maxBytes?: number; errorCode?: string }): Promise<StagedBlob> {
+  async function stageStreamToTemp(
+    req: IncomingMessage,
+    options?: { maxBytes?: number; errorCode?: string; spaceId?: string; relPath?: string; submissionUserId?: string },
+  ): Promise<StagedBlob> {
     try {
       await ensureTenantRoot()
     } catch (error) {
       req.resume()
       throw error
     }
-    const limits = await tenantLimits()
-    const effectiveMax = options?.maxBytes !== undefined ? Math.min(limits.maxFileBytes, options.maxBytes) : limits.maxFileBytes
     const declaredHeader = req.headers['content-length']
-    const declared = declaredHeader !== undefined ? Number(declaredHeader) : Number.NaN
-    if (Number.isFinite(declared) && declared > effectiveMax) {
-      req.resume()
-      throw new HttpError(
-        options?.errorCode === 'kb_submission_limit' ? 429 : 413,
-        options?.errorCode ?? 'kb_file_too_large',
-        `file exceeds limit of ${effectiveMax} bytes`,
-      )
+    const declaredRaw = declaredHeader !== undefined ? Number(declaredHeader) : Number.NaN
+    const declared = Number.isFinite(declaredRaw) && declaredRaw >= 0 ? declaredRaw : Number.NaN
+    const hasDeclaredLength = Number.isFinite(declared)
+    const defaultErrorCode = options?.errorCode ?? 'kb_file_too_large'
+    const defaultStatus = defaultErrorCode === 'kb_submission_limit' ? 429 : 413
+    const trackSpaceQuota = options?.spaceId !== undefined && options?.submissionUserId === undefined
+    const reservedSpaceId = trackSpaceQuota ? options?.spaceId : undefined
+    const subUserId = options?.submissionUserId
+
+    let docKey: string | undefined
+    let existingDocCreditBytes = 0
+    let reservedTotal = 0
+    let released = false
+    let hardLimitStatus = defaultStatus
+    let hardLimitCode = defaultErrorCode
+    let hardLimitMessage = ''
+
+    const computeRemainingChecks = async (isInitial: boolean): Promise<{
+      effectiveFileMax: number
+      checks: Array<{ remaining: number; status: number; code: string; message: string }>
+    }> => {
+      const limits = await tenantLimits()
+      const effectiveFileMax = options?.maxBytes !== undefined ? Math.min(limits.maxFileBytes, options.maxBytes) : limits.maxFileBytes
+      const [physical, volume] = await Promise.all([physicalUsedBytes(), storage.statVolume()])
+      const tenantRemaining = Math.max(0, limits.quotaBytes - physical.used - inFlightTenantBytes)
+      let spaceRemaining: number | undefined
+      if (reservedSpaceId !== undefined) {
+        const space = await assertSpaceActiveForWrite(db, reservedSpaceId)
+        if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
+          const usage = await db.get<{ total: number }>(
+            'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+            [tenantId, reservedSpaceId],
+          )
+          let baseUsed = Number(usage?.total ?? 0)
+          if (isInitial && options?.relPath !== undefined) {
+            const normalized = normalizeRelPath(options.relPath)
+            const candidateKey = reservedSpaceId + '\0' + normalized.relPathLower
+            if (!inFlightDocKeys.has(candidateKey)) {
+              const existing = await db.get<{ size_bytes: number }>(
+                "SELECT size_bytes FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active'",
+                [tenantId, reservedSpaceId, normalized.relPathLower],
+              )
+              if (existing !== undefined) {
+                existingDocCreditBytes = Number(existing.size_bytes)
+                docKey = candidateKey
+              }
+            }
+          }
+          baseUsed = Math.max(0, baseUsed - existingDocCreditBytes)
+          const spaceInFlight = inFlightSpaceBytes.get(reservedSpaceId) ?? 0
+          spaceRemaining = Math.max(0, Number(space.quota_bytes) - baseUsed - spaceInFlight)
+        }
+      }
+      let submissionUserRemaining: number | undefined
+      if (subUserId !== undefined) {
+        const [userStats, tenantStats] = await Promise.all([
+          db.get<{ cnt: number; total: number }>(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
+            [tenantId, subUserId],
+          ),
+          db.get<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
+            [tenantId],
+          ),
+        ])
+        const inflightUserCnt = inFlightUserSubmissionCount.get(subUserId) ?? 0
+        const inflightUserBytes = inFlightUserSubmissionBytes.get(subUserId) ?? 0
+        const totalUserCnt = Number(userStats?.cnt ?? 0) + inflightUserCnt
+        const totalUserBytes = Number(userStats?.total ?? 0) + inflightUserBytes
+        const totalTenantCnt = Number(tenantStats?.cnt ?? 0) + inFlightSubmissionCount
+        if (isInitial) {
+          if (totalUserCnt >= SUBMISSION_USER_PENDING_MAX || totalUserBytes >= SUBMISSION_USER_PENDING_BYTES_MAX) {
+            throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for user')
+          }
+          if (totalTenantCnt >= SUBMISSION_TENANT_PENDING_MAX) {
+            throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for organisation')
+          }
+        }
+        submissionUserRemaining = Math.max(0, SUBMISSION_USER_PENDING_BYTES_MAX - totalUserBytes)
+      }
+      let volumeAvailable: number | undefined
+      if (volume !== undefined && volume.totalBytes > 0) {
+        const minFree = Math.min(MIN_VOLUME_FREE_BYTES, Math.floor(volume.totalBytes * 0.05))
+        volumeAvailable = Math.max(0, volume.freeBytes - inFlightTenantBytes - minFree)
+      }
+      const fileRemaining = Math.max(0, effectiveFileMax - reservedTotal)
+      const checks: Array<{ remaining: number; status: number; code: string; message: string }> = [
+        { remaining: fileRemaining, status: defaultStatus, code: defaultErrorCode, message: `file exceeds limit of ${effectiveFileMax} bytes` },
+        ...(submissionUserRemaining !== undefined ? [{ remaining: submissionUserRemaining, status: 429, code: 'kb_submission_limit', message: 'pending submission limit exceeded for user' }] : []),
+        ...(spaceRemaining !== undefined ? [{ remaining: spaceRemaining, status: 413, code: 'kb_space_quota_exceeded', message: 'knowledge space storage quota exceeded' }] : []),
+        { remaining: tenantRemaining, status: 413, code: 'kb_quota_exceeded', message: 'knowledge base storage quota exceeded' },
+        ...(volumeAvailable !== undefined ? [{ remaining: volumeAvailable, status: 507, code: 'kb_storage_full', message: 'knowledge base storage volume has insufficient free space' }] : []),
+      ]
+      return { effectiveFileMax, checks }
     }
+
+    const addReservedBytes = (delta: number): void => {
+      if (delta <= 0) return
+      reservedTotal += delta
+      inFlightTenantBytes += delta
+      if (reservedSpaceId !== undefined) {
+        inFlightSpaceBytes.set(reservedSpaceId, (inFlightSpaceBytes.get(reservedSpaceId) ?? 0) + delta)
+      }
+      if (subUserId !== undefined) {
+        inFlightUserSubmissionBytes.set(subUserId, (inFlightUserSubmissionBytes.get(subUserId) ?? 0) + delta)
+      }
+    }
+
+    const release = (): void => {
+      if (released) return
+      released = true
+      inFlightTenantBytes = Math.max(0, inFlightTenantBytes - reservedTotal)
+      if (reservedSpaceId !== undefined) {
+        const left = (inFlightSpaceBytes.get(reservedSpaceId) ?? 0) - reservedTotal
+        if (left <= 0) inFlightSpaceBytes.delete(reservedSpaceId)
+        else inFlightSpaceBytes.set(reservedSpaceId, left)
+      }
+      if (docKey !== undefined) inFlightDocKeys.delete(docKey)
+      if (subUserId !== undefined) {
+        inFlightSubmissionCount = Math.max(0, inFlightSubmissionCount - 1)
+        const leftCnt = (inFlightUserSubmissionCount.get(subUserId) ?? 0) - 1
+        if (leftCnt <= 0) inFlightUserSubmissionCount.delete(subUserId)
+        else inFlightUserSubmissionCount.set(subUserId, leftCnt)
+        const leftBytes = (inFlightUserSubmissionBytes.get(subUserId) ?? 0) - reservedTotal
+        if (leftBytes <= 0) inFlightUserSubmissionBytes.delete(subUserId)
+        else inFlightUserSubmissionBytes.set(subUserId, leftBytes)
+      }
+    }
+
+    try {
+      await withReserveLock(async () => {
+        const { effectiveFileMax, checks } = await computeRemainingChecks(true)
+        if (hasDeclaredLength) {
+          for (const check of checks) {
+            if (declared > check.remaining) {
+              throw new HttpError(check.status, check.code, check.message)
+            }
+          }
+        }
+        const tightest = checks.reduce((best, cur) => (cur.remaining < best.remaining ? cur : best))
+        hardLimitStatus = tightest.status
+        hardLimitCode = tightest.code
+        hardLimitMessage = tightest.message
+        if (effectiveFileMax > 0 && tightest.remaining <= 0 && (!hasDeclaredLength || declared > 0)) {
+          throw new HttpError(tightest.status, tightest.code, tightest.message)
+        }
+        const initialBytes = hasDeclaredLength
+          ? declared
+          : Math.min(CHUNKED_RESERVE_STEP_BYTES, Math.max(0, tightest.remaining))
+        if (docKey !== undefined) inFlightDocKeys.add(docKey)
+        if (subUserId !== undefined) {
+          inFlightSubmissionCount += 1
+          inFlightUserSubmissionCount.set(subUserId, (inFlightUserSubmissionCount.get(subUserId) ?? 0) + 1)
+        }
+        addReservedBytes(initialBytes)
+      })
+    } catch (error) {
+      req.resume()
+      throw error
+    }
+
+    const growReservation = async (neededBytes: number): Promise<void> => {
+      if (hasDeclaredLength) {
+        throw new HttpError(hardLimitStatus, hardLimitCode, hardLimitMessage)
+      }
+      await withReserveLock(async () => {
+        if (released) throw new HttpError(500, 'kb_reservation_released', 'upload reservation already released')
+        if (neededBytes <= reservedTotal) return
+        const deltaNeeded = neededBytes - reservedTotal
+        const { checks } = await computeRemainingChecks(false)
+        for (const check of checks) {
+          if (deltaNeeded > check.remaining) {
+            throw new HttpError(check.status, check.code, check.message)
+          }
+        }
+        const tightest = checks.reduce((best, cur) => (cur.remaining < best.remaining ? cur : best))
+        const desiredStep = Math.max(deltaNeeded, CHUNKED_RESERVE_STEP_BYTES)
+        addReservedBytes(Math.min(desiredStep, tightest.remaining))
+      })
+    }
+
     const tmpName = '.tmp-' + randomBytes(12).toString('hex') + '.bin'
     const tmpPath = join(tenantRoot, tmpName)
     let sizeBytes = 0
     const hasher = createHash('sha256')
-    const meter = new Transform({
-      transform(chunk: Buffer, _enc, cb) {
-        sizeBytes += chunk.length
-        if (sizeBytes > effectiveMax) {
-          cb(new HttpError(
-            options?.errorCode === 'kb_submission_limit' ? 429 : 413,
-            options?.errorCode ?? 'kb_file_too_large',
-            `file exceeds limit of ${effectiveMax} bytes`,
-          ))
-          return
+    const ws = createWriteStream(tmpPath, { mode: 0o600 })
+    let wsError: unknown
+    ws.on('error', (error) => { wsError ??= error })
+    const waitForDrain = (): Promise<void> => new Promise<void>((resolve, reject) => {
+      if (wsError !== undefined) { reject(wsError); return }
+      const cleanup = (): void => {
+        ws.off('drain', onDrain)
+        ws.off('error', onError)
+        ws.off('close', onClose)
+      }
+      const onDrain = (): void => { cleanup(); resolve() }
+      const onError = (error: unknown): void => { cleanup(); reject(error) }
+      const onClose = (): void => { cleanup(); reject(wsError ?? new Error('write stream closed')) }
+      ws.once('drain', onDrain)
+      ws.once('error', onError)
+      ws.once('close', onClose)
+    })
+    const finishWriteStream = (): Promise<void> => new Promise<void>((resolve, reject) => {
+      if (wsError !== undefined) { reject(wsError); return }
+      const cleanup = (): void => {
+        ws.off('finish', onFinish)
+        ws.off('error', onError)
+      }
+      const onFinish = (): void => { cleanup(); resolve() }
+      const onError = (error: unknown): void => { cleanup(); reject(error) }
+      ws.once('finish', onFinish)
+      ws.once('error', onError)
+      ws.end()
+    })
+    const closeWriteStreamOnAbort = async (): Promise<void> => {
+      if (ws.closed) return
+      await new Promise<void>((resolve) => {
+        ws.once('close', () => resolve())
+        ws.destroy()
+      })
+    }
+    const streamRequestToTemp = (): Promise<void> => new Promise<void>((resolve, reject) => {
+      let settled = false
+      let ended = false
+      let chain: Promise<void> = Promise.resolve()
+      const finish = (err?: unknown): void => {
+        if (settled) return
+        settled = true
+        req.off('data', onData)
+        req.off('end', onEnd)
+        req.off('error', onReqError)
+        req.off('aborted', onAborted)
+        req.off('close', onClose)
+        if (err !== undefined) {
+          req.resume()
+          reject(err)
+        } else {
+          resolve()
         }
-        hasher.update(chunk)
-        cb(null, chunk)
-      },
+      }
+      const onData = (rawChunk: Buffer | string): void => {
+        if (settled) return
+        req.pause()
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+        chain = chain.then(async () => {
+          if (settled) return
+          if (wsError !== undefined) throw wsError
+          sizeBytes += chunk.length
+          if (sizeBytes > reservedTotal) {
+            await growReservation(sizeBytes)
+          }
+          hasher.update(chunk)
+          if (!ws.write(chunk)) {
+            await waitForDrain()
+          }
+          if (!settled) req.resume()
+        }).catch((error: unknown) => {
+          finish(error)
+        })
+      }
+      const onEnd = (): void => {
+        ended = true
+        void chain.then(() => finish(), (error: unknown) => finish(error))
+      }
+      const onReqError = (error: unknown): void => { finish(error) }
+      const onAborted = (): void => { finish(new Error('request aborted')) }
+      const onClose = (): void => {
+        if (!ended && !req.complete) finish(new Error('request closed prematurely'))
+      }
+      req.on('data', onData)
+      req.once('end', onEnd)
+      req.once('error', onReqError)
+      req.once('aborted', onAborted)
+      req.once('close', onClose)
+      req.resume()
     })
     try {
-      await pipeline(req, meter, createWriteStream(tmpPath, { mode: 0o600 }))
-      return { tmpPath, sha256: hasher.digest('hex'), sizeBytes, moved: false }
+      await streamRequestToTemp()
+      await finishWriteStream()
+      return { tmpPath, sha256: hasher.digest('hex'), sizeBytes, moved: false, releaseReservation: release }
     } catch (error) {
+      await closeWriteStreamOnAbort()
       await rm(tmpPath, { force: true }).catch(() => undefined)
+      release()
       if (isStorageWriteError(error)) throw storageUnwritableError(error)
       throw error
     }
   }
 
   async function cleanupStagedBlob(staged: StagedBlob | undefined): Promise<void> {
-    if (staged === undefined || staged.committed) return
-    if (staged.moved && staged.ownsFinalPath && staged.finalPath !== undefined) {
-      await rm(staged.finalPath, { force: true }).catch(() => undefined)
-      return
+    if (staged === undefined) return
+    try {
+      if (staged.committed) return
+      if (staged.moved && staged.ownsFinalPath && staged.finalPath !== undefined) {
+        const finalPath = staged.finalPath
+        await db.transaction(async (tx) => {
+          await lockQuota(tx, tenantId)
+          const live = await tx.get<{ sha256: string }>(
+            'SELECT sha256 FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2',
+            [tenantId, staged.sha256],
+          )
+          if (live !== undefined) return
+          await rm(finalPath, { force: true }).catch(() => undefined)
+        }, { isolation: 'read_committed' }).catch(() => undefined)
+        return
+      }
+      await rm(staged.tmpPath, { force: true }).catch(() => undefined)
+    } finally {
+      staged.releaseReservation?.()
     }
-    await rm(staged.tmpPath, { force: true }).catch(() => undefined)
   }
 
   async function commitStagedBlobInTx(tx: Db, staged: StagedBlob, quotaBytes: number, now: number): Promise<void> {
@@ -885,11 +1175,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
-      if (exists) {
+      if (existing !== undefined && exists) {
         await rm(staged.tmpPath, { force: true })
         staged.moved = true
         staged.ownsFinalPath = false
       } else {
+        if (exists) await rm(finalPath, { force: true }).catch(() => undefined)
         await rename(staged.tmpPath, finalPath)
         staged.moved = true
         staged.ownsFinalPath = true
@@ -908,6 +1199,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         await commitStagedBlobInTx(tx, staged, limits.quotaBytes, Date.now())
       }, { isolation: 'read_committed' })
       staged.committed = true
+      staged.releaseReservation?.()
       return { sha256: staged.sha256, sizeBytes: staged.sizeBytes }
     } finally {
       await cleanupStagedBlob(staged)
@@ -1502,6 +1794,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         throw new HttpError(400, 'invalid_kb_permission', 'manage permission is only allowed at space root')
       }
       if (scope !== undefined && pathPrefix.toLowerCase() !== scope.toLowerCase()) throw new HttpError(400, 'invalid_kb_permission', 'rule pathPrefix must match scope')
+      if (options?.actor?.role === 'secadmin' && rule.permission === 'manage' && rule.targetType === 'user' && targetId === options.actor.id) {
+        throw new HttpError(403, 'kb_self_delegation_forbidden', 'security administrators cannot delegate space manage permission to themselves')
+      }
       const key = pathPrefix.toLowerCase() + ':' + rule.targetType + ':' + targetId
       if (seen.has(key)) {
         const idx = normalized.findIndex(r => r.targetType === rule.targetType && r.targetId === targetId && (r.pathPrefix ?? '').toLowerCase() === pathPrefix.toLowerCase())
@@ -1994,7 +2289,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (input.bumpRevision !== false) await store.bumpKbRevision(tx)
       return saved
     }, { isolation: 'read_committed' })
-    if (input.staged !== undefined) input.staged.committed = true
+    if (input.staged !== undefined) {
+      input.staged.committed = true
+      input.staged.releaseReservation?.()
+    }
     if (input.bumpRevision !== false) store.invalidateTenantCache()
     return result
   }
@@ -2293,7 +2591,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (row === undefined) throw new Error('failed to load submission')
       return row
     }, { isolation: 'read_committed' })
-    if (input.staged !== undefined) input.staged.committed = true
+    if (input.staged !== undefined) {
+      input.staged.committed = true
+      input.staged.releaseReservation?.()
+    }
     return created
   }
 
@@ -2710,25 +3011,32 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
 
     const graceMs = options?.blobGraceMs ?? BLOB_GC_GRACE_MS
     const refCutoff = now - graceMs
-    const gcDigests = await db.transaction(async (tx) => {
-      await lockQuota(tx, tenantId)
-      const candidates = await tx.all<{ sha256: string }>(
-        `SELECT b.sha256 FROM kb_blobs b
-         WHERE b.tenant_id = $1 AND b.last_referenced_at < $2
-           AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')`,
-        [tenantId, refCutoff],
-      )
-      const removed: string[] = []
-      for (const row of candidates) {
+    const gcDigests: string[] = []
+    const candidates = await db.all<{ sha256: string }>(
+      `SELECT b.sha256 FROM kb_blobs b
+       WHERE b.tenant_id = $1 AND b.last_referenced_at < $2
+         AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
+         AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
+         AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')`,
+      [tenantId, refCutoff],
+    )
+    for (const row of candidates) {
+      const deleted = await db.transaction(async (tx) => {
+        await lockQuota(tx, tenantId)
+        const stillEligible = await tx.get<{ sha256: string }>(
+          `SELECT b.sha256 FROM kb_blobs b
+           WHERE b.tenant_id = $1 AND b.sha256 = $2 AND b.last_referenced_at < $3
+             AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
+             AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
+             AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')`,
+          [tenantId, row.sha256, refCutoff],
+        )
+        if (stillEligible === undefined) return false
         await tx.run('DELETE FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2', [tenantId, row.sha256])
-        removed.push(row.sha256)
-      }
-      return removed
-    }, { isolation: 'read_committed' })
-    for (const digest of gcDigests) {
-      await rm(blobPath(digest), { force: true }).catch(() => undefined)
+        await rm(blobPath(row.sha256), { force: true }).catch(() => undefined)
+        return true
+      }, { isolation: 'read_committed' })
+      if (deleted) gcDigests.push(row.sha256)
     }
     let removedOrphans = 0
     const knownBlobs = new Set((await db.all<{ sha256: string }>('SELECT sha256 FROM kb_blobs WHERE tenant_id = $1', [tenantId])).map(row => row.sha256))
@@ -2743,10 +3051,20 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           if (!SHA256_RE.test(digest) || knownBlobs.has(digest)) continue
           const full = join(shardPath, name)
           const info = await stat(full).catch(() => undefined)
-          if (info !== undefined && info.isFile() && now - info.mtimeMs > graceMs) {
+          if (info === undefined || !info.isFile() || now - info.mtimeMs <= graceMs) continue
+          const deleted = await db.transaction(async (tx) => {
+            await lockQuota(tx, tenantId)
+            const live = await tx.get<{ sha256: string }>(
+              'SELECT sha256 FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2',
+              [tenantId, digest],
+            )
+            if (live !== undefined) return false
+            const fresh = await stat(full).catch(() => undefined)
+            if (fresh === undefined || !fresh.isFile() || Date.now() - fresh.mtimeMs <= graceMs) return false
             await rm(full, { force: true })
-            removedOrphans += 1
-          }
+            return true
+          }, { isolation: 'read_committed' })
+          if (deleted) removedOrphans += 1
         }
       }
     } catch {

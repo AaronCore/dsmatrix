@@ -214,7 +214,7 @@ function previewDialog(ctx, source) {
       api('POST', '/admin/api/identity/directory/preview').then((result) => {
         plan = result
         host.replaceChildren(...planBody(result).filter(Boolean))
-        apply.disabled = !ctx.canWrite()
+        apply.disabled = result.blocked ? !ctx.canManageSecurity() : !ctx.canManageSystem()
         if (result.blocked) apply.textContent = t('确认后强制同步')
       }, (error) => { host.replaceChildren(callout('bad', error.message)) })
       return { body: host, actions: [button(t('关闭'), { onclick: () => close() }), apply] }
@@ -304,8 +304,9 @@ export function imConfigDialog(ctx, kind, info) {
         if (andSync) await syncNow(ctx, false)
         else ctx.refresh()
       }
-      const saveOnly = button(t('仅保存'), { onclick: () => busy(saveOnly, () => persist(false)) })
-      const saveAndSync = button(t('保存并同步'), { kind: 'primary', onclick: () => busy(saveAndSync, () => persist(true)) })
+      const canSync = ctx.canManageSystem()
+      const saveOnly = button(canSync ? t('仅保存') : t('保存'), { kind: canSync ? undefined : 'primary', onclick: () => busy(saveOnly, () => persist(false)) })
+      const saveAndSync = canSync ? button(t('保存并同步'), { kind: 'primary', onclick: () => busy(saveAndSync, () => persist(true)) }) : null
 
       const secretPlaceholder = current?.hasSecret ? t('已加密保存，留空则不修改') : t('粘贴应用 Secret')
       const fields = kind === 'feishu'
@@ -342,7 +343,7 @@ export function imConfigDialog(ctx, kind, info) {
           callout('info', t('「测试连接」仅验证应用凭证与通讯录 API 权限，不会验证扫码/授权登录的完整流程。保存后请完成一次真实管理员登录验证，再关闭密码应急通道。')),
           testResult,
         ],
-        actions: [testBtn, button(t('取消'), { onclick: () => close() }), saveOnly, saveAndSync],
+        actions: [testBtn, button(t('取消'), { onclick: () => close() }), saveOnly, saveAndSync].filter(Boolean),
       }
     },
   })

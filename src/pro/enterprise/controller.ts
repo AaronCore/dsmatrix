@@ -817,22 +817,24 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (!interactive && !existsSync(join(root, LOCAL_SESSION_FILE))) {
       return { kind: 'sign-in', ...gate, ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind } }
     }
+    const credentialEncryptionReadiness = (error: CredentialEncryptionError): Readiness => (
+      interactive
+        ? { kind: 'sign-in', ...gate, reason: error.message }
+        : {
+            kind: 'blocked',
+            title: error instanceof MacKeychainAccessError
+              ? zh('需要钥匙串访问权限', 'Keychain access required')
+              : zh('凭据加密服务不可用', 'Credential encryption unavailable'),
+            reason: error.message,
+            personalAllowed,
+          }
+    )
     let current: ServerSession | undefined
     try {
       current = await openServerSession()
     } catch (error) {
       if (error instanceof CredentialEncryptionError) {
-        if (interactive) {
-          return { kind: 'sign-in', ...gate, reason: error.message }
-        }
-        return {
-          kind: 'blocked',
-          title: error instanceof MacKeychainAccessError
-            ? zh('需要钥匙串访问权限', 'Keychain access required')
-            : zh('凭据加密服务不可用', 'Credential encryption unavailable'),
-          reason: error.message,
-          personalAllowed,
-        }
+        return credentialEncryptionReadiness(error)
       }
       throw error
     }
@@ -862,6 +864,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         await syncEnterpriseTlsCa(source.enrollment.server, source.enrollment.keys)
         return { kind: 'ready' }
       } catch (error) {
+        if (error instanceof CredentialEncryptionError) return credentialEncryptionReadiness(error)
         if (!(error instanceof SessionError)) throw error
         if (error.kind === 'sign-in-required') {
           signInReason = error.message
@@ -2097,6 +2100,14 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       callbackPage: callbackPage(),
     })
     const executeJoin = async (): Promise<JoinResult> => {
+      const temporary = joinedPath + '.' + String(process.pid) + '.tmp'
+      const userCaPath = join(root, ENTERPRISE_CA_FILE)
+      const previousEnrollment = existsSync(joinedPath) ? readFileSync(joinedPath) : undefined
+      const previousUserCa = existsSync(userCaPath) ? readFileSync(userCaPath, 'utf8') : undefined
+      const previousPersonalChoice = existsSync(personalChoicePath) ? readFileSync(personalChoicePath) : undefined
+      let wroteUserCa = false
+      let wroteEnrollment = false
+      let removedPersonalChoice = false
       try {
         await trial.signIn()
         options.focusApp?.()
@@ -2105,11 +2116,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           throw new SessionError('invalid-response', checkCodeMismatch())
         }
         mkdirSync(root, { recursive: true, mode: 0o700 })
-        const temporary = joinedPath + '.' + String(process.pid) + '.tmp'
-        writeFileSync(temporary, JSON.stringify(enrollment, undefined, 2) + '\n', { mode: 0o600 })
-        renameSync(temporary, joinedPath)
         if (trialCa !== undefined) {
           const caPath = writeUserEnterpriseCa(root, trialCa.pem)
+          wroteUserCa = true
           options.onTlsCaChanged?.({
             serverOrigin: server,
             path: caPath,
@@ -2118,15 +2127,63 @@ export function createEnterpriseController(options: EnterpriseOptions) {
             source: 'user',
           })
         }
+        writeFileSync(temporary, JSON.stringify(enrollment, undefined, 2) + '\n', { mode: 0o600 })
+        renameSync(temporary, joinedPath)
+        wroteEnrollment = true
         rmSync(personalChoicePath, { force: true })
+        removedPersonalChoice = true
         clearRetiredNotice()
         options.log('[enterprise] joined ' + enrollment.organization.id + ' at ' + server)
         return { ok: true, organization: enrollment.organization.name }
       } catch (error) {
+        try {
+          rmSync(temporary, { force: true })
+        } catch (rollbackError) {
+          options.log('[enterprise] join rollback temp cleanup warning: ' + errorDetail(rollbackError))
+        }
+        if (wroteEnrollment) {
+          try {
+            if (previousEnrollment !== undefined) {
+              writeFileSync(temporary, previousEnrollment, { mode: 0o600 })
+              renameSync(temporary, joinedPath)
+            } else {
+              rmSync(joinedPath, { force: true })
+            }
+          } catch (rollbackError) {
+            options.log('[enterprise] join rollback enrollment warning: ' + errorDetail(rollbackError))
+          }
+        }
+        if (removedPersonalChoice && previousPersonalChoice !== undefined) {
+          try {
+            writeFileSync(personalChoicePath, previousPersonalChoice, { mode: 0o600 })
+          } catch (rollbackError) {
+            options.log('[enterprise] join rollback personal-mode warning: ' + errorDetail(rollbackError))
+          }
+        }
+        if (wroteUserCa) {
+          try {
+            if (previousUserCa !== undefined) {
+              try {
+                writeUserEnterpriseCa(root, previousUserCa)
+              } catch {
+                removeUserEnterpriseCa(root)
+              }
+            } else {
+              removeUserEnterpriseCa(root)
+            }
+            options.onTlsCaChanged?.(activeEnterpriseCa())
+          } catch (rollbackError) {
+            options.log('[enterprise] join rollback CA warning: ' + errorDetail(rollbackError))
+          }
+        }
         // Leave nothing half-joined: mark any newly registered server device as left, then clear local credentials.
         await trial.leave().catch(() => undefined)
         await trial.signOut().catch(() => undefined)
-        trial.forgetDevice()
+        try {
+          trial.forgetDevice()
+        } catch {
+          // Best-effort cleanup of local device key file.
+        }
         if (error instanceof SessionError && error.kind === 'cancelled') return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
         return { ok: false, error: explainJoinFailure(error) }
       }

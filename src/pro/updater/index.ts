@@ -265,16 +265,23 @@ export class ProUpdater {
       allowHttpLoopback: boolean
       allowHttpOrigins?: ReadonlySet<string>
       allowedHosts?: ReadonlySet<string>
+      lockOrigin?: string
       forbidHttpsDowngrade: boolean
       maxRedirects?: number
     },
   ): Promise<{ response: Response; finalUrl: string }> {
     const maxRedirects = options.maxRedirects ?? 5
+    const assertLockedOrigin = (candidate: string): void => {
+      if (options.lockOrigin !== undefined && new URL(candidate).origin !== options.lockOrigin) {
+        throw new Error(`intranet update refused cross-origin redirect or URL: ${new URL(candidate).origin}`)
+      }
+    }
     let currentUrl = validateUpdateUrl(initialUrl, {
       allowHttpLoopback: options.allowHttpLoopback,
       ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
       ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
     })
+    assertLockedOrigin(currentUrl)
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       const response = await this.fetchImpl(currentUrl, { ...init, redirect: 'manual' })
       if (response.status >= 300 && response.status < 400) {
@@ -299,6 +306,7 @@ export class ProUpdater {
           ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
           ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
         })
+        assertLockedOrigin(currentUrl)
         continue
       }
       return { response, finalUrl: currentUrl }
@@ -322,6 +330,13 @@ export class ProUpdater {
       accept: 'application/json',
     }
     const isManaged = !allowGithubFallback
+    const policyUsesIntranetHttp = isPlainHttpNonLoopback(feedUrl)
+    if (policyUsesIntranetHttp && (trust === undefined || new URL(feedUrl).origin !== trust.serverOrigin)) {
+      const chinese = this.options.chinese()
+      throw new Error(chinese
+        ? '明文 HTTP 更新源仅支持已登记的同源企业管理服务端。'
+        : 'Plain HTTP update feeds are only allowed from the enrolled management server origin.')
+    }
     const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
     const { response: res, finalUrl } = await this.fetchWithValidatedRedirects(
       feedUrl,
@@ -330,6 +345,7 @@ export class ProUpdater {
         allowHttpLoopback: isManaged,
         ...(isManaged && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
         ...(isManaged ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+        ...(policyUsesIntranetHttp && trust !== undefined ? { lockOrigin: trust.serverOrigin } : {}),
         forbidHttpsDowngrade: true,
       },
     )
@@ -368,7 +384,7 @@ export class ProUpdater {
           }
         }
         let verifiedByOrgSignature = false
-        if (feedUsesIntranetHttp) {
+        if (policyUsesIntranetHttp || feedUsesIntranetHttp) {
           const chinese = this.options.chinese()
           if (trust === undefined || !sameAsOrgServer) {
             throw new Error(chinese
@@ -494,6 +510,15 @@ export class ProUpdater {
       throw new Error(msg)
     }
     const expectedSha = this.info.sha256.trim().toLowerCase()
+    const policyUsesIntranetHttp = policy?.feedUrl !== undefined && isPlainHttpNonLoopback(policy.feedUrl)
+    if (policyUsesIntranetHttp && (this.info.verifiedByOrgSignature !== true || trust === undefined)) {
+      const msg = chinese
+        ? '内网 HTTP 更新策略下的安装包未通过组织签名校验，已拒绝下载。'
+        : 'Installer under intranet HTTP update policy failed organisation signature verification.'
+      this.error = msg
+      this.setPhase('error')
+      throw new Error(msg)
+    }
     const downloadUrl = validateUpdateUrl(this.info.downloadUrl, {
       allowHttpLoopback: isManagedFeed,
       ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
@@ -527,6 +552,9 @@ export class ProUpdater {
         }
       }
 
+      const lockDownloadOrigin = (policyUsesIntranetHttp || isPlainHttpNonLoopback(downloadUrl)) && trust !== undefined
+        ? trust.serverOrigin
+        : undefined
       const { response: res, finalUrl: finalDownloadUrl } = await this.fetchWithValidatedRedirects(
         downloadUrl,
         { signal: AbortSignal.timeout(600_000) },
@@ -534,6 +562,7 @@ export class ProUpdater {
           allowHttpLoopback: isManagedFeed,
           ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
           ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+          ...(lockDownloadOrigin !== undefined ? { lockOrigin: lockDownloadOrigin } : {}),
           forbidHttpsDowngrade: true,
         },
       )

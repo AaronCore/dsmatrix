@@ -2399,6 +2399,163 @@ try {
       await new Promise(resolve => srv.close(resolve))
     }
   }
+  {
+    // C2-1: joinOrganisation rolls back enrollment.json and user ca.pem when a post-write hook fails.
+    const org = generateOrganizationKey()
+    const srv = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (path === API.discovery) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ schema: 'dsmatrix/discovery', version: 1, protocol: PROTOCOL_VERSION, server: srvUrl, organization: { id: 'acme', name: 'Acme' }, signIn: [] }))
+        return
+      }
+      if (path === '/v1/auth/authorize') {
+        const url = new URL(req.url ?? '/', srvUrl)
+        const back = new URL(url.searchParams.get('redirect_uri'))
+        back.searchParams.set('code', 'c-join')
+        back.searchParams.set('state', url.searchParams.get('state'))
+        res.writeHead(302, { location: back.toString() })
+        res.end()
+        return
+      }
+      if (path === '/v1/auth/token') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ access_token: 'at-j', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt-j', user: { id: 'u1', email: 'u@example.com', name: 'U' } }))
+        return
+      }
+      if (path === API.devices) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ deviceId: 'dev_join_1' }))
+        return
+      }
+      if (path === API.enrollment) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: srvUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const srvUrl = 'http://127.0.0.1:' + String(srv.address().port)
+    const joinHome = join(work, 'c2-join-rollback')
+    const emptyManaged = join(work, 'c2-join-empty-managed')
+    mkdirSync(joinHome, { recursive: true })
+    mkdirSync(emptyManaged, { recursive: true })
+    const joinCtrl = createEnterpriseController({
+      clientHome: joinHome,
+      managedDir: emptyManaged,
+      clientVersion: '2.0.5',
+      chinese: () => true,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async (url) => { await fetch(url, { redirect: 'follow' }) },
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0',
+      log: (line) => {
+        if (line.includes('joined acme')) throw new Error('post-enrollment commit failure')
+      },
+    })
+    try {
+      const joined = await joinCtrl.joinOrganisation(`${srvUrl}#key=${keyFingerprint([org.record])}`, async () => true)
+      assert.equal(joined.ok, false)
+      assert.equal(existsSync(join(joinHome, 'enterprise', 'enrollment.json')), false, 'C2-1: failed join must roll back enrollment.json')
+      assert.equal(existsSync(join(joinHome, 'enterprise', 'ca.pem')), false, 'C2-1: failed join must not leave user ca.pem')
+      assert.equal(loadManagedSource(emptyManaged, join(joinHome, 'enterprise')).kind, 'personal', 'client stays in personal mode after failed join')
+
+      // Failed re-join must restore previously retained enrollment.json and personal-mode.json instead of deleting them.
+      const prevEnroll = JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: 'https://old.example', organization: { id: 'old', name: 'Old Org' }, keys: [org.record] }, null, 2) + '\n'
+      const prevPersonal = JSON.stringify({ chosenAt: '2026-01-01T00:00:00.000Z' }) + '\n'
+      writeFileSync(join(joinHome, 'enterprise', 'enrollment.json'), prevEnroll)
+      writeFileSync(join(joinHome, 'enterprise', 'personal-mode.json'), prevPersonal)
+      const rejoinFailed = await joinCtrl.joinOrganisation(`${srvUrl}#key=${keyFingerprint([org.record])}`, async () => true)
+      assert.equal(rejoinFailed.ok, false)
+      assert.equal(readFileSync(join(joinHome, 'enterprise', 'enrollment.json'), 'utf8'), prevEnroll, 'failed join must restore pre-existing enrollment.json')
+      assert.equal(readFileSync(join(joinHome, 'enterprise', 'personal-mode.json'), 'utf8'), prevPersonal, 'failed join must restore pre-existing personal-mode.json')
+    } finally {
+      joinCtrl.stop()
+      srv.closeAllConnections()
+      await new Promise(resolve => srv.close(resolve))
+    }
+
+    // C2-2: ServerSession.device() must fail closed without overwriting device.json when secrets.open fails.
+    const devHome = join(work, 'c2-device-fail-closed')
+    mkdirSync(devHome, { recursive: true })
+    const devKp = generateKeyPairSync('ed25519')
+    const originalDeviceJson = JSON.stringify({
+      server: 'https://enterprise.example.test',
+      deviceId: 'dev_keep',
+      publicKey: devKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: 'SEALED_BY_LOCKED_KEYCHAIN',
+    }, null, 2) + '\n'
+    writeFileSync(join(devHome, 'device.json'), originalDeviceJson)
+    writeFileSync(join(devHome, 'session.json'), JSON.stringify({
+      server: 'https://enterprise.example.test',
+      user: { id: 'u1', email: 'u@example.com', name: 'U' },
+      sealed: 'REFRESH_TOKEN',
+    }))
+    const lockedSession = new ServerSession({
+      enrollment: { schema: 'dsmatrix/enrollment', version: 1, server: 'https://enterprise.example.test', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] },
+      home: devHome,
+      secrets: {
+        encrypted: true,
+        seal: (p) => p,
+        open: (s) => {
+          if (s === 'SEALED_BY_LOCKED_KEYCHAIN') throw new Error('keychain locked')
+          return 'rt-ok'
+        },
+      },
+      openBrowser: async () => {},
+      clientVersion: '2.0.5',
+      chinese: () => true,
+      fetchImpl: async () => new Response(JSON.stringify({ access_token: 'at1', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt-2', user: { id: 'u1', email: 'u@example.com', name: 'U' } }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    })
+    await assert.rejects(() => lockedSession.fetchDesiredState(), /decrypt enterprise device private key|keychain locked/i)
+    assert.equal(readFileSync(join(devHome, 'device.json'), 'utf8'), originalDeviceJson, 'C2-2: device.json must NOT be rotated when secrets.open fails')
+
+    // controller.prepare(false) must catch CredentialEncryptionError from ServerSession.device() and return blocked.
+    const blockedHome = join(work, 'c2-prepare-blocked')
+    const blockedEnt = join(blockedHome, 'enterprise')
+    const blockedManaged = join(work, 'c2-prepare-managed')
+    mkdirSync(blockedEnt, { recursive: true })
+    mkdirSync(blockedManaged, { recursive: true })
+    writeFileSync(join(blockedEnt, 'enrollment.json'), JSON.stringify({
+      schema: 'dsmatrix/enrollment', version: 1, server: 'https://enterprise.example.test', organization: { id: 'acme', name: 'Acme' }, keys: [org.record],
+    }))
+    writeFileSync(join(blockedEnt, 'device.json'), originalDeviceJson)
+    writeFileSync(join(blockedEnt, 'session.json'), JSON.stringify({
+      server: 'https://enterprise.example.test',
+      user: { id: 'u1', email: 'u@example.com', name: 'U' },
+      sealed: 'REFRESH_TOKEN',
+    }))
+    const blockedCtrl = createEnterpriseController({
+      clientHome: blockedHome,
+      managedDir: blockedManaged,
+      clientVersion: '2.0.5',
+      chinese: () => true,
+      policyPluginAvailable: () => true,
+      secrets: () => ({
+        encrypted: true,
+        seal: (p) => p,
+        open: (s) => {
+          if (s === 'SEALED_BY_LOCKED_KEYCHAIN') throw new Error('keychain locked')
+          return 'rt-ok'
+        },
+      }),
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0',
+      fetchImpl: async () => new Response(JSON.stringify({ access_token: 'at1', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt-2', user: { id: 'u1', email: 'u@example.com', name: 'U' } }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      log: () => {},
+    })
+    try {
+      const readiness = await blockedCtrl.prepare(false)
+      assert.equal(readiness.kind, 'blocked', 'prepare(false) must convert device CredentialEncryptionError into blocked readiness')
+    } finally {
+      blockedCtrl.stop()
+    }
+    console.log('✓ C2-1 join rollback & C2-2 device key fail-closed verified')
+  }
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

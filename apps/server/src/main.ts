@@ -13,12 +13,15 @@ if (process.argv[2] === 'recover-admin') {
     await migrate(db)
     const store = createStore(db, config.tenant.id, createSealer(config.secret))
     const id = process.argv[3]
+    const requestedRole = process.argv[4]
     if (id === undefined) {
-      console.log('Usage: recover-admin <member-id>')
+      console.log('Usage: recover-admin <member-id> [admin|sysadmin|secadmin]')
       for (const user of await store.users()) if (user.status === 'active') console.log('%s\t%s', user.id, user.name)
+    } else if (requestedRole !== undefined && requestedRole !== 'admin' && requestedRole !== 'sysadmin' && requestedRole !== 'secadmin') {
+      throw new Error('Invalid role: ' + requestedRole + '. Expected sysadmin or secadmin (or admin when three-admin mode is off).')
     } else {
-      await store.recoverAdmin(id)
-      console.log('Administrator role restored for %s. Sign in through the configured identity provider.', id)
+      const granted = await store.recoverAdmin(id, requestedRole)
+      console.log('Administrator role (%s) restored for %s. Sign in through the configured identity provider.', granted, id)
     }
   } finally {
     await db.close()

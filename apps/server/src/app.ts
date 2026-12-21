@@ -1319,7 +1319,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         canManageKbGlobal: false,
         canCreateKbSpace: false,
         canViewAudit: !three,
-        managedSpaceIds: [...managedIds],
+        managedSpaceIds: [],
         kbCrossDeptAllowed: true,
       }
     }
@@ -1689,7 +1689,9 @@ export async function createApp(options: AppOptions): Promise<App> {
       isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
       isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
       isFull ? count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL') : Promise.resolve(0),
-      knowledgeStore.pendingSubmissionCount(isFull ? undefined : caps.managedSpaceIds),
+      current.role === 'secadmin'
+        ? Promise.resolve(0)
+        : knowledgeStore.pendingSubmissionCount(isFull ? undefined : caps.managedSpaceIds),
     ])
     sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions } })
   })
@@ -2007,11 +2009,21 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (typeof body.canCreateKbSpace !== 'boolean') throw new HttpError(400, 'invalid_can_create_kb_space')
       patch.canCreateKbSpace = body.canCreateKbSpace
     }
+    const emailChanged = patch.email !== undefined && patch.email !== before.email
+    const matchAttrKey = activeOidcConfig()?.matchAttribute
+    const changedAttrKeys = patch.attributes === undefined
+      ? []
+      : [...new Set([...Object.keys(before.attributes), ...Object.keys(patch.attributes)])]
+        .filter(k => before.attributes[k] !== patch.attributes?.[k])
+    const mutatesSensitiveAttr = changedAttrKeys.length > 0
+      && (before.role !== 'member' || (matchAttrKey !== undefined && changedAttrKeys.includes(matchAttrKey)))
     const mutatesSecurityFields = (patch.role !== undefined && patch.role !== before.role)
       || (patch.status !== undefined && patch.status !== before.status)
       || (patch.canCreateKbSpace !== undefined && patch.canCreateKbSpace !== before.can_create_kb_space)
+      || emailChanged
+      || mutatesSensitiveAttr
     if (mutatesSecurityFields && !caps.canManageSecurity) {
-      throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles, account status, or space creation privileges.')
+      throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles, account status, email, sensitive attributes, or space creation privileges.')
     }
     const mutatesAdminAccess = patch.role !== undefined || patch.status !== undefined
     const applyUserPatch = async () => {
@@ -2020,7 +2032,6 @@ export async function createApp(options: AppOptions): Promise<App> {
       return store.updateUser(id, patch)
     }
     const person = mutatesAdminAccess ? await mutateIdentity(applyUserPatch) : await applyUserPatch()
-    const emailChanged = patch.email !== undefined && patch.email !== before.email
     if (emailChanged) {
       await auth.revokeUserSessions(person.id)
       await knowledgeStore.revokeUserTokens(person.id)
@@ -2100,7 +2111,23 @@ export async function createApp(options: AppOptions): Promise<App> {
         if (user.role === 'auditor') hadAuditor = true
       }
     }
+    const matchAttrKey = activeOidcConfig()?.matchAttribute
     const simulatedEmailRoles = new Map<string, Role>()
+    const simulatedNewAttrs = new Map<string, Record<string, string>>()
+    const parsePrecheckAttrs = (row: string[]): Record<string, string> | undefined => {
+      if (attrColumns.length === 0) return undefined
+      const raw: Record<string, string> = {}
+      for (const col of attrColumns) {
+        const val = row[col.index]?.trim() ?? ''
+        if (val !== '') raw[col.key] = val
+      }
+      if (Object.keys(raw).length === 0) return undefined
+      try {
+        return normalizeUserAttributes(raw)
+      } catch {
+        return undefined
+      }
+    }
     for (const row of rows.slice(1)) {
       const name = row[column('name')]?.trim() ?? ''
       const email = row[column('email')]?.trim().toLowerCase() ?? ''
@@ -2121,6 +2148,17 @@ export async function createApp(options: AppOptions): Promise<App> {
             throw new HttpError(409, 'cannot_demote_self', 'You cannot remove your own administrator role.')
           }
         }
+        if (!caps.canManageSecurity) {
+          const preAttrs = parsePrecheckAttrs(row)
+          if (preAttrs !== undefined) {
+            const changedAttrKeys = Object.entries(preAttrs)
+              .filter(([k, v]) => existing.attributes[k] !== v)
+              .map(([k]) => k)
+            if (changedAttrKeys.length > 0 && (existing.role !== 'member' || (matchAttrKey !== undefined && changedAttrKeys.includes(matchAttrKey)))) {
+              throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify privileged user attributes or identity match attributes.')
+            }
+          }
+        }
         simulatedEmailRoles.set(email, targetRole)
         if (existing.status === 'active') projectedRoles.set(existing.id, targetRole)
       } else {
@@ -2131,6 +2169,18 @@ export async function createApp(options: AppOptions): Promise<App> {
         }
         if (tenant.three_admin_mode !== 0 && targetRole === 'admin') {
           throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+        }
+        if (!caps.canManageSecurity) {
+          const preAttrs = parsePrecheckAttrs(row)
+          const priorNewAttrs = simulatedNewAttrs.get(email)
+          if (priorNewAttrs !== undefined && preAttrs !== undefined) {
+            if (matchAttrKey !== undefined && Object.hasOwn(preAttrs, matchAttrKey) && priorNewAttrs[matchAttrKey] !== preAttrs[matchAttrKey]) {
+              throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify privileged user attributes or identity match attributes.')
+            }
+            simulatedNewAttrs.set(email, { ...priorNewAttrs, ...preAttrs })
+          } else if (priorNewAttrs === undefined) {
+            simulatedNewAttrs.set(email, preAttrs ?? {})
+          }
         }
         simulatedEmailRoles.set(email, targetRole)
         projectedRoles.set('new:' + email, targetRole)
@@ -2226,7 +2276,13 @@ export async function createApp(options: AppOptions): Promise<App> {
             errors.push('row ' + String(index + 2) + ': invalid or too many attributes')
             continue
           }
-          if (Object.entries(rowAttrs).some(([k, v]) => existing.attributes[k] !== v)) {
+          const changedAttrKeys = Object.entries(rowAttrs)
+            .filter(([k, v]) => existing.attributes[k] !== v)
+            .map(([k]) => k)
+          if (changedAttrKeys.length > 0) {
+            if (!caps.canManageSecurity && (existing.role !== 'member' || (matchAttrKey !== undefined && changedAttrKeys.includes(matchAttrKey)))) {
+              throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify privileged user attributes or identity match attributes.')
+            }
             patch.attributes = merged
           }
         }
@@ -2823,10 +2879,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, await directory.preview())
   })
   router.post('/admin/api/identity/directory/sync', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     if (directory === undefined) throw new HttpError(404, 'no_directory')
     const body = await readJson(ctx.req) as { force?: unknown }
-    sendJson(ctx.res, 200, await directory.run({ trigger: 'manual', force: body.force === true, actor: me.id }))
+    const force = body.force === true
+    if (force) {
+      if (!caps.canManageSecurity) throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to force a directory sync.')
+    } else if (!caps.canManageSystem) {
+      throw new HttpError(403, 'system_role_required', 'System administrator permission is required.')
+    }
+    sendJson(ctx.res, 200, await directory.run({ trigger: 'manual', force, actor: me.id }))
   })
 
   /** The file IT distributes with the installer. */
@@ -4507,7 +4571,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const summary = decodeKbHeader(ctx.req.headers['x-kb-summary']) ?? undefined
     const tags = parseTagsHeader(ctx)
     const expectedVersion = parseExpectedVersionHeader(ctx)
-    const staged = await knowledgeStore.stageStreamToTemp(ctx.req)
+    const staged = await knowledgeStore.stageStreamToTemp(ctx.req, { spaceId, relPath })
     try {
       const { document, created } = await knowledgeStore.saveUploadedDocument({
         spaceId,
@@ -4618,6 +4682,9 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw error
     }
     const staged = await knowledgeStore.stageStreamToTemp(ctx.req, {
+      spaceId,
+      relPath,
+      submissionUserId: person.id,
       maxBytes: precheck.remainingUserBytes,
       errorCode: 'kb_submission_limit',
     })
@@ -4802,6 +4869,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 201, all.find(s => s.id === created.id) ?? created)
   })
 
+  const canReadKbContentGlobal = (me: Admin, caps: AdminCapabilities): boolean => (
+    caps.canManageKbGlobal || me.role === 'auditor'
+  )
+
+  const canReadKbSpaceContent = (me: Admin, caps: AdminCapabilities, spaceId: string): boolean => (
+    me.role !== 'secadmin' && (canReadKbContentGlobal(me, caps) || caps.managedSpaceIds.includes(spaceId))
+  )
+
+  const canManageKbSpaceContent = (me: Admin, caps: AdminCapabilities, spaceId: string): boolean => (
+    me.role !== 'auditor' && me.role !== 'secadmin' && (caps.canManageKbGlobal || caps.managedSpaceIds.includes(spaceId))
+  )
+
   router.get('/admin/api/kb/spaces/:id', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
@@ -4825,7 +4904,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const isAuditor = me.role === 'auditor'
     sendJson(ctx.res, 200, {
       ...space,
-      canManage: !isAuditor && (caps.canManageKbGlobal || isSpaceManager),
+      canManage: canManageKbSpaceContent(me, caps, spaceId),
       canManagePermissions: !isAuditor && (caps.canManageSecurity || isSpaceManager),
       canDelegateManagers: !isAuditor && caps.canManageSecurity,
       permissions: permissions.map((p) => {
@@ -4854,7 +4933,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const body = await readJsonObject(ctx.req)
@@ -4875,7 +4954,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const archived = await knowledgeStore.archiveSpace(spaceId)
@@ -4887,7 +4966,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const restored = await knowledgeStore.restoreSpace(spaceId)
@@ -4900,7 +4979,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const space = await knowledgeStore.getSpaceRow(spaceId)
@@ -4953,7 +5032,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const body = await readJsonObject(ctx.req)
@@ -4976,9 +5055,9 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/spaces/:id/documents', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
-    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canReadKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
     }
     const search = ctx.url.searchParams.get('q') ?? undefined
@@ -4990,7 +5069,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
     if (me.role === 'auditor') { ctx.req.resume(); throw new HttpError(403, 'read_only') }
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
       ctx.req.resume()
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
@@ -5004,7 +5083,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const expectedVersion = parseExpectedVersionHeader(ctx)
     const batchCommit = ctx.url.searchParams.get('batchCommit')
     const bumpRevision = batchCommit !== '0'
-    const staged = await knowledgeStore.stageStreamToTemp(ctx.req)
+    const staged = await knowledgeStore.stageStreamToTemp(ctx.req, { spaceId, relPath })
     try {
       const { document, created } = await knowledgeStore.saveUploadedDocument({
         spaceId,
@@ -5032,11 +5111,11 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/documents/:docId', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const docId = ctx.params['docId'] ?? ''
     const found = await knowledgeStore.getDocument(docId)
     if (found === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(found.document.space_id)) {
+    if (!canReadKbSpaceContent(me, caps, found.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'access to document denied')
     }
     sendJson(ctx.res, 200, {
@@ -5059,7 +5138,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const docId = ctx.params['docId'] ?? ''
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.document.space_id)) {
+    if (!canManageKbSpaceContent(me, caps, existing.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const body = await readJsonObject(ctx.req)
@@ -5091,7 +5170,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const docId = ctx.params['docId'] ?? ''
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.document.space_id)) {
+    if (!canManageKbSpaceContent(me, caps, existing.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const expectedVersion = parseExpectedVersionHeader(ctx)
@@ -5107,22 +5186,22 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/documents/:docId/preview', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const docId = ctx.params['docId'] ?? ''
     const found = await knowledgeStore.getDocument(docId)
     if (found === undefined || found.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(found.document.space_id)) {
+    if (!canReadKbSpaceContent(me, caps, found.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'access to document denied')
     }
     await serveDocumentPreview(ctx, found.document.sha256, found.document.rel_path)
   })
 
   router.get('/admin/api/kb/documents/:docId/download', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const docId = ctx.params['docId'] ?? ''
     const found = await knowledgeStore.getDocument(docId)
     if (found === undefined || found.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(found.document.space_id)) {
+    if (!canReadKbSpaceContent(me, caps, found.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'access to document denied')
     }
     const fileName = found.document.rel_path.split('/').at(-1) ?? found.document.title
@@ -5140,7 +5219,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const docId = ctx.params['docId'] ?? ''
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.document.space_id)) {
+    if (!canManageKbSpaceContent(me, caps, existing.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const body = await readJsonObject(ctx.req)
@@ -5163,37 +5242,41 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/submissions', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (me.role === 'secadmin') {
+      throw new HttpError(403, 'kb_forbidden', 'security administrators cannot access knowledge base submissions')
+    }
     const status = ctx.url.searchParams.get('status') ?? undefined
     const spaceId = ctx.url.searchParams.get('spaceId') ?? undefined
-    if (caps.consoleScope !== 'full' && spaceId !== undefined && !caps.managedSpaceIds.includes(spaceId)) {
+    const globalRead = canReadKbContentGlobal(me, caps)
+    if (!globalRead && spaceId !== undefined && !caps.managedSpaceIds.includes(spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
     }
     const submissions = await knowledgeStore.listSubmissions({
       ...(status !== undefined ? { status } : {}),
       ...(spaceId !== undefined ? { spaceId } : {}),
-      ...(caps.consoleScope !== 'full' ? { spaceIds: caps.managedSpaceIds } : {}),
+      ...(!globalRead ? { spaceIds: caps.managedSpaceIds } : {}),
     })
     sendJson(ctx.res, 200, { submissions })
   })
 
   router.get('/admin/api/kb/submissions/:id/preview', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const id = ctx.params['id'] ?? ''
     const sub = await knowledgeStore.getSubmission(id)
     if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
-    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(sub.space_id)) {
+    if (!canReadKbSpaceContent(me, caps, sub.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
     }
     await serveDocumentPreview(ctx, sub.sha256, sub.rel_path)
   })
 
   router.get('/admin/api/kb/submissions/:id/download', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const id = ctx.params['id'] ?? ''
     const sub = await knowledgeStore.getSubmission(id)
     if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
-    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(sub.space_id)) {
+    if (!canReadKbSpaceContent(me, caps, sub.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
     }
     const fileName = sub.rel_path.split('/').at(-1) ?? sub.title
@@ -5211,7 +5294,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const submissionId = ctx.params['id'] ?? ''
     const existing = await knowledgeStore.getSubmission(submissionId)
     if (existing === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
-    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.space_id)) {
+    if (!canManageKbSpaceContent(me, caps, existing.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const body = await readJsonObject(ctx.req)

@@ -19,6 +19,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
+import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { hostTokensCss } from '../shell-pages/tokens.ts'
 import {
   API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION,
@@ -392,7 +393,10 @@ export class ServerSession {
     if (stored?.server === this.server) {
       try {
         return { record: stored, privateKey: createPrivateKey(this.options.secrets.open(stored.privateKey)) }
-      } catch { /* unreadable key: create a new identity below */ }
+      } catch (error) {
+        if (error instanceof CredentialEncryptionError || error instanceof MacKeychainAccessError) throw error
+        throw new CredentialEncryptionError('Failed to decrypt enterprise device private key: ' + errorDetail(error))
+      }
     }
     const { privateKey, publicKey } = generateKeyPairSync('ed25519')
     const record: DeviceFile = {

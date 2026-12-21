@@ -166,7 +166,7 @@ function NetworkProxySection({
     try {
       const res = await bridge.connection.setNetworkProxy({ mode: nextMode, ...nextUrl !== undefined && { url: nextUrl } })
       if (!res.saved) throw new Error(res.error ?? 'Failed to save proxy')
-      setNote({ text: t('set.proxy.saved'), isError: false })
+      setNote({ text: res.restartRequired === true ? t('set.proxy.savedRestart') : t('set.proxy.saved'), isError: false })
       await onRefreshStatus()
     } catch (error) {
       setMode(prevModeRef.current ?? baselineMode)
@@ -232,10 +232,23 @@ function NetworkProxySection({
               </button>
             </div>
           )}
-          {note !== null && (
+          {note !== null && (note.isError || status.networkProxyRestartRequired !== true) && (
             <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} role="status">
               {note.text}
             </p>
+          )}
+          {status.networkProxyRestartRequired === true && (
+            <div className="dsh_wb_fieldRow">
+              <span className="dsh_wb_caption">{t('set.proxy.savedRestart')}</span>
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                disabled={busy}
+                onClick={() => { void bridge.connection.restart() }}
+              >
+                {t('set.restartNow')}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -286,7 +299,7 @@ function PluginRegistrySection({
     try {
       const res = await bridge.connection.setPluginRegistry({ mode: nextMode, ...nextUrl !== undefined && { url: nextUrl } })
       if (!res.saved) throw new Error(res.error ?? 'Failed to save plugin registry')
-      setNote({ text: t('set.registry.saved'), isError: false })
+      setNote({ text: res.restartRequired === true ? t('set.registry.savedRestart') : t('set.registry.saved'), isError: false })
       await onRefreshStatus()
     } catch (error) {
       setMode(prevModeRef.current ?? baselineMode)
@@ -345,10 +358,23 @@ function PluginRegistrySection({
           </button>
         </div>
       )}
-      {note !== null && (
+      {note !== null && (note.isError || status.pluginRegistryRestartRequired !== true) && (
         <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} role="status">
           {note.text}
         </p>
+      )}
+      {status.pluginRegistryRestartRequired === true && (
+        <div className="dsh_wb_fieldRow">
+          <span className="dsh_wb_caption">{t('set.registry.savedRestart')}</span>
+          <button
+            type="button"
+            className="dsh_wb_btn"
+            disabled={busy}
+            onClick={() => { void bridge.connection.restart() }}
+          >
+            {t('set.restartNow')}
+          </button>
+        </div>
       )}
     </>
   )

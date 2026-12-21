@@ -585,14 +585,44 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       params)).map(toUser)
   }
 
-  async function recoverAdmin(id: string): Promise<void> {
-    await retryTransaction(db, async tx => {
-      const active = await tx.get("SELECT id FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' LIMIT 1", [tenantId])
+  async function recoverAdmin(id: string, targetRole?: 'admin' | 'sysadmin' | 'secadmin'): Promise<Role> {
+    const granted = await retryTransaction(db, async tx => {
+      const tenantRow = await tx.get<{ three_admin_mode: number }>('SELECT three_admin_mode FROM tenants WHERE id = $1', [tenantId])
+      const three = Number(tenantRow?.three_admin_mode ?? 0) !== 0
+      if (three) {
+        if (targetRole === 'admin') {
+          throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+        }
+        const roleToGrant: Role = targetRole === 'secadmin' ? 'secadmin' : 'sysadmin'
+        const activeRole = await tx.get<{ id: string }>('SELECT id FROM users WHERE tenant_id = $1 AND role = $2 AND status = \'active\' LIMIT 1', [tenantId, roleToGrant])
+        if (activeRole !== undefined) {
+          throw new HttpError(409, 'active_admin_exists', 'An active administrator for role ' + roleToGrant + ' can restore access from the console.')
+        }
+        const candidate = await tx.get<{ id: string; role: Role; status: string }>('SELECT id, role, status FROM users WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+        if (candidate === undefined || candidate.status !== 'active') {
+          throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
+        }
+        if ((candidate.role === 'sysadmin' || candidate.role === 'secadmin' || candidate.role === 'auditor') && candidate.role !== roleToGrant) {
+          throw new HttpError(409, 'cannot_overwrite_split_role', 'Choose a member who does not already hold another separation-of-duties role.')
+        }
+        const changed = await tx.run("UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'active'", [roleToGrant, Date.now(), tenantId, id])
+        if (changed !== 1) throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
+        await appendAuditInTransaction(tx, tenantId, { actorType: 'system', action: 'user.admin-recovered', target: id, detail: { role: roleToGrant, threeAdminMode: true } })
+        return roleToGrant
+      }
+      if (targetRole !== undefined && targetRole !== 'admin') {
+        throw new HttpError(400, 'split_role_requires_three_admin_mode', 'Recovering sysadmin or secadmin is only supported when three-admin separation mode is enabled.')
+      }
+      const roleToGrant: Role = 'admin'
+      const active = await tx.get("SELECT id FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' LIMIT 1", [tenantId])
       if (active !== undefined) throw new HttpError(409, 'active_admin_exists', 'An active administrator can restore access from the console.')
-      const changed = await tx.run("UPDATE users SET role = 'admin', updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'active'", [Date.now(), tenantId, id])
+      const changed = await tx.run("UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'active'", [roleToGrant, Date.now(), tenantId, id])
       if (changed !== 1) throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
-      await appendAuditInTransaction(tx, tenantId, { actorType: 'system', action: 'user.admin-recovered', target: id })
+      await appendAuditInTransaction(tx, tenantId, { actorType: 'system', action: 'user.admin-recovered', target: id, detail: { role: roleToGrant, threeAdminMode: false } })
+      return roleToGrant
     })
+    invalidateCache()
+    return granted
   }
 
   async function user(id: string): Promise<User | undefined> {
@@ -685,6 +715,10 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
 
   async function hasIdentity(userId: string, provider: string): Promise<boolean> {
     return (await db.get('SELECT 1 AS ok FROM external_identities WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 LIMIT 1', [tenantId, userId, provider])) !== undefined
+  }
+
+  async function hasAnyIdentity(userId: string): Promise<boolean> {
+    return (await db.get('SELECT 1 AS ok FROM external_identities WHERE tenant_id = $1 AND user_id = $2 LIMIT 1', [tenantId, userId])) !== undefined
   }
 
   async function attributeKeys(): Promise<string[]> {
@@ -1109,7 +1143,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   return {
     db, tenantId, invalidateCache, invalidateTenantCache, cacheVersion, audit, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
-    userByIdentity, userByAttribute, hasIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
+    userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
     departments, createDepartment, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,
   }

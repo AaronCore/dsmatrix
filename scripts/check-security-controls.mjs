@@ -929,6 +929,42 @@ try {
     assert.equal((await devAdmin('POST', '/admin/api/users', {
       name: 'Dev Backup', email: 'dev-backup@dev.example', role: 'admin', password: 'DevAdmin99', mustChangePassword: false,
     })).status, 200)
+    // S2-1: under admins_only, auditor and delegated KB manager cannot sign in with password; real admins can.
+    const audUser = (await devAdmin('POST', '/admin/api/users', {
+      name: 'Dev Auditor', email: 'dev-auditor@dev.example', role: 'auditor', password: 'DevAuditor99', mustChangePassword: false,
+    })).body
+    const kbMgrUser = (await devAdmin('POST', '/admin/api/users', {
+      name: 'Dev KB Mgr', email: 'dev-kbmgr@dev.example', role: 'member', canCreateKbSpace: true, password: 'DevKbMgr99', mustChangePassword: false,
+    })).body
+    assert.ok(audUser.id && kbMgrUser.id)
+    const adminPwOk = await fetch(devBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev-backup@dev.example', password: 'DevAdmin99' }),
+    })
+    assert.equal(adminPwOk.status, 200, 'real admin can sign in with password under admins_only')
+    const audPwRefused = await fetch(devBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev-auditor@dev.example', password: 'DevAuditor99' }),
+    })
+    assert.equal(audPwRefused.status, 403, 'auditor cannot sign in with password under admins_only')
+    assert.equal((await audPwRefused.json()).error, 'password_login_disabled')
+    const kbMgrPwRefused = await fetch(devBase + '/admin/api/login/password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev-kbmgr@dev.example', password: 'DevKbMgr99' }),
+    })
+    assert.equal(kbMgrPwRefused.status, 403, 'delegated KB manager cannot sign in with password under admins_only')
+    assert.equal((await kbMgrPwRefused.json()).error, 'password_login_disabled')
+    // S2-3: privileged user already linked to one IdP cannot be claimed by another provider via email matching.
+    const linkedAdmin = (await devAdmin('POST', '/admin/api/users', {
+      name: 'Linked Admin', email: 'linked-admin@dev.example', role: 'admin',
+    })).body
+    await devApp.store.linkIdentity(linkedAdmin.id, 'oidc', 'oidc-sub-1')
+    const crossProviderRes = await fetch(devBase + '/admin/api/login/dev', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'linked-admin@dev.example' }),
+    })
+    assert.equal(crossProviderRes.status, 403, 'privileged user already linked to another IdP must refuse cross-provider claim')
+    assert.equal((await crossProviderRes.json()).error, 'identity_conflict')
     await devDb.run('UPDATE tenants SET bootstrap_closed_at = $1 WHERE id = $2', [Date.now(), devApp.store.tenantId])
     const devBypassAttempt = await devAdmin('PATCH', '/admin/api/organization', { passwordLoginMode: 'off' })
     assert.equal(devBypassAttempt.status, 409, 'DSMATRIX_DEV_LOGIN must not bypass formal sign-in lockout protection')

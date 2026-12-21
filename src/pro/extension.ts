@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes, type X509Certificate } from 'node:crypto'
 import { existsSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
@@ -50,7 +50,7 @@ import {
   withdrawBundledPlugin,
 } from './bundled-market/index.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
-import { resolveClientHome } from './data-home.ts'
+import { resolveClientHome, resolveEffectiveDshHome } from './data-home.ts'
 import { createEnterpriseController, type Readiness } from './enterprise/controller.ts'
 import { systemManagedDir } from './enterprise/managed-source.ts'
 import {
@@ -89,15 +89,18 @@ import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
   applySessionProxy,
   buildPluginManagerOverlayConfig,
+  networkProxySignature,
   normalizeDesktopProxyMode,
   normalizeDesktopProxyUrl,
   normalizePluginRegistryMode,
   normalizePluginRegistryUrl,
   parseElectronProxyResult,
+  pluginRegistrySignature,
   readExistingPluginManagerPatchConfig,
   readUserNpmRegistry,
   redactPluginRegistryUrlForDisplay,
   redactProxyUrlForDisplay,
+  removeRuntimeNetworkOverlayPatch,
   runtimeNetworkEnv,
   writeRuntimeNetworkOverlayPatch,
 } from './network/index.ts'
@@ -171,6 +174,8 @@ export function createProExtension(): ProExtensionHooks {
   let activeHostPrimaryRuntimeDir: string | undefined
   let activeAgentRuntime: AgentRuntimeState | undefined
   let activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
+  let activeHostProxySignature: string | undefined
+  let activeHostRegistrySignature: string | undefined
   let lastEnterpriseRuntimeSig = ''
   let agentRuntimeRestartPending = false
   let liveAgentRuntimeSyncChain: Promise<void> = Promise.resolve()
@@ -190,6 +195,7 @@ export function createProExtension(): ProExtensionHooks {
   let shellWindow: BrowserWindow | undefined
   let shellWindowRoute: 'onboarding' | 'error' | 'enterprise' | 'update' | undefined
   let shellWindowReload: (() => void) | undefined
+  let shellWindowSettle: ((value: string | null) => void) | undefined
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
   let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string; personalAllowed?: boolean; lockedServer?: boolean } = {}
   const managedSessions = new Set<Electron.Session>()
@@ -309,8 +315,14 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const readDshEnvOverride = (): string | undefined => {
-    const raw = process.env.DSH_HOME?.trim()
-    return raw ? resolve(raw) : undefined
+    const resolved = resolveEffectiveDshHome({
+      clientHome,
+      enterpriseActive: enterprise.active(),
+      enterpriseDshHome: enterprise.dshHome(),
+      env: process.env,
+      isPackaged: app.isPackaged,
+    })
+    return resolved.overridden ? resolved.dshHome : undefined
   }
 
   const showNativePermissionBox = async (
@@ -585,7 +597,7 @@ export function createProExtension(): ProExtensionHooks {
       if (target) bringWindowToFront(target)
       else if (process.platform === 'darwin') app.focus({ steal: true })
     },
-    runPluginCommand: (args, cmdOptions) => runDshPluginCommand(args, cmdOptions?.dshHome ?? enterprise.dshHome()),
+    runPluginCommand: (args, cmdOptions) => runDshPluginCommand(args, cmdOptions?.dshHome ?? activeDshHome ?? enterprise.dshHome()),
     dshVersion: () => activeBundledDshVersion,
     systemIdleSeconds: () => {
       try { return powerMonitor.getSystemIdleTime() } catch { return 0 }
@@ -682,12 +694,13 @@ export function createProExtension(): ProExtensionHooks {
 
   const legacyScope = (): LegacyImportScope => enterprise.active() ? 'enterprise' : 'personal'
 
-  const computeEffectiveDshHome = (): string => {
-    const envOverride = readDshEnvOverride()
-    if (envOverride !== undefined) return envOverride
-    if (enterprise.active()) return enterprise.dshHome()
-    return join(clientHome, 'dsh')
-  }
+  const computeEffectiveDshHome = (): string => resolveEffectiveDshHome({
+    clientHome,
+    enterpriseActive: enterprise.active(),
+    enterpriseDshHome: enterprise.dshHome(),
+    env: process.env,
+    isPackaged: app.isPackaged,
+  }).dshHome
 
   const matchesLegacyTarget = (scope: LegacyImportScope, runtimeHome: string): boolean =>
     relative(join(legacyTargetHome(clientHome, scope), 'dsh'), runtimeHome) === ''
@@ -834,10 +847,14 @@ export function createProExtension(): ProExtensionHooks {
         ? { networkProxyUrl: redactProxyUrlForDisplay(settings.networkProxyUrl) }
         : {}),
       ...(resolvedSystemProxy !== undefined ? { resolvedSystemProxy } : {}),
+      networkProxyRestartRequired: activeHostProxySignature !== undefined
+        && networkProxySignature(normalizeDesktopProxyMode(settings.networkProxyMode), settings.networkProxyUrl, resolvedSystemProxy) !== activeHostProxySignature,
       pluginRegistryMode: normalizePluginRegistryMode(settings.pluginRegistryMode),
       ...(settings.pluginRegistryUrl !== undefined
         ? { pluginRegistryUrl: redactPluginRegistryUrlForDisplay(settings.pluginRegistryUrl) }
         : {}),
+      pluginRegistryRestartRequired: activeHostRegistrySignature !== undefined
+        && pluginRegistrySignature(normalizePluginRegistryMode(settings.pluginRegistryMode), settings.pluginRegistryUrl) !== activeHostRegistrySignature,
       bundledMarketEnabled: settings.bundledMarketDisabled !== true,
       marketRestartAvailable: true,
       bundledMarketInstallation: marketInstall,
@@ -1431,6 +1448,9 @@ export function createProExtension(): ProExtensionHooks {
     if (shellWindow && !shellWindow.isDestroyed()) {
       if (options.replace === true) {
         const previous = shellWindow
+        const previousSettle = shellWindowSettle
+        shellWindowSettle = undefined
+        previousSettle?.('replaced')
         await new Promise<void>((resolveClosed) => {
           previous.once('closed', () => resolveClosed())
           previous.close()
@@ -1542,8 +1562,10 @@ export function createProExtension(): ProExtensionHooks {
       const settle = (value: string | null): void => {
         if (settled) return
         settled = true
+        if (shellWindowSettle === settle) shellWindowSettle = undefined
         resolveChoice(value)
       }
+      shellWindowSettle = settle
       const assertModalSender = (event: IpcMainInvokeEvent): void => {
         if (!isAllowedModalSender({
           sender: event.sender,
@@ -1736,6 +1758,7 @@ export function createProExtension(): ProExtensionHooks {
           shellWindow = undefined
           shellWindowRoute = undefined
           shellWindowReload = undefined
+          shellWindowSettle = undefined
         }
         for (const ch of channels) ipcMain.removeHandler(ch)
         rmSync(tempHtmlPath, { force: true })
@@ -1755,12 +1778,16 @@ export function createProExtension(): ProExtensionHooks {
       const choice = await openShellModal('update', { replace: true })
       const after = updater.getState()
       if (
-        after.phase === 'restartRequired'
-        || (
-          choice !== 'install'
-          && choice !== 'busy'
-          && after.mandatory === true
-          && after.phase !== 'installing'
+        choice !== 'replaced'
+        && !fatalErrorShowing
+        && (
+          after.phase === 'restartRequired'
+          || (
+            choice !== 'install'
+            && choice !== 'busy'
+            && after.mandatory === true
+            && after.phase !== 'installing'
+          )
         )
       ) {
         await bridgeContext?.stopHost().catch(() => undefined)
@@ -1800,7 +1827,7 @@ export function createProExtension(): ProExtensionHooks {
           relaunchClient()
           return
         }
-        if (choice !== 'enterprise') {
+        if (choice !== 'enterprise' && choice !== 'replaced' && !fatalErrorShowing) {
           quitClient()
         }
         return
@@ -1841,8 +1868,8 @@ export function createProExtension(): ProExtensionHooks {
         await enforceMandatoryUpdateModal()
         return
       }
-      await openShellModal('update')
-      if (updater.getState().phase === 'restartRequired') {
+      const choice = await openShellModal('update')
+      if (choice !== 'replaced' && !fatalErrorShowing && updater.getState().phase === 'restartRequired') {
         quitClient()
       }
       return
@@ -2014,13 +2041,16 @@ export function createProExtension(): ProExtensionHooks {
       })
       const next = settingsStore.loadSettings()
       resolvedSystemProxy = await applyProxyToAllSessions(next)
+      const nextProxySig = networkProxySignature(normalizeDesktopProxyMode(next.networkProxyMode), next.networkProxyUrl, resolvedSystemProxy)
+      const restartRequired = activeHostProxySignature !== undefined && nextProxySig !== activeHostProxySignature
       broadcastStatus()
       return {
         saved: true,
         networkProxyMode: next.networkProxyMode,
         networkProxyUrl: redactProxyUrlForDisplay(next.networkProxyUrl),
         resolvedSystemProxy,
-        applied: true,
+        applied: !restartRequired,
+        restartRequired,
       }
     })
     ipcMain.handle(PRO_IPC.connectionSetPluginRegistry, (event, payload: unknown) => {
@@ -2047,12 +2077,27 @@ export function createProExtension(): ProExtensionHooks {
         ...(mode === 'custom' && normalizedUrl !== undefined ? { pluginRegistryUrl: normalizedUrl } : {}),
       })
       const next = settingsStore.loadSettings()
+      const dshHome = activeDshHome ?? computeEffectiveDshHome()
+      const profileDir = join(dshHome, 'profiles', 'desktop')
+      const networkConfig = buildPluginManagerOverlayConfig({
+        enterpriseActive: false,
+        chinese: isChineseLocale(),
+        registryMode: next.pluginRegistryMode ?? 'auto',
+        registryUrl: next.pluginRegistryUrl,
+        userNpmRegistry: readUserNpmRegistry(userHome, profileDir, lastHostBaseEnv ?? process.env),
+        existingConfig: readExistingPluginManagerPatchConfig(profileDir, dshHome),
+      })
+      if (networkConfig !== undefined) writeRuntimeNetworkOverlayPatch(clientHome, networkConfig)
+      else removeRuntimeNetworkOverlayPatch(clientHome)
+      const nextRegistrySig = pluginRegistrySignature(normalizePluginRegistryMode(next.pluginRegistryMode), next.pluginRegistryUrl)
+      const restartRequired = activeHostRegistrySignature !== undefined && nextRegistrySig !== activeHostRegistrySignature
       broadcastStatus()
       return {
         saved: true,
         pluginRegistryMode: next.pluginRegistryMode,
         pluginRegistryUrl: redactPluginRegistryUrlForDisplay(next.pluginRegistryUrl),
-        applied: true,
+        applied: !restartRequired,
+        restartRequired,
       }
     })
     ipcMain.handle(PRO_IPC.connectionSetBundledMarket, (event, enabled: unknown) => {
@@ -2971,6 +3016,8 @@ export function createProExtension(): ProExtensionHooks {
       }
       const primaryRuntime = activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime
       activeHostPrimaryRuntimeDir = primaryRuntime
+      activeHostProxySignature = networkProxySignature(normalizeDesktopProxyMode(settings.networkProxyMode), settings.networkProxyUrl, resolvedSystemProxy)
+      activeHostRegistrySignature = pluginRegistrySignature(normalizePluginRegistryMode(settings.pluginRegistryMode), settings.pluginRegistryUrl)
       agentRuntimeRestartPending = false
       return {
         environment: launchEnv,
@@ -3068,7 +3115,7 @@ export function createProExtension(): ProExtensionHooks {
       const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
       const message = error instanceof Error ? error.message : String(error)
       activeShellError = { message, detail }
-      void openShellModal('error').finally(() => {
+      void openShellModal('error', { replace: true }).finally(() => {
         fatalErrorShowing = false
         if (!initialWindowRaised) releaseBootKeepAlive()
       })

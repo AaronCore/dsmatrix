@@ -713,7 +713,8 @@ function openSubmissionDetailDialog(sub) {
 }
 
 export async function renderList(ctx) {
-  const view = ctx.query.get('view') === 'submissions' ? 'submissions' : 'spaces'
+  const isSecadminOnly = ctx.me.role === 'secadmin'
+  const view = !isSecadminOnly && ctx.query.get('view') === 'submissions' ? 'submissions' : 'spaces'
   const statusFilter = ctx.query.get('status') ?? 'pending'
   const [quota, spaces, subRes] = await Promise.all([
     api('GET', '/admin/api/kb/quota'),
@@ -731,12 +732,14 @@ export async function renderList(ctx) {
     ? (subRes.submissions ?? []).length
     : (ctx.counts?.kbPendingSubmissions ?? 0)
 
-  const switcher = h('div', { class: 'segmented small' },
-    h('a', { href: '#/knowledge', class: view === 'spaces' ? 'active' : '' }, t('企业知识库')),
-    h('a', { href: '#/knowledge?view=submissions', class: view === 'submissions' ? 'active' : '' },
-      t('员工共享审核'),
-      pendingCount > 0 && [' ', badge(String(pendingCount), 'warn plain')]),
-  )
+  const switcher = isSecadminOnly
+    ? null
+    : h('div', { class: 'segmented small' },
+      h('a', { href: '#/knowledge', class: view === 'spaces' ? 'active' : '' }, t('企业知识库')),
+      h('a', { href: '#/knowledge?view=submissions', class: view === 'submissions' ? 'active' : '' },
+        t('员工共享审核'),
+        pendingCount > 0 && [' ', badge(String(pendingCount), 'warn plain')]),
+    )
 
   const quotaStrip = h('section', { class: 'kb-quota-strip', 'aria-label': t('存储配额与去重占用') },
     h('div', { class: 'kb-quota-strip-head' },
@@ -864,7 +867,7 @@ export async function renderList(ctx) {
       actions: [
         switcher,
         canCreateSpace && button(t('新建知识空间'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
-      ],
+      ].filter(Boolean),
     }),
     quotaStrip,
     volume?.warning && callout('warn', tf('知识库存储挂载卷剩余空间偏低（剩余 {free} / 总计 {total}，路径 {path}），请及时扩容或清理过期文件', { free: bytes(volume.freeBytes), total: bytes(volume.totalBytes), path: volume.path })),
@@ -1021,11 +1024,14 @@ async function openVersionsDrawer(doc, writable, onDone) {
 }
 
 export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
-  const tab = rawTab === 'permissions' || rawTab === 'settings' ? rawTab : 'documents'
+  const isSecadminOnly = ctx.me.role === 'secadmin'
+  const tab = rawTab === 'permissions' || rawTab === 'settings'
+    ? rawTab
+    : (isSecadminOnly ? 'permissions' : 'documents')
   const [space, docs, allSpaces, orgPicker, allProfiles] = await Promise.all([
     api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId)),
-    tab === 'documents' ? api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/documents') : Promise.resolve([]),
-    tab === 'documents' ? api('GET', '/admin/api/kb/spaces?includeArchived=1').catch(() => []) : Promise.resolve([]),
+    tab === 'documents' && !isSecadminOnly ? api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/documents') : Promise.resolve([]),
+    tab === 'documents' && !isSecadminOnly ? api('GET', '/admin/api/kb/spaces?includeArchived=1').catch(() => []) : Promise.resolve([]),
     tab === 'permissions' ? api('GET', '/admin/api/kb/org-picker').catch(() => ({ departments: [], users: [], allowTenant: false, crossDeptAllowed: false })) : Promise.resolve({ departments: [], users: [], allowTenant: true, crossDeptAllowed: true }),
     tab === 'permissions' && !ctx.isKbManagerOnly() ? api('GET', '/admin/api/profiles').catch(() => []) : Promise.resolve([]),
   ])
@@ -1040,7 +1046,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
   const scope = '#/knowledge/' + encodeURIComponent(space.id)
 
   const navTabs = tabs([
-    { id: 'documents', label: t('文档管理'), href: scope + '/documents', count: space.fileCount },
+    ...(!isSecadminOnly ? [{ id: 'documents', label: t('文档管理'), href: scope + '/documents', count: space.fileCount }] : []),
     { id: 'permissions', label: t('访问与维护权限'), href: scope + '/permissions' },
     { id: 'settings', label: t('空间设置'), href: scope + '/settings' },
   ], tab)

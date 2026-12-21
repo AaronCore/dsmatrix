@@ -270,10 +270,10 @@ function quotaFromRow(row: QuotaRow): Quota {
   }
 }
 
-/** The SQL aggregate for one metric over `gateway_requests`, counting only requests that reached a model. */
+/** The SQL aggregate for one metric over `gateway_requests`, including interrupted or timed-out streams that already consumed tokens. */
 function metricSql(metric: Metric): string {
-  if (metric === 'tokens') return "SUM(CASE WHEN status = 'ok' THEN input_tokens + cache_read_tokens + output_tokens ELSE 0 END)"
-  if (metric === 'cost') return "SUM(CASE WHEN status = 'ok' THEN COALESCE(cost_micros, 0) ELSE 0 END)"
+  if (metric === 'tokens') return "SUM(CASE WHEN status = 'ok' OR error IN ('stream_interrupted', 'upstream_timeout') THEN input_tokens + cache_read_tokens + output_tokens ELSE 0 END)"
+  if (metric === 'cost') return "SUM(CASE WHEN status = 'ok' OR error IN ('stream_interrupted', 'upstream_timeout') THEN COALESCE(cost_micros, 0) ELSE 0 END)"
   return "SUM(CASE WHEN status <> 'refused' THEN 1 ELSE 0 END)"
 }
 

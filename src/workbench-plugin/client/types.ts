@@ -126,8 +126,10 @@ export interface ConnectionStatus {
   networkProxyMode?: 'system' | 'direct' | 'custom'
   networkProxyUrl?: string
   resolvedSystemProxy?: string
+  networkProxyRestartRequired?: boolean
   pluginRegistryMode?: 'auto' | 'npmmirror' | 'official' | 'custom'
   pluginRegistryUrl?: string
+  pluginRegistryRestartRequired?: boolean
   bundledMarketEnabled?: boolean
   marketRestartAvailable?: boolean
   bundledMarketInstallation?: MarketInstallation
@@ -275,8 +277,8 @@ export interface DesktopBridge {
     changeEnterprisePassword?(payload: { currentPassword: string; newPassword: string }): Promise<{ ok: boolean; error?: string }>
     enterpriseSkillSubmissions?(): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     submitEnterpriseSkill?(payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
-    setNetworkProxy?(payload: { mode: 'system' | 'direct' | 'custom'; url?: string }): Promise<{ saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; error?: string }>
-    setPluginRegistry?(payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; error?: string }>
+    setNetworkProxy?(payload: { mode: 'system' | 'direct' | 'custom'; url?: string }): Promise<{ saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; restartRequired?: boolean; error?: string }>
+    setPluginRegistry?(payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; restartRequired?: boolean; error?: string }>
     setBundledMarketEnabled(enabled: boolean): Promise<{ enabled: boolean }>
     setTrayIconEnabled?(enabled: boolean): Promise<{ saved: boolean; trayIconEnabled: boolean; error?: string }>
     getLegacyImportInfo?(): Promise<{

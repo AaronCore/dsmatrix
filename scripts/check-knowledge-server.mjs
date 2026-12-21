@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -948,7 +948,7 @@ try {
     assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,role\nEvil,evil@kb.test,SECADMIN')).status, 403, 'uppercase role escalation must be blocked')
     assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,role\nEvil2,evil2@kb.test,ADMIN')).status, 403, 'uppercase legacy admin must be blocked')
     assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import?generatePasswords=1', 'name,email\nPwUser,pwuser@kb.test')).status, 403, 'sysadmin cannot generate initial passwords via CSV')
-    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,attr:team\nSecAdmin,sec@kb.test,security')).status, 200, 'sysadmin updating non-role attr without role column must succeed')
+    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,attr:team\nPeerA,peera@kb.test,engineering')).status, 200, 'sysadmin updating non-role attr on member without role column must succeed')
     assert.equal((await callAs(secCookie, 'POST', '/admin/api/users/import', 'name,email,role\nSysAdmin,sys@kb.test,member')).body.error, 'last_sysadmin')
     assert.equal((await callAs(secCookie, 'POST', '/admin/api/users/import', 'name,email,role\nAuditor,auditor@kb.test,member')).body.error, 'last_auditor')
     assert.equal((await callAs(secCookie, 'POST', '/admin/api/users/import', 'name,email,role\nEvil3,evil3@kb.test,ADMIN')).body.error, 'admin_role_disabled_in_three_admin_mode')
@@ -960,6 +960,175 @@ try {
     assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
       permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'manage' }],
     })).status, 200)
+    // S5-2: secadmin cannot self-delegate manage or read/download/write KB content even if department holds manage.
+    const secSelfDelegate = await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: secUser.id, permission: 'manage' }],
+    })
+    assert.equal(secSelfDelegate.status, 403)
+    assert.equal(secSelfDelegate.body.error, 'kb_self_delegation_forbidden')
+    const sysDocRes = await fetch(base + `/admin/api/kb/spaces/${selfSpace.body.id}/documents`, {
+      method: 'POST',
+      headers: {
+        cookie: sysCookie,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('secret/three-admin.txt'),
+        'X-KB-Title': encodeURIComponent('three-admin.txt'),
+      },
+      body: Buffer.from('confidential-kb-payload'),
+    })
+    assert.equal(sysDocRes.status, 201)
+    const sysDoc = await sysDocRes.json()
+    assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/spaces/${selfSpace.body.id}/documents`)).status, 403, 'secadmin cannot list KB documents')
+    assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}`)).status, 403, 'secadmin cannot get KB document metadata')
+    assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}/download`)).status, 403, 'secadmin cannot download KB documents')
+    assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}/preview`)).status, 403, 'secadmin cannot preview KB documents')
+    assert.equal((await callAs(secCookie, 'GET', '/admin/api/kb/submissions')).status, 403, 'secadmin cannot list KB submissions')
+    const secDept = (await callAs(sysCookie, 'POST', '/admin/api/departments', { name: 'SecDept' })).body
+    assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { departmentId: secDept.id })).status, 200)
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: '',
+      permissions: [{ targetType: 'department', targetId: secDept.id, permission: 'manage', pathPrefix: '' }],
+    })).status, 200)
+    const secWriteAttempt = await fetch(base + `/admin/api/kb/spaces/${selfSpace.body.id}/documents`, {
+      method: 'POST',
+      headers: {
+        cookie: secCookie,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('secret/sec-evil.txt'),
+      },
+      body: Buffer.from('nope'),
+    })
+    assert.equal(secWriteAttempt.status, 403, 'secadmin cannot upload KB documents even with inherited department manage')
+    assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}/download`)).status, 403, 'secadmin cannot download KB documents even with inherited department manage')
+    // S2-3: sysadmin cannot mutate secadmin email or privileged attributes.
+    assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { email: 'evil@kb.test' })).status, 403)
+    assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { attributes: { employee_id: 'E-HIJACK' } })).status, 403)
+    // CSV import by sysadmin attempting to mutate secadmin attributes must fail upfront without committing earlier rows.
+    const csvBeforeCount = (await callAs(sysCookie, 'GET', '/admin/api/users')).body.length
+    const csvSecHijack = await fetch(base + '/admin/api/users/import', {
+      method: 'POST',
+      headers: { cookie: sysCookie, 'content-type': 'text/csv' },
+      body: [
+        'name,email,department,employee_id',
+        'CsvShouldNotCommit,csv-no-commit@kb.test,,E-OK',
+        `SecUser,${secUser.email},,E-HIJACK-CSV`,
+      ].join('\n'),
+    })
+    assert.equal(csvSecHijack.status, 403, 'sysadmin CSV import must not mutate privileged user attributes')
+    assert.equal((await csvSecHijack.json()).error, 'security_role_required')
+    assert.equal((await callAs(sysCookie, 'GET', '/admin/api/users')).body.length, csvBeforeCount, 'rejected CSV import must not commit earlier rows')
+    // S5-1: concurrent uploads respect space/tenant quota BEFORE staging temp files and leave no .tmp-* orphans.
+    const quotaBeforeRace = (await callAs(sysCookie, 'GET', '/admin/api/kb/quota')).body
+    assert.equal((await callAs(sysCookie, 'PATCH', '/admin/api/kb/quota', { quotaBytes: quotaBeforeRace.physicalUsedBytes + 2 * 1024 * 1024, maxFileBytes: 1024 * 1024 })).status, 200)
+    const bigSpace = (await callAs(sysCookie, 'POST', '/admin/api/kb/spaces', { name: 'QuotaRace', slug: 'quota-race', syncPolicy: 'auto', quotaBytes: 1024 * 1024 })).body
+    const payload900k = Buffer.alloc(900 * 1024, 0x41)
+    const raceUploads = await Promise.all([0, 1, 2].map((idx) => {
+      const body = Buffer.concat([payload900k, Buffer.from([idx])])
+      return fetch(base + `/admin/api/kb/spaces/${bigSpace.id}/documents`, {
+        method: 'POST',
+        headers: {
+          cookie: sysCookie,
+          'content-type': 'application/octet-stream',
+          'content-length': String(body.length),
+          'X-KB-Rel-Path': encodeURIComponent(`race/file-${idx}.bin`),
+        },
+        body,
+      }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }))
+    }))
+    assert.equal(raceUploads.filter(r => r.status === 201).length, 1, 'only one concurrent 900KB upload fits within 1MB space quota')
+    assert.equal(raceUploads.filter(r => r.status === 413).length, 2, 'concurrent over-quota uploads must be rejected with 413')
+    const tmpLeftovers = readdirSync(join(kbDir, tenantId)).filter(name => name.startsWith('.tmp-'))
+    assert.equal(tmpLeftovers.length, 0, 'rejected concurrent uploads must leave no .tmp-* files')
+    // Pending submissions do not consume logical space quota until approved, so full space quota must not block submission upload.
+    assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/kb/spaces/${bigSpace.id}`, { allowContributions: true })).status, 200)
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${bigSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'read' }],
+    })).status, 200)
+    const peerADev = await enrollDevice(base, peerA.email, 10)
+    const peerAToken = (await (await peerADev.signedFetch('GET', API.desiredState)).json()).payload.credentials.DSMATRIX_KB_TOKEN
+    const subWhileFull = await fetch(base + API.knowledgeSubmissions, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + peerAToken,
+        'content-type': 'application/octet-stream',
+        'content-length': String(200 * 1024),
+        'X-KB-Space-Id': encodeURIComponent(bigSpace.id),
+        'X-KB-Rel-Path': encodeURIComponent('shared/proposal.bin'),
+      },
+      body: Buffer.alloc(200 * 1024, 0x42),
+    })
+    assert.equal(subWhileFull.status, 201, 'pending submission must not be blocked by full space logical quota')
+    // secadmin navigation counts must not expose pending KB submissions badge.
+    const secNav = await callAs(secCookie, 'GET', '/admin/api/navigation')
+    assert.equal(secNav.status, 200)
+    assert.equal(secNav.body.counts.kbPendingSubmissions, 0, 'secadmin must receive 0 kbPendingSubmissions in /admin/api/navigation')
+    // Concurrent chunked uploads (no Content-Length) must not over-reserve the entire space quota.
+    const chunkSpaceRes = await callAs(sysCookie, 'POST', '/admin/api/kb/spaces', { name: 'ChunkRace', slug: 'chunk-race', syncPolicy: 'auto', quotaBytes: 1024 * 1024 })
+    assert.equal(chunkSpaceRes.status, 201)
+    const chunkSpace = chunkSpaceRes.body
+    const makeChunkedBody = (size, byteVal) => new ReadableStream({
+      start(controller) {
+        const half = Math.floor(size / 2)
+        controller.enqueue(Buffer.alloc(half, byteVal))
+        setTimeout(() => {
+          controller.enqueue(Buffer.alloc(size - half, byteVal))
+          controller.close()
+        }, 20)
+      },
+    })
+    const chunkedUploads = await Promise.all([0, 1].map((idx) => fetch(base + `/admin/api/kb/spaces/${chunkSpace.id}/documents`, {
+      method: 'POST',
+      duplex: 'half',
+      headers: {
+        cookie: sysCookie,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent(`chunked/part-${idx}.bin`),
+      },
+      body: makeChunkedBody(300 * 1024, 0x50 + idx),
+    }).then(r => r.status)))
+    assert.deepEqual(chunkedUploads, [201, 201], 'concurrent 300KB chunked uploads must both succeed within 1MB quota')
+    const chunkedOverQuota = await fetch(base + `/admin/api/kb/spaces/${chunkSpace.id}/documents`, {
+      method: 'POST',
+      duplex: 'half',
+      headers: {
+        cookie: sysCookie,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('chunked/too-big.bin'),
+      },
+      body: makeChunkedBody(500 * 1024, 0x55),
+    })
+    assert.equal(chunkedOverQuota.status, 413, 'chunked upload exceeding remaining space quota must still fail with 413')
+    await chunkedOverQuota.text()
+    // S5-3: GC overlapping with same-hash re-upload must not delete the newly committed blob file.
+    const gcSpace = (await callAs(sysCookie, 'POST', '/admin/api/kb/spaces', { name: 'GcRace', slug: 'gc-race', syncPolicy: 'auto' })).body
+    const gcPayload = Buffer.from('gc-reupload-race-content-2026')
+    const gcDigest = sha256Hex(gcPayload)
+    const gcFirst = await fetch(base + `/admin/api/kb/spaces/${gcSpace.id}/documents`, {
+      method: 'POST',
+      headers: { cookie: sysCookie, 'content-type': 'application/octet-stream', 'X-KB-Rel-Path': encodeURIComponent('gc/item.txt') },
+      body: gcPayload,
+    })
+    assert.equal(gcFirst.status, 201)
+    const gcDoc = await gcFirst.json()
+    assert.equal((await callAs(sysCookie, 'DELETE', `/admin/api/kb/documents/${gcDoc.id}`)).status, 200)
+    await db.run('DELETE FROM kb_document_versions WHERE tenant_id = $1 AND document_id = $2', [tenantId, gcDoc.id])
+    await db.run('DELETE FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, gcDoc.id])
+    await db.run('UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3', [Date.now() - 2 * 3_600_000, tenantId, gcDigest])
+    const gcStore = createKnowledgeStore(app.store, cfg, createSealer(secret))
+    const [, gcReupload] = await Promise.all([
+      gcStore.runRetention({ blobGraceMs: 60_000 }),
+      fetch(base + `/admin/api/kb/spaces/${gcSpace.id}/documents`, {
+        method: 'POST',
+        headers: { cookie: sysCookie, 'content-type': 'application/octet-stream', 'X-KB-Rel-Path': encodeURIComponent('gc/item-reborn.txt') },
+        body: gcPayload,
+      }),
+    ])
+    assert.equal(gcReupload.status, 201)
+    const gcReborn = await gcReupload.json()
+    const gcDownload = await fetch(base + `/admin/api/kb/documents/${gcReborn.id}/download`, { headers: { cookie: sysCookie } })
+    assert.equal(gcDownload.status, 200, 're-uploaded blob must survive concurrent GC')
+    assert.deepEqual(Buffer.from(await gcDownload.arrayBuffer()), gcPayload)
+    assert.equal(existsSync(gcStore.blobPath(gcDigest)), true)
     assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 20 * 1024 * 1024 })).status, 403)
     assert.equal((await callAs(secCookie, 'GET', '/admin/api/audit')).status, 403)
     assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${peerB.id}`, { role: 'admin' })).body.error, 'admin_role_disabled_in_three_admin_mode')

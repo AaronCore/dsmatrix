@@ -22,6 +22,7 @@
  */
 
 import { Readable } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import type { ServerResponse } from 'node:http'
 import { mergeProfiles } from '@dsmatrix/protocol'
 import type { Auth } from './auth.ts'
@@ -44,7 +45,7 @@ function openAiError(res: ServerResponse, status: number, type: string, message:
   res.end(JSON.stringify({ error: { message, type, code: type, ...extra } }))
 }
 
-function createIdleTimer(abort: AbortController, idleTimeoutMs: number): {
+export function createIdleTimer(abort: AbortController, idleTimeoutMs: number): {
   arm(): void
   disarm(): void
   dispose(): void
@@ -284,10 +285,18 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         await refuse(502, 'no_upstream', 'No model service is configured for "' + model + '". Ask your organisation to add it to the model catalog.')
         return
       }
-      // Ask streamed chat for a final usage chunk, so tokens can be counted.
+      // Force streamed chat to emit a final usage chunk regardless of client stream_options.
       const outgoing: Record<string, unknown> = { ...body, model: entry?.upstreamModel ?? model }
-      if (path === 'chat/completions' && stream && body.stream_options === undefined) outgoing['stream_options'] = { include_usage: true }
-      const forwarded = entry === undefined && fallbackFrom === null && outgoing['stream_options'] === undefined ? text : JSON.stringify(outgoing)
+      let rewroteStreamOptions = false
+      if (path === 'chat/completions' && stream) {
+        const rawOptions = body.stream_options
+        const baseOptions = rawOptions !== null && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+          ? (rawOptions as Record<string, unknown>)
+          : {}
+        outgoing['stream_options'] = { ...baseOptions, include_usage: true }
+        rewroteStreamOptions = true
+      }
+      const forwarded = entry === undefined && fallbackFrom === null && !rewroteStreamOptions ? text : JSON.stringify(outgoing)
       const record = { ...base, model, fallbackFrom, upstreamId }
 
       const abort = new AbortController()
@@ -323,6 +332,51 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const TAIL_LIMIT_BYTES = 24_000
       const tailChunks: Buffer[] = []
       let tailBytes = 0
+      let streamedBytes = 0
+      let streamedTextBytes = 0
+      const isEventStream = stream && type.includes('event-stream')
+      const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
+      let sseLineBuf = ''
+      const accumulateSseDataLine = (rawLine: string): void => {
+        const line = rawLine.trim()
+        if (!line.startsWith('data:')) return
+        const payload = line.slice(5).trim()
+        if (payload === '' || payload === '[DONE]') return
+        try {
+          const parsed = JSON.parse(payload) as {
+            delta?: unknown
+            choices?: Array<{
+              text?: unknown
+              delta?: {
+                content?: unknown
+                reasoning_content?: unknown
+                tool_calls?: Array<{ function?: { arguments?: unknown } }>
+              }
+            }>
+          }
+          if (typeof parsed.delta === 'string') {
+            streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
+          }
+          if (Array.isArray(parsed.choices)) {
+            for (const choice of parsed.choices) {
+              if (typeof choice.text === 'string') streamedTextBytes += Buffer.byteLength(choice.text, 'utf8')
+              const delta = choice.delta
+              if (delta === undefined) continue
+              if (typeof delta.content === 'string') streamedTextBytes += Buffer.byteLength(delta.content, 'utf8')
+              if (typeof delta.reasoning_content === 'string') streamedTextBytes += Buffer.byteLength(delta.reasoning_content, 'utf8')
+              if (Array.isArray(delta.tool_calls)) {
+                for (const call of delta.tool_calls) {
+                  if (typeof call.function?.arguments === 'string') {
+                    streamedTextBytes += Buffer.byteLength(call.function.arguments, 'utf8')
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore partial or non-JSON SSE lines.
+        }
+      }
       let ttftMs: number | null = null
       let cut = false
       if (upstream.body !== null) {
@@ -349,6 +403,17 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             const chunk = next.value as Uint8Array
             ttftMs ??= Date.now() - startedAt
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            streamedBytes += buf.length
+            if (sseDecoder !== undefined) {
+              sseLineBuf += sseDecoder.write(buf)
+              let nl = sseLineBuf.indexOf('\n')
+              while (nl >= 0) {
+                accumulateSseDataLine(sseLineBuf.slice(0, nl))
+                sseLineBuf = sseLineBuf.slice(nl + 1)
+                nl = sseLineBuf.indexOf('\n')
+              }
+              if (sseLineBuf.length > 65_536) sseLineBuf = ''
+            }
             tailChunks.push(buf)
             tailBytes += buf.length
             while (tailChunks.length > 1 && tailBytes - (tailChunks[0]?.length ?? 0) >= TAIL_LIMIT_BYTES) {
@@ -371,12 +436,34 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       } else {
         idle.dispose()
       }
+      if (sseDecoder !== undefined) {
+        sseLineBuf += sseDecoder.end()
+        let nl = sseLineBuf.indexOf('\n')
+        while (nl >= 0) {
+          accumulateSseDataLine(sseLineBuf.slice(0, nl))
+          sseLineBuf = sseLineBuf.slice(nl + 1)
+          nl = sseLineBuf.indexOf('\n')
+        }
+        if (sseLineBuf.length > 0) accumulateSseDataLine(sseLineBuf)
+      }
       const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
       const tail = (joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail).toString('utf8')
       const reply = readReply(tail, type)
-      const tokens = tokensFrom(reply.usage)
       const interrupted = cut && !reply.done
+      let tokens = tokensFrom(reply.usage)
+      if (stream && upstream.ok && reply.usage === undefined && (streamedTextBytes > 0 || (interrupted && streamedBytes > 0))) {
+        const estimatedOutput = streamedTextBytes > 0
+          ? Math.max(1, Math.ceil(streamedTextBytes / 4))
+          : Math.max(1, Math.ceil(streamedBytes / 16))
+        tokens = {
+          input: Math.max(1, Math.ceil(Buffer.byteLength(text, 'utf8') / 4)),
+          cacheRead: 0,
+          output: estimatedOutput,
+          reasoning: 0,
+        }
+      }
       const ok = upstream.ok && !interrupted
+      const countUsage = ok || (interrupted && tokens.input + tokens.cacheRead + tokens.output > 0)
       const failureReason = idle.hasTimedOut() ? 'upstream_timeout' : interrupted ? 'stream_interrupted' : reply.error ?? 'upstream_' + String(upstream.status)
       await recorded({
         ...record, status: ok ? 'ok' : 'error', httpStatus: upstream.status, error: ok ? null : failureReason,
@@ -386,7 +473,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
         }),
         ttftMs: stream ? ttftMs : null, durationMs: Date.now() - startedAt,
-      }, ok ? { userId: found.id, promptTokens: tokens.input + tokens.cacheRead, completionTokens: tokens.output } : undefined)
+      }, countUsage ? { userId: found.id, promptTokens: tokens.input + tokens.cacheRead, completionTokens: tokens.output } : undefined)
       // Ended only after the request is recorded, so the next request already sees it against the limits.
       if (!ctx.res.writableEnded) ctx.res.end()
     }

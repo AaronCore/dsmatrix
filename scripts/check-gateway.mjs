@@ -51,11 +51,14 @@ const upstream = createServer((req, res) => {
     if (json.stream === true) {
       const content = json.messages?.[0]?.content
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      if (content === 'disconnect-after-done' || content === 'disconnect-before-done') {
+      if (content === 'disconnect-after-done' || content === 'disconnect-before-done' || content === 'disconnect-after-usage-before-done') {
         if (content === 'disconnect-after-done') {
           res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\n')
           res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 1 } }) + '\n\n')
           res.write('data: [DONE]\n\n')
+        } else if (content === 'disconnect-after-usage-before-done') {
+          res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'complete-text' }, finish_reason: 'stop' }] }) + '\n\n')
+          res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 80 } }) + '\n\n')
         } else {
           res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'half' } }] }) + '\n\n')
         }
@@ -66,7 +69,9 @@ const upstream = createServer((req, res) => {
       }
       res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'he' } }] }) + '\n\n')
       res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'llo' } }] }) + '\n\n')
-      res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 2 } }) + '\n\n')
+      if (json.stream_options?.include_usage === true) {
+        res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 2 } }) + '\n\n')
+      }
       res.end('data: [DONE]\n\n')
       return
     }
@@ -371,7 +376,52 @@ try {
     const beforeDone = await waitForNewRequest()
     assert.equal(beforeDone.status, 'error')
     assert.equal(beforeDone.error, 'stream_interrupted')
-    console.log('✓ streamed completions record ok when client disconnects after [DONE], and stream_interrupted before [DONE]')
+    assert.ok(beforeDone.input_tokens + beforeDone.output_tokens > 0, 'S3-1: early abort before usage still records conservative token estimate')
+    assert.equal(beforeDone.output_tokens, 1, 'SSE fallback estimates output from delta content bytes, not full SSE JSON framing')
+
+    // S3-1: client passing stream_options.include_usage=false is overridden to true, and abort before [DONE] after usage counts against quota.
+    const includeUsageFalseRes = await llm(key, 'chat/completions', {
+      model: 'deepseek-chat', stream: true, stream_options: { include_usage: false },
+      messages: [{ role: 'user', content: 'force-usage' }],
+    })
+    assert.equal(includeUsageFalseRes.status, 200)
+    await includeUsageFalseRes.text()
+    assert.equal(seen.at(-1).body.stream_options?.include_usage, true, 'S3-1: proxy must force include_usage: true')
+    const forcedUsageRow = await waitForNewRequest()
+    assert.equal(forcedUsageRow.input_tokens, 7)
+    assert.equal(forcedUsageRow.output_tokens, 2)
+
+    const usedBeforeInterrupt = (await admin('GET', '/admin/api/usage/summary')).body.totals.tokens
+    const tokenQuota = (await admin('POST', '/admin/api/quotas', { scopeType: 'user', scopeId: person.id, period: 'day', metric: 'tokens', amount: usedBeforeInterrupt + 100, action: 'block' })).body
+    const ac2 = new AbortController()
+    const interruptedUsageRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', stream: true, messages: [{ role: 'user', content: 'disconnect-after-usage-before-done' }] }),
+      signal: ac2.signal,
+    })
+    assert.equal(interruptedUsageRes.status, 200)
+    const r2 = interruptedUsageRes.body.getReader()
+    const d2 = new TextDecoder()
+    let buf2 = ''
+    try {
+      while (true) {
+        const { done, value } = await r2.read()
+        if (done) break
+        buf2 += d2.decode(value, { stream: true })
+        if (buf2.includes('"completion_tokens":80')) { ac2.abort(); break }
+      }
+    } catch (error) {
+      if (!ac2.signal.aborted) throw error
+    }
+    const interruptedUsageRow = await waitForNewRequest()
+    assert.equal(interruptedUsageRow.error, 'stream_interrupted')
+    assert.equal(interruptedUsageRow.input_tokens, 120)
+    assert.equal(interruptedUsageRow.output_tokens, 80)
+    const blockedAfterInterrupt = await llm(key, 'chat/completions', { model: 'deepseek-chat', messages: [{ role: 'user', content: 'should-block' }] })
+    assert.equal(blockedAfterInterrupt.status, 429, 'S3-1: stream_interrupted tokens must count against token quota')
+    await admin('DELETE', '/admin/api/quotas/' + tokenQuota.id)
+    console.log('✓ streamed completions force include_usage: true and count stream_interrupted/early-abort tokens against quota (S3-1)')
   }
 
   // FIX-004: disabling a catalog model bumps revision, filters it out of desired-state, and rejects calls with 400 + Chinese reason (never 403 AUTH).
@@ -667,7 +717,7 @@ try {
         const res = await fetch(idleBase + path, { method, headers: { cookie: idleCookie, ...body !== undefined && { 'content-type': 'application/json' } }, ...body !== undefined && { body: JSON.stringify(body) } })
         return { status: res.status, body: await res.json() }
       }
-      await idleAdmin('POST', '/admin/api/users', { name: 'Bob', email: 'bob@acme.example' })
+      const bob = (await idleAdmin('POST', '/admin/api/users', { name: 'Bob', email: 'bob@acme.example' })).body
       await idleAdmin('PUT', '/admin/api/catalog/models/deepseek-chat', { name: 'DeepSeek Chat', upstreamId: 'default', upstreamModel: 'deepseek-chat', prices: { input: null, output: null } })
       const idleProfile = (await idleAdmin('POST', '/admin/api/profiles', { name: 'Idle Profile', spec: {
         models: { providers: { company: { api: 'openai-completions', baseURL: idleBase + '/llm/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat' }] } } },
@@ -703,6 +753,14 @@ try {
       assert.match(partialText, /"partial"/)
       const midStreamRow = (await idleAdmin('GET', '/admin/api/usage/requests?limit=1')).body[0]
       assert.deepEqual([midStreamRow.status, midStreamRow.error], ['error', 'upstream_timeout'])
+      assert.equal(midStreamRow.output_tokens, 2, 'mid-stream timeout estimates output tokens from delta text ("partial")')
+      const midTimeoutQuota = (await idleAdmin('POST', '/admin/api/quotas', {
+        scopeType: 'user', scopeId: bob.id, period: 'day', metric: 'tokens',
+        amount: Math.max(1, midStreamRow.input_tokens + midStreamRow.output_tokens), action: 'block',
+      })).body
+      const blockedAfterTimeout = await bobLlm('should-block-after-timeout')
+      assert.equal(blockedAfterTimeout.status, 429, 'upstream_timeout tokens must count against token quota')
+      await idleAdmin('DELETE', '/admin/api/quotas/' + midTimeoutQuota.id)
 
       // Concurrency slot (maxConcurrent=1) was released after timeouts; trickle stream total > idleTimeout succeeds because each chunk rearms the timer.
       const trickleRes = await bobLlm('slow-trickle')

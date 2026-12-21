@@ -165,11 +165,22 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     const everyone = managedActive > 0 && result.users.disable.length >= managedActive
     if (result.users.disable.length > limit || everyone) result.blocked = { disabling: result.users.disable.length, managedActive, limit }
     if (result.users.disable.length > 0) {
-      const admins = await db.all<{ id: string; status: string }>("SELECT id, status FROM users WHERE tenant_id = $1 AND role = 'admin'", [tenantId])
+      const tenantRow = await db.get<{ three_admin_mode: number }>('SELECT three_admin_mode FROM tenants WHERE id = $1', [tenantId])
+      const three = Number(tenantRow?.three_admin_mode ?? 0) !== 0
+      const admins = await db.all<{ id: string; role: string; status: string }>("SELECT id, role, status FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin')", [tenantId])
       const disabling = new Set(result.users.disable.map(person => person.id))
       const enabling = new Set(result.users.enable.map(person => person.id))
-      result.removesLastAdmin = admins.some(admin => admin.status === 'active')
-        && !admins.some(admin => (admin.status === 'active' && !disabling.has(admin.id)) || enabling.has(admin.id))
+      if (three) {
+        const removesLastOf = (role: 'sysadmin' | 'secadmin'): boolean => {
+          const group = admins.filter(admin => admin.role === role)
+          return group.some(admin => admin.status === 'active')
+            && !group.some(admin => (admin.status === 'active' && !disabling.has(admin.id)) || enabling.has(admin.id))
+        }
+        result.removesLastAdmin = removesLastOf('sysadmin') || removesLastOf('secadmin')
+      } else {
+        result.removesLastAdmin = admins.some(admin => admin.status === 'active')
+          && !admins.some(admin => (admin.status === 'active' && !disabling.has(admin.id)) || enabling.has(admin.id))
+      }
     }
     return result
   }
