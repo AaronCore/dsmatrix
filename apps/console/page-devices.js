@@ -111,7 +111,7 @@ export function deviceDrawer(ctx, device, revision) {
     title: device.hostname || t('未命名设备'),
     drawer: true,
     build: (close) => {
-      const revoke = device.status === 'active' && ctx.canWrite()
+      const revoke = device.status === 'active' && ctx.canManageSecurity()
         ? button(t('吊销设备'), { kind: 'danger-outline', onclick: async () => {
           if (!await confirmAction({ title: tf('吊销「{name}」？', { name: device.hostname || t('该设备') }), text: t('该设备将在下次联网时清除组织凭据与配置并退出登录。员工重新登录后将作为新设备接入'), confirmLabel: t('吊销') })) return
           await busy(revoke, async () => { await api('POST', '/admin/api/devices/' + device.id + '/revoke'); toast(t('已吊销')); close(true); ctx.refresh() })

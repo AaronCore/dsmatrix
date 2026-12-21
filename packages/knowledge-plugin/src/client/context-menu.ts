@@ -1,6 +1,22 @@
-import { normalizePosixPath } from '../shared/types.ts'
+import { canMaintainKnowledgePath, normalizePosixPath, type KnowledgeSpaceState } from '../shared/types.ts'
 import { resolveSessionWorkspace, safeGetClientService, type KnowledgeClientStore } from './store.ts'
 import type { KnowledgeClientContext, TranslateFn } from './types.ts'
+
+export function resolveShareTargetPath(
+  space: Pick<KnowledgeSpaceState, 'permission' | 'maintainPrefixes'>,
+  fileName: string,
+  knownFilePaths?: ReadonlySet<string>,
+): string {
+  const defaultPath = `shared/${fileName}`
+  if (canMaintainKnowledgePath(space, defaultPath) && knownFilePaths?.has('shared') !== true) return defaultPath
+  const firstDirPrefix = (space.maintainPrefixes ?? [])
+    .map(prefix => normalizePosixPath(prefix).replace(/^\/+|\/+$/g, ''))
+    .find(prefix => prefix !== '' && knownFilePaths?.has(prefix.toLowerCase()) !== true)
+  if (firstDirPrefix !== undefined && canMaintainKnowledgePath(space, `${firstDirPrefix}/${fileName}`)) {
+    return `${firstDirPrefix}/${fileName}`
+  }
+  return defaultPath
+}
 
 function collapsePosixSegments(input: string): string {
   const isDrive = /^[A-Za-z]:\//.test(input)
@@ -60,11 +76,19 @@ export function registerShareContextMenu(
         run: async () => {
           const remote = ctx.remote.knowledge
           if (remote === undefined) return
+          let knownFilePaths: ReadonlySet<string> | undefined
+          if (!canMaintainKnowledgePath(space, `shared/${fileName}`) && (space.maintainPrefixes?.length ?? 0) > 0) {
+            const listed = await remote.listSpaceDocuments(space.id)
+            if (listed.ok) {
+              knownFilePaths = new Set(listed.value.map(doc => normalizePosixPath(doc.relPath).toLowerCase()))
+            }
+          }
+          const targetRelPath = resolveShareTargetPath(space, fileName, knownFilePaths)
           const res = await remote.submitDocumentFromSession(
             target.sessionId,
             target.path,
             space.id,
-            `shared/${fileName}`,
+            targetRelPath,
             fileName,
             undefined,
           )

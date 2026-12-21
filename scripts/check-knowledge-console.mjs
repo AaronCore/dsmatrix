@@ -69,7 +69,7 @@ app.whenReady().then(() => {
   await page.locator('.shell').waitFor()
 
   // Navigate to Knowledge Base
-  await page.locator('nav a[href="#/knowledge"]').click()
+  await page.locator('aside.sidebar nav a[href="#/knowledge"]').click()
   await page.getByRole('heading', { name: /知识库|Knowledge base/ }).waitFor()
 
   // Create space via UI (verify auto-generated slug from Chinese name, then manual override)
@@ -194,7 +194,7 @@ app.whenReady().then(() => {
   })
   await page.locator(`a[href="#/knowledge/${spaceId}/permissions"]`).click()
   await page.locator('.org-picker').first().waitFor()
-  await page.locator('.org-picker').nth(1).locator('.org-picker-row.root').click()
+  await page.locator('section.panel', { hasText: /访问权限|Access permissions/ }).locator('.org-picker-row.root').click()
   await page.getByRole('button', { name: /保存权限设置|Save permissions/ }).click()
   await page.getByText(/已保存权限设置|Permissions saved/).waitFor()
 
@@ -240,13 +240,78 @@ app.whenReady().then(() => {
     })
   }, spaceId)
 
-  // Verify overview & audit pages load cleanly
+  // Verify overview, volume free metric, single-file permission dialog, distribution governance panels & audit pages
+  await page.locator('aside.sidebar nav a[href="#/knowledge"]').click()
+  await page.locator('.kb-quota-strip').getByText(/挂载卷余量|Volume free/).waitFor()
+  await page.locator('aside.sidebar nav a[href="#/devices"]').click()
+  await page.locator('.tabs a[href="#/distribution"]').click()
+  await page.locator('section.panel .panel-head h2', { hasText: /三员分立治理模式|Three-admin separation mode/ }).waitFor()
+  await page.locator('section.panel .panel-head h2', { hasText: /知识库委派治理策略|Knowledge delegation policy/ }).waitFor()
   await page.locator('nav a[href="#/overview"]').click()
-  await page.getByText(/知识库|Knowledge base/).first().waitFor()
+  await page.locator('main.content').getByRole('heading', { level: 1, name: /概览|Overview/ }).waitFor()
   await page.locator('nav a[href="#/audit"]').click()
-  await page.getByText(/创建了知识空间|Created a knowledge space/).first().waitFor()
+  await page.locator('main.content tbody tr', { hasText: /创建了知识空间|Created a knowledge space/ }).waitFor()
 
-  // Verify auditor sees read-only permissions view (no org-picker, no save/upload button)
+  // Verify scoped space manager login only sees Knowledge base nav item
+  const mgrLoginStatus = await page.evaluate(async (sid) => {
+    const uRes = await fetch('/admin/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'SpaceMgr', email: 'mgr@kb.e2e', role: 'member' }),
+    })
+    const mgr = await uRes.json()
+    const dept = await (await fetch('/admin/api/departments', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'AuditDept' }),
+    })).json()
+    const users = await (await fetch('/admin/api/users', { credentials: 'same-origin' })).json()
+    const audUser = users.find(u => u.email === 'aud@kb.e2e')
+    if (audUser) {
+      await fetch(`/admin/api/users/${audUser.id}`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ departmentId: dept.id }),
+      })
+    }
+    await fetch(`/admin/api/kb/spaces/${sid}/permissions`, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        pathPrefix: '',
+        permissions: [
+          { targetType: 'user', targetId: mgr.id, permission: 'manage', pathPrefix: '' },
+          { targetType: 'department', targetId: dept.id, permission: 'manage', pathPrefix: '' },
+        ],
+      }),
+    })
+    const loginRes = await fetch('/admin/api/login/dev', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mgr@kb.e2e' }),
+    })
+    return loginRes.status
+  }, spaceId)
+  assert.equal(mgrLoginStatus, 200, 'delegated space manager login should succeed')
+  await page.goto(`${base}/console/#/overview`)
+  await page.reload()
+  await page.waitForURL(/#\/knowledge/)
+  await page.getByText(/知识库管理员|KB manager/).waitFor()
+  assert.equal(await page.locator('aside.sidebar nav a').count(), 1, 'scoped manager only sees knowledge base nav')
+  assert.equal(await page.locator('aside.sidebar nav a[href="#/knowledge"]').count(), 1)
+  await page.goto(`${base}/console/#/knowledge/${spaceId}/documents`)
+  await page.locator('tbody tr', { hasText: 'guide.pdf' }).getByRole('button', { name: /操作|actions/i }).click()
+  await page.getByRole('menuitem', { name: /文档权限|Document permissions/ }).click()
+  await page.locator('dialog[open]').waitFor()
+  await page.locator('dialog[open]').getByRole('button', { name: /保存|Save/ }).click()
+  await page.getByText(/已保存文件权限|File permissions saved/).waitFor()
+
+  // Verify auditor sees read-only permissions view even if inheriting space manage via department
   const audStatus = await page.evaluate(async () => {
     const res = await fetch('/admin/api/login/dev', {
       method: 'POST',
@@ -259,8 +324,9 @@ app.whenReady().then(() => {
   assert.equal(audStatus, 200, 'auditor login should succeed')
   await page.goto(`${base}/console/#/knowledge/${spaceId}/permissions`)
   await page.reload()
-  await page.getByText(/访问与维护权限|Permissions/).first().waitFor()
+  await page.locator('.tabs a[aria-current="page"]', { hasText: /访问与维护权限|Permissions/ }).waitFor()
   assert.equal(await page.locator('.org-picker').count(), 0, 'auditor must not see interactive orgTreePicker')
+  assert.equal(await page.getByRole('button', { name: /保存权限设置|Save permissions/ }).count(), 0, 'auditor must not see save permissions button')
 
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.map(String).join('; ')}`)
   console.log('✓ enterprise knowledge base console E2E passed (filechooser, PDF/PNG/MD/CSV/HTML preview, XSS guard, orgTree save, profile 409 name, auditor read-only, overview, audit)')

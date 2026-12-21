@@ -6,7 +6,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises'
+import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import { Transform } from 'node:stream'
@@ -43,6 +43,73 @@ function hasControlChar(value: string): boolean {
   return false
 }
 
+export type KbAccessPermission = 'read' | 'maintain' | 'manage'
+
+export function permRank(permission: KbAccessPermission): number {
+  if (permission === 'manage') return 3
+  if (permission === 'maintain') return 2
+  return 1
+}
+
+export interface KbStorageVolumeInfo {
+  path: string
+  totalBytes: number
+  freeBytes: number
+  usedBytes: number
+  warning: boolean
+}
+
+export interface BlobStorage {
+  ensureRoot(): Promise<void>
+  blobPath(digest: string): string
+  statVolume(): Promise<KbStorageVolumeInfo | undefined>
+}
+
+function createLocalBlobStorage(rootBase: string, tenantRoot: string): BlobStorage {
+  function blobPath(digest: string): string {
+    if (!SHA256_RE.test(digest)) throw new HttpError(400, 'invalid_sha256', 'invalid blob sha256')
+    return join(tenantRoot, digest.slice(0, 2), digest + '.bin')
+  }
+
+  async function ensureRoot(): Promise<void> {
+    try {
+      await mkdir(tenantRoot, { recursive: true, mode: 0o700 })
+    } catch (error) {
+      if (isStorageWriteError(error)) {
+        console.error('[kb] knowledge storage directory is not writable (' + tenantRoot + '): ' + (error.code ?? error.message) + '; verify DSMATRIX_KNOWLEDGE_DIR and directory permissions')
+        throw new HttpError(500, 'kb_storage_unwritable', 'knowledge storage directory is not writable')
+      }
+      throw error
+    }
+  }
+
+  async function statVolume(): Promise<KbStorageVolumeInfo | undefined> {
+    const candidates = [tenantRoot, rootBase]
+    for (const target of candidates) {
+      try {
+        const fsInfo = await statfs(target)
+        const bsize = Number(fsInfo.bsize)
+        const totalBytes = Math.max(0, Math.floor(Number(fsInfo.blocks) * bsize))
+        const freeBytes = Math.max(0, Math.floor(Number(fsInfo.bavail) * bsize))
+        const usedBytes = Math.max(0, totalBytes - freeBytes)
+        const threshold = Math.max(1024 ** 3, Math.floor(totalBytes * 0.1))
+        return {
+          path: target,
+          totalBytes,
+          freeBytes,
+          usedBytes,
+          warning: totalBytes > 0 && freeBytes < threshold,
+        }
+      } catch {
+        continue
+      }
+    }
+    return undefined
+  }
+
+  return { ensureRoot, blobPath, statVolume }
+}
+
 export interface KbSpaceRow {
   id: string
   tenant_id: string
@@ -51,6 +118,8 @@ export interface KbSpaceRow {
   description: string | null
   sync_policy: 'auto' | 'optional'
   allow_contributions: number
+  quota_bytes: number | null
+  retention_days: number | null
   manifest_revision: number
   manifest_hash: string
   created_by: string | null
@@ -66,7 +135,7 @@ export interface KbPermissionRow {
   space_id: string
   target_type: 'tenant' | 'department' | 'user'
   target_id: string
-  permission: 'read' | 'maintain'
+  permission: KbAccessPermission
   created_by: string | null
   created_at: number
   path_prefix: string
@@ -127,7 +196,7 @@ export interface KbSubmissionRow {
 export interface KbPermissionInput {
   targetType: 'tenant' | 'department' | 'user'
   targetId: string
-  permission: 'read' | 'maintain'
+  permission: KbAccessPermission
   pathPrefix?: string
 }
 
@@ -136,8 +205,9 @@ export interface KnowledgeAccess {
   maintainPrefixes: string[]
   effectiveSyncMode: 'auto' | 'optional'
   hasFolderRules: boolean
-  permission?: 'read' | 'maintain'
-  sources: Array<{ kind: 'space' | 'folder' | 'profile'; targetType?: string; targetId?: string; profileId?: string; profileName?: string; pathPrefix: string; permission: 'read' | 'maintain' }>
+  canManage: boolean
+  permission?: KbAccessPermission
+  sources: Array<{ kind: 'space' | 'folder' | 'file' | 'profile'; targetType?: string; targetId?: string; profileId?: string; profileName?: string; pathPrefix: string; permission: KbAccessPermission }>
 }
 
 export interface KbQuotaInfo {
@@ -148,6 +218,7 @@ export interface KbQuotaInfo {
   defaultQuotaBytes: number
   defaultMaxFileBytes: number
   blobCount: number
+  storageVolume?: KbStorageVolumeInfo
 }
 
 export interface KbSpaceAdminView {
@@ -157,6 +228,8 @@ export interface KbSpaceAdminView {
   description: string | null
   syncPolicy: 'auto' | 'optional'
   allowContributions: boolean
+  quotaBytes: number | null
+  retentionDays: number | null
   manifestRevision: number
   manifestHash: string
   fileCount: number
@@ -508,6 +581,12 @@ async function lockSlug(tx: Db, tenantId: string, slug: string): Promise<void> {
   }
 }
 
+async function lockCreatorSpaces(tx: Db, tenantId: string, userId: string): Promise<void> {
+  if (tx.engine === 'postgres') {
+    await tx.get("SELECT pg_advisory_xact_lock(hashtext('dsmatrix:kb-creator:' || $1 || ':' || $2))", [tenantId, userId])
+  }
+}
+
 function isUniqueConstraintError(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false
   const code = (error as { code?: unknown }).code
@@ -534,24 +613,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     throw new Error('knowledge storage directory escapes configured root')
   }
 
-  function blobPath(digest: string): string {
-    if (!SHA256_RE.test(digest)) throw new HttpError(400, 'invalid_sha256', 'invalid blob sha256')
-    return join(tenantRoot, digest.slice(0, 2), digest + '.bin')
-  }
+  const storage = createLocalBlobStorage(rootBase, tenantRoot)
+  const blobPath = storage.blobPath
 
   function storageUnwritableError(error: NodeJS.ErrnoException): HttpError {
     console.error('[kb] knowledge storage directory is not writable (' + tenantRoot + '): ' + (error.code ?? error.message) + '; verify DSMATRIX_KNOWLEDGE_DIR and directory permissions')
     return new HttpError(500, 'kb_storage_unwritable', 'knowledge storage directory is not writable')
   }
 
-  async function ensureTenantRoot(): Promise<void> {
-    try {
-      await mkdir(tenantRoot, { recursive: true, mode: 0o700 })
-    } catch (error) {
-      if (isStorageWriteError(error)) throw storageUnwritableError(error)
-      throw error
-    }
-  }
+  const ensureTenantRoot = storage.ensureRoot
 
   async function tenantLimits(): Promise<{ quotaBytes: number; maxFileBytes: number }> {
     const tenant = await store.tenant()
@@ -617,7 +687,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function quotaInfo(): Promise<KbQuotaInfo> {
-    const [limits, physical, logicalRow] = await Promise.all([
+    const [limits, physical, logicalRow, storageVolume] = await Promise.all([
       tenantLimits(),
       physicalUsedBytes(),
       db.get<{ total: number }>(
@@ -627,6 +697,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
          WHERE d.tenant_id = $1 AND d.deleted_at IS NULL AND s.archived_at IS NULL`,
         [tenantId],
       ),
+      storage.statVolume(),
     ])
     return {
       physicalUsedBytes: physical.used,
@@ -636,6 +707,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       defaultQuotaBytes: config.knowledgeDefaultQuotaBytes,
       defaultMaxFileBytes: config.knowledgeMaxFileBytes,
       blobCount: physical.count,
+      ...(storageVolume !== undefined ? { storageVolume } : {}),
     }
   }
 
@@ -874,7 +946,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const spacePerms = permsBySpace.get(space.id) ?? []
       for (const perm of spacePerms) {
         const prefix = normalizeFolderPrefix(perm.path_prefix ?? '')
-        if (perm.permission === 'maintain') maintain.push(prefix)
+        if (perm.permission === 'maintain' || perm.permission === 'manage') maintain.push(prefix)
         read.push(prefix)
       }
       const profilePrefixes = profileRefs.get(space.id) ?? []
@@ -970,7 +1042,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return access
   }
 
-  async function listSpacesAdmin(includeArchived = true): Promise<KbSpaceAdminView[]> {
+  async function listSpacesAdmin(includeArchived = true, filterSpaceIds?: ReadonlySet<string>): Promise<KbSpaceAdminView[]> {
     const [spaces, perms, users, departments, profileMap, statsRows] = await Promise.all([
       db.all<KbSpaceRow>(
         includeArchived
@@ -987,6 +1059,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         [tenantId],
       ),
     ])
+    const scopedSpaces = filterSpaceIds === undefined ? spaces : spaces.filter(s => filterSpaceIds.has(s.id))
     const activeUsers = users.filter(u => u.status === 'active')
     const childrenByParent = new Map<string, string[]>()
     for (const dep of departments) {
@@ -1019,7 +1092,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       list.push(perm)
       permsBySpace.set(perm.space_id, list)
     }
-    return spaces.map((space) => {
+    return scopedSpaces.map((space) => {
       const stats = statsBySpace.get(space.id) ?? { count: 0, bytes: 0 }
       const spacePerms = permsBySpace.get(space.id) ?? []
       const profileEntries = profileMap.get(space.id) ?? []
@@ -1052,6 +1125,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         description: space.description,
         syncPolicy: space.sync_policy,
         allowContributions: Number(space.allow_contributions) !== 0,
+        quotaBytes: space.quota_bytes === null || space.quota_bytes === undefined ? null : Number(space.quota_bytes),
+        retentionDays: space.retention_days === null || space.retention_days === undefined ? null : Number(space.retention_days),
         manifestRevision: Number(space.manifest_revision),
         manifestHash: space.manifest_hash,
         fileCount: stats.count,
@@ -1091,7 +1166,63 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return assertSpaceActiveForWrite(db, spaceId)
   }
 
-  async function createSpace(input: { slug: unknown; name: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown }, actorId: string): Promise<KbSpaceRow> {
+  function parseSpaceQuotaBytes(raw: unknown): number | null {
+    if (raw === null || raw === undefined || raw === '') return null
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1024 * 1024 || raw > 100 * 1024 * 1024 * 1024 * 1024) {
+      throw new HttpError(400, 'invalid_kb_space_quota', 'space quotaBytes must be null or between 1 MB and 100 TB')
+    }
+    return raw
+  }
+
+  function parseRetentionDays(raw: unknown): number | null {
+    if (raw === null || raw === undefined || raw === '' || raw === 0) return null
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 3650) {
+      throw new HttpError(400, 'invalid_kb_retention_days', 'retentionDays must be null, 0, or an integer between 1 and 3650')
+    }
+    return raw
+  }
+
+  async function managedSpaceIds(person: User): Promise<Set<string>> {
+    if (person.status !== 'active') return new Set()
+    const [perms, chain] = await Promise.all([
+      db.all<{ space_id: string; target_type: string; target_id: string }>(
+        "SELECT space_id, target_type, target_id FROM kb_permissions WHERE tenant_id = $1 AND permission = 'manage'",
+        [tenantId],
+      ),
+      store.departmentChain(person.department_id),
+    ])
+    const deptSet = new Set(chain)
+    const out = new Set<string>()
+    for (const perm of perms) {
+      if ((perm.target_type === 'user' && perm.target_id === person.id)
+        || (perm.target_type === 'department' && deptSet.has(perm.target_id))) {
+        out.add(perm.space_id)
+      }
+    }
+    return out
+  }
+
+  async function countActiveSpacesCreatedBy(userId: string, conn: Db = db): Promise<number> {
+    const row = await conn.get<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM kb_spaces WHERE tenant_id = $1 AND created_by = $2 AND archived_at IS NULL',
+      [tenantId, userId],
+    )
+    return Number(row?.cnt ?? 0)
+  }
+
+  async function createSpace(
+    input: {
+      slug: unknown
+      name: unknown
+      description?: unknown
+      syncPolicy?: unknown
+      allowContributions?: unknown
+      quotaBytes?: unknown
+      retentionDays?: unknown
+    },
+    actorId: string,
+    options?: { autoGrantManagerUserId?: string; maxSpacesForCreator?: number },
+  ): Promise<KbSpaceRow> {
     const slug = validateSpaceSlug(input.slug)
     const name = typeof input.name === 'string' ? input.name.trim() : ''
     assertNoNul(name, 'invalid_kb_name')
@@ -1100,24 +1231,41 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     assertNoNul(description, 'invalid_kb_description')
     const syncPolicy = input.syncPolicy === 'optional' ? 'optional' : 'auto'
     const allowContributions = input.allowContributions === false ? 0 : 1
+    const quotaBytes = input.quotaBytes === undefined ? null : parseSpaceQuotaBytes(input.quotaBytes)
+    const retentionDays = input.retentionDays === undefined ? null : parseRetentionDays(input.retentionDays)
     const id = 'kbs_' + randomBytes(8).toString('base64url')
     const now = Date.now()
     const hash = emptyManifestHash()
     let created: KbSpaceRow
     try {
       created = await db.transaction(async (tx) => {
+        if (options?.autoGrantManagerUserId !== undefined) {
+          await lockCreatorSpaces(tx, tenantId, options.autoGrantManagerUserId)
+        }
         await lockSlug(tx, tenantId, slug)
         await assertSpaceLimit(tx)
+        if (options?.autoGrantManagerUserId !== undefined && options.maxSpacesForCreator !== undefined && options.maxSpacesForCreator > 0) {
+          const currentCreated = await countActiveSpacesCreatedBy(options.autoGrantManagerUserId, tx)
+          if (currentCreated >= options.maxSpacesForCreator) {
+            throw new HttpError(409, 'kb_creator_space_limit', `maximum of ${options.maxSpacesForCreator} active self-created knowledge spaces reached`)
+          }
+        }
         const dup = await tx.get<{ id: string }>(
           "SELECT id FROM kb_spaces WHERE tenant_id = $1 AND slug = $2 AND archive_key = 'active'",
           [tenantId, slug],
         )
         if (dup !== undefined) throw new HttpError(409, 'kb_slug_exists', `space slug "${slug}" already exists`)
         await tx.run(
-          `INSERT INTO kb_spaces (id, tenant_id, slug, name, description, sync_policy, allow_contributions, manifest_revision, manifest_hash, created_by, created_at, updated_at, archived_at, archive_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $10, NULL, 'active')`,
-          [id, tenantId, slug, name, description, syncPolicy, allowContributions, hash, actorId, now],
+          `INSERT INTO kb_spaces (id, tenant_id, slug, name, description, sync_policy, allow_contributions, quota_bytes, retention_days, manifest_revision, manifest_hash, created_by, created_at, updated_at, archived_at, archive_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $12, NULL, 'active')`,
+          [id, tenantId, slug, name, description, syncPolicy, allowContributions, quotaBytes, retentionDays, hash, actorId, now],
         )
+        if (options?.autoGrantManagerUserId !== undefined) {
+          await tx.run(
+            "INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at) VALUES ($1, $2, $3, 'user', $4, 'manage', '', '', $5, $6)",
+            [newId('kbp'), tenantId, id, options.autoGrantManagerUserId, actorId, now],
+          )
+        }
         await store.bumpConfigAndKbRevision(tx)
         const row = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, id])
         if (row === undefined) throw new Error('failed to load created space')
@@ -1131,7 +1279,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return created
   }
 
-  async function updateSpace(spaceId: string, patch: { name?: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown }): Promise<KbSpaceRow> {
+  async function updateSpace(
+    spaceId: string,
+    patch: { name?: unknown; description?: unknown; syncPolicy?: unknown; allowContributions?: unknown; quotaBytes?: unknown; retentionDays?: unknown },
+  ): Promise<KbSpaceRow> {
     const updated = await db.transaction(async (tx) => {
       await lockSpace(tx, tenantId, spaceId)
       const existing = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, spaceId])
@@ -1149,9 +1300,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const allowContributions = patch.allowContributions === undefined
         ? Number(existing.allow_contributions)
         : (patch.allowContributions ? 1 : 0)
+      const quotaBytes = patch.quotaBytes === undefined
+        ? (existing.quota_bytes === null || existing.quota_bytes === undefined ? null : Number(existing.quota_bytes))
+        : parseSpaceQuotaBytes(patch.quotaBytes)
+      const retentionDays = patch.retentionDays === undefined
+        ? (existing.retention_days === null || existing.retention_days === undefined ? null : Number(existing.retention_days))
+        : parseRetentionDays(patch.retentionDays)
       await tx.run(
-        'UPDATE kb_spaces SET name = $1, description = $2, sync_policy = $3, allow_contributions = $4, updated_at = $5 WHERE tenant_id = $6 AND id = $7',
-        [name, description, syncPolicy, allowContributions, Date.now(), tenantId, spaceId],
+        'UPDATE kb_spaces SET name = $1, description = $2, sync_policy = $3, allow_contributions = $4, quota_bytes = $5, retention_days = $6, updated_at = $7 WHERE tenant_id = $8 AND id = $9',
+        [name, description, syncPolicy, allowContributions, quotaBytes, retentionDays, Date.now(), tenantId, spaceId],
       )
       if (existing.sync_policy === 'optional' && syncPolicy === 'auto') {
         await tx.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
@@ -1317,30 +1474,40 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     )
   }
 
-  async function replacePermissions(spaceId: string, rules: ReadonlyArray<KbPermissionInput>, actorId: string, scopePathPrefix?: string): Promise<KbPermissionRow[]> {
+  async function replacePermissions(
+    spaceId: string,
+    rules: ReadonlyArray<KbPermissionInput>,
+    actorId: string,
+    scopePathPrefix?: string,
+    options?: { actor?: User; isGlobalSecurityAdmin?: boolean },
+  ): Promise<KbPermissionRow[]> {
     const scope = scopePathPrefix === undefined ? undefined : normalizeFolderPrefix(scopePathPrefix)
+    const isGlobalSecurityAdmin = options?.isGlobalSecurityAdmin !== false
     const normalized: KbPermissionInput[] = []
     const seen = new Set<string>()
     for (const rule of rules) {
       if (rule.targetType !== 'tenant' && rule.targetType !== 'department' && rule.targetType !== 'user') {
         throw new HttpError(400, 'invalid_kb_permission', 'invalid targetType')
       }
-      if (rule.permission !== 'read' && rule.permission !== 'maintain') {
+      if (rule.permission !== 'read' && rule.permission !== 'maintain' && rule.permission !== 'manage') {
         throw new HttpError(400, 'invalid_kb_permission', 'invalid permission')
       }
-      if (rule.targetType === 'tenant' && rule.permission === 'maintain') {
-        throw new HttpError(400, 'invalid_kb_permission', 'tenant-wide maintain permission is not allowed')
+      if (rule.targetType === 'tenant' && rule.permission !== 'read') {
+        throw new HttpError(400, 'invalid_kb_permission', 'tenant-wide maintain or manage permission is not allowed')
       }
       const targetId = rule.targetType === 'tenant' ? tenantId : rule.targetId.trim()
       if (targetId === '') throw new HttpError(400, 'invalid_kb_permission', 'targetId is required')
       const pathPrefix = normalizeFolderPrefix(rule.pathPrefix ?? scope ?? '')
+      if (rule.permission === 'manage' && pathPrefix !== '') {
+        throw new HttpError(400, 'invalid_kb_permission', 'manage permission is only allowed at space root')
+      }
       if (scope !== undefined && pathPrefix.toLowerCase() !== scope.toLowerCase()) throw new HttpError(400, 'invalid_kb_permission', 'rule pathPrefix must match scope')
       const key = pathPrefix.toLowerCase() + ':' + rule.targetType + ':' + targetId
       if (seen.has(key)) {
         const idx = normalized.findIndex(r => r.targetType === rule.targetType && r.targetId === targetId && (r.pathPrefix ?? '').toLowerCase() === pathPrefix.toLowerCase())
-        if (idx >= 0 && rule.permission === 'maintain') {
+        if (idx >= 0) {
           const existing = normalized[idx]
-          if (existing !== undefined) existing.permission = 'maintain'
+          if (existing !== undefined && permRank(rule.permission) > permRank(existing.permission)) existing.permission = rule.permission
         }
         continue
       }
@@ -1354,6 +1521,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
       const deptIds = [...new Set(normalized.filter(r => r.targetType === 'department').map(r => r.targetId))]
       const userIds = [...new Set(normalized.filter(r => r.targetType === 'user').map(r => r.targetId))]
+      let targetUsers: Array<{ id: string; department_id: string | null }> = []
       if (deptIds.length > 0) {
         const placeholders = deptIds.map((_, i) => '$' + String(i + 2)).join(', ')
         const found = await tx.all<{ id: string }>(
@@ -1366,20 +1534,136 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       }
       if (userIds.length > 0) {
         const placeholders = userIds.map((_, i) => '$' + String(i + 2)).join(', ')
-        const found = await tx.all<{ id: string }>(
-          `SELECT id FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
+        const found = await tx.all<{ id: string; department_id: string | null }>(
+          `SELECT id, department_id FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
           [tenantId, ...userIds],
         )
         const foundSet = new Set(found.map(u => u.id))
         const missing = userIds.find(id => !foundSet.has(id))
         if (missing !== undefined) throw new HttpError(404, 'user_not_found', `user "${missing}" not found`)
+        targetUsers = found
+      }
+      let effectiveRules = normalized
+      if (!isGlobalSecurityAdmin) {
+        const allSpacePerms = await tx.all<KbPermissionRow>(
+          'SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2',
+          [tenantId, spaceId],
+        )
+        const existingManage = allSpacePerms.filter(r => r.permission === 'manage')
+        const scopeLower = scope?.toLowerCase()
+        const scopeExisting = scopeLower === undefined
+          ? allSpacePerms
+          : allSpacePerms.filter(r => (r.path_prefix_lower ?? '') === scopeLower)
+        const existingManageSet = new Set(existingManage.map(r => `${r.target_type}:${r.target_id}`))
+        const incomingManage = normalized.filter(r => r.permission === 'manage')
+        if (incomingManage.length > 0) {
+          const incomingManageSet = new Set(incomingManage.map(r => `${r.targetType}:${r.targetId}`))
+          if (incomingManageSet.size !== existingManageSet.size || [...incomingManageSet].some(k => !existingManageSet.has(k))) {
+            throw new HttpError(403, 'kb_manage_delegation_forbidden', 'only security administrators can change space managers')
+          }
+        }
+        const preservedOutOfScope: KbPermissionInput[] = []
+        const tenant = await store.tenant()
+        if (tenant.kb_space_manager_cross_dept === 0) {
+          const actorDeptId = options?.actor?.department_id ?? null
+          const allowedDepts = new Set<string>()
+          if (actorDeptId !== null) {
+            const allDepts = await tx.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId])
+            allowedDepts.add(actorDeptId)
+            const stack = [actorDeptId]
+            while (stack.length > 0) {
+              const cur = stack.pop()
+              for (const dep of allDepts) {
+                if (dep.parent_id === cur && !allowedDepts.has(dep.id)) {
+                  allowedDepts.add(dep.id)
+                  stack.push(dep.id)
+                }
+              }
+            }
+          }
+          const userDeptMap = new Map(targetUsers.map(u => [u.id, u.department_id]))
+          const missingExistingUserIds = [...new Set(
+            scopeExisting
+              .filter(r => r.permission !== 'manage' && r.target_type === 'user' && !userDeptMap.has(r.target_id))
+              .map(r => r.target_id),
+          )]
+          if (missingExistingUserIds.length > 0) {
+            const placeholders = missingExistingUserIds.map((_, i) => '$' + String(i + 2)).join(', ')
+            const existingUsers = await tx.all<{ id: string; department_id: string | null }>(
+              `SELECT id, department_id FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
+              [tenantId, ...missingExistingUserIds],
+            )
+            for (const u of existingUsers) userDeptMap.set(u.id, u.department_id)
+          }
+          const isInActorDeptScope = (targetType: string, targetId: string): boolean => {
+            if (targetType === 'tenant') return false
+            if (targetType === 'department') return allowedDepts.has(targetId)
+            const targetDept = userDeptMap.get(targetId) ?? null
+            return targetDept !== null && allowedDepts.has(targetDept)
+          }
+          const preservedSignatures = new Set<string>()
+          for (const row of scopeExisting) {
+            if (row.permission === 'manage') continue
+            if (!isInActorDeptScope(row.target_type, row.target_id)) {
+              const pfx = row.path_prefix ?? ''
+              preservedOutOfScope.push({
+                targetType: row.target_type,
+                targetId: row.target_id,
+                permission: row.permission,
+                pathPrefix: pfx,
+              })
+              preservedSignatures.add(`${pfx.toLowerCase()}:${row.target_type}:${row.target_id}:${row.permission}`)
+            }
+          }
+          const rulesToCheck = normalized.filter(r => r.permission !== 'manage')
+          for (const rule of rulesToCheck) {
+            if (isInActorDeptScope(rule.targetType, rule.targetId)) continue
+            const sig = `${(rule.pathPrefix ?? '').toLowerCase()}:${rule.targetType}:${rule.targetId}:${rule.permission}`
+            if (preservedSignatures.has(sig)) continue
+            if (actorDeptId === null) {
+              throw new HttpError(403, 'kb_cross_dept_forbidden', 'space manager must belong to a department to grant permissions when cross-department sharing is disabled')
+            }
+            if (rule.targetType === 'tenant') {
+              throw new HttpError(403, 'kb_cross_dept_forbidden', 'tenant-wide sharing requires cross-department permission')
+            }
+            if (rule.targetType === 'department') {
+              throw new HttpError(403, 'kb_cross_dept_forbidden', 'cannot grant permission to another department')
+            }
+            throw new HttpError(403, 'kb_cross_dept_forbidden', 'cannot grant permission to users outside your department')
+          }
+        }
+        const preservedSubRules: KbPermissionInput[] = scope === undefined && normalized.every(r => (r.pathPrefix ?? '') === '')
+          ? allSpacePerms
+            .filter(r => r.permission !== 'manage' && (r.path_prefix_lower ?? '') !== '')
+            .map(r => ({
+              targetType: r.target_type,
+              targetId: r.target_id,
+              permission: r.permission,
+              pathPrefix: r.path_prefix ?? '',
+            }))
+          : []
+        const preservedManage: KbPermissionInput[] = (scope === undefined || scope === '')
+          ? existingManage.map(r => ({
+            targetType: r.target_type,
+            targetId: r.target_id,
+            permission: 'manage',
+            pathPrefix: '',
+          }))
+          : []
+        const merged = new Map<string, KbPermissionInput>()
+        for (const rule of [...preservedSubRules, ...preservedOutOfScope, ...normalized.filter(r => r.permission !== 'manage'), ...preservedManage]) {
+          const key = (rule.pathPrefix ?? '').toLowerCase() + ':' + rule.targetType + ':' + rule.targetId
+          const cur = merged.get(key)
+          if (cur === undefined || permRank(rule.permission) > permRank(cur.permission)) merged.set(key, rule)
+        }
+        effectiveRules = [...merged.values()]
       }
       if (scope === undefined) {
         await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
       } else {
         await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3', [tenantId, spaceId, scope.toLowerCase()])
       }
-      for (const rule of normalized) {
+      for (const rule of effectiveRules) {
         await tx.run(
           'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
           [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, rule.pathPrefix ?? '', (rule.pathPrefix ?? '').toLowerCase(), actorId, now],
@@ -1427,7 +1711,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           : (rule.path_prefix ?? '')
         const key = pathPrefix.toLowerCase() + ':' + rule.target_type + ':' + rule.target_id
         const existing = merged.get(key)
-        if (existing === undefined || (existing.row.permission === 'read' && rule.permission === 'maintain')) merged.set(key, { row: rule, pathPrefix })
+        if (existing === undefined || permRank(rule.permission) > permRank(existing.row.permission)) merged.set(key, { row: rule, pathPrefix })
       }
       const keptIds = new Set([...merged.values()].map(item => item.row.id))
       for (const rule of permissions) {
@@ -1478,24 +1762,33 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function effectiveAccess(person: User, spaceId: string): Promise<KnowledgeAccess> {
-    const [perms, profileRefs, space, profileMap] = await Promise.all([
+    const [perms, profileRefs, space, profileMap, docPaths] = await Promise.all([
       db.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId]),
       profileKnowledgeForUser(person),
       getSpaceRow(spaceId),
       activeProfileKnowledgeMap(),
+      db.all<{ rel_path_lower: string }>('SELECT rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL', [tenantId, spaceId]),
     ])
     if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const activeDocPathSet = new Set(docPaths.map(row => row.rel_path_lower))
     const chain = new Set(await store.departmentChain(person.department_id))
     const read: string[] = []
     const maintain: string[] = []
+    let canManage = false
     const sources: KnowledgeAccess['sources'] = []
     for (const rule of perms) {
       const hit = (rule.target_type === 'tenant' && rule.target_id === tenantId) || (rule.target_type === 'department' && chain.has(rule.target_id)) || (rule.target_type === 'user' && rule.target_id === person.id)
       if (!hit) continue
       const prefix = normalizeFolderPrefix(rule.path_prefix ?? '')
-      if (rule.permission === 'maintain') maintain.push(prefix)
+      if (rule.permission === 'manage') {
+        canManage = true
+        maintain.push(prefix)
+      } else if (rule.permission === 'maintain') {
+        maintain.push(prefix)
+      }
       read.push(prefix)
-      sources.push({ kind: prefix === '' ? 'space' : 'folder', targetType: rule.target_type, targetId: rule.target_id, pathPrefix: prefix, permission: rule.permission })
+      const kind: 'space' | 'folder' | 'file' = prefix === '' ? 'space' : (activeDocPathSet.has(prefix.toLowerCase()) ? 'file' : 'folder')
+      sources.push({ kind, targetType: rule.target_type, targetId: rule.target_id, pathPrefix: prefix, permission: rule.permission })
     }
     for (const prefix of profileRefs.get(spaceId) ?? []) {
       read.push(prefix)
@@ -1505,7 +1798,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const prefix of maintain) read.push(prefix)
     const readPrefixes = reducePrefixes(read)
     const maintainPrefixes = reducePrefixes(maintain)
-    return { readPrefixes, maintainPrefixes, effectiveSyncMode: space.sync_policy === 'auto' || (profileRefs.get(spaceId)?.length ?? 0) > 0 ? 'auto' : 'optional', hasFolderRules: perms.some(rule => (rule.path_prefix ?? '') !== '') || (profileRefs.get(spaceId) ?? []).some(prefix => prefix !== ''), permission: maintainPrefixes.length > 0 ? 'maintain' : readPrefixes.length > 0 ? 'read' : undefined, sources }
+    return {
+      readPrefixes,
+      maintainPrefixes,
+      effectiveSyncMode: space.sync_policy === 'auto' || (profileRefs.get(spaceId)?.length ?? 0) > 0 ? 'auto' : 'optional',
+      hasFolderRules: perms.some(rule => (rule.path_prefix ?? '') !== '') || (profileRefs.get(spaceId) ?? []).some(prefix => prefix !== ''),
+      canManage,
+      permission: canManage ? 'manage' : maintainPrefixes.length > 0 ? 'maintain' : readPrefixes.length > 0 ? 'read' : undefined,
+      sources,
+    }
   }
 
   async function setSubscription(person: User, spaceId: string, subscribed: boolean): Promise<KnowledgeSpaceSummary> {
@@ -1580,6 +1881,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (input.expectedVersion !== undefined && Number(existing.current_version) !== input.expectedVersion) {
         throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
       }
+      if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
+        const usage = await tx.get<{ total: number }>(
+          'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+          [tenantId, input.spaceId],
+        )
+        const projected = Number(usage?.total ?? 0) - Number(existing.size_bytes) + input.sizeBytes
+        if (projected > Number(space.quota_bytes)) {
+          throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+        }
+      }
       const nextVersion = Number(existing.current_version) + 1
       const tagsJson = input.tags !== undefined ? JSON.stringify(input.tags) : existing.tags
       const summary = input.summary !== undefined ? input.summary : existing.summary
@@ -1602,6 +1913,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
     if (input.expectedVersion !== undefined && input.expectedVersion !== 0) {
       throw new HttpError(409, 'kb_version_conflict', 'document does not exist at expectedVersion', { currentVersion: 0 })
+    }
+    if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
+      const usage = await tx.get<{ total: number }>(
+        'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+        [tenantId, input.spaceId],
+      )
+      if (Number(usage?.total ?? 0) + input.sizeBytes > Number(space.quota_bytes)) {
+        throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+      }
     }
     await assertNoPathCollision(tx, input.spaceId, input.relPathLower)
     const id = newId('kbd')
@@ -1728,22 +2048,54 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
          WHERE tenant_id = $9 AND id = $10`,
         [nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, tenantId, existing.id],
       )
-      if (moved || pathCaseChanged || mimeType !== existing.mime_type || metadataChanged) {
+      let permMoved = false
+      if (moved) {
+        const filePerms = await tx.all<KbPermissionRow>(
+          'SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower IN ($3, $4)',
+          [tenantId, existing.space_id, existing.rel_path_lower, nextPath.relPathLower],
+        )
+        const sourceFilePerms = filePerms.filter(r => r.path_prefix_lower === existing.rel_path_lower)
+        if (sourceFilePerms.length > 0) {
+          permMoved = true
+          const destFilePerms = filePerms.filter(r => r.path_prefix_lower === nextPath.relPathLower)
+          const merged = new Map<string, KbPermissionRow>()
+          for (const rule of [...destFilePerms, ...sourceFilePerms]) {
+            const key = rule.target_type + ':' + rule.target_id
+            const cur = merged.get(key)
+            if (cur === undefined || permRank(rule.permission) > permRank(cur.permission)) merged.set(key, rule)
+          }
+          const keptIds = new Set([...merged.values()].map(r => r.id))
+          for (const rule of filePerms) {
+            if (!keptIds.has(rule.id)) {
+              await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, rule.id])
+            }
+          }
+          for (const rule of merged.values()) {
+            await tx.run(
+              'UPDATE kb_permissions SET permission = $1, path_prefix = $2, path_prefix_lower = $3 WHERE tenant_id = $4 AND id = $5',
+              [rule.permission, nextPath.relPath, nextPath.relPathLower, tenantId, rule.id],
+            )
+          }
+        }
+      }
+      if (moved || pathCaseChanged || mimeType !== existing.mime_type || metadataChanged || permMoved) {
         await recomputeSpaceManifest(tx, existing.space_id, now)
-        await store.bumpKbRevision(tx)
+        if (permMoved) await store.bumpConfigAndKbRevision(tx)
+        else await store.bumpKbRevision(tx)
         revisionBumped = true
       }
       const updated = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, existing.id])
       if (updated === undefined) throw new Error('failed to load updated document')
-      return { document: updated, moved }
+      return { document: updated, moved, permMoved }
     }, { isolation: 'read_committed' })
-    if (revisionBumped) store.invalidateTenantCache()
-    return result
+    if (result.permMoved) store.invalidateCache()
+    else if (revisionBumped) store.invalidateTenantCache()
+    return { document: result.document, moved: result.moved }
   }
 
   async function deleteDocument(docId: string, spaceId?: string, expectedVersion?: number): Promise<KbDocumentRow> {
     const now = Date.now()
-    const deleted = await db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const target = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
       if (target === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
       if (spaceId !== undefined && target.space_id !== spaceId) {
@@ -1760,12 +2112,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
         [now, tenantId, docId],
       )
+      const removedPerms = await tx.run(
+        'DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3',
+        [tenantId, existing.space_id, existing.rel_path_lower],
+      )
       await recomputeSpaceManifest(tx, existing.space_id, now)
-      await store.bumpKbRevision(tx)
-      return existing
+      if (removedPerms > 0) await store.bumpConfigAndKbRevision(tx)
+      else await store.bumpKbRevision(tx)
+      return { document: existing, removedPerms }
     }, { isolation: 'read_committed' })
-    store.invalidateTenantCache()
-    return deleted
+    if (result.removedPerms > 0) store.invalidateCache()
+    else store.invalidateTenantCache()
+    return result.document
   }
 
   async function rollbackDocument(docId: string, targetVersion: number, expectedVersion: number | undefined, actorId: string): Promise<KbDocumentRow> {
@@ -1774,7 +2132,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const target = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
       if (target === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
       await lockSpace(tx, tenantId, target.space_id)
-      await assertSpaceActiveForWrite(tx, target.space_id)
+      const space = await assertSpaceActiveForWrite(tx, target.space_id)
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
       if (existing === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
       if (expectedVersion !== undefined && Number(existing.current_version) !== expectedVersion) {
@@ -1785,6 +2143,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         [tenantId, docId, targetVersion],
       )
       if (snapshot === undefined) throw new HttpError(404, 'kb_version_not_found', 'target version not found')
+      if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
+        const usage = await tx.get<{ total: number }>(
+          'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+          [tenantId, existing.space_id],
+        )
+        const projected = Number(usage?.total ?? 0) - Number(existing.size_bytes) + Number(snapshot.size_bytes)
+        if (projected > Number(space.quota_bytes)) {
+          throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+        }
+      }
       const nextVersion = Number(existing.current_version) + 1
       await tx.run(
         'UPDATE kb_documents SET sha256 = $1, size_bytes = $2, mime_type = $3, current_version = $4, updated_by = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
@@ -1955,7 +2323,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }))
   }
 
-  async function listSubmissions(filter: { userId?: string; spaceId?: string; status?: string; pathPrefixes?: string[] }): Promise<KnowledgeSubmissionItem[]> {
+  async function listSubmissions(filter: { userId?: string; spaceId?: string; spaceIds?: readonly string[]; status?: string; pathPrefixes?: string[] }): Promise<KnowledgeSubmissionItem[]> {
     const clauses = ['tenant_id = $1']
     const params: Array<string | number> = [tenantId]
     if (filter.userId !== undefined) {
@@ -1965,6 +2333,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     if (filter.spaceId !== undefined) {
       params.push(filter.spaceId)
       clauses.push('space_id = $' + String(params.length))
+    }
+    if (filter.spaceIds !== undefined) {
+      if (filter.spaceIds.length === 0) return []
+      const placeholders = filter.spaceIds.map((id) => {
+        params.push(id)
+        return '$' + String(params.length)
+      })
+      clauses.push(`space_id IN (${placeholders.join(', ')})`)
     }
     if (filter.status === 'pending' || filter.status === 'approved' || filter.status === 'rejected') {
       params.push(filter.status)
@@ -1982,7 +2358,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           const exactIndex = params.length
           params.push(likeParam)
           const likeIndex = params.length
-          pathClauses.push(`(rel_path_lower = $${String(exactIndex)} OR rel_path_lower LIKE $${String(likeIndex)} ESCAPE '!')`)
+          pathClauses.push(`(LOWER(rel_path) = $${String(exactIndex)} OR LOWER(rel_path) LIKE $${String(likeIndex)} ESCAPE '!')`)
         }
         clauses.push('(' + pathClauses.join(' OR ') + ')')
       }
@@ -1994,7 +2370,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return toSubmissionItems(rows)
   }
 
-  async function pendingSubmissionCount(): Promise<number> {
+  async function pendingSubmissionCount(spaceIds?: readonly string[]): Promise<number> {
+    if (spaceIds !== undefined) {
+      if (spaceIds.length === 0) return 0
+      const placeholders = spaceIds.map((_, i) => '$' + String(i + 2)).join(', ')
+      const row = await db.get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending' AND space_id IN (${placeholders})`,
+        [tenantId, ...spaceIds],
+      )
+      return Number(row?.cnt ?? 0)
+    }
     const row = await db.get<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
       [tenantId],
@@ -2241,7 +2626,55 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
   }
 
-  async function runRetention(now = Date.now(), options?: { blobGraceMs?: number; tmpMaxAgeMs?: number }): Promise<{ trashedDocs: number; removedTmp: number; removedBlobs: number }> {
+  async function runRetention(now = Date.now(), options?: { blobGraceMs?: number; tmpMaxAgeMs?: number }): Promise<{ expiredDocs: number; trashedDocs: number; removedTmp: number; removedBlobs: number }> {
+    let expiredDocs = 0
+    const expiringSpaces = await db.all<{ id: string; retention_days: number }>(
+      'SELECT id, retention_days FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL AND retention_days IS NOT NULL AND retention_days > 0',
+      [tenantId],
+    )
+    for (const space of expiringSpaces) {
+      const retentionDays = Number(space.retention_days)
+      const expireCutoff = now - retentionDays * DAY_MS
+      const outcome = await db.transaction(async (tx) => {
+        await lockSpace(tx, tenantId, space.id)
+        const expiring = await tx.all<{ id: string; rel_path_lower: string }>(
+          'SELECT id, rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND updated_at < $3',
+          [tenantId, space.id, expireCutoff],
+        )
+        if (expiring.length === 0) return { removed: 0, removedPerms: 0 }
+        const removed = await tx.run(
+          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1 WHERE tenant_id = $2 AND space_id = $3 AND deleted_at IS NULL AND updated_at < $4',
+          [now, tenantId, space.id, expireCutoff],
+        )
+        let removedPerms = 0
+        const expiredPaths = [...new Set(expiring.map(doc => doc.rel_path_lower))]
+        if (expiredPaths.length > 0) {
+          const placeholders = expiredPaths.map((_, i) => '$' + String(i + 3)).join(', ')
+          removedPerms = await tx.run(
+            `DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower IN (${placeholders})`,
+            [tenantId, space.id, ...expiredPaths],
+          )
+        }
+        if (removed > 0) {
+          await recomputeSpaceManifest(tx, space.id, now)
+          if (removedPerms > 0) await store.bumpConfigAndKbRevision(tx)
+          else await store.bumpKbRevision(tx)
+        }
+        return { removed, removedPerms }
+      }, { isolation: 'read_committed' })
+      if (outcome.removed > 0) {
+        expiredDocs += outcome.removed
+        if (outcome.removedPerms > 0) store.invalidateCache()
+        else store.invalidateTenantCache()
+        await store.audit({
+          actorType: 'system',
+          action: 'kb.document.expired',
+          target: space.id,
+          detail: { spaceId: space.id, count: outcome.removed, retentionDays },
+        })
+      }
+    }
+
     let trashedDocs = 0
     if (config.knowledgeTrashRetentionDays > 0) {
       const cutoff = now - config.knowledgeTrashRetentionDays * DAY_MS
@@ -2319,7 +2752,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     } catch {
       // Directory may not exist before first upload.
     }
-    return { trashedDocs, removedTmp, removedBlobs: gcDigests.length + removedOrphans }
+    return { expiredDocs, trashedDocs, removedTmp, removedBlobs: gcDigests.length + removedOrphans }
   }
 
   return {
@@ -2333,6 +2766,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     assertSpaceWritable,
     resolveUserSpaces,
     effectiveAccess,
+    managedSpaceIds,
+    countActiveSpacesCreatedBy,
     toManagedSpaces,
     requireSpaceAccess,
     assertPathPermission,

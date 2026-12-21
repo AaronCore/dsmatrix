@@ -709,6 +709,282 @@ try {
     assert.equal(dsBob.payload.knowledge, undefined)
     assert.equal(dsBob.payload.credentials?.DSMATRIX_KB_TOKEN, undefined)
     assert.equal((await adminCall('GET', `/admin/api/kb/spaces/${spaceA.id}`)).status, 200)
+
+    // P0: storageVolume telemetry, space-level quota (with overwrite diff), retentionDays expiry,
+    // single-file permission & move migration, and folder-scoped submissions SQL fix.
+    const quotaResp = await adminCall('GET', '/admin/api/kb/quota')
+    assert.equal(quotaResp.status, 200)
+    assert.ok(quotaResp.body.storageVolume && quotaResp.body.storageVolume.totalBytes > 0, 'quotaInfo includes storageVolume')
+    assert.ok(typeof quotaResp.body.storageVolume.freeBytes === 'number' && quotaResp.body.storageVolume.freeBytes >= 0)
+    assert.ok(typeof quotaResp.body.storageVolume.path === 'string' && quotaResp.body.storageVolume.path.length > 0)
+
+    const quotaSpace = (await adminCall('POST', '/admin/api/kb/spaces', {
+      name: '配额空间',
+      slug: 'quota-space',
+      syncPolicy: 'auto',
+      quotaBytes: 1024 * 1024,
+      retentionDays: 1,
+    })).body
+    assert.equal(quotaSpace.quotaBytes, 1024 * 1024)
+    assert.equal(quotaSpace.retentionDays, 1)
+    const bigBuf = Buffer.alloc(600 * 1024, 0x61)
+    const firstBig = await adminCall('POST', `/admin/api/kb/spaces/${quotaSpace.id}/documents`, bigBuf, {
+      'X-KB-Rel-Path': encodeURIComponent('report/day1.bin'),
+    })
+    assert.equal(firstBig.status, 201)
+    const secondBig = await adminCall('POST', `/admin/api/kb/spaces/${quotaSpace.id}/documents`, bigBuf, {
+      'X-KB-Rel-Path': encodeURIComponent('report/day2.bin'),
+    })
+    assert.equal(secondBig.status, 413)
+    assert.equal(secondBig.body.error, 'kb_space_quota_exceeded')
+    // Overwriting existing file replaces its size rather than double-counting.
+    const overwriteBig = await adminCall('POST', `/admin/api/kb/spaces/${quotaSpace.id}/documents`, Buffer.alloc(700 * 1024, 0x62), {
+      'X-KB-Rel-Path': encodeURIComponent('report/day1.bin'),
+    })
+    assert.equal(overwriteBig.status, 200)
+    // Shrink to 100 KB (v3), upload another 600 KB file, then rollback to v2 (700 KB) -> exceeds 1 MB space quota.
+    const shrinkDoc = await adminCall('POST', `/admin/api/kb/spaces/${quotaSpace.id}/documents`, Buffer.alloc(100 * 1024, 0x63), {
+      'X-KB-Rel-Path': encodeURIComponent('report/day1.bin'),
+    })
+    assert.equal(shrinkDoc.status, 200)
+    const fillerDoc = await adminCall('POST', `/admin/api/kb/spaces/${quotaSpace.id}/documents`, Buffer.alloc(600 * 1024, 0x64), {
+      'X-KB-Rel-Path': encodeURIComponent('report/filler.bin'),
+    })
+    assert.equal(fillerDoc.status, 201)
+    const badRollback = await adminCall('POST', `/admin/api/kb/documents/${firstBig.body.id}/rollback`, { version: 2 })
+    assert.equal(badRollback.status, 413)
+    assert.equal(badRollback.body.error, 'kb_space_quota_exceeded')
+    // Attach single-file permission to filler doc and verify retention cleans it up on expiry.
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${quotaSpace.id}/permissions`, {
+      pathPrefix: 'report/filler.bin',
+      permissions: [{ targetType: 'user', targetId: bob.id, permission: 'read', pathPrefix: 'report/filler.bin' }],
+    })).status, 200)
+    // Backdate updated_at past retentionDays and verify automatic expiry in retention.
+    await db.run('UPDATE kb_documents SET updated_at = $1 WHERE tenant_id = $2 AND space_id = $3', [Date.now() - 3 * 86_400_000, tenantId, quotaSpace.id])
+    const retentionOut = await ks.runRetention(Date.now(), { blobGraceMs: 0, tmpMaxAgeMs: 0 })
+    assert.ok(retentionOut.expiredDocs >= 2, 'expired active document count must be >= 2')
+    const afterExpireDocs = await adminCall('GET', `/admin/api/kb/spaces/${quotaSpace.id}/documents`)
+    assert.equal(afterExpireDocs.body.length, 0, 'expired active document must be soft-deleted by retention')
+    const afterExpirePerms = await adminCall('GET', `/admin/api/kb/spaces/${quotaSpace.id}/permissions`)
+    assert.equal(afterExpirePerms.body.some(p => p.pathPrefix === 'report/filler.bin'), false, 'retention expiry must delete single-file permissions')
+
+    // Single-file permission & move migration + directory-scoped submission listing.
+    const singleFileSpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: '单文件授权', slug: 'single-file-acl', syncPolicy: 'auto' })).body
+    const secretFile = (await adminCall('POST', `/admin/api/kb/spaces/${singleFileSpace.id}/documents`, Buffer.from('only-this'), {
+      'X-KB-Rel-Path': encodeURIComponent('reports/public-one.md'),
+    })).body
+    await adminCall('POST', `/admin/api/kb/spaces/${singleFileSpace.id}/documents`, Buffer.from('sibling-secret'), {
+      'X-KB-Rel-Path': encodeURIComponent('reports/private-two.md'),
+    })
+    const singleReader = (await adminCall('POST', '/admin/api/users', { name: 'Single', email: 'single@kb.test', role: 'member' })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${singleFileSpace.id}/permissions`, {
+      pathPrefix: 'reports/public-one.md',
+      permissions: [{ targetType: 'user', targetId: singleReader.id, permission: 'read', pathPrefix: 'reports/public-one.md' }],
+    })).status, 200)
+    const effSingle = await adminCall('GET', `/admin/api/kb/spaces/${singleFileSpace.id}/effective-access?userId=${encodeURIComponent(singleReader.id)}`)
+    assert.equal(effSingle.status, 200)
+    assert.equal(effSingle.body.sources.some(s => s.kind === 'file' && s.pathPrefix === 'reports/public-one.md'), true)
+    const singleDev = await enrollDevice(base, 'single@kb.test', 9)
+    const singleDs = await (await singleDev.signedFetch('GET', API.desiredState)).json()
+    const singleToken = singleDs.payload.credentials.DSMATRIX_KB_TOKEN
+    const singleMan1 = await (await fetch(base + `${API.knowledgeSpaces}/${singleFileSpace.id}/manifest`, { headers: { authorization: 'Bearer ' + singleToken } })).json()
+    assert.deepEqual(singleMan1.documents.map(d => d.relPath), ['reports/public-one.md'])
+    const blockedSibling = await fetch(base + `${API.knowledgeBlobs}/${sha256Hex(Buffer.from('sibling-secret'))}`, { headers: { authorization: 'Bearer ' + singleToken } })
+    assert.equal(blockedSibling.status, 403)
+    // Move single file -> permission migrates automatically.
+    assert.equal((await adminCall('PATCH', `/admin/api/kb/documents/${secretFile.id}`, { relPath: 'archive/public-renamed.md' })).status, 200)
+    const singleMan2 = await (await fetch(base + `${API.knowledgeSpaces}/${singleFileSpace.id}/manifest`, { headers: { authorization: 'Bearer ' + singleToken } })).json()
+    assert.deepEqual(singleMan2.documents.map(d => d.relPath), ['archive/public-renamed.md'])
+    // Delete single file -> single-file permission cleaned up, recreating at same path does not restore old grant.
+    assert.equal((await adminCall('DELETE', `/admin/api/kb/documents/${secretFile.id}`)).status, 200)
+    assert.equal((await adminCall('POST', `/admin/api/kb/spaces/${singleFileSpace.id}/documents`, Buffer.from('recreated-secret'), {
+      'X-KB-Rel-Path': encodeURIComponent('archive/public-renamed.md'),
+    })).status, 201)
+    const afterDeletePerms = await adminCall('GET', `/admin/api/kb/spaces/${singleFileSpace.id}/permissions`)
+    assert.equal(afterDeletePerms.body.some(p => p.pathPrefix.toLowerCase() === 'archive/public-renamed.md'), false, 'deleteDocument must clean up exact single-file permission')
+    const singleMan3Res = await fetch(base + `${API.knowledgeSpaces}/${singleFileSpace.id}/manifest`, { headers: { authorization: 'Bearer ' + singleToken } })
+    assert.equal(singleMan3Res.status, 403, 'recreated file must not inherit deleted single-file grant')
+    // Directory-scoped maintainer can list submissions (LOWER(rel_path) SQL fix).
+    const dirMaint = (await adminCall('POST', '/admin/api/users', { name: 'DirMaint', email: 'dirmaint@kb.test', role: 'member' })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${singleFileSpace.id}/permissions`, {
+      pathPrefix: 'inbox',
+      permissions: [{ targetType: 'user', targetId: dirMaint.id, permission: 'maintain', pathPrefix: 'inbox' }],
+    })).status, 200)
+    const dirMaintDev = await enrollDevice(base, 'dirmaint@kb.test', 9)
+    const dirMaintToken = (await (await dirMaintDev.signedFetch('GET', API.desiredState)).json()).payload.credentials.DSMATRIX_KB_TOKEN
+    const dirSubs = await fetch(base + `${API.knowledgeSpaces}/${singleFileSpace.id}/submissions`, { headers: { authorization: 'Bearer ' + dirMaintToken } })
+    assert.equal(dirSubs.status, 200, 'directory maintainer listing submissions must succeed')
+
+    // P1: space manager (`manage`) delegation, scoped console, cross-dept toggle, and self-service space creation limit.
+    const deptA = (await adminCall('POST', '/admin/api/departments', { name: 'DeptA' })).body
+    const deptB = (await adminCall('POST', '/admin/api/departments', { name: 'DeptB' })).body
+    const mgrA = (await adminCall('POST', '/admin/api/users', { name: 'MgrA', email: 'mgra@kb.test', role: 'member', departmentId: deptA.id, canCreateKbSpace: true })).body
+    const peerA = (await adminCall('POST', '/admin/api/users', { name: 'PeerA', email: 'peera@kb.test', role: 'member', departmentId: deptA.id })).body
+    const peerB = (await adminCall('POST', '/admin/api/users', { name: 'PeerB', email: 'peerb@kb.test', role: 'member', departmentId: deptB.id })).body
+    assert.equal((await adminCall('PATCH', '/admin/api/organization', { kbSpaceManagerCrossDept: false, kbMaxSpacesPerCreator: 1 })).status, 200)
+    const mgrLogin = await fetch(base + '/admin/api/login/dev', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mgra@kb.test' }),
+    })
+    assert.equal(mgrLogin.status, 200, 'member with canCreateKbSpace should sign in to scoped console')
+    const mgrCookie = mgrLogin.headers.get('set-cookie').split(';')[0]
+    const mgrCall = async (method, path, body) => {
+      const res = await fetch(base + path, {
+        method,
+        headers: { cookie: mgrCookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+    assert.equal((await mgrCall('GET', '/admin/api/users')).status, 403)
+    assert.equal((await mgrCall('GET', '/admin/api/profiles')).status, 403)
+    assert.equal((await mgrCall('GET', '/admin/api/audit')).status, 403)
+    const selfSpace = await mgrCall('POST', '/admin/api/kb/spaces', { name: '部门A空间', slug: 'dept-a-space' })
+    assert.equal(selfSpace.status, 201)
+    const selfSpace2 = await mgrCall('POST', '/admin/api/kb/spaces', { name: '超限空间', slug: 'dept-a-over' })
+    assert.equal(selfSpace2.status, 409)
+    assert.equal(selfSpace2.body.error, 'kb_creator_space_limit')
+    const mgrSpaces = await mgrCall('GET', '/admin/api/kb/spaces')
+    assert.deepEqual(mgrSpaces.body.map(s => s.id), [selfSpace.body.id])
+    // Scoped org-picker only returns DeptA when cross-dept is disabled.
+    const scopedPicker = await mgrCall('GET', '/admin/api/kb/org-picker')
+    assert.equal(scopedPicker.status, 200)
+    assert.equal(scopedPicker.body.allowTenant, false)
+    assert.equal(scopedPicker.body.users.some(u => u.id === peerB.id), false)
+    assert.equal(scopedPicker.body.users.some(u => u.id === peerA.id), true)
+    // Cross-dept and manage delegation refused.
+    assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'read' }],
+    })).body.error, 'kb_cross_dept_forbidden')
+    assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'manage' }],
+    })).body.error, 'kb_manage_delegation_forbidden')
+    // Same-dept grant succeeds while preserving existing manage rule.
+    assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: '',
+      permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'read' }],
+    })).status, 200)
+    const keptPerms = await mgrCall('GET', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`)
+    assert.equal(keptPerms.body.some(p => p.targetId === mgrA.id && p.permission === 'manage'), true)
+    // Enabling cross-dept toggle allows granting DeptB.
+    assert.equal((await adminCall('PATCH', '/admin/api/organization', { kbSpaceManagerCrossDept: true })).status, 200)
+    assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: '',
+      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'read' }],
+    })).status, 200)
+    // Add tenant read + subfolder rule, disable cross-dept, then verify space manager preserves out-of-scope and subfolder rules.
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: '',
+      permissions: [
+        { targetType: 'user', targetId: mgrA.id, permission: 'manage', pathPrefix: '' },
+        { targetType: 'tenant', targetId: '', permission: 'read', pathPrefix: '' },
+        { targetType: 'department', targetId: deptB.id, permission: 'read', pathPrefix: '' },
+      ],
+    })).status, 200)
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: 'secret',
+      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'read', pathPrefix: 'secret' }],
+    })).status, 200)
+    assert.equal((await adminCall('PATCH', '/admin/api/organization', { kbSpaceManagerCrossDept: false })).status, 200)
+    // Manager saves same-dept grant without pathPrefix -> preserves manage, tenant, deptB, and secret subfolder rules.
+    assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'read' }],
+    })).status, 200)
+    const preservedPerms = await mgrCall('GET', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`)
+    assert.equal(preservedPerms.body.some(p => p.targetType === 'tenant' && p.permission === 'read'), true, 'tenant rule must be preserved')
+    assert.equal(preservedPerms.body.some(p => p.targetType === 'department' && p.targetId === deptB.id && p.permission === 'read'), true, 'out-of-scope dept rule must be preserved')
+    assert.equal(preservedPerms.body.some(p => p.pathPrefix === 'secret' && p.targetId === peerB.id), true, 'subfolder rule must be preserved')
+    assert.equal(preservedPerms.body.some(p => p.targetId === peerA.id && p.permission === 'read'), true, 'same-dept grant must be saved')
+    // Manager still cannot add a brand-new cross-dept grant.
+    assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: '',
+      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'maintain' }],
+    })).body.error, 'kb_cross_dept_forbidden')
+
+    // P2: Three-admin separation mode (`sysadmin` / `secadmin` / `auditor`).
+    const incomplete = await adminCall('PATCH', '/admin/api/organization', { threeAdminMode: true })
+    assert.equal(incomplete.status, 409)
+    assert.equal(incomplete.body.error, 'three_admin_roles_incomplete')
+    const sysUser = (await adminCall('POST', '/admin/api/users', { name: 'SysAdmin', email: 'sys@kb.test', role: 'sysadmin', password: 'Password123' })).body
+    const secUser = (await adminCall('POST', '/admin/api/users', { name: 'SecAdmin', email: 'sec@kb.test', role: 'secadmin', password: 'Password123' })).body
+    // Atomic rollback: invalid passwordLoginMode alongside threeAdminMode must not convert caller role.
+    const legacyAdmin = (await adminCall('POST', '/admin/api/users', { name: 'LegacyAdmin', email: 'legacy@kb.test', role: 'admin', password: 'Password123' })).body
+    const roleCookie = async (email) => {
+      const loginRes = await fetch(base + '/admin/api/login/dev', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email }),
+      })
+      assert.equal(loginRes.status, 200)
+      return loginRes.headers.get('set-cookie').split(';')[0]
+    }
+    const callAs = async (c, method, path, body) => {
+      const isText = typeof body === 'string'
+      const res = await fetch(base + path, {
+        method,
+        headers: { cookie: c, ...(body !== undefined ? { 'content-type': isText ? 'text/csv' : 'application/json' } : {}) },
+        ...(body !== undefined ? { body: isText ? body : JSON.stringify(body) } : {}),
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+    const legacyCookie = await roleCookie('legacy@kb.test')
+    const badSwitch = await callAs(legacyCookie, 'PATCH', '/admin/api/organization', {
+      threeAdminMode: true,
+      selfRole: 'secadmin',
+      passwordLoginMode: 'not_a_valid_mode',
+    })
+    assert.equal(badSwitch.status, 400)
+    const legacyAfterFail = (await adminCall('GET', '/admin/api/users')).body.find(u => u.id === legacyAdmin.id)
+    assert.equal(legacyAfterFail.role, 'admin', 'failed three-admin toggle must not leave caller role converted')
+    // Restore legacyAdmin to member so enabling threeAdminMode succeeds cleanly.
+    assert.equal((await adminCall('PATCH', `/admin/api/users/${legacyAdmin.id}`, { role: 'member' })).status, 200)
+    assert.equal((await adminCall('PATCH', '/admin/api/organization', { threeAdminMode: true })).status, 200)
+    const sysCookie = await roleCookie('sys@kb.test')
+    const secCookie = await roleCookie('sec@kb.test')
+    const audCookie2 = await roleCookie('auditor@kb.test')
+    // CSV import security in three-admin mode.
+    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,role\n,peera@kb.test,secadmin')).status, 403, 'empty name + existing email role escalation must be blocked')
+    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,role\nEvil,evil@kb.test,SECADMIN')).status, 403, 'uppercase role escalation must be blocked')
+    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,role\nEvil2,evil2@kb.test,ADMIN')).status, 403, 'uppercase legacy admin must be blocked')
+    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import?generatePasswords=1', 'name,email\nPwUser,pwuser@kb.test')).status, 403, 'sysadmin cannot generate initial passwords via CSV')
+    assert.equal((await callAs(sysCookie, 'POST', '/admin/api/users/import', 'name,email,attr:team\nSecAdmin,sec@kb.test,security')).status, 200, 'sysadmin updating non-role attr without role column must succeed')
+    assert.equal((await callAs(secCookie, 'POST', '/admin/api/users/import', 'name,email,role\nSysAdmin,sys@kb.test,member')).body.error, 'last_sysadmin')
+    assert.equal((await callAs(secCookie, 'POST', '/admin/api/users/import', 'name,email,role\nAuditor,auditor@kb.test,member')).body.error, 'last_auditor')
+    assert.equal((await callAs(secCookie, 'POST', '/admin/api/users/import', 'name,email,role\nEvil3,evil3@kb.test,ADMIN')).body.error, 'admin_role_disabled_in_three_admin_mode')
+    // sysadmin: can update KB quota, cannot update roles / view audit.
+    assert.equal((await callAs(sysCookie, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 40 * 1024 * 1024 })).status, 200)
+    assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/users/${peerA.id}`, { role: 'auditor' })).status, 403)
+    assert.equal((await callAs(sysCookie, 'GET', '/admin/api/audit')).status, 403)
+    // secadmin: can delegate KB space managers, cannot update KB quota / view audit / assign legacy admin.
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'manage' }],
+    })).status, 200)
+    assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 20 * 1024 * 1024 })).status, 403)
+    assert.equal((await callAs(secCookie, 'GET', '/admin/api/audit')).status, 403)
+    assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${peerB.id}`, { role: 'admin' })).body.error, 'admin_role_disabled_in_three_admin_mode')
+    // Last role protection in three-admin mode.
+    assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${sysUser.id}`, { role: 'member' })).body.error, 'last_sysadmin')
+    assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${auditor.id}`, { role: 'member' })).body.error, 'last_auditor')
+    assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { status: 'disabled' })).body.error, 'cannot_disable_self')
+    // Auditor inheriting space manage via department still gets false write capability flags.
+    const audDept = (await callAs(sysCookie, 'POST', '/admin/api/departments', { name: 'AudDept' })).body
+    assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/users/${auditor.id}`, { departmentId: audDept.id })).status, 200)
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: '',
+      permissions: [{ targetType: 'department', targetId: audDept.id, permission: 'manage', pathPrefix: '' }],
+    })).status, 200)
+    const audSpaceDetail = await callAs(audCookie2, 'GET', `/admin/api/kb/spaces/${selfSpace.body.id}`)
+    assert.equal(audSpaceDetail.status, 200)
+    assert.equal(audSpaceDetail.body.canManage, false)
+    assert.equal(audSpaceDetail.body.canManagePermissions, false)
+    assert.equal(audSpaceDetail.body.canDelegateManagers, false)
+    // auditor: can read audit log, cannot write.
+    assert.equal((await callAs(audCookie2, 'GET', '/admin/api/audit')).status, 200)
+    assert.equal((await callAs(audCookie2, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 10 * 1024 * 1024 })).status, 403)
+    // secadmin disables three-admin mode cleanly.
+    assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 200)
+
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {
     await app.close()

@@ -486,7 +486,8 @@ export function oidcConfigDialog(ctx, info) {
 
 export async function render(ctx) {
   const info = await api('GET', '/admin/api/identity')
-  const writable = ctx.canWrite()
+  const writable = ctx.canManageSystem()
+  const secWritable = ctx.canManageSecurity()
   const directory = info.directory
   const configuredDir = info.configured?.directory ?? null
   const configuredOidc = info.configured?.oidc ?? null
@@ -516,7 +517,7 @@ export async function render(ctx) {
           connected ? badge(t('已接入'), 'ok') : badge(t('未接入'), 'plain')),
         h('div', { class: 'im-card-desc' }, provider.desc()),
         meta && h('div', { class: 'im-card-meta mono' }, meta),
-        writable && h('div', { class: 'im-card-foot' },
+        secWritable && h('div', { class: 'im-card-foot' },
           button(connected ? t('编辑配置') : t('接入'), { kind: 'small', onclick: () => imConfigDialog(ctx, provider.id, info) }),
           connected && !configuredDir.fromEnv && button(t('断开'), { kind: 'small ghost', onclick: disconnectDirectory })))
     }),
@@ -526,7 +527,7 @@ export async function render(ctx) {
         configuredOidc ? badge(t('已接入'), 'ok') : badge(t('未接入'), 'plain')),
       h('div', { class: 'im-card-desc' }, t('对接 Entra ID、Okta、Keycloak、Authing 等标准 OIDC 单点登录')),
       configuredOidc && h('div', { class: 'im-card-meta mono' }, configuredOidc.issuer),
-      writable && h('div', { class: 'im-card-foot' },
+      secWritable && h('div', { class: 'im-card-foot' },
         button(configuredOidc ? t('编辑配置') : t('接入'), { kind: 'small', onclick: () => oidcConfigDialog(ctx, info) }),
         configuredOidc && !configuredOidc.fromEnv && button(t('断开'), { kind: 'small ghost', onclick: disconnectOidc }))))
 
@@ -584,7 +585,7 @@ export async function render(ctx) {
     description: t('按组织安全要求选择关闭、仅管理员应急（推荐搭配企业 SSO）或全员启用本地邮箱与密码登录'),
     actions: [
       badge(modeMeta.label, modeMeta.tone),
-      writable && h('div', { class: 'segmented small', role: 'group', 'aria-label': t('账号密码登录策略') },
+      secWritable && h('div', { class: 'segmented small', role: 'group', 'aria-label': t('账号密码登录策略') },
         PW_MODE_OPTIONS.map(opt => h('button', {
           type: 'button',
           class: opt.id === passwordLoginMode ? 'active' : null,
@@ -596,7 +597,7 @@ export async function render(ctx) {
       hasOtherSso && verifiedSsoAdminCount === 0 && callout('warn', t('当前已配置企业 SSO，但尚无活跃管理员通过当前配置成功登录。连接测试通过不等于登录可用；关闭密码应急通道前，请先使用该 SSO 完成一次真实管理员登录验证。')),
       passwordLoginMode !== 'off' && passwordAdminCount === 0 && callout('warn', h('span', {},
         t('当前尚无任何活跃管理员设置本地密码，请尽快为至少一位管理员设置密码以免应急时无法登录。'),
-        writable && [' ', h('a', { href: '#/members' }, t('前往设置管理员密码 →'))])),
+        secWritable && [' ', h('a', { href: '#/members' }, t('前往设置管理员密码 →'))])),
       callout('info', t('密码规则：不少于 8 位且须同时包含英文字母与数字；连续输错 5 次将自动锁定 15 分钟；初始密码首次登录须强制修改。「仅管理员应急」模式下客户端不暴露密码入口，普通员工仅可通过企业 SSO 登录。')),
     ].filter(Boolean),
   })

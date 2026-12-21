@@ -49,7 +49,7 @@ import {
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
 import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { installProxy, PROXY_PREFIX } from './proxy.ts'
-import { createStore, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type User } from './store.ts'
+import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
   return { ...item, config: redactMcpConfig(item.config) } as T
@@ -292,7 +292,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       FROM auth_method_verifications v
       JOIN users u ON u.tenant_id = v.tenant_id AND u.id = v.user_id
       JOIN external_identities e ON e.tenant_id = v.tenant_id AND e.provider = v.provider AND e.user_id = v.user_id
-      WHERE v.tenant_id = $1 AND u.role = 'admin' AND u.status = 'active' AND (${matches})`
+      WHERE v.tenant_id = $1 AND u.role IN ('admin', 'sysadmin', 'secadmin') AND u.status = 'active' AND (${matches})`
     if (excludingAdminId !== undefined) {
       params.push(excludingAdminId)
       sql += ' AND v.user_id <> $' + String(params.length)
@@ -302,7 +302,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   const initialIdentity = createIdentitySources(effectiveIdentityConfig(), fetchImpl)
-  const auth = createAuth(store, config, initialIdentity.signIn, { identityVerified: recordIdentityVerification })
+  const auth = createAuth(store, config, initialIdentity.signIn, {
+    identityVerified: recordIdentityVerification,
+    canOpenConsole: async (person) => {
+      if (person.role !== 'member') return true
+      if (person.can_create_kb_space) return true
+      return (await knowledgeStore.managedSpaceIds(person)).size > 0
+    },
+  })
   const initialTenant = await store.tenant()
   const initialPasswordMode = passwordLoginModeOf(initialTenant)
   const initialBootstrapOpen = await auth.bootstrapOpen()
@@ -1163,26 +1170,50 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   async function hasActiveAdmin(): Promise<boolean> {
     const row = await db.get<{ found: number }>(
-      "SELECT 1 AS found FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' LIMIT 1",
+      "SELECT 1 AS found FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' LIMIT 1",
       [store.tenantId])
     return row !== undefined
   }
 
   async function activeAdminCount(): Promise<number> {
     const row = await db.get<{ n: number | string }>(
-      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active'",
+      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active'",
       [store.tenantId])
     return Number(row?.n ?? 0)
   }
 
+  async function activeRoleCount(role: Role): Promise<number> {
+    const row = await db.get<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = $2 AND status = 'active'",
+      [store.tenantId, role])
+    return Number(row?.n ?? 0)
+  }
+
   async function assertAdminChangeAllowed(actorId: string, target: User, nextRole: Role, nextStatus: 'active' | 'disabled'): Promise<void> {
+    const tenant = await store.tenant()
+    const three = tenant.three_admin_mode !== 0
+    if (three && nextRole === 'admin' && target.role !== 'admin') {
+      throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+    }
     if (target.id === actorId) {
       if (nextStatus === 'disabled') throw new HttpError(409, 'cannot_disable_self', 'You cannot disable your own account.')
-      if (target.role === 'admin' && nextRole !== 'admin') throw new HttpError(409, 'cannot_demote_self', 'You cannot remove your own administrator role.')
+      if (isFullOrSplitAdminRole(target.role) && nextRole !== target.role) {
+        throw new HttpError(409, 'cannot_demote_self', 'You cannot remove your own administrator role.')
+      }
     }
-    if (target.role === 'admin' && target.status === 'active' && (nextRole !== 'admin' || nextStatus !== 'active')) {
+    if (three && target.status === 'active' && (nextRole !== target.role || nextStatus !== 'active')) {
+      if (target.role === 'sysadmin' && await activeRoleCount('sysadmin') <= 1) {
+        throw new HttpError(409, 'last_sysadmin', 'At least one active system administrator must remain.')
+      }
+      if (target.role === 'secadmin' && await activeRoleCount('secadmin') <= 1) {
+        throw new HttpError(409, 'last_secadmin', 'At least one active security administrator must remain.')
+      }
+      if (target.role === 'auditor' && await activeRoleCount('auditor') <= 1) {
+        throw new HttpError(409, 'last_auditor', 'At least one active auditor must remain.')
+      }
+    }
+    if (isFullOrSplitAdminRole(target.role) && target.status === 'active' && (!isFullOrSplitAdminRole(nextRole) || nextStatus !== 'active')) {
       if (await activeAdminCount() <= 1) throw new HttpError(409, 'last_admin', 'At least one active administrator must remain.')
-      const tenant = await store.tenant()
       await assertFormalLoginRemains({
         directory: activeDirectoryConfig(),
         oidc: activeOidcConfig(),
@@ -1215,7 +1246,119 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendHtml(res, 200, signInPage({ organization: tenant.name, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'console', lang, host: host(), ...preferredMethod !== undefined && { preferredMethod } }))
   })
 
-  interface Admin { id: string; name: string; role: Role | 'bootstrap'; sessionId?: string; hasPassword?: boolean }
+  interface AdminCapabilities {
+    consoleScope: 'full' | 'kb_manager'
+    threeAdminMode: boolean
+    canManageSystem: boolean
+    canManageSecurity: boolean
+    canManageKbGlobal: boolean
+    canCreateKbSpace: boolean
+    canViewAudit: boolean
+    managedSpaceIds: string[]
+    kbCrossDeptAllowed: boolean
+  }
+
+  interface Admin {
+    id: string
+    name: string
+    role: Role | 'bootstrap'
+    sessionId?: string
+    hasPassword?: boolean
+    person?: User
+  }
+
+  function computeCapabilities(me: Admin, tenant: TenantRecord, managedIds: readonly string[]): AdminCapabilities {
+    const three = tenant.three_admin_mode !== 0
+    const crossDept = tenant.kb_space_manager_cross_dept !== 0
+    if (me.role === 'bootstrap') {
+      return {
+        consoleScope: 'full',
+        threeAdminMode: three,
+        canManageSystem: true,
+        canManageSecurity: true,
+        canManageKbGlobal: true,
+        canCreateKbSpace: true,
+        canViewAudit: true,
+        managedSpaceIds: [...managedIds],
+        kbCrossDeptAllowed: true,
+      }
+    }
+    if (me.role === 'admin') {
+      const allowed = !three
+      return {
+        consoleScope: 'full',
+        threeAdminMode: three,
+        canManageSystem: allowed,
+        canManageSecurity: allowed,
+        canManageKbGlobal: allowed,
+        canCreateKbSpace: allowed,
+        canViewAudit: allowed,
+        managedSpaceIds: [...managedIds],
+        kbCrossDeptAllowed: true,
+      }
+    }
+    if (me.role === 'sysadmin') {
+      return {
+        consoleScope: 'full',
+        threeAdminMode: three,
+        canManageSystem: true,
+        canManageSecurity: false,
+        canManageKbGlobal: true,
+        canCreateKbSpace: true,
+        canViewAudit: !three,
+        managedSpaceIds: [...managedIds],
+        kbCrossDeptAllowed: true,
+      }
+    }
+    if (me.role === 'secadmin') {
+      return {
+        consoleScope: 'full',
+        threeAdminMode: three,
+        canManageSystem: false,
+        canManageSecurity: true,
+        canManageKbGlobal: false,
+        canCreateKbSpace: false,
+        canViewAudit: !three,
+        managedSpaceIds: [...managedIds],
+        kbCrossDeptAllowed: true,
+      }
+    }
+    if (me.role === 'auditor') {
+      return {
+        consoleScope: 'full',
+        threeAdminMode: three,
+        canManageSystem: false,
+        canManageSecurity: false,
+        canManageKbGlobal: false,
+        canCreateKbSpace: false,
+        canViewAudit: true,
+        managedSpaceIds: [...managedIds],
+        kbCrossDeptAllowed: false,
+      }
+    }
+    return {
+      consoleScope: 'kb_manager',
+      threeAdminMode: three,
+      canManageSystem: false,
+      canManageSecurity: false,
+      canManageKbGlobal: false,
+      canCreateKbSpace: me.person?.can_create_kb_space === true,
+      canViewAudit: false,
+      managedSpaceIds: [...managedIds],
+      kbCrossDeptAllowed: crossDept,
+    }
+  }
+
+  async function adminWithCaps(ctx: Context): Promise<{ me: Admin; caps: AdminCapabilities; tenant: TenantRecord }> {
+    const { admin: current, errorCode } = await optionalAdmin(ctx, true)
+    if (current === undefined) throw new HttpError(401, errorCode ?? 'unauthorized')
+    const [tenant, managedSet] = await Promise.all([
+      store.tenant(),
+      current.person !== undefined ? knowledgeStore.managedSpaceIds(current.person) : Promise.resolve(new Set<string>()),
+    ])
+    return { me: current, caps: computeCapabilities(current, tenant, [...managedSet]), tenant }
+  }
+
   async function optionalAdmin(ctx: Context, touch = true): Promise<{ admin?: Admin; errorCode?: 'unauthorized' | 'session_idle_expired' }> {
     const cookie = cookies(ctx.req)[CONSOLE_COOKIE] ?? bearer(ctx.req) ?? ''
     if (cookie === '') return { errorCode: 'unauthorized' }
@@ -1226,15 +1369,44 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const found = await auth.authenticateConsole(cookie, { touch })
     if (found.status === 'invalid') return { errorCode: found.code }
-    return { admin: { id: found.person.id, name: found.person.name, role: found.person.role, sessionId: found.sessionId, hasPassword: found.person.has_password } }
+    return { admin: { id: found.person.id, name: found.person.name, role: found.person.role, sessionId: found.sessionId, hasPassword: found.person.has_password, person: found.person } }
+  }
+
+  async function requireConsoleSession(ctx: Context): Promise<{ me: Admin; caps: AdminCapabilities; tenant: TenantRecord }> {
+    return adminWithCaps(ctx)
+  }
+
+  async function requireFullRead(ctx: Context): Promise<Admin> {
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    return me
+  }
+
+  async function requireSystemWrite(ctx: Context): Promise<Admin> {
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageSystem) throw new HttpError(403, 'system_role_required', 'System administrator permission is required.')
+    return me
+  }
+
+  async function requireSecurityWrite(ctx: Context): Promise<Admin> {
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageSecurity) throw new HttpError(403, 'security_role_required', 'Security administrator permission is required.')
+    return me
+  }
+
+  async function requireAuditRead(ctx: Context): Promise<Admin> {
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (!caps.canViewAudit) throw new HttpError(403, 'audit_role_required', 'Auditor permission is required to view audit logs in three-admin mode.')
+    return me
   }
 
   async function admin(ctx: Context, write = true): Promise<Admin> {
-    const { admin: current, errorCode } = await optionalAdmin(ctx, true)
-    if (current === undefined) throw new HttpError(401, errorCode ?? 'unauthorized')
-    // Auditors read everything and change nothing; bootstrap and full admins may write.
-    if (write && current.role !== 'admin' && current.role !== 'bootstrap') throw new HttpError(403, 'read_only')
-    return current
+    return write ? requireSystemWrite(ctx) : requireFullRead(ctx)
   }
 
   // Unauthenticated by design: the console's sign-in page asks whether
@@ -1371,8 +1543,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     const [tenant, bootstrapOpen, activeAdminRow, passwordAdminRow, verifiedSsoAdmins] = await Promise.all([
       store.tenant(),
       auth.bootstrapOpen(),
-      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active'", [store.tenantId]),
-      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''", [store.tenantId]),
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active'", [store.tenantId]),
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''", [store.tenantId]),
       verifiedSsoAdminCount(proofs),
     ])
     const passwordLoginMode = passwordLoginModeOf(tenant)
@@ -1390,11 +1562,11 @@ export async function createApp(options: AppOptions): Promise<App> {
   async function passwordAdminCount(excludingAdminId?: string): Promise<number> {
     const row = excludingAdminId !== undefined
       ? await db.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> '' AND id <> $2",
+          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> '' AND id <> $2",
           [store.tenantId, excludingAdminId],
         )
       : await db.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''",
+          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''",
           [store.tenantId],
         )
     return Number(row?.n ?? 0)
@@ -1454,8 +1626,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
-  async function adminMe(me: Admin) {
-    const [tenant, authHealth] = await Promise.all([store.tenant(), authHealthSummary()])
+  async function adminMe(me: Admin, suppliedCaps?: AdminCapabilities) {
+    const [tenant, authHealth, managedSet] = await Promise.all([
+      store.tenant(),
+      authHealthSummary(),
+      suppliedCaps !== undefined
+        ? Promise.resolve(new Set(suppliedCaps.managedSpaceIds))
+        : (me.person !== undefined ? knowledgeStore.managedSpaceIds(me.person) : Promise.resolve(new Set<string>())),
+    ])
+    const capabilities = suppliedCaps ?? computeCapabilities(me, tenant, [...managedSet])
     const branding = tenantBranding(tenant)
     const passwordLoginMode = passwordLoginModeOf(tenant)
     return {
@@ -1465,6 +1644,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       hasPassword: me.hasPassword === true,
       serverVersion: SERVER_VERSION,
       protocolVersion: PROTOCOL_VERSION,
+      capabilities,
       organization: {
         id: tenant.id,
         name: tenant.name,
@@ -1476,6 +1656,9 @@ export async function createApp(options: AppOptions): Promise<App> {
         idleTimeoutMinutes: tenant.idle_timeout_minutes,
         passwordLoginEnabled: passwordLoginMode === 'all',
         passwordLoginMode,
+        threeAdminMode: tenant.three_admin_mode !== 0,
+        kbSpaceManagerCrossDept: tenant.kb_space_manager_cross_dept !== 0,
+        kbMaxSpacesPerCreator: tenant.kb_max_spaces_per_creator,
         ...branding !== undefined && { branding },
       },
       authHealth,
@@ -1492,24 +1675,27 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   router.get('/admin/api/me', async (ctx) => {
-    sendJson(ctx.res, 200, await adminMe(await admin(ctx, false)))
+    const { me, caps } = await requireConsoleSession(ctx)
+    sendJson(ctx.res, 200, await adminMe(me, caps))
   })
 
   /** One small shell payload: identity plus navigation counts, without downloading member/device/profile rows. */
   router.get('/admin/api/navigation', async (ctx) => {
-    const current = await admin(ctx, false)
+    const { me: current, caps } = await requireConsoleSession(ctx)
     const count = async (sql: string): Promise<number> => Number((await db.get<{ n: number }>(sql, [store.tenantId]))?.n ?? 0)
+    const isFull = caps.consoleScope === 'full'
     const [payload, members, devices, profiles, kbPendingSubmissions] = await Promise.all([
-      adminMe(current),
-      count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND status = 'active'"),
-      count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'"),
-      count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL'),
-      knowledgeStore.pendingSubmissionCount(),
+      adminMe(current, caps),
+      isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
+      isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
+      isFull ? count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL') : Promise.resolve(0),
+      knowledgeStore.pendingSubmissionCount(isFull ? undefined : caps.managedSpaceIds),
     ])
     sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions } })
   })
   router.patch('/admin/api/organization', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
     const body = await readJson(ctx.req) as {
       name?: unknown
       allowPersonal?: unknown
@@ -1520,26 +1706,67 @@ export async function createApp(options: AppOptions): Promise<App> {
       idleTimeoutMinutes?: unknown
       passwordLoginEnabled?: unknown
       passwordLoginMode?: unknown
+      threeAdminMode?: unknown
+      selfRole?: unknown
+      kbSpaceManagerCrossDept?: unknown
+      kbMaxSpacesPerCreator?: unknown
     }
     const brandingPatch = body.branding !== undefined && typeof body.branding === 'object' && body.branding !== null && !Array.isArray(body.branding)
       ? body.branding
       : undefined
     if (body.branding !== undefined && brandingPatch === undefined) throw new HttpError(400, 'invalid_branding')
-    if (
-      body.name === undefined
-      && body.allowPersonal === undefined
-      && brandingPatch === undefined
-      && body.maxDevicesPerUser === undefined
-      && body.deviceLimitPolicy === undefined
-      && body.idleTimeoutEnabled === undefined
-      && body.idleTimeoutMinutes === undefined
-      && body.passwordLoginEnabled === undefined
-      && body.passwordLoginMode === undefined
-    ) {
+    const touchesSystem = body.name !== undefined || brandingPatch !== undefined
+    const touchesDelegation = body.kbSpaceManagerCrossDept !== undefined || body.kbMaxSpacesPerCreator !== undefined
+    const touchesThreeAdmin = body.threeAdminMode !== undefined
+    const touchesSecurity = body.allowPersonal !== undefined
+      || body.maxDevicesPerUser !== undefined
+      || body.deviceLimitPolicy !== undefined
+      || body.idleTimeoutEnabled !== undefined
+      || body.idleTimeoutMinutes !== undefined
+      || body.passwordLoginEnabled !== undefined
+      || body.passwordLoginMode !== undefined
+      || touchesThreeAdmin
+      || touchesDelegation
+    if (!touchesSystem && !touchesSecurity) {
       throw new HttpError(400, 'invalid_organization_name')
     }
-    const mutatesPasswordPolicy = body.passwordLoginMode !== undefined || body.passwordLoginEnabled !== undefined
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (touchesSystem && !caps.canManageSystem) throw new HttpError(403, 'system_role_required', 'System administrator permission is required.')
+    if (touchesSecurity && !caps.canManageSecurity) throw new HttpError(403, 'security_role_required', 'Security administrator permission is required.')
+    const mutatesPasswordPolicy = body.passwordLoginMode !== undefined || body.passwordLoginEnabled !== undefined || touchesThreeAdmin
+    let selfConvertedRole: Role | undefined
     const applyTenantPatch = async () => {
+      if (body.threeAdminMode !== undefined && typeof body.threeAdminMode !== 'boolean') {
+        throw new HttpError(400, 'invalid_three_admin_mode')
+      }
+      if (body.threeAdminMode === true) {
+        if (me.role === 'admin') {
+          if (body.selfRole !== 'sysadmin' && body.selfRole !== 'secadmin') {
+            throw new HttpError(400, 'invalid_self_role', 'Please select sysadmin or secadmin for your own account before enabling three-admin mode.')
+          }
+          selfConvertedRole = body.selfRole
+        }
+        const users = await store.users()
+        const roleCounts: Record<string, number> = { admin: 0, sysadmin: 0, secadmin: 0, auditor: 0 }
+        for (const u of users) {
+          if (u.status !== 'active') continue
+          const effectiveRole = (selfConvertedRole !== undefined && u.id === me.id) ? selfConvertedRole : u.role
+          if (effectiveRole in roleCounts) roleCounts[effectiveRole] = (roleCounts[effectiveRole] ?? 0) + 1
+        }
+        const missingRoles: string[] = []
+        if ((roleCounts['sysadmin'] ?? 0) < 1) missingRoles.push('sysadmin')
+        if ((roleCounts['secadmin'] ?? 0) < 1) missingRoles.push('secadmin')
+        if ((roleCounts['auditor'] ?? 0) < 1) missingRoles.push('auditor')
+        const remainingAdmins = roleCounts['admin'] ?? 0
+        if (missingRoles.length > 0 || remainingAdmins > 0) {
+          throw new HttpError(
+            409,
+            'three_admin_roles_incomplete',
+            'Enabling three-admin mode requires at least one active sysadmin, secadmin, and auditor, and no remaining legacy admin accounts.',
+            { missingRoles, remainingAdmins },
+          )
+        }
+      }
       if (body.passwordLoginMode !== undefined) {
         if (typeof body.passwordLoginMode !== 'string' || !(PASSWORD_LOGIN_MODES as readonly string[]).includes(body.passwordLoginMode)) {
           throw new HttpError(400, 'invalid_password_login_mode')
@@ -1573,15 +1800,38 @@ export async function createApp(options: AppOptions): Promise<App> {
         ...body.deviceLimitPolicy !== undefined && { deviceLimitPolicy: body.deviceLimitPolicy },
         ...body.idleTimeoutEnabled !== undefined && { idleTimeoutEnabled: body.idleTimeoutEnabled },
         ...body.idleTimeoutMinutes !== undefined && { idleTimeoutMinutes: body.idleTimeoutMinutes },
+        ...body.kbSpaceManagerCrossDept !== undefined && { kbSpaceManagerCrossDept: body.kbSpaceManagerCrossDept },
+        ...body.kbMaxSpacesPerCreator !== undefined && { kbMaxSpacesPerCreator: body.kbMaxSpacesPerCreator },
+        ...body.threeAdminMode !== undefined && { threeAdminMode: body.threeAdminMode },
         ...body.passwordLoginMode !== undefined
           ? { passwordLoginMode: body.passwordLoginMode }
           : body.passwordLoginEnabled !== undefined && { passwordLoginEnabled: body.passwordLoginEnabled },
-      })
+      }, selfConvertedRole !== undefined ? { convertUserRole: { userId: me.id, role: selfConvertedRole } } : undefined)
     }
     const updated = mutatesPasswordPolicy ? await mutateIdentity(applyTenantPatch) : await applyTenantPatch()
     const allowPersonal = updated.allow_personal !== 0
     const branding = tenantBranding(updated)
     const passwordLoginMode = passwordLoginModeOf(updated)
+    const threeAdminMode = updated.three_admin_mode !== 0
+    const kbSpaceManagerCrossDept = updated.kb_space_manager_cross_dept !== 0
+    if (touchesThreeAdmin) {
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'organization.three_admin_updated',
+        target: updated.id,
+        detail: { threeAdminMode, ...(selfConvertedRole !== undefined ? { selfRole: selfConvertedRole } : {}) },
+      })
+    }
+    if (touchesDelegation) {
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'kb.delegation.updated',
+        target: updated.id,
+        detail: { kbSpaceManagerCrossDept, kbMaxSpacesPerCreator: updated.kb_max_spaces_per_creator },
+      })
+    }
     await store.audit({
       actorType: 'admin',
       actorId: me.id,
@@ -1596,6 +1846,9 @@ export async function createApp(options: AppOptions): Promise<App> {
         idleTimeoutMinutes: updated.idle_timeout_minutes,
         passwordLoginEnabled: passwordLoginMode === 'all',
         passwordLoginMode,
+        threeAdminMode,
+        kbSpaceManagerCrossDept,
+        kbMaxSpacesPerCreator: updated.kb_max_spaces_per_creator,
         hasBranding: branding !== undefined,
       },
     })
@@ -1610,12 +1863,15 @@ export async function createApp(options: AppOptions): Promise<App> {
       idleTimeoutMinutes: updated.idle_timeout_minutes,
       passwordLoginEnabled: passwordLoginMode === 'all',
       passwordLoginMode,
+      threeAdminMode,
+      kbSpaceManagerCrossDept,
+      kbMaxSpacesPerCreator: updated.kb_max_spaces_per_creator,
       branding: branding ?? null,
     })
   })
 
   router.post('/admin/api/me/password', async (ctx) => {
-    const me = await admin(ctx, false)
+    const { me } = await requireConsoleSession(ctx)
     if (me.role === 'bootstrap' || me.sessionId === undefined) throw new HttpError(400, 'password_not_set')
     const body = await readJson(ctx.req) as { currentPassword?: unknown; newPassword?: unknown }
     if (typeof body.currentPassword !== 'string' || typeof body.newPassword !== 'string') {
@@ -1639,9 +1895,19 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/admin/api/users', async (ctx) => {
-    const me = await admin(ctx)
-    const body = await readJson(ctx.req) as { name?: unknown; email?: unknown; role?: unknown; departmentId?: unknown; attributes?: unknown; password?: unknown; mustChangePassword?: unknown }
+    const { me, caps, tenant } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'system_role_required')
+    const body = await readJson(ctx.req) as { name?: unknown; email?: unknown; role?: unknown; departmentId?: unknown; attributes?: unknown; password?: unknown; mustChangePassword?: unknown; canCreateKbSpace?: unknown }
     const role = (ROLES as readonly unknown[]).includes(body.role) ? body.role as Role : 'member'
+    const canCreateKbSpace = body.canCreateKbSpace === true
+    if ((role !== 'member' || canCreateKbSpace || (body.password !== undefined && body.password !== '')) && !caps.canManageSecurity) {
+      throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to assign roles, passwords, or space creation privileges.')
+    }
+    if (tenant.three_admin_mode !== 0 && role === 'admin') {
+      throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+    }
     const name = str(body.name, 'name')
     // The e-mail is how sign-in finds this person: a mistyped one locks them out silently.
     const email = typeof body.email === 'string' && body.email.trim() !== '' ? body.email.trim().toLowerCase() : null
@@ -1656,20 +1922,20 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const attributes = body.attributes !== undefined ? normalizeUserAttributes(body.attributes) : undefined
     const person = await store.createUser({
-      name, email, role,
+      name, email, role, canCreateKbSpace,
       departmentId: typeof body.departmentId === 'string' && body.departmentId !== '' ? body.departmentId : null,
       ...attributes !== undefined && { attributes },
       ...initialPasswordHash !== undefined && { password: { hash: initialPasswordHash, mustChangePassword: body.mustChangePassword !== false } },
     })
     await store.audit({
       actorType: 'admin', actorId: me.id, action: 'user.created', target: person.id,
-      detail: { role, ...initialPasswordHash !== undefined && { hasPassword: true }, ...attributes !== undefined && Object.keys(attributes).length > 0 && { attributeKeys: Object.keys(attributes).sort() } },
+      detail: { role, ...(canCreateKbSpace ? { canCreateKbSpace: true } : {}), ...initialPasswordHash !== undefined && { hasPassword: true }, ...attributes !== undefined && Object.keys(attributes).length > 0 && { attributeKeys: Object.keys(attributes).sort() } },
     })
     sendJson(ctx.res, 200, person)
   })
 
   router.post('/admin/api/users/:id/password', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const id = ctx.params['id'] ?? ''
     const person = await store.user(id)
     if (person === undefined) throw new HttpError(404, 'user_not_found')
@@ -1687,12 +1953,12 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.delete('/admin/api/users/:id/password', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const id = ctx.params['id'] ?? ''
     const person = await mutateIdentity(async () => {
       const target = await store.user(id)
       if (target === undefined) throw new HttpError(404, 'user_not_found')
-      if (target.role === 'admin' && target.status === 'active' && target.has_password) {
+      if (isFullOrSplitAdminRole(target.role) && target.status === 'active' && target.has_password) {
         const tenant = await store.tenant()
         await assertFormalLoginRemains({
           directory: activeDirectoryConfig(),
@@ -1709,7 +1975,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/admin/api/users/:id/unlock', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const id = ctx.params['id'] ?? ''
     await store.unlockUser(id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'user.unlocked', target: id })
@@ -1717,11 +1983,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.patch('/admin/api/users/:id', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'system_role_required')
     const id = ctx.params['id'] ?? ''
     const before = await store.user(id)
     if (before === undefined) throw new HttpError(404, 'user_not_found')
-    const body = await readJson(ctx.req) as { role?: unknown; status?: unknown; departmentId?: unknown; name?: unknown; email?: unknown; attributes?: unknown }
+    const body = await readJson(ctx.req) as { role?: unknown; status?: unknown; departmentId?: unknown; name?: unknown; email?: unknown; attributes?: unknown; canCreateKbSpace?: unknown }
     const patch: Parameters<Store['updateUser']>[1] = {}
     if (body.role !== undefined) { if (!(ROLES as readonly unknown[]).includes(body.role)) throw new HttpError(400, 'invalid_role'); patch.role = body.role as Role }
     if (body.status !== undefined) { if (body.status !== 'active' && body.status !== 'disabled') throw new HttpError(400, 'invalid_status'); patch.status = body.status }
@@ -1734,6 +2003,16 @@ export async function createApp(options: AppOptions): Promise<App> {
       patch.email = normalized
     }
     if (body.attributes !== undefined) patch.attributes = normalizeUserAttributes(body.attributes)
+    if (body.canCreateKbSpace !== undefined) {
+      if (typeof body.canCreateKbSpace !== 'boolean') throw new HttpError(400, 'invalid_can_create_kb_space')
+      patch.canCreateKbSpace = body.canCreateKbSpace
+    }
+    const mutatesSecurityFields = (patch.role !== undefined && patch.role !== before.role)
+      || (patch.status !== undefined && patch.status !== before.status)
+      || (patch.canCreateKbSpace !== undefined && patch.canCreateKbSpace !== before.can_create_kb_space)
+    if (mutatesSecurityFields && !caps.canManageSecurity) {
+      throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles, account status, or space creation privileges.')
+    }
     const mutatesAdminAccess = patch.role !== undefined || patch.status !== undefined
     const applyUserPatch = async () => {
       const latest = mutatesAdminAccess ? ((await store.user(id)) ?? before) : before
@@ -1777,7 +2056,10 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   /** CSV columns: name,email,department[,role][,employee_id][,attr:<key>] — department as a path like Finance/Payables. */
   router.post('/admin/api/users/import', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps, tenant } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'system_role_required')
     const rows = parseCsv(await readText(ctx.req))
     const rawHeader = rows[0]?.map(cell => cell.trim()) ?? []
     const header = rawHeader.map(cell => cell.toLowerCase())
@@ -1797,37 +2079,78 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (employeeCol >= 0 && !attrColumns.some(col => col.key === 'employee_id')) {
       attrColumns.push({ key: 'employee_id', index: employeeCol })
     }
+    const generatePasswords = ctx.url.searchParams.get('generatePasswords') === '1'
+    if (generatePasswords && !caps.canManageSecurity) {
+      throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to generate initial passwords.')
+    }
     const existingUsers = await store.users()
     const byEmail = new Map<string, User>()
-    const activeAdmins = new Set<string>()
+    const projectedRoles = new Map<string, Role>()
+    let hadActiveAdmin = false
+    let hadSysadmin = false
+    let hadSecadmin = false
+    let hadAuditor = false
     for (const user of existingUsers) {
       if (user.email !== null) byEmail.set(user.email.toLowerCase(), user)
-      if (user.role === 'admin' && user.status === 'active') activeAdmins.add(user.id)
+      if (user.status === 'active') {
+        projectedRoles.set(user.id, user.role)
+        if (isFullOrSplitAdminRole(user.role)) hadActiveAdmin = true
+        if (user.role === 'sysadmin') hadSysadmin = true
+        if (user.role === 'secadmin') hadSecadmin = true
+        if (user.role === 'auditor') hadAuditor = true
+      }
     }
-    const hadActiveAdmin = activeAdmins.size > 0
+    const simulatedEmailRoles = new Map<string, Role>()
     for (const row of rows.slice(1)) {
       const name = row[column('name')]?.trim() ?? ''
       const email = row[column('email')]?.trim().toLowerCase() ?? ''
-      const role = (row[column('role')]?.trim() || 'member') as Role
-      if (name === '' || !EMAIL.test(email) || !ROLES.includes(role)) continue
+      const rawRole = column('role') >= 0 ? (row[column('role')]?.trim().toLowerCase() ?? '') : ''
+      if (!EMAIL.test(email) || (rawRole !== '' && !ROLES.includes(rawRole as Role))) continue
       const existing = byEmail.get(email)
       if (existing !== undefined) {
-        if (existing.id === me.id && existing.role === 'admin' && role !== 'admin') {
-          throw new HttpError(409, 'cannot_demote_self', 'You cannot remove your own administrator role.')
+        const targetRole: Role = rawRole === '' ? (simulatedEmailRoles.get(email) ?? existing.role) : rawRole as Role
+        const prevRole = simulatedEmailRoles.get(email) ?? existing.role
+        if (targetRole !== prevRole || (rawRole !== '' && targetRole !== existing.role)) {
+          if (!caps.canManageSecurity) {
+            throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles.')
+          }
+          if (tenant.three_admin_mode !== 0 && targetRole === 'admin') {
+            throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+          }
+          if (existing.id === me.id && isFullOrSplitAdminRole(existing.role) && targetRole !== existing.role) {
+            throw new HttpError(409, 'cannot_demote_self', 'You cannot remove your own administrator role.')
+          }
         }
-        if (existing.status === 'active') {
-          if (role === 'admin') activeAdmins.add(existing.id)
-          else activeAdmins.delete(existing.id)
-        }
+        simulatedEmailRoles.set(email, targetRole)
+        if (existing.status === 'active') projectedRoles.set(existing.id, targetRole)
       } else {
-        if (role === 'admin') activeAdmins.add('new:' + email)
-        else activeAdmins.delete('new:' + email)
+        if (name === '' && !simulatedEmailRoles.has(email)) continue
+        const targetRole: Role = rawRole === '' ? (simulatedEmailRoles.get(email) ?? 'member') : rawRole as Role
+        if (targetRole !== 'member' && !caps.canManageSecurity) {
+          throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to assign roles.')
+        }
+        if (tenant.three_admin_mode !== 0 && targetRole === 'admin') {
+          throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+        }
+        simulatedEmailRoles.set(email, targetRole)
+        projectedRoles.set('new:' + email, targetRole)
       }
     }
-    if (hadActiveAdmin && activeAdmins.size === 0) {
+    const finalRoles = [...projectedRoles.values()]
+    if (hadActiveAdmin && !finalRoles.some(isFullOrSplitAdminRole)) {
       throw new HttpError(409, 'last_admin', 'At least one active administrator must remain.')
     }
-    const generatePasswords = ctx.url.searchParams.get('generatePasswords') === '1'
+    if (tenant.three_admin_mode !== 0) {
+      if (hadSysadmin && !finalRoles.includes('sysadmin')) {
+        throw new HttpError(409, 'last_sysadmin', 'At least one active system administrator must remain.')
+      }
+      if (hadSecadmin && !finalRoles.includes('secadmin')) {
+        throw new HttpError(409, 'last_secadmin', 'At least one active security administrator must remain.')
+      }
+      if (hadAuditor && !finalRoles.includes('auditor')) {
+        throw new HttpError(409, 'last_auditor', 'At least one active auditor must remain.')
+      }
+    }
     let created = 0
     let updated = 0
     const errors: string[] = []
@@ -1862,6 +2185,12 @@ export async function createApp(options: AppOptions): Promise<App> {
           continue
         }
         const role: Role = rawRole === '' ? 'member' : rawRole as Role
+        if (role !== 'member' && !caps.canManageSecurity) {
+          throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to assign roles.')
+        }
+        if (tenant.three_admin_mode !== 0 && role === 'admin') {
+          throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+        }
         const departmentId = rawDept !== '' ? await store.departmentByPath(rawDept) : null
         const createdUser = await store.createUser({ name, email, role, departmentId, ...Object.keys(rowAttrs).length > 0 && { attributes: rowAttrs } })
         if (generatePasswords) {
@@ -1872,7 +2201,15 @@ export async function createApp(options: AppOptions): Promise<App> {
         created += 1
       } else {
         const patch: Parameters<Store['updateUser']>[1] = {}
-        if (rawRole !== '' && rawRole !== existing.role) patch.role = rawRole as Role
+        if (rawRole !== '' && rawRole !== existing.role) {
+          if (!caps.canManageSecurity) {
+            throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles.')
+          }
+          if (tenant.three_admin_mode !== 0 && rawRole === 'admin') {
+            throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+          }
+          patch.role = rawRole as Role
+        }
         // The directory owns name and department of the people it manages; the CSV can still set the role and extended attributes.
         if (existing.source === null) {
           if (name !== '' && name !== existing.name) patch.name = name
@@ -2117,7 +2454,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     })))
   })
   router.post('/admin/api/devices/:id/revoke', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const id = ctx.params['id'] ?? ''
     if ((await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND id = $2", [store.tenantId, id])) === 0) throw new HttpError(404, 'device_not_found')
     await auth.revokeDeviceSessions(id, 'device_revoked')
@@ -2153,11 +2490,11 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   router.get('/admin/api/audit', async (ctx) => {
-    await admin(ctx, false)
+    await requireAuditRead(ctx)
     sendJson(ctx.res, 200, await queryAudit(db, store.tenantId, parseAuditFilter(ctx.url.searchParams)))
   })
   router.get('/admin/api/audit/export', async (ctx) => {
-    const me = await admin(ctx, false)
+    const me = await requireAuditRead(ctx)
     const q = ctx.url.searchParams
     const format = q.get('format') === 'json' ? 'json' : 'csv'
     const baseFilter = parseAuditFilter(q)
@@ -2228,7 +2565,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
     ctx.res.end(lines.join('\r\n') + '\r\n')
   })
-  router.get('/admin/api/audit/verify', async (ctx) => { await admin(ctx, false); sendJson(ctx.res, 200, await verifyAudit(db, store.tenantId)) })
+  router.get('/admin/api/audit/verify', async (ctx) => { await requireAuditRead(ctx); sendJson(ctx.res, 200, await verifyAudit(db, store.tenantId)) })
 
   // ---------- identity sources ----------
 
@@ -2373,7 +2710,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
   })
   router.post('/admin/api/identity/directory/test', async (ctx) => {
-    await admin(ctx)
+    await requireSecurityWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const nextDir = parseDirectoryPayload(body, activeDirectoryConfig())
     const built = createIdentitySources({ ...config, directory: nextDir, oidc: undefined }, fetchImpl)
@@ -2388,7 +2725,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   })
   router.put('/admin/api/identity/directory', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const nextDir = parseDirectoryPayload(body, activeDirectoryConfig())
     const kind = nextDir.kind
@@ -2416,7 +2753,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true, directory: safeDirectorySummary(nextDir, false) })
   })
   router.delete('/admin/api/identity/directory', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const prevKind = storedIdentity.directory?.kind ?? config.directory?.kind ?? ''
     await mutateIdentity(async () => {
       await assertFormalLoginRemains({
@@ -2430,7 +2767,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
   router.post('/admin/api/identity/oidc/test', async (ctx) => {
-    await admin(ctx)
+    await requireSecurityWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const nextOidc = parseOidcPayload(body, activeOidcConfig())
     const built = createIdentitySources({ ...config, directory: undefined, oidc: nextOidc }, fetchImpl)
@@ -2445,7 +2782,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   })
   router.put('/admin/api/identity/oidc', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const nextOidc = parseOidcPayload(body, activeOidcConfig())
     await mutateIdentity(async () => {
@@ -2468,7 +2805,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true, oidc: safeOidcSummary(nextOidc, false) })
   })
   router.delete('/admin/api/identity/oidc', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     await mutateIdentity(async () => {
       await assertFormalLoginRemains({
         directory: activeDirectoryConfig(),
@@ -3283,15 +3620,27 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, saved)
   })
   router.post('/admin/api/market/blocked', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSecurityWrite(ctx)
     const saved = await market.block(await readJson(ctx.req) as Record<string, unknown>, me.id)
     await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'market.plugin.blocked', target: saved.name, detail: saved.note === null ? {} : { note: saved.note.slice(0, 200) } })
     sendJson(ctx.res, 200, saved)
   })
   router.delete('/admin/api/market/plugins/:name', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const name = ctx.params['name'] ?? ''
+    const existingPlugin = await db.get<{ status: string }>(
+      'SELECT status FROM market_plugins WHERE tenant_id = $1 AND name = $2',
+      [store.tenantId, name],
+    )
+    if (existingPlugin === undefined) throw new HttpError(404, 'plugin_not_found')
+    if (existingPlugin.status === 'blocked') {
+      if (!caps.canManageSecurity) throw new HttpError(403, 'security_role_required', 'Security administrator permission is required.')
+    } else if (!caps.canManageSystem) {
+      throw new HttpError(403, 'system_role_required', 'System administrator permission is required.')
+    }
     const cascade = ctx.url.searchParams.get('cascade') === '1'
     const outcome = await retryTransaction(db, async (tx) => {
       const previous = await tx.get<{ status: string }>(
@@ -4358,13 +4707,59 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   // Admin console API (/admin/api/kb/*)
+  router.get('/admin/api/kb/org-picker', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    const canPick = caps.canManageSecurity || caps.canManageKbGlobal || caps.managedSpaceIds.length > 0 || caps.consoleScope === 'full'
+    if (!canPick) throw new HttpError(403, 'kb_forbidden', 'not allowed to list organization targets')
+    const [allDepts, allUsers] = await Promise.all([store.departments(), store.users()])
+    const activeUsers = allUsers.filter(u => u.status === 'active')
+    const restrictToOwnDept = caps.consoleScope === 'kb_manager' && !caps.kbCrossDeptAllowed
+    if (!restrictToOwnDept) {
+      sendJson(ctx.res, 200, {
+        departments: allDepts.map(d => ({ id: d.id, name: d.name, parent_id: d.parent_id })),
+        users: activeUsers.map(u => ({ id: u.id, name: u.name, email: u.email, department_id: u.department_id, status: u.status })),
+        allowTenant: true,
+        crossDeptAllowed: true,
+      })
+      return
+    }
+    const actorDeptId = me.person?.department_id ?? null
+    if (actorDeptId === null) {
+      sendJson(ctx.res, 200, { departments: [], users: [], allowTenant: false, crossDeptAllowed: false })
+      return
+    }
+    const allowedDeptIds = new Set<string>([actorDeptId])
+    const stack = [actorDeptId]
+    while (stack.length > 0) {
+      const cur = stack.pop()
+      for (const dep of allDepts) {
+        if (dep.parent_id === cur && !allowedDeptIds.has(dep.id)) {
+          allowedDeptIds.add(dep.id)
+          stack.push(dep.id)
+        }
+      }
+    }
+    const scopedDepts = allDepts
+      .filter(d => allowedDeptIds.has(d.id))
+      .map(d => ({ id: d.id, name: d.name, parent_id: d.parent_id !== null && allowedDeptIds.has(d.parent_id) ? d.parent_id : null }))
+    const scopedUsers = activeUsers
+      .filter(u => u.department_id !== null && allowedDeptIds.has(u.department_id))
+      .map(u => ({ id: u.id, name: u.name, email: u.email, department_id: u.department_id, status: u.status }))
+    sendJson(ctx.res, 200, {
+      departments: scopedDepts,
+      users: scopedUsers,
+      allowTenant: false,
+      crossDeptAllowed: false,
+    })
+  })
+
   router.get('/admin/api/kb/quota', async (ctx) => {
-    await admin(ctx, false)
+    await requireConsoleSession(ctx)
     sendJson(ctx.res, 200, await knowledgeStore.quotaInfo())
   })
 
   router.patch('/admin/api/kb/quota', async (ctx) => {
-    const me = await admin(ctx)
+    const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const patch: { quotaBytes?: number | null; maxFileBytes?: number | null } = {}
     if (body['quotaBytes'] === null || typeof body['quotaBytes'] === 'number') patch.quotaBytes = body['quotaBytes']
@@ -4375,65 +4770,126 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/spaces', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const includeArchived = ctx.url.searchParams.get('includeArchived') !== '0'
-    sendJson(ctx.res, 200, await knowledgeStore.listSpacesAdmin(includeArchived))
+    const filterIds = caps.consoleScope === 'full' ? undefined : new Set(caps.managedSpaceIds)
+    sendJson(ctx.res, 200, await knowledgeStore.listSpacesAdmin(includeArchived, filterIds))
   })
 
   router.post('/admin/api/kb/spaces', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps, tenant } = await requireConsoleSession(ctx)
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageKbGlobal && !caps.canCreateKbSpace) {
+      throw new HttpError(403, 'kb_forbidden', 'permission to create knowledge spaces is required')
+    }
     const body = await readJsonObject(ctx.req)
-    const created = await knowledgeStore.createSpace({
-      slug: body['slug'],
-      name: body['name'],
-      description: body['description'],
-      syncPolicy: body['syncPolicy'],
-      allowContributions: body['allowContributions'],
-    }, me.id)
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name } })
+    const isSelfCreator = !caps.canManageKbGlobal
+    const created = await knowledgeStore.createSpace(
+      {
+        slug: body['slug'],
+        name: body['name'],
+        description: body['description'],
+        syncPolicy: body['syncPolicy'],
+        allowContributions: body['allowContributions'],
+        ...(body['quotaBytes'] !== undefined ? { quotaBytes: body['quotaBytes'] } : {}),
+        ...(body['retentionDays'] !== undefined ? { retentionDays: body['retentionDays'] } : {}),
+      },
+      me.id,
+      isSelfCreator ? { autoGrantManagerUserId: me.id, maxSpacesForCreator: tenant.kb_max_spaces_per_creator } : undefined,
+    )
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name, selfCreated: isSelfCreator } })
     const all = await knowledgeStore.listSpacesAdmin(true)
     sendJson(ctx.res, 201, all.find(s => s.id === created.id) ?? created)
   })
 
   router.get('/admin/api/kb/spaces/:id', async (ctx) => {
-    await admin(ctx, false)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    const isSpaceManager = caps.managedSpaceIds.includes(spaceId)
+    if (caps.consoleScope !== 'full' && !isSpaceManager) {
+      throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
+    }
     const all = await knowledgeStore.listSpacesAdmin(true)
     const space = all.find(s => s.id === spaceId)
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
-    const permissions = await knowledgeStore.listPermissions(spaceId)
+    const [permissions, docs, allDepts] = await Promise.all([
+      knowledgeStore.listPermissions(spaceId),
+      knowledgeStore.listDocuments(spaceId),
+      store.departments(),
+    ])
+    const userIds = [...new Set(permissions.filter(p => p.target_type === 'user').map(p => p.target_id))]
+    const users = userIds.length === 0 ? [] : await store.usersByIds(userIds)
+    const userById = new Map(users.map(u => [u.id, u]))
+    const deptById = new Map(allDepts.map(d => [d.id, d]))
+    const activeDocPaths = new Set(docs.map(d => d.rel_path_lower))
+    const isAuditor = me.role === 'auditor'
     sendJson(ctx.res, 200, {
       ...space,
-      permissions: permissions.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })),
+      canManage: !isAuditor && (caps.canManageKbGlobal || isSpaceManager),
+      canManagePermissions: !isAuditor && (caps.canManageSecurity || isSpaceManager),
+      canDelegateManagers: !isAuditor && caps.canManageSecurity,
+      permissions: permissions.map((p) => {
+        const pathPrefix = p.path_prefix ?? ''
+        const pathKind: 'space' | 'folder' | 'file' = pathPrefix === ''
+          ? 'space'
+          : (activeDocPaths.has(pathPrefix.toLowerCase()) ? 'file' : 'folder')
+        const targetUser = p.target_type === 'user' ? userById.get(p.target_id) : undefined
+        const targetDept = p.target_type === 'department' ? deptById.get(p.target_id) : undefined
+        const targetName = targetUser?.name ?? targetDept?.name
+        return {
+          id: p.id,
+          targetType: p.target_type,
+          targetId: p.target_id,
+          permission: p.permission,
+          pathPrefix,
+          pathKind,
+          ...(targetName !== undefined ? { targetName } : {}),
+          ...(targetUser !== undefined ? { targetStatus: targetUser.status } : {}),
+        }
+      }),
     })
   })
 
   router.patch('/admin/api/kb/spaces/:id', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const body = await readJsonObject(ctx.req)
     const updated = await knowledgeStore.updateSpace(spaceId, {
       ...(body['name'] !== undefined ? { name: body['name'] } : {}),
       ...(body['description'] !== undefined ? { description: body['description'] } : {}),
       ...(body['syncPolicy'] !== undefined ? { syncPolicy: body['syncPolicy'] } : {}),
       ...(body['allowContributions'] !== undefined ? { allowContributions: body['allowContributions'] } : {}),
+      ...(body['quotaBytes'] !== undefined ? { quotaBytes: body['quotaBytes'] } : {}),
+      ...(body['retentionDays'] !== undefined ? { retentionDays: body['retentionDays'] } : {}),
     })
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.updated', target: spaceId, detail: { name: updated.name } })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.updated', target: spaceId, detail: { name: updated.name, quotaBytes: updated.quota_bytes, retentionDays: updated.retention_days } })
     const all = await knowledgeStore.listSpacesAdmin(true)
     sendJson(ctx.res, 200, all.find(s => s.id === spaceId))
   })
 
   router.post('/admin/api/kb/spaces/:id/archive', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const archived = await knowledgeStore.archiveSpace(spaceId)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.archived', target: spaceId, detail: { name: archived.name } })
     sendJson(ctx.res, 200, { ok: true })
   })
 
   router.post('/admin/api/kb/spaces/:id/restore', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const restored = await knowledgeStore.restoreSpace(spaceId)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.restored', target: spaceId, detail: { name: restored.name } })
     const all = await knowledgeStore.listSpacesAdmin(true)
@@ -4441,8 +4897,12 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/admin/api/kb/spaces/:id/commit', async (ctx) => {
-    await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const space = await knowledgeStore.getSpaceRow(spaceId)
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
     await knowledgeStore.commitBatchRevision()
@@ -4450,15 +4910,23 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/spaces/:id/permissions', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
+    }
     const permissions = await knowledgeStore.listPermissions(spaceId)
     sendJson(ctx.res, 200, permissions.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })))
   })
 
   router.put('/admin/api/kb/spaces/:id/permissions', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    const isSpaceManager = caps.managedSpaceIds.includes(spaceId)
+    if (!caps.canManageSecurity && !isSpaceManager) {
+      throw new HttpError(403, 'kb_forbidden', 'security administrator or space manager permission required')
+    }
     const body = await readJsonObject(ctx.req)
     if (!Array.isArray(body['permissions'])) {
       throw new HttpError(400, 'invalid_kb_permission', 'permissions must be an array')
@@ -4473,14 +4941,21 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
     })
     const scopePathPrefix = typeof body['pathPrefix'] === 'string' ? body['pathPrefix'] : undefined
-    const saved = await knowledgeStore.replacePermissions(spaceId, rules, me.id, scopePathPrefix)
+    const saved = await knowledgeStore.replacePermissions(spaceId, rules, me.id, scopePathPrefix, {
+      actor: me.person,
+      isGlobalSecurityAdmin: caps.canManageSecurity,
+    })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.permissions.updated', target: spaceId, detail: { rules: saved.length, scopePathPrefix: scopePathPrefix ?? null } })
     sendJson(ctx.res, 200, saved.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })))
   })
 
   router.post('/admin/api/kb/spaces/:id/folders/rename', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const body = await readJsonObject(ctx.req)
     if (typeof body['fromPrefix'] !== 'string' || typeof body['toPrefix'] !== 'string') throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix are required')
     const result = await knowledgeStore.renameFolder(spaceId, body['fromPrefix'], body['toPrefix'], me.id)
@@ -4489,24 +4964,36 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/spaces/:id/effective-access', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
+    }
     const userId = ctx.url.searchParams.get('userId') ?? ''
     const person = await store.user(userId)
     if (person === undefined) throw new HttpError(404, 'user_not_found', 'user not found')
-    sendJson(ctx.res, 200, await knowledgeStore.effectiveAccess(person, ctx.params['id'] ?? ''))
+    sendJson(ctx.res, 200, await knowledgeStore.effectiveAccess(person, spaceId))
   })
 
   router.get('/admin/api/kb/spaces/:id/documents', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
+    }
     const search = ctx.url.searchParams.get('q') ?? undefined
     const docs = await knowledgeStore.listDocuments(spaceId, search !== undefined ? { search } : undefined)
     sendJson(ctx.res, 200, docs.map(formatDocAdmin))
   })
 
   router.post('/admin/api/kb/spaces/:id/documents', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') { ctx.req.resume(); throw new HttpError(403, 'read_only') }
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(spaceId)) {
+      ctx.req.resume()
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const relPath = decodeKbHeader(ctx.req.headers['x-kb-rel-path']) ?? ctx.url.searchParams.get('relPath') ?? ''
     normalizeRelPath(relPath)
     await knowledgeStore.assertSpaceWritable(spaceId)
@@ -4545,10 +5032,13 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/documents/:docId', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const docId = ctx.params['docId'] ?? ''
     const found = await knowledgeStore.getDocument(docId)
     if (found === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(found.document.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to document denied')
+    }
     sendJson(ctx.res, 200, {
       ...formatDocAdmin(found.document),
       versions: found.versions.map(v => ({
@@ -4564,8 +5054,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.patch('/admin/api/kb/documents/:docId', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const docId = ctx.params['docId'] ?? ''
+    const existing = await knowledgeStore.getDocument(docId)
+    if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.document.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const body = await readJsonObject(ctx.req)
     const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
       ? body['expectedVersion']
@@ -4590,8 +5086,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.delete('/admin/api/kb/documents/:docId', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const docId = ctx.params['docId'] ?? ''
+    const existing = await knowledgeStore.getDocument(docId)
+    if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.document.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const expectedVersion = parseExpectedVersionHeader(ctx)
     const deleted = await knowledgeStore.deleteDocument(docId, undefined, expectedVersion)
     await store.audit({
@@ -4605,18 +5107,24 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/documents/:docId/preview', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const docId = ctx.params['docId'] ?? ''
     const found = await knowledgeStore.getDocument(docId)
     if (found === undefined || found.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(found.document.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to document denied')
+    }
     await serveDocumentPreview(ctx, found.document.sha256, found.document.rel_path)
   })
 
   router.get('/admin/api/kb/documents/:docId/download', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const docId = ctx.params['docId'] ?? ''
     const found = await knowledgeStore.getDocument(docId)
     if (found === undefined || found.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(found.document.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to document denied')
+    }
     const fileName = found.document.rel_path.split('/').at(-1) ?? found.document.title
     await knowledgeStore.streamBlob(ctx.req, ctx.res, found.document.sha256, {
       contentType: found.document.mime_type || 'application/octet-stream',
@@ -4627,8 +5135,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/admin/api/kb/documents/:docId/rollback', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const docId = ctx.params['docId'] ?? ''
+    const existing = await knowledgeStore.getDocument(docId)
+    if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.document.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const body = await readJsonObject(ctx.req)
     const targetVersion = body['version']
     if (typeof targetVersion !== 'number' || !Number.isInteger(targetVersion) || targetVersion < 1) {
@@ -4649,29 +5163,39 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/submissions', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const status = ctx.url.searchParams.get('status') ?? undefined
     const spaceId = ctx.url.searchParams.get('spaceId') ?? undefined
+    if (caps.consoleScope !== 'full' && spaceId !== undefined && !caps.managedSpaceIds.includes(spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
+    }
     const submissions = await knowledgeStore.listSubmissions({
       ...(status !== undefined ? { status } : {}),
       ...(spaceId !== undefined ? { spaceId } : {}),
+      ...(caps.consoleScope !== 'full' ? { spaceIds: caps.managedSpaceIds } : {}),
     })
     sendJson(ctx.res, 200, { submissions })
   })
 
   router.get('/admin/api/kb/submissions/:id/preview', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const id = ctx.params['id'] ?? ''
     const sub = await knowledgeStore.getSubmission(id)
     if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(sub.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
+    }
     await serveDocumentPreview(ctx, sub.sha256, sub.rel_path)
   })
 
   router.get('/admin/api/kb/submissions/:id/download', async (ctx) => {
-    await admin(ctx, false)
+    const { caps } = await requireConsoleSession(ctx)
     const id = ctx.params['id'] ?? ''
     const sub = await knowledgeStore.getSubmission(id)
     if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    if (caps.consoleScope !== 'full' && !caps.managedSpaceIds.includes(sub.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
+    }
     const fileName = sub.rel_path.split('/').at(-1) ?? sub.title
     await knowledgeStore.streamBlob(ctx.req, ctx.res, sub.sha256, {
       contentType: sub.mime_type || 'application/octet-stream',
@@ -4682,8 +5206,14 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/admin/api/kb/submissions/:id/review', async (ctx) => {
-    const me = await admin(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const submissionId = ctx.params['id'] ?? ''
+    const existing = await knowledgeStore.getSubmission(submissionId)
+    if (existing === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    if (!caps.canManageKbGlobal && !caps.managedSpaceIds.includes(existing.space_id)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const body = await readJsonObject(ctx.req)
     const decision = body['decision'] === 'approve' ? 'approve' : body['decision'] === 'reject' ? 'reject' : undefined
     if (decision === undefined) throw new HttpError(400, 'invalid_review_decision', 'decision must be approve or reject')
@@ -4693,6 +5223,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       decision,
       ...(reviewNote !== undefined ? { reviewNote } : {}),
       reviewerId: me.id,
+      expectedSpaceId: existing.space_id,
     })
     await store.audit({
       actorType: 'admin',

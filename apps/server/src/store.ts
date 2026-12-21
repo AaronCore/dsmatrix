@@ -17,8 +17,12 @@ import { HttpError } from './http.ts'
 import { hasMaskedMcpSecrets, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { LOCKOUT_DURATION_MS, MAX_FAILED_LOGIN_ATTEMPTS } from './password.ts'
 
-export type Role = 'member' | 'admin' | 'auditor'
-export const ROLES: readonly Role[] = ['member', 'admin', 'auditor']
+export type Role = 'member' | 'admin' | 'sysadmin' | 'secadmin' | 'auditor'
+export const ROLES: readonly Role[] = ['member', 'admin', 'sysadmin', 'secadmin', 'auditor']
+
+export function isFullOrSplitAdminRole(role: Role): boolean {
+  return role === 'admin' || role === 'sysadmin' || role === 'secadmin'
+}
 
 export interface User {
   id: string
@@ -37,6 +41,7 @@ export interface User {
   must_change_password: boolean
   password_updated_at: number | null
   locked_until: number | null
+  can_create_kb_space: boolean
 }
 
 export interface UserRow {
@@ -53,6 +58,7 @@ export interface UserRow {
   password_updated_at: number | null
   must_change_password: number
   locked_until: number | null
+  can_create_kb_space: number
 }
 
 export interface UserAuthRecord {
@@ -78,12 +84,13 @@ export function toUser(row: UserRow): User {
     must_change_password: Number(row.must_change_password ?? 0) !== 0,
     password_updated_at: row.password_updated_at === null || row.password_updated_at === undefined ? null : Number(row.password_updated_at),
     locked_until: row.locked_until === null || row.locked_until === undefined ? null : Number(row.locked_until),
+    can_create_kb_space: Number(row.can_create_kb_space ?? 0) !== 0,
   }
 }
 
 export interface Department { id: string; parent_id: string | null; name: string; external_id: string | null; source: string | null }
 
-export const USER_COLUMNS = 'id, name, email, role, status, department_id, source, disabled_by, attributes, password_hash, password_updated_at, must_change_password, locked_until'
+export const USER_COLUMNS = 'id, name, email, role, status, department_id, source, disabled_by, attributes, password_hash, password_updated_at, must_change_password, locked_until, can_create_kb_space'
 
 export const DEVICE_LIMIT_POLICIES = ['kick_oldest', 'reject'] as const
 export type DeviceLimitPolicy = typeof DEVICE_LIMIT_POLICIES[number]
@@ -127,9 +134,12 @@ export interface TenantRecord {
   kb_revision: number
   kb_storage_quota_bytes: number | null
   kb_max_file_bytes: number | null
+  kb_space_manager_cross_dept: number
+  kb_max_spaces_per_creator: number
+  three_admin_mode: number
 }
 
-const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes'
+const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes, kb_space_manager_cross_dept, kb_max_spaces_per_creator, three_admin_mode'
 
 export function passwordLoginModeOf(row: Pick<TenantRecord, 'password_login_enabled' | 'admin_password_login_enabled'>): PasswordLoginMode {
   if (Number(row.password_login_enabled ?? 0) !== 0) return 'all'
@@ -161,6 +171,9 @@ function normalizeTenant(row: TenantRecord): TenantRecord {
     kb_revision: Number(row.kb_revision ?? 1),
     kb_storage_quota_bytes: row.kb_storage_quota_bytes === null || row.kb_storage_quota_bytes === undefined ? null : Number(row.kb_storage_quota_bytes),
     kb_max_file_bytes: row.kb_max_file_bytes === null || row.kb_max_file_bytes === undefined ? null : Number(row.kb_max_file_bytes),
+    kb_space_manager_cross_dept: Number(row.kb_space_manager_cross_dept ?? 0),
+    kb_max_spaces_per_creator: Math.max(0, Math.min(200, Number(row.kb_max_spaces_per_creator ?? 10))),
+    three_admin_mode: Number(row.three_admin_mode ?? 0),
   }
 }
 
@@ -323,7 +336,10 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     idleTimeoutMinutes?: unknown
     passwordLoginEnabled?: unknown
     passwordLoginMode?: unknown
-  }): Promise<TenantRecord> {
+    kbSpaceManagerCrossDept?: unknown
+    kbMaxSpacesPerCreator?: unknown
+    threeAdminMode?: unknown
+  }, options?: { convertUserRole?: { userId: string; role: Role } }): Promise<TenantRecord> {
     const updates: string[] = []
     const params: Param[] = []
     if (patch.name !== undefined) {
@@ -472,7 +488,30 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       params.push(0)
       updates.push('admin_password_login_enabled = $' + String(params.length))
     }
+    if (patch.kbSpaceManagerCrossDept !== undefined) {
+      if (typeof patch.kbSpaceManagerCrossDept !== 'boolean') throw new HttpError(400, 'invalid_kb_cross_dept_policy')
+      params.push(patch.kbSpaceManagerCrossDept ? 1 : 0)
+      updates.push('kb_space_manager_cross_dept = $' + String(params.length))
+    }
+    if (patch.kbMaxSpacesPerCreator !== undefined) {
+      if (typeof patch.kbMaxSpacesPerCreator !== 'number' || !Number.isInteger(patch.kbMaxSpacesPerCreator) || patch.kbMaxSpacesPerCreator < 0 || patch.kbMaxSpacesPerCreator > 200) {
+        throw new HttpError(400, 'invalid_kb_max_spaces_per_creator')
+      }
+      params.push(patch.kbMaxSpacesPerCreator)
+      updates.push('kb_max_spaces_per_creator = $' + String(params.length))
+    }
+    if (patch.threeAdminMode !== undefined) {
+      if (typeof patch.threeAdminMode !== 'boolean') throw new HttpError(400, 'invalid_three_admin_mode')
+      params.push(patch.threeAdminMode ? 1 : 0)
+      updates.push('three_admin_mode = $' + String(params.length))
+    }
     const result = await retryTransaction(db, async (tx) => {
+      if (options?.convertUserRole !== undefined) {
+        await tx.run(
+          'UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
+          [options.convertUserRole.role, Date.now(), tenantId, options.convertUserRole.userId],
+        )
+      }
       if (updates.length > 0) {
         const txParams = [...params, tenantId]
         await tx.run('UPDATE tenants SET ' + updates.join(', ') + ', config_revision = config_revision + 1 WHERE id = $' + String(txParams.length), txParams)
@@ -670,16 +709,17 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     departmentId?: string | null
     attributes?: Record<string, string>
     password?: { hash: string; mustChangePassword: boolean }
+    canCreateKbSpace?: boolean
   }): Promise<User> {
     const id = newId('usr')
     const now = Date.now()
     const attributes = input.attributes === undefined ? {} : normalizeUserAttributes(input.attributes)
     await db.run(
-      'INSERT INTO users (id, tenant_id, name, email, role, status, department_id, attributes, password_hash, password_updated_at, must_change_password, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)',
+      'INSERT INTO users (id, tenant_id, name, email, role, status, department_id, attributes, password_hash, password_updated_at, must_change_password, can_create_kb_space, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)',
       [
         id, tenantId, input.name, input.email?.toLowerCase() ?? null, input.role ?? 'member', 'active', input.departmentId ?? null,
         JSON.stringify(attributes), input.password?.hash ?? null, input.password !== undefined ? now : null,
-        input.password?.mustChangePassword === true ? 1 : 0, now,
+        input.password?.mustChangePassword === true ? 1 : 0, input.canCreateKbSpace === true ? 1 : 0, now,
       ],
     )
     await bumpRevision()
@@ -691,7 +731,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
    * directory owns the name, email and department; role, status and extended
    * attributes stay editable here.
    */
-  async function updateUser(id: string, patch: { role?: Role; status?: 'active' | 'disabled'; departmentId?: string | null; name?: string; email?: string; attributes?: Record<string, string> }): Promise<User> {
+  async function updateUser(id: string, patch: { role?: Role; status?: 'active' | 'disabled'; departmentId?: string | null; name?: string; email?: string; attributes?: Record<string, string>; canCreateKbSpace?: boolean }): Promise<User> {
     await db.transaction(async (tx) => {
       const row = await tx.get<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND id = $2', [tenantId, id])
       if (row === undefined) throw new HttpError(404, 'user_not_found')
@@ -712,9 +752,11 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       }
       const nextAttributes = patch.attributes === undefined ? current.attributes : normalizeUserAttributes(patch.attributes)
       const disabledBy: User['disabled_by'] = patch.status === undefined ? current.disabled_by : patch.status === 'disabled' ? 'admin' : null
-      await tx.run('UPDATE users SET name = $1, email = $2, role = $3, status = $4, department_id = $5, disabled_by = $6, attributes = $7, updated_at = $8 WHERE tenant_id = $9 AND id = $10', [
+      const nextCanCreateKbSpace = patch.canCreateKbSpace === undefined ? current.can_create_kb_space : patch.canCreateKbSpace
+      await tx.run('UPDATE users SET name = $1, email = $2, role = $3, status = $4, department_id = $5, disabled_by = $6, attributes = $7, can_create_kb_space = $8, updated_at = $9 WHERE tenant_id = $10 AND id = $11', [
         patch.name ?? current.name, nextEmail ?? current.email, patch.role ?? current.role, patch.status ?? current.status,
-        patch.departmentId === undefined ? current.department_id : patch.departmentId, disabledBy, JSON.stringify(nextAttributes), Date.now(), tenantId, id,
+        patch.departmentId === undefined ? current.department_id : patch.departmentId, disabledBy, JSON.stringify(nextAttributes),
+        nextCanCreateKbSpace ? 1 : 0, Date.now(), tenantId, id,
       ])
     })
     await bumpRevision()

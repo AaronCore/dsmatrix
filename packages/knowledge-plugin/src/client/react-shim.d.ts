@@ -48,6 +48,14 @@ declare namespace React {
     preventDefault(): void
     stopPropagation(): void
   }
+  interface DragEvent<T = Element> {
+    dataTransfer: { files?: unknown } | null
+    target: EventTarget | null
+    relatedTarget?: EventTarget | null
+    currentTarget: T
+    preventDefault(): void
+    stopPropagation(): void
+  }
   interface HTMLAttributes<T> {
     key?: React.Key
     className?: string
@@ -65,6 +73,11 @@ declare namespace React {
     onFocus?: (event: FocusEvent<T>) => void
     onBlur?: (event: FocusEvent<T>) => void
     onKeyDown?: (event: KeyboardEvent<T>) => void
+    onDragEnter?: (event: DragEvent<T>) => void
+    onDragOver?: (event: DragEvent<T>) => void
+    onDragLeave?: (event: DragEvent<T>) => void
+    onDragEnd?: (event: DragEvent<T>) => void
+    onDrop?: (event: DragEvent<T>) => void
     'aria-label'?: string
     'aria-labelledby'?: string
     'aria-hidden'?: boolean | 'true' | 'false'

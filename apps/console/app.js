@@ -153,11 +153,11 @@ function shell(crumbs, content) {
     : null
   root.replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'sidebar' },
-      h('a', { class: 'workspace-head', href: '#/overview', title: shownOrg },
+      h('a', { class: 'workspace-head', href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview', title: shownOrg },
         h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
         h('div', { class: 'workspace-meta' },
           h('div', { class: 'workspace-name' }, shownOrg))),
-      h('nav', { class: 'nav', 'aria-label': t('主导航') }, NAV.map(group => h('div', { class: 'nav-group' },
+      h('nav', { class: 'nav', 'aria-label': t('主导航') }, visibleNav(me).map(group => h('div', { class: 'nav-group' },
         group.group && h('div', { class: 'nav-group-label' }, group.group),
         group.items.map(item => {
           const prefixes = item.match ?? [item.href]
@@ -172,7 +172,10 @@ function shell(crumbs, content) {
     h('header', { class: 'topbar' },
       topbarNav,
       h('div', { class: 'spacer' }),
-      me?.role === 'auditor' && badge(t('只读 · 审计员'), 'plain'),
+      me?.role === 'auditor' && badge(t('只读 · 安全审计员'), 'plain'),
+      me?.role === 'sysadmin' && badge(t('系统管理员'), 'accent plain'),
+      me?.role === 'secadmin' && badge(t('安全保密管理员'), 'accent plain'),
+      capsOf(me)?.consoleScope === 'kb_manager' && badge(t('知识库管理员'), 'plain'),
       languageSwitch(),
       triggerBtn,
       menuHost),
@@ -190,7 +193,7 @@ function shell(crumbs, content) {
           : !hasUsableAdmin
             ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
             : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSMATRIX_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
-        const actionBtn = !ctx.canWrite()
+        const actionBtn = !ctx.canManageSecurity()
           ? null
           : !hasMethod
             ? h('a', { class: 'btn small', href: '#/identity' }, t('前往配置'))
@@ -297,9 +300,45 @@ function languageSwitch() {
     }, label)))
 }
 
+function capsOf(user) {
+  return user?.capabilities ?? null
+}
+
+function visibleNav(user) {
+  const caps = capsOf(user)
+  if (caps?.consoleScope === 'kb_manager') {
+    return [{ group: t('工作区配置'), items: [{ href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions }] }]
+  }
+  return NAV.map(group => ({
+    ...group,
+    items: group.items.filter(item => item.href !== '#/audit' || caps?.canViewAudit !== false),
+  })).filter(group => group.items.length > 0)
+}
+
+function makeRoleHelpers(user) {
+  const caps = capsOf(user)
+  const fallbackWrite = user?.role === 'admin' || user?.role === 'bootstrap'
+  return {
+    canWrite: () => caps ? caps.canManageSystem === true : fallbackWrite,
+    canManageSystem: () => caps ? caps.canManageSystem === true : fallbackWrite,
+    canManageSecurity: () => caps ? caps.canManageSecurity === true : fallbackWrite,
+    canManageKbGlobal: () => caps ? caps.canManageKbGlobal === true : fallbackWrite,
+    canCreateKbSpace: () => caps ? caps.canCreateKbSpace === true : fallbackWrite,
+    canViewAudit: () => caps ? caps.canViewAudit !== false : true,
+    isKbManagerOnly: () => caps?.consoleScope === 'kb_manager',
+  }
+}
+
 /** What every page receives. */
 const ctx = {
-  canWrite: () => me?.role === 'admin' || me?.role === 'bootstrap',
+  ...makeRoleHelpers(null),
+  canWrite: () => makeRoleHelpers(me).canWrite(),
+  canManageSystem: () => makeRoleHelpers(me).canManageSystem(),
+  canManageSecurity: () => makeRoleHelpers(me).canManageSecurity(),
+  canManageKbGlobal: () => makeRoleHelpers(me).canManageKbGlobal(),
+  canCreateKbSpace: () => makeRoleHelpers(me).canCreateKbSpace(),
+  canViewAudit: () => makeRoleHelpers(me).canViewAudit(),
+  isKbManagerOnly: () => makeRoleHelpers(me).isKbManagerOnly(),
   editOrganization: () => { location.hash = '#/branding' },
   changeOwnPassword: () => changeOwnPasswordDialog(),
   async signOut(nextHref = location.pathname) {
@@ -344,12 +383,18 @@ async function route() {
       if (!isCurrent()) return
       me = navigation.me
       counts = navigation.counts
+      const helpers = makeRoleHelpers(navigation.me)
+      if (helpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
+        lastHash = '#/knowledge'
+        location.replace('#/knowledge')
+        return
+      }
       await handler({
         ...ctx,
+        ...helpers,
         me: navigation.me,
         counts: navigation.counts,
         query: new URLSearchParams(query),
-        canWrite: () => navigation.me.role === 'admin' || navigation.me.role === 'bootstrap',
         render: (crumbs, content) => { if (isCurrent()) shell(crumbs, content) },
         setDirty: (value, scope = '') => { if (isCurrent()) { dirty = value; dirtyScope = scope } },
         refresh: () => { if (isCurrent()) return route() },

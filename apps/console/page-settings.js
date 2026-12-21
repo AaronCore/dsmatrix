@@ -1,6 +1,6 @@
 import { lang, t, tf } from './i18n.js'
 import { api } from './api.js'
-import { busy, button, callout, copyButton, h, icon, pageHead, panel, setFieldError, tabs, toast } from './ui.js'
+import { badge, busy, button, callout, confirmAction, copyButton, h, icon, openDialog, pageHead, panel, select, setFieldError, tabs, toast } from './ui.js'
 
 const PLATFORMS = {
   macos: {
@@ -42,7 +42,14 @@ export async function renderDistribution(ctx) {
     api('GET', '/admin/api/identity'),
     api('GET', '/admin/api/bindings'),
   ])
-  const writable = ctx.canWrite()
+  const writable = ctx.canManageSecurity()
+  const threeAdminMode = ctx.me.organization.threeAdminMode === true
+  const crossDeptAllowed = ctx.me.organization.kbSpaceManagerCrossDept === true
+  const maxSpacesPerCreator = ctx.me.organization.kbMaxSpacesPerCreator ?? 10
+  const roleCount = { admin: 0, sysadmin: 0, secadmin: 0, auditor: 0 }
+  for (const user of users) {
+    if (user.status === 'active' && user.role in roleCount) roleCount[user.role] += 1
+  }
   const mode = ctx.query.get('mode') === 'mdm' ? 'mdm' : 'self'
   const platform = ctx.query.get('os') ?? 'macos'
   const here = (changes) => {
@@ -296,6 +303,73 @@ export async function renderDistribution(ctx) {
           : t('当前未开启静默超时退出，登录态在有效期内持续保持在线')),
       ].filter(Boolean),
     }),
+    panel({
+      title: t('三员分立治理模式'),
+      description: t('开启后强制实施系统管理员、安全保密管理员与安全审计员三权分立互斥，禁用全权普通管理员角色'),
+      actions: [
+        badge(threeAdminMode ? t('已开启') : t('传统单管理员模式'), threeAdminMode ? 'ok plain' : 'plain'),
+        writable && (!threeAdminMode
+          ? button(t('开启三员分立'), { kind: 'small primary', onclick: () => openEnableThreeAdminDialog(ctx, roleCount) })
+          : button(t('关闭三员分立'), { kind: 'small', onclick: (event) => busy(event.currentTarget, async () => {
+            if (!await confirmAction({ title: t('关闭三员分立模式？'), text: t('关闭后将恢复传统模式，现有三员角色账号保持不变，可重新指定普通管理员'), confirmLabel: t('确定关闭') })) return
+            await api('PATCH', '/admin/api/organization', { threeAdminMode: false })
+            toast(t('已关闭三员分立模式'))
+            ctx.refresh()
+          }) })),
+      ].filter(Boolean),
+      body: [
+        h('dl', { class: 'props' },
+          h('dt', {}, t('在职系统管理员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.sysadmin })),
+          h('dt', {}, t('在职安全保密管理员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.secadmin })),
+          h('dt', {}, t('在职安全审计员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.auditor })),
+          roleCount.admin > 0 && h('dt', {}, t('在职普通管理员')),
+          roleCount.admin > 0 && h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.admin }))),
+        !threeAdminMode && callout('info', t('开启前须先在「成员与组织」中确保至少各有 1 位在职系统管理员、安全保密管理员和安全审计员。若当前账号为普通管理员，开启时可选择转换为系统管理员或安全保密管理员。')),
+      ].filter(Boolean),
+    }),
+    (() => {
+      const limitInput = h('input', {
+        type: 'number', min: 0, max: 200, value: String(maxSpacesPerCreator), class: 'input-w-sm',
+        disabled: !writable,
+        'aria-label': t('单人自助创建空间上限'),
+      })
+      return panel({
+        title: t('知识库委派治理策略'),
+        description: t('控制获委派的知识库空间管理员权限边界，以及获授权成员可自助创建的空间数量上限'),
+        body: [
+          h('div', { class: 'field' },
+            h('div', { class: 'label' }, t('空间管理员跨部门授权')),
+            writable
+              ? h('div', { class: 'segmented small', role: 'group', 'aria-label': t('空间管理员跨部门授权') }, [
+                button(t('仅限本部门及子部门'), {
+                  kind: !crossDeptAllowed ? 'active' : '',
+                  pressed: !crossDeptAllowed,
+                  onclick: (event) => crossDeptAllowed && updateOrgSecurity({ kbSpaceManagerCrossDept: false }, event.currentTarget, t('已限制空间管理员仅可授权本部门及子部门')),
+                }),
+                button(t('允许跨部门授权'), {
+                  kind: crossDeptAllowed ? 'active' : '',
+                  pressed: crossDeptAllowed,
+                  onclick: (event) => !crossDeptAllowed && updateOrgSecurity({ kbSpaceManagerCrossDept: true }, event.currentTarget, t('已允许空间管理员跨部门授权')),
+                }),
+              ])
+              : h('p', { class: 'muted' }, crossDeptAllowed ? t('允许跨部门授权') : t('仅限本部门及子部门'))),
+          h('div', { class: 'field' },
+            h('div', { class: 'label' }, t('单人自助创建知识空间上限')),
+            h('div', { class: 'title-line' },
+              limitInput,
+              writable && button(t('保存上限'), { kind: 'small', onclick: (event) => {
+                const rawVal = limitInput.value.trim()
+                const val = rawVal === '' ? NaN : Number(rawVal)
+                if (!Number.isInteger(val) || val < 0 || val > 200) {
+                  toast(t('上限须为 0–200 的整数（0 表示不限）'), 'bad')
+                  return
+                }
+                return updateOrgSecurity({ kbMaxSpacesPerCreator: val }, event.currentTarget, t('已更新自助建空间上限'))
+              } }))),
+          callout('info', t('设为 0 表示不限制数量。跨部门授权开关仅约束委派的知识库空间管理员，不影响全局安全保密管理员。')),
+        ],
+      })
+    })(),
   ]
 
   ctx.render([{ label: t('设备与接入') }], [
@@ -311,4 +385,42 @@ export async function renderDistribution(ctx) {
     ...(mode === 'mdm' ? mdmView : selfView),
     ...securityPanels,
   ])
+}
+
+function openEnableThreeAdminDialog(ctx, roleCount) {
+  const isLegacyAdmin = ctx.me.role === 'admin'
+  openDialog({
+    title: t('开启三员分立治理模式'),
+    compact: true,
+    build: (close) => {
+      const selfRoleSel = isLegacyAdmin
+        ? select([
+          ['sysadmin', t('系统管理员（负责配置、模型、场景包与知识库空间）')],
+          ['secadmin', t('安全保密管理员（负责角色、安全策略、身份与权限）')],
+        ], 'secadmin', () => {}, t('当前账号转换角色'))
+        : null
+      return {
+        body: [
+          callout('info', t('开启后，系统管理员、安全保密管理员与安全审计员将严格职责互斥，普通全权管理员角色将被停用。')),
+          h('dl', { class: 'props' },
+            h('dt', {}, t('在职系统管理员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.sysadmin })),
+            h('dt', {}, t('在职安全保密管理员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.secadmin })),
+            h('dt', {}, t('在职安全审计员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.auditor }))),
+          selfRoleSel && h('div', { class: 'field' }, h('div', { class: 'label' }, t('将当前账号转换为')), selfRoleSel),
+        ].filter(Boolean),
+        actions: [
+          button(t('取消'), { onclick: () => close() }),
+          button(t('确认开启'), { kind: 'primary', onclick: (event) => busy(event.currentTarget, async () => {
+            await api('PATCH', '/admin/api/organization', {
+              threeAdminMode: true,
+              ...(selfRoleSel !== null ? { selfRole: selfRoleSel.value } : {}),
+            })
+            toast(t('已开启三员分立治理模式'))
+            close(true)
+            ctx.refresh()
+          }) }),
+        ],
+      }
+    },
+  })
 }

@@ -185,7 +185,7 @@ export async function render(ctx) {
     api('GET', '/admin/api/departments').catch(() => []),
     api('GET', '/admin/api/devices'),
     api('GET', '/admin/api/profiles'),
-    api('GET', '/admin/api/audit?limit=120'),
+    ctx.canViewAudit() ? api('GET', '/admin/api/audit?limit=120').catch(() => []) : Promise.resolve([]),
     api('GET', '/admin/api/catalog').catch(() => ({ upstreams: [], models: [] })),
     api('GET', '/admin/api/bindings'),
     api('GET', '/admin/api/join-address').catch(() => null),
@@ -200,7 +200,7 @@ export async function render(ctx) {
 
   const revision = ctx.me.organization.revision
   const activeUsers = users.filter(user => user.status === 'active')
-  const activeAdmins = activeUsers.filter(user => user.role === 'admin')
+  const activeAdmins = activeUsers.filter(user => user.role === 'admin' || user.role === 'sysadmin' || user.role === 'secadmin')
   const activeDevices = devices.filter(device => device.status === 'active')
   const deviceCounts = tally(activeDevices)
   const enterpriseTotal = deviceCounts.current + deviceCounts.pending + deviceCounts.attention + deviceCounts.offline

@@ -528,6 +528,17 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS kb_permissions_space_prefix ON kb_permissions (tenant_id, space_id, path_prefix_lower)',
     ],
   },
+  {
+    id: 27,
+    statements: [
+      'ALTER TABLE kb_spaces ADD COLUMN quota_bytes BIGINT',
+      'ALTER TABLE kb_spaces ADD COLUMN retention_days INTEGER',
+      'ALTER TABLE users ADD COLUMN can_create_kb_space INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE tenants ADD COLUMN kb_space_manager_cross_dept INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE tenants ADD COLUMN kb_max_spaces_per_creator INTEGER NOT NULL DEFAULT 10',
+      'ALTER TABLE tenants ADD COLUMN three_admin_mode INTEGER NOT NULL DEFAULT 0',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {

@@ -45,7 +45,8 @@ function sourceText(version) {
 
 export async function render(ctx, section = 'approved') {
   const [market, users, profiles] = await Promise.all([api('GET', '/admin/api/market'), api('GET', '/admin/api/users'), api('GET', '/admin/api/profiles')])
-  const writable = ctx.canWrite()
+  const writable = ctx.canManageSystem()
+  const secWritable = ctx.canManageSecurity()
   const people = new Map(users.map(user => [user.id, user.name]))
   const reviewer = (id) => (id === 'bootstrap' ? t('初始管理员') : people.get(id) ?? id ?? '—')
   const approved = market.plugins.filter(plugin => plugin.status === 'approved')
@@ -192,7 +193,7 @@ export async function render(ctx, section = 'approved') {
           { label: t('时间'), value: timeCell(plugin.reviewedAt) },
           { label: t('原因'), value: plugin.note ?? '—', wide: true },
         ],
-        actions: writable ? [button(t('解除禁用'), { kind: 'small ghost', onclick: (event) => remove(plugin, event.currentTarget) })] : [],
+        actions: secWritable ? [button(t('解除禁用'), { kind: 'small ghost', onclick: (event) => remove(plugin, event.currentTarget) })] : [],
       }), { emptyState: empty({ iconName: 'check', title: t('暂无禁用插件') }) }),
     }),
     sources: () => panel({
@@ -223,9 +224,9 @@ export async function render(ctx, section = 'approved') {
     }),
   }
 
-  const headActions = !writable ? []
-    : section === 'blocked'
-      ? [button(t('禁用插件'), { kind: 'primary', iconName: 'ban', onclick: () => blockDialog(ctx) })]
+  const headActions = section === 'blocked'
+    ? (secWritable ? [button(t('禁用插件'), { kind: 'primary', iconName: 'ban', onclick: () => blockDialog(ctx) })] : [])
+    : !writable ? []
       : section === 'sources'
         ? (market.sources.length > 0 ? [button(t('添加来源'), { kind: 'primary', iconName: 'plus', onclick: () => sourceDialog(ctx) })] : [])
         : section === 'settings'

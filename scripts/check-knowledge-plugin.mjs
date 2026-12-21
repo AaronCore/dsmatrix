@@ -18,6 +18,7 @@ import { sanitizedElectronEnv } from './lib/electron-env.mjs'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { resolveShareTargetPath } from '../packages/knowledge-plugin/src/client/context-menu.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
 import { prepareManagedDesktopProfile } from '../src/pro/enterprise/managed-boot.ts'
 import {
@@ -88,6 +89,13 @@ for (const m of rawCss.matchAll(/font-weight\s*:\s*(\d+)/gi)) {
   }
   assert.doesNotMatch(stripped, /:hover\b/, 'all :hover rules in styles.ts must be wrapped inside @media (hover: hover)')
 }
+// Verify resolveShareTargetPath prefers direct-write maintainPrefixes for directory maintainers and skips single-file prefixes
+assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: [] }, 'report.xlsx'), 'shared/report.xlsx')
+assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: ['finance/daily'] }, 'report.xlsx'), 'finance/daily/report.xlsx')
+assert.equal(resolveShareTargetPath({ permission: 'read', maintainPrefixes: [] }, 'report.xlsx'), 'shared/report.xlsx')
+assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: ['reports/spec.md'] }, 'report.xlsx', new Set(['reports/spec.md'])), 'shared/report.xlsx')
+assert.equal(resolveShareTargetPath({ permission: 'maintain', maintainPrefixes: ['reports/spec.md', 'finance/daily'] }, 'report.xlsx', new Set(['reports/spec.md'])), 'finance/daily/report.xlsx')
+
 console.log('✓ .build/knowledge-plugin manifest, ModuleLoader handshake, minifyIdentifiers: false, and CSS guardrails verified')
 
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-kb-plugin-'))
@@ -1165,9 +1173,11 @@ app.whenReady().then(() => {
       await rightbar.getByRole('button', { name: '清空搜索' }).click()
       await searchToggleBtn.click()
 
-      // Verify maintainPrefixes-only read space (sp-2) still exposes toolbar upload button
+      // Verify maintainPrefixes-only read space (sp-2) still exposes toolbar upload button and multiple file selection
       await rightbar.getByRole('tab', { name: '研发规范' }).click()
       await rightbar.getByRole('button', { name: '上传文档' }).waitFor()
+      const fileInputMultiple = await rightbar.locator('input[type="file"]').getAttribute('multiple')
+      assert.notEqual(fileInputMultiple, null, 'knowledge panel file input must allow multiple files')
 
       // Open modal via SessionPanel bottom manage row, verify drag-out release does not close, then Escape closes
       await kbSection.locator('[data-kb-panel-manage]').getByRole('button', { name: '管理知识库引用' }).click()

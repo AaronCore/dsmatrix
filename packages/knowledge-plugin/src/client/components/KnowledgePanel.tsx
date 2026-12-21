@@ -110,12 +110,15 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const [uploadProgress, setUploadProgress] = useState('')
   const [pendingDeleteKey, setPendingDeleteKey] = useState<string | null>(null)
   const [fallbackEntry, setFallbackEntry] = useState<KnowledgeEntryItem | null>(null)
+  const [dropTargetPrefix, setDropTargetPrefix] = useState<string | null>(null)
+  const [panelDragActive, setPanelDragActive] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const activeUploadIdRef = useRef<string | null>(null)
   const uploadTargetPrefixRef = useRef<string>('')
   const searchSeqRef = useRef(0)
+  const panelDragDepthRef = useRef(0)
 
   const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
   const subscribeMounted = useCallback((listener: () => void) => {
@@ -336,55 +339,82 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     fileInputRef.current?.click()
   }
 
-  const uploadBrowserFile = async (file: File, targetPrefix: string) => {
+  const uploadBrowserFiles = async (files: File[], targetPrefix: string) => {
     const remote = ctx.remote.knowledge
-    if (remote === undefined || activeSpace === undefined || uploading) return
+    if (remote === undefined || activeSpace === undefined || uploading || files.length === 0) return
     setUploading(true)
     setErrorMsg(null)
     setNotice(null)
     setUploadProgress('0%')
     const normalizedPrefix = normalizeRelPath(targetPrefix)
-    const relPath = normalizedPrefix !== '' ? `${normalizedPrefix}/${file.name}` : file.name
-    const maintained = canMaintainKnowledgePath(activeSpace, relPath)
+    let okCount = 0
+    let directCount = 0
+    const failures: string[] = []
     let uploadId: string | null = null
     try {
-      const started = await remote.beginUpload(activeSpace.id, relPath, file.name, undefined, file.size)
-      if (!started.ok) {
-        setErrorMsg(remoteErrorMessage(started.error, t('browse.saveFail'), t))
-        return
-      }
-      uploadId = started.value.uploadId
-      activeUploadIdRef.current = uploadId
-      for (let offset = 0; offset < file.size; offset += CHUNK_BYTES) {
-        const end = Math.min(file.size, offset + CHUNK_BYTES)
-        const slice = file.slice(offset, end)
-        const chunk = new Uint8Array(await slice.arrayBuffer())
-        const appended = await remote.appendUploadChunk(uploadId, uint8ToBase64(chunk))
-        if (!appended.ok) {
-          await remote.abortUpload(uploadId)
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i]
+        if (file === undefined) continue
+        const relPath = normalizedPrefix !== '' ? `${normalizedPrefix}/${file.name}` : file.name
+        const maintained = canMaintainKnowledgePath(activeSpace, relPath)
+        const filePrefixLabel = files.length > 1 ? `${i + 1}/${files.length} · ` : ''
+        try {
+          const started = await remote.beginUpload(activeSpace.id, relPath, file.name, undefined, file.size)
+          if (!started.ok) {
+            failures.push(`${file.name}: ${remoteErrorMessage(started.error, t('browse.saveFail'), t)}`)
+            continue
+          }
+          uploadId = started.value.uploadId
+          activeUploadIdRef.current = uploadId
+          let chunkFailed = false
+          for (let offset = 0; offset < file.size; offset += CHUNK_BYTES) {
+            const end = Math.min(file.size, offset + CHUNK_BYTES)
+            const slice = file.slice(offset, end)
+            const chunk = new Uint8Array(await slice.arrayBuffer())
+            const appended = await remote.appendUploadChunk(uploadId, uint8ToBase64(chunk))
+            if (!appended.ok) {
+              await remote.abortUpload(uploadId)
+              uploadId = null
+              activeUploadIdRef.current = null
+              failures.push(`${file.name}: ${remoteErrorMessage(appended.error, t('browse.saveFail'), t)}`)
+              chunkFailed = true
+              break
+            }
+            setUploadProgress(`${filePrefixLabel}${Math.round((end / Math.max(1, file.size)) * 100)}%`)
+          }
+          if (chunkFailed) continue
+          if (uploadId === null) continue
+          const finished = await remote.finishUpload(uploadId)
           uploadId = null
           activeUploadIdRef.current = null
-          setErrorMsg(remoteErrorMessage(appended.error, t('browse.saveFail'), t))
-          return
+          if (!finished.ok) {
+            failures.push(`${file.name}: ${remoteErrorMessage(finished.error, t('browse.saveFail'), t)}`)
+            continue
+          }
+          okCount += 1
+          if (maintained) directCount += 1
+        } catch (error) {
+          if (uploadId !== null) {
+            await remote.abortUpload(uploadId)
+            uploadId = null
+            activeUploadIdRef.current = null
+          }
+          failures.push(`${file.name}: ${error instanceof Error ? error.message : t('browse.saveFail')}`)
         }
-        setUploadProgress(`${Math.round((end / Math.max(1, file.size)) * 100)}%`)
       }
-      const finished = await remote.finishUpload(uploadId)
-      uploadId = null
-      activeUploadIdRef.current = null
-      if (!finished.ok) {
-        setErrorMsg(remoteErrorMessage(finished.error, t('browse.saveFail'), t))
-        return
+      if (files.length === 1 && okCount === 1) {
+        const only = files[0]
+        const relPath = normalizedPrefix !== '' ? `${normalizedPrefix}/${only?.name ?? ''}` : (only?.name ?? '')
+        setNotice(formatText(t, directCount === 1 ? 'browse.uploaded' : 'browse.submitted', { name: relPath }))
+      } else if (failures.length > 0) {
+        setErrorMsg(formatText(t, 'browse.batchPartial', { ok: String(okCount), fail: String(failures.length), detail: failures.slice(0, 3).join('; ') }))
+      } else if (okCount > 0) {
+        setNotice(formatText(t, directCount === okCount ? 'browse.uploadedBatch' : 'browse.submittedBatch', { ok: String(okCount) }))
       }
-      setNotice(formatText(t, maintained ? 'browse.uploaded' : 'browse.submitted', { name: relPath }))
-      const synced = await remote.syncNow()
-      if (!synced.ok) setErrorMsg(remoteErrorMessage(synced.error, t('browse.syncFail'), t))
-    } catch (error) {
-      if (uploadId !== null) {
-        await remote.abortUpload(uploadId)
-        activeUploadIdRef.current = null
+      if (okCount > 0) {
+        const synced = await remote.syncNow()
+        if (!synced.ok) setErrorMsg(remoteErrorMessage(synced.error, t('browse.syncFail'), t))
       }
-      setErrorMsg(error instanceof Error ? error.message : t('browse.saveFail'))
     } finally {
       setUploading(false)
       setUploadProgress('')
@@ -527,9 +557,29 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         return (
           <div key={rowKey}>
             <div
-              className={`dsh_kb_panelRow ${isAttached ? 'is-attached' : isMixed ? 'is-mixed' : ''}`}
+              className={`dsh_kb_panelRow ${isAttached ? 'is-attached' : isMixed ? 'is-mixed' : ''} ${dropTargetPrefix === entry.relPath ? 'is-dropTarget' : ''}`}
               style={depthStyle(depth)}
               data-kb-panel-node={`dir:${space.id}:${entry.relPath}`}
+              onDragOver={canUploadDir ? (e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                setDropTargetPrefix(entry.relPath)
+              } : undefined}
+              onDragLeave={canUploadDir ? (e) => {
+                const container = e.currentTarget as unknown as { contains?(node: unknown): boolean }
+                if (e.relatedTarget == null || container.contains?.(e.relatedTarget) !== true) {
+                  setDropTargetPrefix(prev => (prev === entry.relPath ? null : prev))
+                }
+              } : undefined}
+              onDrop={canUploadDir ? (e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                panelDragDepthRef.current = 0
+                setPanelDragActive(false)
+                setDropTargetPrefix(null)
+                const dropped = Array.from((e.dataTransfer as unknown as { files?: FileList | null })?.files ?? [])
+                if (dropped.length > 0) void uploadBrowserFiles(dropped, entry.relPath)
+              } : undefined}
             >
               <button
                 type="button"
@@ -820,10 +870,11 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         hidden
         onChange={(e) => {
-          const file = (e.target as unknown as { files?: FileList | null }).files?.[0]
-          if (file !== undefined) void uploadBrowserFile(file, uploadTargetPrefixRef.current)
+          const files = Array.from((e.target as unknown as { files?: FileList | null }).files ?? [])
+          if (files.length > 0) void uploadBrowserFiles(files, uploadTargetPrefixRef.current)
         }}
       />
       <div className="dsh_kb_panelHeader">
@@ -1045,7 +1096,37 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         </div>
       )}
 
-      <div className="dsh_kb_panelBody">
+      <div
+        className={`dsh_kb_panelBody ${panelDragActive && defaultUploadPrefix !== null ? 'is-dropTarget' : ''}`}
+        onDragEnter={defaultUploadPrefix !== null ? (e) => {
+          e.preventDefault()
+          panelDragDepthRef.current += 1
+          setPanelDragActive(true)
+        } : undefined}
+        onDragOver={defaultUploadPrefix !== null ? (e) => {
+          e.preventDefault()
+        } : undefined}
+        onDragLeave={defaultUploadPrefix !== null ? () => {
+          panelDragDepthRef.current = Math.max(0, panelDragDepthRef.current - 1)
+          if (panelDragDepthRef.current === 0) {
+            setPanelDragActive(false)
+            setDropTargetPrefix(null)
+          }
+        } : undefined}
+        onDragEnd={defaultUploadPrefix !== null ? () => {
+          panelDragDepthRef.current = 0
+          setPanelDragActive(false)
+          setDropTargetPrefix(null)
+        } : undefined}
+        onDrop={defaultUploadPrefix !== null ? (e) => {
+          e.preventDefault()
+          panelDragDepthRef.current = 0
+          setPanelDragActive(false)
+          setDropTargetPrefix(null)
+          const dropped = Array.from((e.dataTransfer as unknown as { files?: FileList | null })?.files ?? [])
+          if (dropped.length > 0) void uploadBrowserFiles(dropped, defaultUploadPrefix)
+        } : undefined}
+      >
         {renderContent()}
       </div>
     </div>

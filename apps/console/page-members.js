@@ -428,7 +428,7 @@ export async function renderList(ctx) {
         if (applied.length > 2) shown.push(badge('+' + (applied.length - 2), 'plain'))
         return h('div', { class: 'title-line', title: applied.map(item => item.profile.name + '（' + item.sourceName + '）').join('、') }, shown)
       } },
-      { label: t('角色'), cell: user => roleBadge(user.role) },
+      { label: t('角色'), cell: user => h('div', { class: 'title-line' }, roleBadge(user.role), user.can_create_kb_space === true && badge(t('可建空间'), 'accent plain')) },
       { label: t('状态'), cell: user => statusBadge(user.status) },
       { label: t('设备'), className: 'right', cell: user => h('span', { class: 'num' }, tf('{n} 台', { n: deviceCount.get(user.id) ?? 0 })) },
       { label: t('最后在线'), cell: user => (lastSeen.has(user.id) ? timeCell(lastSeen.get(user.id)) : h('span', { class: 'faint' }, t('从未'))) },
@@ -453,7 +453,7 @@ export async function renderList(ctx) {
     contextHost,
     h('div', { class: 'toolbar' },
       searchBox(t('按姓名、邮箱或扩展属性搜索'), value => { filters.text = value; drawMain() }),
-      select([['', t('全部角色')], ['member', t('成员')], ['admin', t('管理员')], ['auditor', t('审计员')]], '', value => { filters.role = value; drawMain() }, t('角色')),
+      select([['', t('全部角色')], ['member', t('成员')], ['admin', t('管理员')], ['sysadmin', t('系统管理员')], ['secadmin', t('安全保密管理员')], ['auditor', t('安全审计员')]], '', value => { filters.role = value; drawMain() }, t('角色')),
       select([['active', t('在职')], ['disabled', t('已停用')], ['', t('全部状态')]], 'active', value => { filters.status = value; drawMain() }, t('状态')),
       h('span', { class: 'spacer' }), result),
     tableHost)
@@ -461,7 +461,7 @@ export async function renderList(ctx) {
   ctx.render([{ label: t('成员与组织') }], [
     pageHead({
       title: t('成员与组织'),
-      actions: writable ? [
+      actions: (writable || ctx.canManageSecurity()) ? [
         button(t('导入 CSV'), { iconName: 'upload', onclick: () => importDialog(ctx, users, path) }),
         button(t('添加成员'), { kind: 'primary', iconName: 'plus', onclick: () => memberDialog(ctx, departments, path, undefined, selectedNode.type === 'department' ? selectedNode.id : '') }),
       ] : [],
@@ -482,12 +482,20 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
   // Someone an upstream directory manages: name and department come from it (ADR-0008).
   const managed = person?.source ? SOURCE_LABEL[person.source] ?? person.source : null
   const isSelf = person !== undefined && person.id === ctx.me.id
-  const roleLocked = person !== undefined && person.role === 'admin' && (isSelf || options.isLastActiveAdmin === true)
-  const roleLockReason = isSelf ? t('不能取消自己的管理员角色') : t('组织至少需要保留一位在职管理员')
+  const canSec = ctx.canManageSecurity()
+  const canSys = ctx.canManageSystem()
+  const threeAdmin = ctx.me.organization?.threeAdminMode === true
+  const roleLocked = !canSec || (person !== undefined && (
+    options.roleLocked === true
+    || ((person.role === 'admin' || person.role === 'sysadmin' || person.role === 'secadmin') && (isSelf || options.isLastActiveAdmin === true))
+  ))
+  const roleLockReason = !canSec
+    ? t('仅安全保密管理员可修改成员角色')
+    : (options.roleLockReason || (isSelf ? t('不能取消自己的管理员角色') : t('组织至少需要保留一位在职管理员')))
   const nameError = h('div', { class: 'error', role: 'alert' })
   const emailError = h('div', { class: 'error', role: 'alert' })
-  const name = h('input', { value: person?.name ?? '', autocomplete: 'off', disabled: managed !== null, oninput: () => setFieldError(name, nameError, '') })
-  const email = h('input', { type: 'email', value: person?.email ?? '', autocomplete: 'off', disabled: managed !== null, oninput: () => setFieldError(email, emailError, '') })
+  const name = h('input', { value: person?.name ?? '', autocomplete: 'off', disabled: managed !== null || (!canSys && !canSec), oninput: () => setFieldError(name, nameError, '') })
+  const email = h('input', { type: 'email', value: person?.email ?? '', autocomplete: 'off', disabled: managed !== null || (!canSys && !canSec), oninput: () => setFieldError(email, emailError, '') })
   const initialDept = person?.department_id ?? initialDepartmentId ?? ''
   let selectedDepartmentId = initialDept
   const departmentControl = managed !== null
@@ -506,11 +514,28 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
       compact: true,
       onChange: (items) => { selectedDepartmentId = items[0]?.id ?? '' },
     }).element
-  const role = select([['member', t('成员')], ['admin', t('管理员')], ['auditor', t('审计员（只读）')]], person?.role ?? 'member', () => {}, t('角色'))
+  const roleOptions = threeAdmin
+    ? [
+      ['member', t('成员')],
+      ...(person?.role === 'admin' ? [['admin', t('管理员（历史）')]] : []),
+      ['sysadmin', t('系统管理员')],
+      ['secadmin', t('安全保密管理员')],
+      ['auditor', t('安全审计员（只读）')],
+    ]
+    : [
+      ['member', t('成员')],
+      ['admin', t('管理员')],
+      ['sysadmin', t('系统管理员')],
+      ['secadmin', t('安全保密管理员')],
+      ['auditor', t('安全审计员（只读）')],
+    ]
+  const role = select(roleOptions, person?.role ?? 'member', () => {}, t('角色'))
   if (roleLocked) {
     role.disabled = true
     role.title = roleLockReason
   }
+  const initialCanCreateKb = person?.can_create_kb_space === true
+  const canCreateKbCheck = h('input', { type: 'checkbox', checked: initialCanCreateKb, disabled: !canSec })
   const initialAttrsText = attrsToText(person?.attributes)
   const attrsError = h('div', { class: 'error', role: 'alert' })
   const attrsInput = h('textarea', {
@@ -519,14 +544,14 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
     oninput: () => setFieldError(attrsInput, attrsError, ''),
   })
   const passwordError = h('div', { class: 'error', role: 'alert' })
-  const passwordInput = person ? null : h('input', {
+  const passwordInput = person || !canSec ? null : h('input', {
     type: 'password', autocomplete: 'new-password',
     placeholder: t('留空则暂不设置本地密码；如填写须不少于 8 位且含字母和数字'),
     oninput: () => setFieldError(passwordInput, passwordError, ''),
   })
   return openDialog({
     title: person ? tf('编辑 {name}', { name: person.name }) : t('添加成员'),
-    isDirty: () => name.value !== (person?.name ?? '') || email.value !== (person?.email ?? '') || selectedDepartmentId !== initialDept || role.value !== (person?.role ?? 'member') || attrsInput.value !== initialAttrsText || (passwordInput !== null && passwordInput.value !== ''),
+    isDirty: () => name.value !== (person?.name ?? '') || email.value !== (person?.email ?? '') || selectedDepartmentId !== initialDept || role.value !== (person?.role ?? 'member') || canCreateKbCheck.checked !== initialCanCreateKb || attrsInput.value !== initialAttrsText || (passwordInput !== null && passwordInput.value !== ''),
     build: (close) => {
       const save = button(person ? t('保存') : t('添加'), { kind: 'primary', onclick: () => busy(save, async () => {
         if (managed === null) {
@@ -551,9 +576,12 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
         }
         const trimmedEmail = email.value.trim().toLowerCase()
         const emailChanged = person !== undefined && managed === null && trimmedEmail !== (person.email ?? '').toLowerCase()
+        const secPatch = canSec
+          ? { role: role.value, canCreateKbSpace: canCreateKbCheck.checked }
+          : {}
         const body = managed !== null
-          ? { role: role.value, attributes: parsedAttrs.value }
-          : { name: name.value.trim(), role: role.value, departmentId: selectedDepartmentId, attributes: parsedAttrs.value, ...(emailChanged ? { email: trimmedEmail } : {}) }
+          ? { ...secPatch, attributes: parsedAttrs.value }
+          : { name: name.value.trim(), ...secPatch, departmentId: selectedDepartmentId, attributes: parsedAttrs.value, ...(emailChanged ? { email: trimmedEmail } : {}) }
         if (person) await api('PATCH', '/admin/api/users/' + person.id, body)
         else await api('POST', '/admin/api/users', { ...body, email: email.value.trim(), ...(passwordInput && passwordInput.value !== '' ? { password: passwordInput.value, mustChangePassword: true } : {}) })
         toast(person ? (emailChanged ? t('已保存，该成员需使用新邮箱重新登录') : t('已保存')) : tf('已添加 {name}', { name: name.value.trim() }))
@@ -566,7 +594,8 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
           field(t('姓名'), name, null, nameError),
           field(t('邮箱'), email, managed !== null ? null : person ? t('修改邮箱后，该成员需使用新邮箱重新登录客户端与控制台') : t('需与企业登录邮箱一致'), emailError),
           field(t('部门'), departmentControl, t('决定适用的部门场景包')),
-          field(t('角色'), role, roleLocked ? roleLockReason : t('管理员可编辑配置，审计员仅可查看')),
+          field(t('角色'), role, roleLocked ? roleLockReason : t('系统管理员管理配置，安全保密管理员管理策略与权限，安全审计员只读查审计')),
+          h('label', { class: 'check-inline' }, canCreateKbCheck, t('允许自助创建知识空间（受数量上限约束，创建后自动成为该空间管理员）')),
           passwordInput && field(t('初始密码（可选）'), passwordInput, t('设置后成员可使用账号密码登录，且首次登录须修改密码'), passwordError),
           field(t('扩展属性（可选）'), attrsInput, t('每行一条，格式为 属性名=属性值（如 employee_id=E10086），可用于 OIDC 同步展示或 MCP 代理透传'), attrsError),
         ].filter(Boolean),
@@ -662,9 +691,11 @@ function importDialog(ctx, users = [], deptPath = () => '') {
   text.style.minHeight = '140px'
   const preview = h('div')
   const file = h('input', { type: 'file', accept: '.csv,text/csv', class: 'hidden' })
+  const canSec = ctx.canManageSecurity()
+  const threeAdmin = ctx.me?.organization?.threeAdminMode === true
   const passwordLoginMode = ctx.me?.organization?.passwordLoginMode ?? (ctx.me?.organization?.passwordLoginEnabled ? 'all' : 'off')
-  let generatePasswords = passwordLoginMode === 'all'
-  const genPwBox = passwordLoginMode !== 'off'
+  let generatePasswords = canSec && passwordLoginMode === 'all'
+  const genPwBox = canSec && passwordLoginMode !== 'off'
     ? h('label', { class: 'check' + (generatePasswords ? ' on' : '') },
       h('input', {
         type: 'checkbox',
@@ -789,9 +820,13 @@ function importDialog(ctx, users = [], deptPath = () => '') {
             }
             rowAttrs[attrCol.key] = val
           }
+          const validRoles = ['member', 'admin', 'sysadmin', 'secadmin', 'auditor']
+          const existingForRole = simulated.get(email)
           let issue = ''
           if (!EMAIL_RE.test(email)) issue = t('邮箱无效')
-          else if (rawRole !== '' && !['member', 'admin', 'auditor'].includes(rawRole)) issue = t('角色无效')
+          else if (rawRole !== '' && !validRoles.includes(rawRole)) issue = t('角色无效')
+          else if (threeAdmin && rawRole === 'admin') issue = t('三员分立模式下禁用普通管理员角色')
+          else if (!canSec && rawRole !== '' && (existingForRole === undefined ? rawRole !== 'member' : rawRole !== existingForRole.role)) issue = t('仅安全保密管理员可分配或修改角色')
           else if (badAttr !== '') issue = badAttr
           else if (!simulated.has(email) && name === '') issue = t('缺少姓名')
           else if (!simulated.has(email) && Object.keys(rowAttrs).length > 32) issue = t('扩展属性超过 32 项上限')
@@ -822,8 +857,9 @@ function importDialog(ctx, users = [], deptPath = () => '') {
             }
           }
           let demotesAdmin = false
+          const isAdminRole = (r) => r === 'admin' || r === 'sysadmin' || r === 'secadmin'
           if (rawRole !== '' && rawRole !== existing.role) {
-            if (existing.role === 'admin' && rawRole !== 'admin') demotesAdmin = true
+            if (isAdminRole(existing.role) && rawRole !== existing.role) demotesAdmin = true
             changes.push(tf('角色：{from} → {to}', { from: ROLE_LABEL[existing.role] ?? existing.role, to: ROLE_LABEL[rawRole] ?? rawRole }))
             existing.role = rawRole
           }
@@ -973,7 +1009,7 @@ function passwordDialog(ctx, person, options = {}) {
 export async function renderDetail(ctx, id, tab = 'config') {
   const [users, departments, devices, events, profiles, bindings] = await Promise.all([
     api('GET', '/admin/api/users'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/devices'),
-    api('GET', '/admin/api/audit?limit=50&actor=' + encodeURIComponent(id)), api('GET', '/admin/api/profiles'), api('GET', '/admin/api/bindings'),
+    ctx.canViewAudit() ? api('GET', '/admin/api/audit?limit=50&actor=' + encodeURIComponent(id)).catch(() => []) : Promise.resolve([]), api('GET', '/admin/api/profiles'), api('GET', '/admin/api/bindings'),
   ])
   const person = users.find(user => user.id === id)
   if (!person) throw new Error(t('未找到该成员'))
@@ -983,11 +1019,32 @@ export async function renderDetail(ctx, id, tab = 'config') {
   const latestSeen = mine.reduce((max, device) => Math.max(max, device.last_seen_at || 0), 0)
   const effectiveProfiles = effectiveProfilesForUser(person, profiles, bindings, departments)
   const writable = ctx.canWrite()
+  const secWritable = ctx.canManageSecurity()
   const isSelf = person.id === ctx.me.id
-  const activeAdminCount = users.filter(user => user.role === 'admin' && user.status === 'active').length
-  const isLastActiveAdmin = person.role === 'admin' && person.status === 'active' && activeAdminCount <= 1
-  const disableBlocked = isSelf || isLastActiveAdmin
-  const disableReason = isSelf ? t('不能停用自己的账号') : t('组织至少需要保留一位在职管理员')
+  const threeAdmin = ctx.me.organization?.threeAdminMode === true
+  const activeRoleCounts = { admin: 0, sysadmin: 0, secadmin: 0, auditor: 0 }
+  for (const user of users) {
+    if (user.status === 'active' && user.role in activeRoleCounts) activeRoleCounts[user.role] += 1
+  }
+  const activeAdminCount = activeRoleCounts.admin + activeRoleCounts.sysadmin + activeRoleCounts.secadmin
+  const isLastActiveAdmin = (person.role === 'admin' || person.role === 'sysadmin' || person.role === 'secadmin') && person.status === 'active' && activeAdminCount <= 1
+  const lastThreeRoleReason = threeAdmin && person.status === 'active'
+    ? (person.role === 'sysadmin' && activeRoleCounts.sysadmin <= 1
+      ? t('三员分立模式下至少需要保留一位在职系统管理员')
+      : person.role === 'secadmin' && activeRoleCounts.secadmin <= 1
+        ? t('三员分立模式下至少需要保留一位在职安全保密管理员')
+        : person.role === 'auditor' && activeRoleCounts.auditor <= 1
+          ? t('三员分立模式下至少需要保留一位在职安全审计员')
+          : '')
+    : ''
+  const roleLocked = (isSelf && (person.role === 'admin' || person.role === 'sysadmin' || person.role === 'secadmin')) || isLastActiveAdmin || lastThreeRoleReason !== ''
+  const roleLockReason = isSelf
+    ? t('不能取消自己的管理员角色')
+    : (lastThreeRoleReason || t('组织至少需要保留一位在职管理员'))
+  const disableBlocked = isSelf || isLastActiveAdmin || lastThreeRoleReason !== ''
+  const disableReason = isSelf
+    ? t('不能停用自己的账号')
+    : (lastThreeRoleReason || t('组织至少需要保留一位在职管理员'))
   const isDirect = ctx.me.gateway === 'direct'
   const validTabs = ['config', 'devices', ...(isDirect ? ['usage'] : []), 'activity']
   const activeTab = validTabs.includes(tab) ? tab : 'config'
@@ -1039,23 +1096,23 @@ export async function renderDetail(ctx, id, tab = 'config') {
             icon('user'),
             person.email ? person.email : h('span', { class: 'faint' }, t('未设置邮箱'))),
           ...Object.entries(person.attributes ?? {}).map(([k, v]) => h('span', { class: 'member-hero-meta-item mono', title: k + '=' + v }, k + ': ' + v)))),
-      writable && h('div', { class: 'member-hero-actions' },
-        button(t('编辑'), { iconName: 'edit', onclick: () => memberDialog(ctx, departments, path, person, '', { isLastActiveAdmin }) }),
+      (writable || secWritable) && h('div', { class: 'member-hero-actions' },
+        button(t('编辑'), { iconName: 'edit', onclick: () => memberDialog(ctx, departments, path, person, '', { isLastActiveAdmin, roleLocked, roleLockReason }) }),
         person.email && (isSelf && person.has_password
           ? button(t('修改密码'), { iconName: 'key', onclick: () => ctx.changeOwnPassword?.() })
-          : button(person.has_password ? t('重置密码') : t('设置密码'), { iconName: 'key', onclick: () => passwordDialog(ctx, person, { isSelf }) })),
-        person.locked_until && person.locked_until > Date.now() && button(t('解除锁定'), {
+          : secWritable && button(person.has_password ? t('重置密码') : t('设置密码'), { iconName: 'key', onclick: () => passwordDialog(ctx, person, { isSelf }) })),
+        secWritable && person.locked_until && person.locked_until > Date.now() && button(t('解除锁定'), {
           onclick: (event) => busy(event.currentTarget, async () => {
             await api('POST', '/admin/api/users/' + id + '/unlock')
             toast(t('已解除账号锁定'))
             ctx.refresh()
           }),
         }),
-        person.status === 'active'
+        secWritable && (person.status === 'active'
           ? disableBlocked
             ? button(t('停用'), { kind: 'danger-outline', iconName: 'ban', disabled: true, title: disableReason })
             : button(t('停用'), { kind: 'danger-outline', iconName: 'ban', onclick: (event) => toggleStatus(event.currentTarget) })
-          : button(t('恢复'), { iconName: 'refresh', onclick: (event) => toggleStatus(event.currentTarget) }))),
+          : button(t('恢复'), { iconName: 'refresh', onclick: (event) => toggleStatus(event.currentTarget) })))),
     h('div', { class: 'member-hero-stats' },
       h('div', { class: 'member-stat' },
         h('div', { class: 'member-stat-label' }, t('生效场景包')),

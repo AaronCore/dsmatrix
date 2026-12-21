@@ -96,11 +96,18 @@ export function isLoopbackRedirect(value: string): boolean {
 export interface AuthHooks {
   /** A person completed an external provider flow using this exact provider configuration. */
   identityVerified?(provider: string, userId: string, configFingerprint: string): Promise<void>
+  /** Determines whether a user (including delegated KB managers) may open the console. */
+  canOpenConsole?(person: User): Promise<boolean>
 }
 
 export function createAuth(store: Store, config: ServerConfig, initialConnectors: readonly SignInConnector[], hooks: AuthHooks = {}) {
   let connectors: readonly SignInConnector[] = [...initialConnectors]
   let byId = new Map(connectors.map(connector => [connector.id, connector]))
+
+  async function allowedInConsole(person: User): Promise<boolean> {
+    if (hooks.canOpenConsole !== undefined) return hooks.canOpenConsole(person)
+    return person.role !== 'member'
+  }
 
   function setConnectors(next: readonly SignInConnector[]): void {
     connectors = [...next]
@@ -431,8 +438,8 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         if (current.kind === 'client' && current.client_redirect !== null) return { kind: 'refused', flow: current, errorCode: 'user_disabled' }
         throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
       }
-      if (current.kind === 'console' && record.user.role === 'member') {
-        throw new HttpError(403, 'not_an_administrator', 'Only administrators and auditors can open the console.')
+      if (current.kind === 'console' && !(await allowedInConsole(record.user))) {
+        throw new HttpError(403, 'not_an_administrator', 'Only administrators, auditors, and delegated knowledge base managers can open the console.')
       }
       if (record.must_change_password !== 0) {
         await store.db.run('UPDATE login_flows SET pending_user_id = $1, expires_at = $2 WHERE id = $3', [record.user.id, now + FLOW_TTL_MS, current.id])
@@ -454,8 +461,8 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     if (record === undefined) throw new HttpError(400, 'login_state')
     if (record.password_hash === null || record.must_change_password === 0) throw new HttpError(400, 'login_state')
     if (record.user.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
-    if (current.kind === 'console' && record.user.role === 'member') {
-      throw new HttpError(403, 'not_an_administrator', 'Only administrators and auditors can open the console.')
+    if (current.kind === 'console' && !(await allowedInConsole(record.user))) {
+      throw new HttpError(403, 'not_an_administrator', 'Only administrators, auditors, and delegated knowledge base managers can open the console.')
     }
     if (newPassword !== confirmPassword) {
       return { kind: 'retry', flow: current, person: record.user, errorCode: 'password_mismatch' }
@@ -718,7 +725,9 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   /** Console sign-in finished: a browser session cookie value. */
   async function consoleSession(person: User, flowId?: string, options?: { closeBootstrap?: boolean }): Promise<string> {
-    if (person.role === 'member') throw new HttpError(403, 'not_an_administrator', 'Only administrators and auditors can open the console.')
+    if (!(await allowedInConsole(person))) {
+      throw new HttpError(403, 'not_an_administrator', 'Only administrators, auditors, and delegated knowledge base managers can open the console.')
+    }
     if (flowId !== undefined) {
       const consumed = await store.db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND id = $2', [store.tenantId, flowId])
       if (consumed !== 1) throw new HttpError(400, 'login_expired', 'This sign-in link expired. Please try signing in again.')
@@ -726,7 +735,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     const { refreshToken } = await createSession(person, 'console')
     await store.audit({ actorType: 'admin', actorId: person.id, action: 'console.login' })
     // An administrator can sign in for real: the bootstrap token is done.
-    if (person.role === 'admin' && options?.closeBootstrap !== false) {
+    if ((person.role === 'admin' || person.role === 'sysadmin' || person.role === 'secadmin') && options?.closeBootstrap !== false) {
       const closed = await store.db.run('UPDATE tenants SET bootstrap_closed_at = $1 WHERE id = $2 AND bootstrap_closed_at IS NULL', [Date.now(), store.tenantId])
       if (closed === 1) {
         store.invalidateCache()
@@ -798,7 +807,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       return { status: 'invalid', code: 'session_idle_expired' }
     }
     const person = await store.user(session.user_id)
-    if (person?.status !== 'active' || person.role === 'member') return { status: 'invalid', code: 'unauthorized' }
+    if (person?.status !== 'active' || !(await allowedInConsole(person))) return { status: 'invalid', code: 'unauthorized' }
     if (options.touch !== false) await touchSession(session.id, session.last_active_at, now)
     return { status: 'ok', person, sessionId: session.id }
   }

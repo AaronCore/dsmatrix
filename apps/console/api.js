@@ -107,6 +107,21 @@ const KNOWN_ERRORS = {
   kb_slug_exists: t('空间标识（slug）已被使用，请换一个标识'),
   kb_path_conflict: t('目标路径与已有文件或目录前缀冲突'),
   kb_quota_exceeded: t('已超出企业知识库存储配额，请清理历史文件或调高配额'),
+  kb_space_quota_exceeded: t('已超出该知识空间的容量上限，请清理文件或调高空间配额'),
+  kb_creator_space_limit: t('已达到允许自助创建知识空间的数量上限'),
+  kb_cross_dept_forbidden: t('当前策略禁止跨部门授权，请选择本部门及子部门成员'),
+  kb_manage_delegation_forbidden: t('仅安全保密管理员或全局管理员可调整空间管理员'),
+  invalid_kb_space_quota: t('空间容量上限须留空或在允许范围内'),
+  invalid_kb_retention_days: t('文档自动过期天数须留空或为 1–3650 的整数'),
+  three_admin_roles_incomplete: t('开启三员分立须至少各有 1 位在职系统管理员、安全保密管理员和安全审计员，且无残留普通管理员'),
+  last_sysadmin: t('三员分立模式下至少需要保留一位在职系统管理员'),
+  last_secadmin: t('三员分立模式下至少需要保留一位在职安全保密管理员'),
+  last_auditor: t('三员分立模式下至少需要保留一位在职安全审计员'),
+  system_role_required: t('该操作需要系统管理员权限'),
+  security_role_required: t('该操作需要安全保密管理员权限'),
+  audit_role_required: t('三员分立模式下仅安全审计员可查看审计日志'),
+  kb_manager_scope_only: t('当前账号仅被委派管理指定知识空间'),
+  admin_role_disabled_in_three_admin_mode: t('三员分立模式下禁止授予普通管理员角色，请选择三员角色'),
   kb_file_too_large: t('文件体积超过单文件上限'),
   kb_version_conflict: t('文档已被其他成员修改，请刷新后重试'),
   kb_submission_limit: t('待审核投稿数量或容量已达上限'),
@@ -135,7 +150,7 @@ const KNOWN_ERRORS = {
   sign_in_method_unverified: t('不能移除最后一个已验证的正式登录路径；请保留密码应急通道，或确保仍有活跃管理员已通过当前 SSO 配置成功登录'),
   sso_reverification_required: t('密码应急通道不可用，不能替换最后一个已验证的 SSO 配置；请先启用「仅管理员应急」密码登录并设置管理员密码'),
   invalid_credentials: t('邮箱或密码错误'),
-  not_an_administrator: t('只有管理员和审计员可以打开控制台'),
+  not_an_administrator: t('只有管理员、审计员或获委派的知识库空间管理员可以打开控制台'),
   user_disabled: t('该账号已被停用，请联系组织管理员'),
   password_mismatch: t('两次输入的新密码不一致'),
   email_required_for_password: t('设置密码前请先为成员配置邮箱'),
@@ -239,7 +254,14 @@ function describeError(code, status) {
   })[code] ?? tf('请求失败（HTTP {status}）', { status })
 }
 
-export const ROLE_LABEL = { member: lang === 'en' ? 'Member' : '成员', admin: t('管理员'), auditor: t('审计员'), bootstrap: t('初始管理员') }
+export const ROLE_LABEL = {
+  member: lang === 'en' ? 'Member' : '成员',
+  admin: t('管理员'),
+  sysadmin: t('系统管理员'),
+  secadmin: t('安全保密管理员'),
+  auditor: t('安全审计员'),
+  bootstrap: t('初始管理员'),
+}
 
 /**
  * One device's place in the rollout. "Up to date" is decided by the server per
@@ -377,6 +399,11 @@ const ACTIONS = {
   'kb.space.archived': t('归档了知识空间'),
   'kb.space.restored': t('恢复了知识空间'),
   'kb.permission.updated': t('更新了知识空间权限'),
+  'kb.permissions.updated': t('更新了知识空间权限'),
+  'kb.folder.renamed': t('重命名了知识库目录'),
+  'kb.document.expired': t('自动清理了过期知识库文档'),
+  'kb.delegation.updated': t('更新了知识库委派治理策略'),
+  'organization.three_admin_updated': t('切换了三员分立治理模式'),
   'kb.subscription.added': t('开启了知识空间同步'),
   'kb.subscription.removed': t('取消了知识空间同步'),
   'kb.document.uploaded': t('上传了知识库文档'),

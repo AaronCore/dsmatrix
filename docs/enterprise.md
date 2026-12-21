@@ -222,3 +222,16 @@ DSMatrix does not interoperate with legacy server environment variables, encrypt
 - **Management server `/healthz` is unreachable or restarts in a loop**: check `docker compose logs server` first. On startup the server logs `[db] connecting to database at <host>:<port>/<db>` (without credentials); if it stalls there or fails to connect, verify the PostgreSQL container is healthy, both containers share the Docker Compose network, and the host/port in `DATABASE_URL` are reachable.
 - **Standalone SQLite fails to start**: confirm Node.js matches `>=24.0.0` (`node:sqlite` and server package require Node 24+) and the directory for `DATABASE_URL` (default `sqlite:./data/dsmatrix-server.sqlite`) is writable.
 - **Client reports signature or public-key mismatches**: verify that `enrollment.json` or the join address check code matches the running server under **Devices & onboarding → Employee onboarding** in the console, and that `DSMATRIX_PUBLIC_URL` matches the URL employees actually reach.
+
+## Knowledge Base External Storage & Three-Admin Governance
+
+### External Disk / NAS Deployment
+
+- **Recommended layout**: keep the SQLite database (`DATABASE_URL`) or PostgreSQL data directory on local SSD storage (avoid placing SQLite databases on NFS/SMB shares to prevent file-locking issues), and point `DSMATRIX_KNOWLEDGE_DIR` to an attached data disk or intranet NAS mount (for example `/mnt/nas/dsmatrix-knowledge`).
+- **Same-mount atomic writes**: all upload staging files (`.tmp-*.bin`) are written inside `DSMATRIX_KNOWLEDGE_DIR/<tenant_id>/` to avoid cross-device `EXDEV` rename errors.
+- **Volume monitoring & backups**: the Console **Knowledge base** page displays live free space on the mounted volume and warns when free space drops below 10% or 1 GB. Back up both the database and `DSMATRIX_KNOWLEDGE_DIR` together.
+
+### Delegated Space Managers & Three-Admin Separation Mode
+
+- **Space managers (`manage`) & self-service creation**: security or global administrators can delegate space managers per space under **Knowledge base → Permissions**, or enable **Allow creating knowledge spaces** on individual members under **Members & Organisation**. Delegated members enter a scoped console showing only the Knowledge base module and their managed spaces; cross-department sharing is gated by **Devices & onboarding → Employee onboarding → Knowledge delegation policy**.
+- **Three-admin separation mode**: before enabling, ensure at least one active **system admin** (`sysadmin`), **security admin** (`secadmin`), and **auditor** (`auditor`) exist with no remaining legacy `admin` accounts. In three-admin mode, duties are strictly separated and only auditors can view or export audit logs.

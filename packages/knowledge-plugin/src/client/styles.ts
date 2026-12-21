@@ -1423,6 +1423,16 @@ const CSS = `
     flex-wrap: wrap;
   }
 }
+.dsh_kb_panelBody.is-dropTarget {
+  outline: 1.5px dashed var(--dsw-alias-state-business-primary);
+  outline-offset: -4px;
+  background: var(--dsw-alias-state-business-tertiary);
+}
+.dsh_kb_panelRow.is-dropTarget {
+  outline: 1px dashed var(--dsw-alias-state-business-primary);
+  outline-offset: -1px;
+  background: var(--dsw-alias-state-business-tertiary);
+}
 `
 
 let styleRefCount = 0
