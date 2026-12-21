@@ -2,7 +2,7 @@
 
 - 日期：2026-12-20
 - 状态：修订定稿（已完成源码契约核查）
-- 基线协议版本：`PROTOCOL_VERSION = 9`（当前最新迁移为 `Migration 26`）
+- 基线协议版本：`PROTOCOL_VERSION = 9`（当前最新迁移为 `Migration 27`）
 - 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)
 
 ---
@@ -231,7 +231,7 @@ flowchart TB
 
 数据库迁移严格遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md) 规范：租户域业务表全表包含 `tenant_id`，兼容 PostgreSQL 与 SQLite SQL 子集，时间戳统一采用 `BIGINT` 毫秒值，布尔值采用 `INTEGER (0/1)`，结构化数组与对象采用 JSON 文本列。
 
-### 4.1 Migration 27（阶段一：服务账号、独立执行节点池、运行级归因与产物 CAS）
+### 4.1 Migration 28（阶段一：服务账号、独立执行节点池、运行级归因与产物 CAS）
 
 ```sql
 ALTER TABLE users
@@ -398,7 +398,7 @@ CREATE INDEX IF NOT EXISTS task_run_artifacts_sha ON task_run_artifacts (tenant_
 3. 所有 `/v1/runner/runs/:id/*` 事件、产物与完成状态回写接口必须校验当前 `lease_token`，防止租约超时重派后旧 Worker 迟到请求覆写新运行记录。
 4. `TaskRun` 处于 `awaiting_approval` 或 `awaiting_takeover` 挂起状态期间，节点继续周期性上报心跳刷新 `lease_heartbeat_at` 与 `lease_expires_at`，挂起超时回收独立依据 `approval_requests.expires_at` 执行，避免僵尸任务回收器误判重跑。
 
-### 4.2 Migration 28（阶段二：个人偏好同步与托管 Web 实例）
+### 4.2 Migration 29（阶段二：个人偏好同步与托管 Web 实例）
 
 ```sql
 CREATE TABLE IF NOT EXISTS user_preferences (
@@ -428,7 +428,7 @@ CREATE TABLE IF NOT EXISTS web_workspaces (
 CREATE UNIQUE INDEX IF NOT EXISTS web_workspaces_user ON web_workspaces (tenant_id, user_id);
 ```
 
-### 4.3 Migration 29（阶段三：远程审批与人工接管）
+### 4.3 Migration 30（阶段三：远程审批与人工接管）
 
 ```sql
 CREATE TABLE IF NOT EXISTS approval_requests (
@@ -496,10 +496,10 @@ CREATE INDEX IF NOT EXISTS approval_requests_screenshot
 
 | 阶段 | 交付范围 | 验收条件 |
 |---|---|---|
-| **阶段一：定时调度与无头执行链路** | 1. Migration 27 与 `PROTOCOL_VERSION = 10`（含 `runners`、`artifact_blobs`、`proxy_keys/gateway_requests/mcp_requests.run_id` 与服务账号全链路过滤）；<br>2. 管理台服务账号、Runner 令牌、定时任务与运行记录视图；<br>3. `packages/runtime-reconciler`、`packages/runner`、`packages/run-telemetry-plugin`；<br>4. `deploy/Dockerfile.runner`（含 Python + Node 双栈办公依赖）并合入 `deploy/docker-compose.yml`；<br>5. 交付物上传至 `artifact_blobs`（可选按日期/`run_id` 前缀发布至知识空间）与 `on_failure` IM 告警。 | 无桌面客户端在线时，管理台创建绑定服务账号的 Cron 任务，隔离的 `dsmatrix-runner` 容器经 `runners` 表拉取任务并执行带 `- insert:` MCP/`present`/办公插件的 `dsh --profile headless`，模型与 MCP 调用按 `run_id` 精确归因至 `task_runs` 并计入服务账号额度；超时终止经 `SIGTERM` 排空后正确标记 `timed_out`；运行交付物在知识库 1 小时 GC 后仍可鉴权下载。 |
-| **阶段二（2.1）：无桌面服务器 Web CLI** | 1. Migration 28 中 `user_preferences` 与 `PROTOCOL_VERSION = 11`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. `packages/workbench-plugin`（经父进程控制桥通讯）、`packages/auth-enterprise-plugin`；<br>4. 桌面客户端接入 `user_preferences` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，通过浏览器完成企业身份验证进入官方 Web UI 与原生「企业工作台」；并发操作订阅切换与刷新令牌时不触发 `session.refresh_reused`；同一账号桌面端与 Web 端配置实时收敛。 |
-| **阶段二（2.2）：中心化按需托管 Web 平台** | 1. Migration 28 中 `web_workspaces` 与 `packages/orchestrator` 最小权限编排代理（支持 `DSMATRIX_CONTAINER_RUNTIME` 配置 `runc` / `runsc`）；<br>2. `/app/:workspaceId/*` 认证反向代理（满足 6 项路径、头、Cookie 与监听约束）；<br>3. 单用户持久卷配额、静默超时 Scale-to-Zero 回收及休眠工作区定时/IM 主动唤醒联动；<br>4. 挂载 `packages/schedule-sync-plugin` 同步全部 7 类个人定时任务及 `next_run_at`。 | 管理服务端不挂载 `docker.sock`，员工经 SSO 登录后自动拉起隔离的 `dsh --profile web` 容器（支持切换 `runsc` 运行时校验）并挂载配额持久卷；子路径访问、WebSocket 长连接与同域多用户 Cookie 均隔离正常；闲置超期停止容器保留磁盘数据，重新访问可恢复进入工作区；工作区处于 `sleeping` 休眠态时，服务端依据 `personal_synced` 的 `next_run_at` 与外部 IM 事件自动唤醒容器并完成定时任务投递。 |
-| **阶段三：自主电脑节点与人工审批接管** | 1. Migration 29 与 `PROTOCOL_VERSION = 12`（含 `cua.mode` 兼容裁剪）；<br>2. `deploy/Dockerfile.virtual-desktop`（`profiles/web` + `cua-driver-mcp`）与鉴权审计 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」与日常办公机保护策略；<br>4. `packages/remote-approval-plugin` 与 Web/IM 带截图审批卡片。 | 用户向云端 Linux 虚拟桌面容器或绑定的 Windows/macOS 主机下发多步骤任务或例行任务，关闭网页后云端节点持续执行；高危工具与原生 CUA 权限确认挂起并在 Web/IM 推送带参数及截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，经鉴权 noVNC 人工完成后恢复执行并强制断开画面流、落盘审计记录。 |
+| **阶段一：定时调度与无头执行链路** | 1. Migration 28 与 `PROTOCOL_VERSION = 10`（含 `runners`、`artifact_blobs`、`proxy_keys/gateway_requests/mcp_requests.run_id` 与服务账号全链路过滤）；<br>2. 管理台服务账号、Runner 令牌、定时任务与运行记录视图；<br>3. `packages/runtime-reconciler`、`packages/runner`、`packages/run-telemetry-plugin`；<br>4. `deploy/Dockerfile.runner`（含 Python + Node 双栈办公依赖）并合入 `deploy/docker-compose.yml`；<br>5. 交付物上传至 `artifact_blobs`（可选按日期/`run_id` 前缀发布至知识空间）与 `on_failure` IM 告警。 | 无桌面客户端在线时，管理台创建绑定服务账号的 Cron 任务，隔离的 `dsmatrix-runner` 容器经 `runners` 表拉取任务并执行带 `- insert:` MCP/`present`/办公插件的 `dsh --profile headless`，模型与 MCP 调用按 `run_id` 精确归因至 `task_runs` 并计入服务账号额度；超时终止经 `SIGTERM` 排空后正确标记 `timed_out`；运行交付物在知识库 1 小时 GC 后仍可鉴权下载。 |
+| **阶段二（2.1）：无桌面服务器 Web CLI** | 1. Migration 29 中 `user_preferences` 与 `PROTOCOL_VERSION = 11`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. `packages/workbench-plugin`（经父进程控制桥通讯）、`packages/auth-enterprise-plugin`；<br>4. 桌面客户端接入 `user_preferences` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，通过浏览器完成企业身份验证进入官方 Web UI 与原生「企业工作台」；并发操作订阅切换与刷新令牌时不触发 `session.refresh_reused`；同一账号桌面端与 Web 端配置实时收敛。 |
+| **阶段二（2.2）：中心化按需托管 Web 平台** | 1. Migration 29 中 `web_workspaces` 与 `packages/orchestrator` 最小权限编排代理（支持 `DSMATRIX_CONTAINER_RUNTIME` 配置 `runc` / `runsc`）；<br>2. `/app/:workspaceId/*` 认证反向代理（满足 6 项路径、头、Cookie 与监听约束）；<br>3. 单用户持久卷配额、静默超时 Scale-to-Zero 回收及休眠工作区定时/IM 主动唤醒联动；<br>4. 挂载 `packages/schedule-sync-plugin` 同步全部 7 类个人定时任务及 `next_run_at`。 | 管理服务端不挂载 `docker.sock`，员工经 SSO 登录后自动拉起隔离的 `dsh --profile web` 容器（支持切换 `runsc` 运行时校验）并挂载配额持久卷；子路径访问、WebSocket 长连接与同域多用户 Cookie 均隔离正常；闲置超期停止容器保留磁盘数据，重新访问可恢复进入工作区；工作区处于 `sleeping` 休眠态时，服务端依据 `personal_synced` 的 `next_run_at` 与外部 IM 事件自动唤醒容器并完成定时任务投递。 |
+| **阶段三：自主电脑节点与人工审批接管** | 1. Migration 30 与 `PROTOCOL_VERSION = 12`（含 `cua.mode` 兼容裁剪）；<br>2. `deploy/Dockerfile.virtual-desktop`（`profiles/web` + `cua-driver-mcp`）与鉴权审计 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」与日常办公机保护策略；<br>4. `packages/remote-approval-plugin` 与 Web/IM 带截图审批卡片。 | 用户向云端 Linux 虚拟桌面容器或绑定的 Windows/macOS 主机下发多步骤任务或例行任务，关闭网页后云端节点持续执行；高危工具与原生 CUA 权限确认挂起并在 Web/IM 推送带参数及截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，经鉴权 noVNC 人工完成后恢复执行并强制断开画面流、落盘审计记录。 |
 
 ### 5.3 自动化测试与上游升级门禁
 

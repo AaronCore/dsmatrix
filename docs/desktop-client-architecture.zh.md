@@ -35,7 +35,7 @@ flowchart LR
    - 通过 `esbuild` 编译为 `.build/pro-extension.mjs`、`.build/pro-preload.cjs`、`.build/pro-shell-preload.cjs` 与 `.build/policy-plugin.mjs`。
    - 禁止导入 `upstream/deepseek-harness` 或 `@deepseek-ai/*` 模块（由 `scripts/upstream-check.mjs` 强制扫描）。
    - 核心模块分工：
-     - `data-home.ts`、`client-settings.ts`、`tray-and-dock.ts`、`resources.ts`、`ipc-validation.ts`：管理默认数据目录（`~/.dsmatrix` 或 `DSMATRIX_HOME`）、托盘开关、Dock/菜单定制、IPC 来源与载荷校验及历史旧运行时残留清理。
+     - `data-home.ts`、`client-settings.ts`、`tray-and-dock.ts`、`resources.ts`、`ipc-validation.ts`：管理默认数据目录（`~/.dsmatrix` 或 `DSMATRIX_HOME`，通过 `resolveEffectiveDshHome` 在打包版本与企业模式下忽略外部 `DSH_HOME` 覆盖，固定收口至 `<DSMATRIX_HOME>/dsh` 或 `<DSMATRIX_HOME>/enterprise/dsh`）、托盘开关、Dock/菜单定制、IPC 来源与载荷校验及历史旧运行时残留清理。
      - `migration/`：`web-to-desktop.ts`（写入 `.dsmatrix-migrated-from-web.json` 标记的一次性幂等 `profiles/web -> profiles/desktop` 迁移）与 `legacy-import.ts`（从旧版 DSH Desktop Pro 显式手动导入个人数据）。
      - `enterprise/` 与 `security/`：面向 `profiles/desktop` 的文件/服务端/SSO 企业期望状态对账，`LOCKED_PATCH_IDS` 支持可选 `cua.disabled` 策略（`ui-cua` / `cua-runtime`），生成 HMAC 签名的 `DSH_DESKTOP_PLUGIN_POLICY` 缓存，并提供全平台默认 fail-closed 的 `secret-codec.ts`（`mac-keychain.ts` / `safeStorage`）与 `mac-folder-access.ts`。
      - `network/`、`agent-runtime/`、`bundled-market/`、`updater/`、`shell-pages/`：负责企业代理与 `NO_PROXY` 注入、Agent Python 运行时装配、DSH Market Pro 叠加、强制 HTTPS + SHA-256 校验（以及支持组织 Ed25519 签名清单的已登记同源内网 HTTP 更新）的 `dsmatrix-latest.json` 更新流、全链路系统 CA 继承（`net.fetch` + `NODE_USE_SYSTEM_CA=1`）与应用内企业 CA 信任（`enterprise/tls-ca.ts`）及受控扩展壳页面。

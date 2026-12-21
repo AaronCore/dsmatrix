@@ -1116,7 +1116,7 @@ try {
     await db.run('UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3', [Date.now() - 2 * 3_600_000, tenantId, gcDigest])
     const gcStore = createKnowledgeStore(app.store, cfg, createSealer(secret))
     const [, gcReupload] = await Promise.all([
-      gcStore.runRetention({ blobGraceMs: 60_000 }),
+      gcStore.runRetention(Date.now(), { blobGraceMs: 60_000 }),
       fetch(base + `/admin/api/kb/spaces/${gcSpace.id}/documents`, {
         method: 'POST',
         headers: { cookie: sysCookie, 'content-type': 'application/octet-stream', 'X-KB-Rel-Path': encodeURIComponent('gc/item-reborn.txt') },

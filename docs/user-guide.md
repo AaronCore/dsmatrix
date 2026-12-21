@@ -28,7 +28,7 @@ The current validation environment is Ubuntu 24.04 under WSL, with X11 and WSLg 
 
 The client runs the bundled official `@deepseek-ai/dsh` runtime (`desktop-host`) against its isolated `~/.dsmatrix/dsh` directory on a loopback address with an OS-assigned port. It does not reuse external CLI or browser instances running on `~/.dsh`, and requires no separate Node.js installation or manual port setup.
 
-Open **Desktop settings** from the sidebar, the tray menu, the macOS/Linux application menu, or with `Cmd+,` on macOS and `Ctrl+,` on Windows/Linux to manage personal data and legacy import, the bundled plugin marketplace, outbound network proxy (System / Custom / Direct), plugin npm registries, Agent Python runtime, organisation onboarding, and client updates.
+Open **Desktop settings** from the sidebar, the tray menu, the macOS/Linux application menu, or with `Cmd+,` on macOS and `Ctrl+,` on Windows/Linux to manage personal data and legacy import, the bundled plugin marketplace, outbound network proxy (System / Custom / Direct), plugin npm registries, Agent Python runtime, organisation onboarding, and client updates. When changing the outbound network proxy or plugin npm registry requires restarting the local runtime for background services to pick up the new setting, the settings page displays a restart prompt.
 
 See the [development guide](development.md#source-setup) for source build and runtime details.
 
@@ -40,7 +40,7 @@ See the [development guide](development.md#source-setup) for source build and ru
 | Personal conversations, credentials, model settings, and plugins | `~/.dsmatrix/dsh` | Official dsh |
 | Enterprise conversations and managed data directory | `~/.dsmatrix/enterprise/dsh` | Enterprise policy |
 
-DSMatrix uses a single dedicated home `~/.dsmatrix` (overridable via `DSMATRIX_HOME`) and keeps personal and enterprise data separate. The shared `~/.dsh` directory is read only for legacy detection and import.
+DSMatrix uses a single dedicated home `~/.dsmatrix` (overridable via `DSMATRIX_HOME`) and keeps personal and enterprise data separate. Packaged builds and enterprise mode ignore external `DSH_HOME` environment overrides so runtime data stays isolated from other local CLI or Web instances; use `DSMATRIX_HOME` to relocate the client data root. The shared `~/.dsh` directory is read only for legacy detection and import.
 
 ### Import from legacy DSH Desktop Pro
 

@@ -418,7 +418,7 @@ try {
     const ta = await startServer({
       DSMATRIX_DIRECTORY: 'feishu', FEISHU_APP_ID: 'cli_test', FEISHU_APP_SECRET: 'feishu-secret',
       FEISHU_API_URL: feishuApi.url, FEISHU_ACCOUNTS_URL: feishuAccounts.url,
-    }, 'three-admin-dir')
+    }, 'three_admin_dir')
     servers.push(ta.app)
     const taSys = await ta.app.store.createUser({ name: 'Sys', email: 'sys@ta.example', role: 'sysadmin' })
     const taSec = await ta.app.store.createUser({ name: 'Sec', email: 'sec@ta.example', role: 'secadmin' })
@@ -482,7 +482,7 @@ try {
     const std = await startServer({
       DSMATRIX_DIRECTORY: 'feishu', FEISHU_APP_ID: 'cli_test', FEISHU_APP_SECRET: 'feishu-secret',
       FEISHU_API_URL: feishuApi.url, FEISHU_ACCOUNTS_URL: feishuAccounts.url,
-    }, 'std-recover')
+    }, 'std_recover')
     servers.push(std.app)
     const stdMember = await std.app.store.createUser({ name: 'StdMember', email: 'std@ta.example', role: 'member' })
     await assert.rejects(std.app.store.recoverAdmin(stdMember.id, 'sysadmin'), { code: 'split_role_requires_three_admin_mode' })

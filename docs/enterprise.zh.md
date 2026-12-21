@@ -65,11 +65,11 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
 2. 浏览器打开公司登录页，员工用公司账号登录。
 3. 登录成功后，客户端才从服务端取回组织的签名公钥，并用加入地址里的校验码核对，对得上才重启进入企业模式，不用再登录一次。
 
-**内网没有 HTTPS**：服务端可以用 HTTP，但员工必须用带校验码的加入地址，手打的 `http://` 地址会被拒绝。校验码保证员工拿到的是组织自己的公钥，同网段的人冒充不了。登录令牌和网关 Key 在内网里仍是明文传输，条件允许时请改用 HTTPS。客户端托管更新清单（`/v1/client-updates/dsmatrix-latest.json`）已由组织 Ed25519 私钥签名，`v2.0.6` 及以上客户端验签通过后可直接通过已登记的同源内网 HTTP 地址下载并校验安装包 SHA-256（实现自动更新与强制升级）；`v2.0.5` 及更早版本客户端仍强制要求 HTTPS，须先手动覆盖升级一次或临时经 HTTPS 反向代理分发。
+**内网没有 HTTPS**：服务端可以用 HTTP，但员工必须用带校验码的加入地址，手打的 `http://` 地址会被拒绝。校验码保证员工拿到的是组织自己的公钥，同网段的人冒充不了。登录令牌和网关 Key 在内网里仍是明文传输，条件允许时请改用 HTTPS。客户端托管更新清单（`/v1/client-updates/dsmatrix-latest.json`）已由组织 Ed25519 私钥签名并附带 `revision` 防重放校验，`v2.0.6` 及以上客户端验签通过后可直接通过已登记的同源内网 HTTP 地址下载并校验安装包 SHA-256（实现自动更新与强制升级）；若服务端从旧数据库备份回退导致 `config_revision` 低于客户端已见修订号，客户端会拒绝更新清单直至修订号追平。`v2.0.5` 及更早版本客户端仍强制要求 HTTPS，须先手动覆盖升级一次或临时经 HTTPS 反向代理分发。
 
 **内网自签 HTTPS 与企业私有 CA**：
 - **自动继承系统根 CA**：`v2.0.6` 及以上桌面客户端在主进程（Electron `net.fetch`）与 Host / 插件子进程（默认注入 `NODE_USE_SYSTEM_CA=1`）全链路自动继承操作系统根证书库。若企业已通过 AD 域控或 MDM 推送内网根 CA 或 SSL 审计网关根证书，客户端无需额外配置。
-- **免导系统证书库的应用内企业 CA**：无 AD 域控推送条件时，在服务端设置 `DSMATRIX_TLS_CA_FILE` 指向内网根 CA PEM 文件（服务端证书须包含与 `DSMATRIX_PUBLIC_URL` 一致的 DNS 或 IP SAN）。服务端会在 `/v1/tls-ca` 提供经组织 Ed25519 私钥签名的 CA 文档，并在 `/admin/api/tls-ca.pem` 提供管理员下载。员工通过带 `#key=` 校验码的加入地址首次接入时，客户端验签后将根 CA 写入本地私有目录（`<DSMATRIX_HOME>/enterprise/ca.pem`），通过 `session.setCertificateVerifyProc` 仅对企业服务端主机校验该 CA，并经 `NODE_EXTRA_CA_CERTS` 注入 Host 与插件子进程（不修改操作系统全局信任库，不影响公网域名 TLS 校验）；MDM 部署可将下载的 `ca.pem` 与 `enrollment.json` 置于同一系统托管目录。使用外部系统浏览器完成登录时，如系统未信任该自签 CA，浏览器仍会提示一次证书确认。
+- **免导系统证书库的应用内企业 CA**：无 AD 域控推送条件时，在服务端设置 `DSMATRIX_TLS_CA_FILE` 指向内网根 CA PEM 文件（服务端证书须包含与 `DSMATRIX_PUBLIC_URL` 一致的 DNS 或 IP SAN）。服务端启动时严格校验该文件（有效 PEM、最多 16 张证书、不超过 256 KiB、当前在有效期内且为 CA 或自签名证书），任一校验失败将直接终止启动。校验通过后，服务端在 `/v1/tls-ca` 提供经组织 Ed25519 私钥签名的 CA 文档，并在 `/admin/api/tls-ca.pem` 提供管理员下载。员工通过带 `#key=` 校验码的加入地址首次接入时，客户端验签后将根 CA 写入本地私有目录（`<DSMATRIX_HOME>/enterprise/ca.pem`），通过 `session.setCertificateVerifyProc` 仅对企业服务端主机校验该 CA，并经 `NODE_EXTRA_CA_CERTS` 注入 Host 与插件子进程（不修改操作系统全局信任库，不影响公网域名 TLS 校验）；MDM 部署可将下载的 `ca.pem` 与 `enrollment.json` 置于同一系统托管目录，但若 `ca.pem` 格式无效，客户端会按 fail-closed 拒绝启动。使用外部系统浏览器完成登录时，如系统未信任该自签 CA，浏览器仍会提示一次证书确认。
 
 只有控制台里的成员能登录，所以只有组织成员能加入。自己加入的员工随时可以在设置或托盘里「离开组织」，回到个人使用；组织的对话记录留在这台电脑上。系统目录里有 IT 放的配置时，以 IT 的为准，设置里也不再显示加入入口。Linux 客户端加入组织需要系统密钥环（GNOME Keyring / KWallet / `libsecret`）加密保存凭据，无可用密钥环时会拒绝加入并提示先启用密钥环服务。设计考虑见 [ADR-0009](adr/0009-join-from-settings.md)。
 
@@ -130,9 +130,9 @@ docker compose up -d
 - **公司 SSO**：任意 OpenID Connect 提供方都可以，比如 Azure AD / Entra ID、Okta、Keycloak、Authing。在 IdP 里登记回调地址 `<DSMATRIX_PUBLIC_URL>/v1/auth/oidc/callback`，再填写 `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`（也可在控制台直接配置）。
   - Issuer 必须使用 `https://`，且不能带凭据、查询参数或 fragment；`http://` 只允许指向 `localhost`、`127.0.0.0/8` 或 `::1` 的本机开发 IdP。
   - OIDC「测试连接」只验证服务端到 Discovery 与 JWKS 的连通性，**不能**验证 Client Secret、Redirect URI 注册、scope 授权或完整登录流程；飞书 / 钉钉 / 企业微信测试也只覆盖应用凭证与通讯录权限。保存后必须完成一次真实管理员登录，才算验证 SSO 可用。
-  - 成员第一次登录时靠邮箱认人，**只认 IdP 标明已验证（`email_verified`）的邮箱**；之后靠 IdP 的用户 ID 认人。有些 IdP（例如部分 Entra ID 配置）不发送 `email_verified`，如果你的 IdP 里邮箱只能由管理员设置，可以设 `OIDC_TRUST_EMAIL=1`；否则任何能在 IdP 注册账号的人都可能冒用成员的邮箱。
+  - 成员第一次登录时靠邮箱认人，**只认 IdP 标明已验证（`email_verified`）的邮箱**；之后靠 IdP 的用户 ID 认人。特权角色（非普通成员）已绑定任一外部身份源后，禁止经其他身份源按邮箱或属性自动认领（拒绝时返回 `identity_conflict` 并记入 `privileged_cross_provider_claim` 审计）；如需跨身份源迁移管理员账号，须先核查或解除旧绑定。有些 IdP（例如部分 Entra ID 配置）不发送 `email_verified`，如果你的 IdP 里邮箱只能由管理员设置，可以设 `OIDC_TRUST_EMAIL=1`；否则任何能在 IdP 注册账号的人都可能冒用成员的邮箱。
   - **工号与扩展属性采集**：支持自定义 `OIDC_SCOPES`（控制台可配），默认在登录时自动请求 `userinfo_endpoint` 与 `id_token` 合并；可通过 `OIDC_CLAIM_MAPPINGS`（如 `employee_id=employeeNumber`）显式映射，或开启「自动收录所有自定义声明」（`OIDC_CAPTURE_EXTRA_CLAIMS=1`）自动接收所有非保留标量字段。也支持可选的首次登录属性匹配（`OIDC_MATCH_ATTRIBUTE=employee_id`）。采集到的属性可在「MCP 库 → 服务端代理」中配置为请求头（如 `X-Employee-Id: {{user.attr.employee_id}}`），由服务端按当前调用人实时注入并覆盖客户端自带同名头，安全串接企业底层数据底座。
-- **账号密码登录（含管理员应急通道）**：在控制台「登录与通讯录」可在「关闭 / 仅管理员应急 / 全员启用」三态之间切换。搭配企业 SSO 时推荐选择「仅管理员应急」，普通员工客户端不显示密码入口，管理员在 IdP 故障时仍可通过本地密码应急登录控制台。初始令牌关闭后，如果要移除最后的密码应急通道，服务端会要求至少一名活跃管理员已经通过**当前 SSO 配置**成功登录；仅保存过 SSO 配置或连接测试通过不算数，修改 SSO 配置后也需要重新验证；如果密码应急通道已经不可用，服务端会阻止替换最后一个已验证的 SSO 配置，需先恢复「仅管理员应急」通道。存量纯 SSO 部署升级至包含迁移 22 的版本后，请先由至少一位活跃管理员通过当前 SSO 重新登录一次以回填验证记录。旧版布尔字段 `passwordLoginEnabled: true` 仍表示「全员启用」，但在「仅管理员应急」模式下写入 `false` 会被拒绝，自动化应改用三态字段 `passwordLoginMode`。
+- **账号密码登录（含管理员应急通道）**：在控制台「登录与通讯录」可在「关闭 / 仅管理员应急 / 全员启用」三态之间切换。搭配企业 SSO 时推荐选择「仅管理员应急」，仅允许 `admin`、`sysadmin`、`secadmin` 通过本地密码应急登录控制台（不包括 `auditor`、委托知识库管理员与普通员工），普通员工客户端不显示密码入口。初始令牌关闭后，如果要移除最后的密码应急通道，服务端会要求至少一名活跃管理员已经通过**当前 SSO 配置**成功登录；仅保存过 SSO 配置或连接测试通过不算数，修改 SSO 配置后也需要重新验证；如果密码应急通道已经不可用，服务端会阻止替换最后一个已验证的 SSO 配置，需先恢复「仅管理员应急」通道。存量纯 SSO 部署升级至包含迁移 22 的版本后，请先由至少一位活跃管理员通过当前 SSO 重新登录一次以回填验证记录。旧版布尔字段 `passwordLoginEnabled: true` 仍表示「全员启用」，但在「仅管理员应急」模式下写入 `false` 会被拒绝，自动化应改用三态字段 `passwordLoginMode`。
 - **本地开发 / 试用**：`DSMATRIX_DEV_LOGIN=1` 会提供一个只填邮箱的免密登录入口，**只能在本机或内网试用时开**，开启期间控制台全站顶部会持续显示不可关闭的高危告警横幅；免密登录不计入正式登录方式，也不会绕过防锁死保护。配置好并验证正式登录方式后，将 `DSMATRIX_DEV_LOGIN=0` 并重启即可。
 
 正式使用时请在前面加一层 HTTPS 反向代理。
@@ -210,7 +210,7 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 
 - 在控制台的「场景包 → 模型」里按服务商选择可用模型。控制台会填入公司网关地址 `<DSMATRIX_PUBLIC_URL>/llm/v1` 及凭据 `DSMATRIX_ORG_GATEWAY_KEY`。工具策略在同一场景包的「工具权限」页签设置。
 - 网关只放行这个人的场景包里列出的模型；改了场景包，下一个请求就按新的来。
-- 每个请求都会记录：成员、设备、部门、模型、实际回答的模型、Token（输入、缓存命中、输出、推理）、费用、首字延迟、总耗时、结果和失败原因。**不记录对话内容。**
+- 每个请求都会记录：成员、设备、部门、模型、实际回答的模型、Token（输入、缓存命中、输出、推理）、费用、首字延迟、总耗时、结果和失败原因。**不记录对话内容。** 已产生输出的中断（`stream_interrupted`）和上游超时（`upstream_timeout`）流式请求同样计入 Token 与费用额度，上游 SSE 缺少 `usage` 字段时按流式输出字节估算。MCP 代理网关同步启用流式空闲超时与背压保护。
 - 记账写不进数据库时，网关停止转发并返回 `503`，直到能记账为止：额度建立在记账之上。
 - 每人同时进行的请求数有上限，默认 8（`DSMATRIX_GATEWAY_MAX_CONCURRENT`），超过时返回 `429`。
 
@@ -249,17 +249,18 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 - **审计**：登录、设备注册、配置下发、应用结果、员工端的工具拦截、所有管理员操作（包括改模型目录、改额度、导出用量）都有记录。下发和应用只在内容或结果变化时记录。日志只追加，并用哈希链串起来，「校验完整性」可以发现任何一条被删改。默认永久保留；设置 `DSMATRIX_AUDIT_RETENTION_DAYS` 后会清理旧事件，并留下检查点，校验仍然有效。
 - **模型目录、用量分析、额度**：见上面「模型网关」。
 - **插件市场、Skill 库**：见下面「插件市场与 Skill 库」。
+- **知识库**：管理知识空间与文档、目录及单文件授权、空间配额与自动过期留存期、员工共享审核，以及 `DSMATRIX_KNOWLEDGE_DIR` 挂载卷余量监控。
 - **设备与接入 → 员工接入**：获取自助加入地址、配置个人模式策略并下载 `enrollment.json`（仅含服务地址和组织公钥，不含密钥，可以放心分发）。
 
-角色：**管理员**可以改所有配置；**审计员**只读。
+角色：默认单管理员模式下，**管理员**（`admin`）可修改所有配置，**审计员**（`auditor`）只读；开启可选的**三员分立**治理模式后，按**系统管理员**（`sysadmin`）、**安全保密管理员**（`secadmin`）与**安全审计员**（`auditor`）职责分离，审计日志仅对安全审计员开放；此外支持仅访问知识库模块的受限**空间管理员**（见下文「知识库外挂盘 / NAS 部署与三员分立治理」）。
 
 如果通讯录同步停用了最后一位管理员，服务端运维人员可以把一位仍在职、能通过组织登录的成员提升为管理员。先省略成员 ID 运行命令以列出可选成员，再用选定的成员 ID 执行恢复。
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover-admin <成员ID>
+docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover-admin <成员ID> [admin|sysadmin|secadmin]
 ```
 
-源码部署可在仓库根目录用 `pnpm run server -- recover-admin <成员ID>`，沿用该服务的数据库及组织配置。命令仅在没有活跃管理员时允许提升角色，操作会写入审计日志。恢复后，接任管理员用组织账号正常登录。
+源码部署可在仓库根目录用 `pnpm run server -- recover-admin <成员ID> [admin|sysadmin|secadmin]`，沿用该服务的数据库及组织配置。默认单管理员模式下仅在没有活跃管理员时允许恢复 `admin`；三员分立模式下仅支持恢复 `sysadmin`（默认）或 `secadmin`，且要求目标角色当前无活跃管理员，同时拒绝覆盖已持有其他分立角色的成员。操作会写入审计日志，恢复后接任管理员用组织账号正常登录。
 
 ### 插件市场与 Skill 库
 
@@ -342,7 +343,7 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 ## 已知限制
 
 - 第一次启动时，必装插件要等运行时建好数据目录后才装，会晚一点生效；之后每次启动都在打开窗口前装好。
-- 额度按已完成的请求计算：同时发出的几个请求可能让用量略微超过上限（每人并发上限限制了超出的幅度）。
+- 额度统计涵盖已完成请求，以及已产生输出但中断（`stream_interrupted`）或上游超时（`upstream_timeout`）的流式请求（上游 SSE 未返回 `usage` 时按流式输出字节估算）；同时发出的几个请求可能让用量略微超过上限（每人并发上限限制了超出的幅度）。
 - 逐请求的用量记录默认保留 400 天（`DSMATRIX_REQUEST_RETENTION_DAYS`，0 表示永久）。
 - 设备证明「每个只能用一次」只在同一个服务端实例内成立；多实例部署时请求体绑定和 5 分钟有效期仍然成立。
 - 费用是按目录价格的估算，以上游厂商的账单为准。
@@ -377,6 +378,12 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 7. **员工端重装加入**：员工安装 DSMatrix 客户端并重新加入组织。
 
 **回滚方案**：若升级中断或需回退，先停止新版容器，恢复步骤 1 备份的数据库与 `/data` 卷，还原 `.env` 变量并启动旧版服务端镜像即可。
+
+## 2.x 版本间升级与回滚说明
+
+- **常规升级流程**：备份数据库与 `/data` 持久卷后拉取新镜像重启服务端，启动时自动执行增量数据库迁移（例如 Migration 27）；协议版本保持 `PROTOCOL_VERSION = 9` 时，常规 HTTPS 部署下服务端与桌面端可独立升级。若启用内网 HTTP 签名更新或 `DSMATRIX_TLS_CA_FILE`，须先升级服务端，再升级桌面客户端（`v2.0.5` 及更早客户端须手动覆盖升级一次或经 HTTPS 反向代理过渡）。
+- **从 `console-v2.0.5` 跨版本升级至 `console-v2.0.6+`**：Docker 镜像与 `deploy/docker-compose.yml` 已将 `DSMATRIX_KNOWLEDGE_DIR` 默认指向 `/data/knowledge-blobs`。如原 PostgreSQL 容器曾将知识库文件写入相对路径 `./data/knowledge-blobs`，升级前须先迁移目录至持久卷挂载路径或显式将 `DSMATRIX_KNOWLEDGE_DIR` 固定为原路径。
+- **回滚前提**：未开启三员分立模式且未在 `kb_permissions` 中写入 `manage` 权限时，可直接回滚至 `console-v2.0.6`。若已启用上述能力，回滚前须先在数据库中将 `sysadmin` / `secadmin` 角色还原为 `admin`，并清理 `kb_permissions.permission = 'manage'` 记录；若从旧备份恢复数据库导致 `config_revision` 回退，客户端签名更新清单防重放校验会拒绝旧清单，直至服务端修订号追平客户端已见值。
 
 ## 知识库外挂盘 / NAS 部署与三员分立治理
 

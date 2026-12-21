@@ -122,6 +122,8 @@ jobs:
           CREATE DATABASE check_directory_feishu;
           CREATE DATABASE check_directory_dingtalk;
           CREATE DATABASE check_directory_wecom;
+          CREATE DATABASE check_directory_three_admin_dir;
+          CREATE DATABASE check_directory_std_recover;
           CREATE DATABASE check_knowledge;
           SQL
 
