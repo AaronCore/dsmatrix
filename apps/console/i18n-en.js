@@ -3635,6 +3635,7 @@ export const EN = {
   '文本文件超过 1 MB 在线预览上限，请下载查看': 'Text file exceeds 1 MB inline preview limit; download to view',
   '未找到指定的共享投稿': 'Submission not found',
   '未找到对应的文件内容对象': 'File blob not found',
+  '知识库存储目录不可写，请检查服务端 DSMATRIX_KNOWLEDGE_DIR 配置与目录权限': 'Knowledge base storage directory is not writable. Check DSMATRIX_KNOWLEDGE_DIR and directory permissions on the server.',
   '无权访问该知识空间或文档': 'Access to this knowledge space or document is denied',
   '正在上传 {done}/{total}…': 'Uploading {done}/{total}…',
   '已上传 {ok} 个，失败 {fail} 个：{detail}': 'Uploaded {ok}, failed {fail}: {detail}',

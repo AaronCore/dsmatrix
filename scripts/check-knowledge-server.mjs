@@ -5,10 +5,11 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { API, PROTOCOL_HEADER, PROTOCOL_VERSION, verifyDocument } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { verifyAudit } from '../apps/server/src/audit.ts'
@@ -678,6 +679,31 @@ try {
       assert.equal(migRes.kbDeviceTokensDeleted, 1)
     }
 
+    // Verify batch folder upload with Chinese folder name and book-title marks
+    const batchFiles = [
+      '国标/GB 45438-2025《网络安全技术 人工智能生成合成内容标识办法》.pdf',
+      '国标/GBT 45652-2025 《网络安全技术 生成式人工智能预训练和优化训练数据安全规范》.pdf',
+      '国标/GBT 45654-2025《网络安全技术 生成式人工智能服务安全基本要求》.pdf',
+    ]
+    for (let i = 0; i < batchFiles.length; i += 1) {
+      const relPath = batchFiles[i]
+      const fileName = relPath.split('/').at(-1)
+      const payload = Buffer.from(`%PDF-1.4\n% batch file ${i}\n%%EOF\n`)
+      const upRes = await adminCall('POST', `/admin/api/kb/spaces/${spaceA.id}/documents?batchCommit=0`, payload, {
+        'X-KB-Rel-Path': encodeURIComponent(relPath),
+        'X-KB-Title': encodeURIComponent(fileName),
+      })
+      assert.equal(upRes.status, 201, `batch upload failed for ${relPath}: ${JSON.stringify(upRes.body)}`)
+    }
+    const commitRes = await adminCall('POST', `/admin/api/kb/spaces/${spaceA.id}/commit`, {})
+    assert.equal(commitRes.status, 200)
+    const listedRes = await adminCall('GET', `/admin/api/kb/spaces/${spaceA.id}/documents`)
+    assert.equal(listedRes.status, 200)
+    const listedPaths = new Set(listedRes.body.map(doc => doc.relPath))
+    for (const relPath of batchFiles) {
+      assert.equal(listedPaths.has(relPath), true, `expected uploaded document ${relPath} in space listing`)
+    }
+
     // Verify bob (no grants) receives no knowledge config or token and audit chain stays intact
     const dsBob = await (await devBob.signedFetch('GET', API.desiredState)).json()
     assert.equal(dsBob.payload.knowledge, undefined)
@@ -686,6 +712,71 @@ try {
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {
     await app.close()
+  }
+
+  // 3. Static deployment config assertions for persistent storage defaults.
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+  const dockerfile = readFileSync(join(repoRoot, 'apps/server/Dockerfile'), 'utf8')
+  const composeYml = readFileSync(join(repoRoot, 'deploy/docker-compose.yml'), 'utf8')
+  assert.match(dockerfile, /DSMATRIX_RUNTIME_PACKS_DIR=\/data\/runtime-packs/, 'Dockerfile must set DSMATRIX_RUNTIME_PACKS_DIR')
+  assert.match(dockerfile, /DSMATRIX_CLIENT_RELEASES_DIR=\/data\/client-releases/, 'Dockerfile must set DSMATRIX_CLIENT_RELEASES_DIR')
+  assert.match(dockerfile, /DSMATRIX_KNOWLEDGE_DIR=\/data\/knowledge-blobs/, 'Dockerfile must set DSMATRIX_KNOWLEDGE_DIR')
+  assert.match(composeYml, /DSMATRIX_KNOWLEDGE_DIR:\s*\/data\/knowledge-blobs/, 'docker-compose.yml must set DSMATRIX_KNOWLEDGE_DIR')
+
+  // 4. Unwritable knowledge storage directory surfaces kb_storage_unwritable (POSIX non-root only).
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const readonlyDir = join(work, 'readonly-blobs')
+    mkdirSync(readonlyDir, { recursive: true, mode: 0o700 })
+    chmodSync(readonlyDir, 0o500)
+    const roTenant = `${tenantId}-ro`
+    const roDbUrl = pgUrl || ('sqlite:' + join(work, 'readonly.sqlite'))
+    const roCfg = loadConfig({
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+      DSMATRIX_SERVER_SECRET: secret,
+      DATABASE_URL: roDbUrl,
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DSMATRIX_TENANT_ID: roTenant,
+      DSMATRIX_TENANT_NAME: 'KB Readonly Test',
+      DSMATRIX_GATEWAY: 'none',
+      DSMATRIX_BOOTSTRAP_TOKEN: 'boot-kb-ro',
+      DSMATRIX_KNOWLEDGE_DIR: readonlyDir,
+    })
+    const roDb = await openDb(roDbUrl)
+    const roApp = await createApp({ config: roCfg, db: roDb })
+    try {
+      const roBase = await roApp.listen()
+      roCfg.publicUrl = roBase
+      const roLogin = await fetch(roBase + '/admin/api/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: 'boot-kb-ro' }),
+      })
+      const roCookie = roLogin.headers.get('set-cookie').split(';')[0]
+      const spaceRes = await fetch(roBase + '/admin/api/kb/spaces', {
+        method: 'POST',
+        headers: { cookie: roCookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Readonly', slug: 'readonly-kb', syncPolicy: 'auto' }),
+      })
+      assert.equal(spaceRes.status, 201)
+      const roSpace = await spaceRes.json()
+      const failRes = await fetch(roBase + `/admin/api/kb/spaces/${roSpace.id}/documents?batchCommit=0`, {
+        method: 'POST',
+        headers: {
+          cookie: roCookie,
+          'content-type': 'application/octet-stream',
+          'X-KB-Rel-Path': encodeURIComponent('test.pdf'),
+          'X-KB-Title': encodeURIComponent('test.pdf'),
+        },
+        body: Buffer.from('%PDF-1.4\n%%EOF\n'),
+      })
+      assert.equal(failRes.status, 500)
+      const failBody = await failRes.json()
+      assert.equal(failBody.error, 'kb_storage_unwritable')
+    } finally {
+      await roApp.close()
+      chmodSync(readonlyDir, 0o700)
+    }
   }
   console.log(`✓ enterprise knowledge base server integration checks passed (${pgUrl ? 'postgres' : 'sqlite'})`)
 } finally {

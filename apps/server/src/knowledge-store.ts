@@ -521,6 +521,11 @@ function isIgnorableStreamError(error: unknown): boolean {
   return code === 'ERR_STREAM_PREMATURE_CLOSE' || code === 'ECONNRESET' || code === 'EPIPE'
 }
 
+function isStorageWriteError(error: unknown): error is NodeJS.ErrnoException {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS'
+}
+
 export function createKnowledgeStore(store: Store, config: ServerConfig, sealer: Sealer) {
   const { db, tenantId } = store
   const rootBase = resolve(config.knowledgeDir)
@@ -534,8 +539,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return join(tenantRoot, digest.slice(0, 2), digest + '.bin')
   }
 
+  function storageUnwritableError(error: NodeJS.ErrnoException): HttpError {
+    console.error('[kb] knowledge storage directory is not writable (' + tenantRoot + '): ' + (error.code ?? error.message) + '; verify DSMATRIX_KNOWLEDGE_DIR and directory permissions')
+    return new HttpError(500, 'kb_storage_unwritable', 'knowledge storage directory is not writable')
+  }
+
   async function ensureTenantRoot(): Promise<void> {
-    await mkdir(tenantRoot, { recursive: true, mode: 0o700 })
+    try {
+      await mkdir(tenantRoot, { recursive: true, mode: 0o700 })
+    } catch (error) {
+      if (isStorageWriteError(error)) throw storageUnwritableError(error)
+      throw error
+    }
   }
 
   async function tenantLimits(): Promise<{ quotaBytes: number; maxFileBytes: number }> {
@@ -710,7 +725,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function stageStreamToTemp(req: IncomingMessage, options?: { maxBytes?: number; errorCode?: string }): Promise<StagedBlob> {
-    await ensureTenantRoot()
+    try {
+      await ensureTenantRoot()
+    } catch (error) {
+      req.resume()
+      throw error
+    }
     const limits = await tenantLimits()
     const effectiveMax = options?.maxBytes !== undefined ? Math.min(limits.maxFileBytes, options.maxBytes) : limits.maxFileBytes
     const declaredHeader = req.headers['content-length']
@@ -747,6 +767,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       return { tmpPath, sha256: hasher.digest('hex'), sizeBytes, moved: false }
     } catch (error) {
       await rm(tmpPath, { force: true }).catch(() => undefined)
+      if (isStorageWriteError(error)) throw storageUnwritableError(error)
       throw error
     }
   }
@@ -783,16 +804,27 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
     const finalPath = blobPath(staged.sha256)
     staged.finalPath = finalPath
-    await mkdir(join(tenantRoot, staged.sha256.slice(0, 2)), { recursive: true, mode: 0o700 })
     try {
-      await stat(finalPath)
-      await rm(staged.tmpPath, { force: true })
-      staged.moved = true
-      staged.ownsFinalPath = false
-    } catch {
-      await rename(staged.tmpPath, finalPath)
-      staged.moved = true
-      staged.ownsFinalPath = true
+      await mkdir(join(tenantRoot, staged.sha256.slice(0, 2)), { recursive: true, mode: 0o700 })
+      let exists = false
+      try {
+        await stat(finalPath)
+        exists = true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      if (exists) {
+        await rm(staged.tmpPath, { force: true })
+        staged.moved = true
+        staged.ownsFinalPath = false
+      } else {
+        await rename(staged.tmpPath, finalPath)
+        staged.moved = true
+        staged.ownsFinalPath = true
+      }
+    } catch (error) {
+      if (isStorageWriteError(error)) throw storageUnwritableError(error)
+      throw error
     }
   }
 

@@ -129,6 +129,7 @@ const KNOWN_ERRORS = {
   kb_preview_too_large: t('文本文件超过 1 MB 在线预览上限，请下载查看'),
   kb_submission_not_found: t('未找到指定的共享投稿'),
   kb_blob_not_found: t('未找到对应的文件内容对象'),
+  kb_storage_unwritable: t('知识库存储目录不可写，请检查服务端 DSMATRIX_KNOWLEDGE_DIR 配置与目录权限'),
   kb_forbidden: t('无权访问该知识空间或文档'),
   last_password_admin: t('当前未配置企业 SSO，不能移除最后一位仍可凭本地密码登录的活跃管理员'),
   sign_in_method_unverified: t('不能移除最后一个已验证的正式登录路径；请保留密码应急通道，或确保仍有活跃管理员已通过当前 SSO 配置成功登录'),

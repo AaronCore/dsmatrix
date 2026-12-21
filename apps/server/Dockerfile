@@ -18,7 +18,10 @@ COPY apps/server apps/server
 COPY apps/console apps/console
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
   && addgroup -S dsmatrix && adduser -S dsmatrix -G dsmatrix && mkdir -p /data && chown dsmatrix:dsmatrix /data
-ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite
+ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite \
+  DSMATRIX_RUNTIME_PACKS_DIR=/data/runtime-packs \
+  DSMATRIX_CLIENT_RELEASES_DIR=/data/client-releases \
+  DSMATRIX_KNOWLEDGE_DIR=/data/knowledge-blobs
 USER dsmatrix
 WORKDIR /repo/apps/server
 EXPOSE 8080
