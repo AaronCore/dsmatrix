@@ -132,6 +132,54 @@ export interface ProUpdaterOptions {
   fetchImpl?: typeof fetch
 }
 
+interface RedirectValidationOptions {
+  allowHttpLoopback: boolean
+  allowHttpOrigins?: ReadonlySet<string>
+  allowedHosts?: ReadonlySet<string>
+  lockOrigin?: string
+  forbidHttpsDowngrade: boolean
+  maxRedirects?: number
+}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
+function assertLockedUpdateOrigin(candidate: string, lockOrigin: string | undefined): void {
+  if (lockOrigin !== undefined && new URL(candidate).origin !== lockOrigin) {
+    throw new Error(`intranet update refused cross-origin redirect or URL: ${new URL(candidate).origin}`)
+  }
+}
+
+function validateRedirectHop(
+  currentUrl: string,
+  rawLocation: string | null | undefined,
+  statusCode: number,
+  options: RedirectValidationOptions,
+): string {
+  if (!rawLocation) {
+    throw new Error(`update redirect missing Location header (HTTP ${String(statusCode)})`)
+  }
+  let nextRaw: string
+  try {
+    nextRaw = new URL(rawLocation, currentUrl).toString()
+  } catch {
+    throw new Error(`invalid update redirect URL: ${rawLocation}`)
+  }
+  if (options.forbidHttpsDowngrade && currentUrl.startsWith('https:') && nextRaw.startsWith('http:')) {
+    throw new Error(`update redirect downgraded from HTTPS to HTTP: ${nextRaw}`)
+  }
+  const nextUrl = validateUpdateUrl(nextRaw, {
+    allowHttpLoopback: options.allowHttpLoopback,
+    ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
+    ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
+  })
+  assertLockedUpdateOrigin(nextUrl, options.lockOrigin)
+  return nextUrl
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('update request aborted')
+}
+
 export class ProUpdater {
   private phase: UpdaterPhase = 'idle'
   private info: UpdateInfo | null = null
@@ -141,8 +189,10 @@ export class ProUpdater {
   private downloadedFile: string | undefined
   private lastVerifiedFeedRevision: number | undefined
   private readonly fetchImpl: typeof fetch
+  private readonly useElectronNetRequest: boolean
 
   constructor(private readonly options: ProUpdaterOptions) {
+    this.useElectronNetRequest = options.fetchImpl === undefined && typeof net?.request === 'function'
     this.fetchImpl = options.fetchImpl ?? ((input, init) => defaultFetch(String(input), init))
   }
 
@@ -258,55 +308,198 @@ export class ProUpdater {
     }
   }
 
-  private async fetchWithValidatedRedirects(
+  private fetchWithElectronNetRequest(
     initialUrl: string,
     init: RequestInit,
-    options: {
-      allowHttpLoopback: boolean
-      allowHttpOrigins?: ReadonlySet<string>
-      allowedHosts?: ReadonlySet<string>
-      lockOrigin?: string
-      forbidHttpsDowngrade: boolean
-      maxRedirects?: number
-    },
+    options: RedirectValidationOptions,
   ): Promise<{ response: Response; finalUrl: string }> {
     const maxRedirects = options.maxRedirects ?? 5
-    const assertLockedOrigin = (candidate: string): void => {
-      if (options.lockOrigin !== undefined && new URL(candidate).origin !== options.lockOrigin) {
-        throw new Error(`intranet update refused cross-origin redirect or URL: ${new URL(candidate).origin}`)
-      }
-    }
     let currentUrl = validateUpdateUrl(initialUrl, {
       allowHttpLoopback: options.allowHttpLoopback,
       ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
       ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
     })
-    assertLockedOrigin(currentUrl)
+    assertLockedUpdateOrigin(currentUrl, options.lockOrigin)
+    if (init.signal?.aborted) {
+      return Promise.reject(toAbortError(init.signal))
+    }
+
+    return new Promise<{ response: Response; finalUrl: string }>((resolve, reject) => {
+      const req = net.request({
+        method: init.method ?? 'GET',
+        url: currentUrl,
+        credentials: 'omit',
+        redirect: 'manual',
+      })
+      if (init.headers !== undefined) {
+        const outgoing = new Headers(init.headers)
+        outgoing.forEach((value, key) => {
+          req.setHeader(key, value)
+        })
+      }
+
+      let hops = 0
+      let headersSettled = false
+      let rejectionError: Error | undefined
+      let failActiveStream: ((err: Error) => void) | undefined
+
+      const cleanupSignal = (): void => {
+        if (init.signal !== undefined && init.signal !== null) {
+          init.signal.removeEventListener('abort', onAbort)
+        }
+      }
+
+      const rejectHeaders = (err: Error): void => {
+        if (headersSettled) return
+        headersSettled = true
+        cleanupSignal()
+        reject(err)
+      }
+
+      const failRequest = (err: Error): void => {
+        if (!headersSettled) {
+          rejectHeaders(err)
+        } else if (failActiveStream !== undefined) {
+          failActiveStream(err)
+        }
+      }
+
+      const onAbort = (): void => {
+        const err = init.signal ? toAbortError(init.signal) : new Error('update request aborted')
+        rejectionError ??= err
+        failRequest(err)
+        req.abort()
+      }
+
+      if (init.signal !== undefined && init.signal !== null) {
+        init.signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      // Electron ClientRequest requires followRedirect() or abort() synchronously in 'redirect'.
+      req.on('redirect', (statusCode, _method, redirectUrl) => {
+        hops += 1
+        if (hops > maxRedirects) {
+          rejectionError = new Error('too many update redirects')
+          rejectHeaders(rejectionError)
+          req.abort()
+          return
+        }
+        try {
+          currentUrl = validateRedirectHop(currentUrl, redirectUrl, statusCode, options)
+        } catch (err) {
+          rejectionError = err instanceof Error ? err : new Error(String(err))
+          rejectHeaders(rejectionError)
+          req.abort()
+          return
+        }
+        req.followRedirect()
+      })
+
+      req.on('response', (incoming) => {
+        if (headersSettled) return
+        const responseHeaders = new Headers()
+        for (const [key, rawValue] of Object.entries(incoming.headers)) {
+          if (Array.isArray(rawValue)) {
+            for (const item of rawValue) responseHeaders.append(key, item)
+          } else if (typeof rawValue === 'string') {
+            responseHeaders.set(key, rawValue)
+          }
+        }
+        const status = incoming.statusCode ?? 0
+        const statusText = incoming.statusMessage ?? ''
+        const finalUrl = currentUrl
+
+        if (NULL_BODY_STATUSES.has(status)) {
+          headersSettled = true
+          cleanupSignal()
+          resolve({ response: new Response(null, { status, statusText, headers: responseHeaders }), finalUrl })
+          return
+        }
+
+        let streamSettled = false
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const failStream = (err: Error): void => {
+              if (streamSettled) return
+              streamSettled = true
+              failActiveStream = undefined
+              cleanupSignal()
+              controller.error(err)
+            }
+            failActiveStream = failStream
+            incoming.on('data', (chunk: Buffer) => {
+              if (streamSettled) return
+              controller.enqueue(chunk instanceof Uint8Array ? chunk : Buffer.from(chunk))
+            })
+            incoming.on('end', () => {
+              if (streamSettled) return
+              streamSettled = true
+              failActiveStream = undefined
+              cleanupSignal()
+              controller.close()
+            })
+            incoming.on('error', (err: Error) => {
+              failStream(rejectionError ?? (err instanceof Error ? err : new Error(String(err))))
+            })
+            incoming.on('aborted', () => {
+              failStream(rejectionError ?? new Error('update response aborted'))
+            })
+          },
+          cancel() {
+            if (streamSettled) return
+            streamSettled = true
+            failActiveStream = undefined
+            cleanupSignal()
+            req.abort()
+          },
+        })
+
+        try {
+          const response = new Response(stream, { status, statusText, headers: responseHeaders })
+          headersSettled = true
+          resolve({ response, finalUrl })
+        } catch (err) {
+          streamSettled = true
+          failActiveStream = undefined
+          rejectHeaders(err instanceof Error ? err : new Error(String(err)))
+          req.abort()
+        }
+      })
+
+      req.on('error', (err: Error) => {
+        failRequest(rejectionError ?? (err instanceof Error ? err : new Error(String(err))))
+      })
+
+      req.on('abort', () => {
+        failRequest(rejectionError ?? new Error('update request aborted'))
+      })
+
+      req.end()
+    })
+  }
+
+  private async fetchWithValidatedRedirects(
+    initialUrl: string,
+    init: RequestInit,
+    options: RedirectValidationOptions,
+  ): Promise<{ response: Response; finalUrl: string }> {
+    if (this.useElectronNetRequest) {
+      return await this.fetchWithElectronNetRequest(initialUrl, init, options)
+    }
+    const maxRedirects = options.maxRedirects ?? 5
+    let currentUrl = validateUpdateUrl(initialUrl, {
+      allowHttpLoopback: options.allowHttpLoopback,
+      ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
+      ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
+    })
+    assertLockedUpdateOrigin(currentUrl, options.lockOrigin)
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       const response = await this.fetchImpl(currentUrl, { ...init, redirect: 'manual' })
       if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location')
-        if (!location) {
-          throw new Error(`update redirect missing Location header (HTTP ${String(response.status)})`)
-        }
         if (hop === maxRedirects) {
           throw new Error('too many update redirects')
         }
-        let nextRaw: string
-        try {
-          nextRaw = new URL(location, currentUrl).toString()
-        } catch {
-          throw new Error(`invalid update redirect URL: ${location}`)
-        }
-        if (options.forbidHttpsDowngrade && currentUrl.startsWith('https:') && nextRaw.startsWith('http:')) {
-          throw new Error(`update redirect downgraded from HTTPS to HTTP: ${nextRaw}`)
-        }
-        currentUrl = validateUpdateUrl(nextRaw, {
-          allowHttpLoopback: options.allowHttpLoopback,
-          ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
-          ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
-        })
-        assertLockedOrigin(currentUrl)
+        currentUrl = validateRedirectHop(currentUrl, response.headers.get('location'), response.status, options)
         continue
       }
       return { response, finalUrl: currentUrl }
@@ -492,9 +685,9 @@ export class ProUpdater {
     }
   }
 
-  async downloadAndInstall(): Promise<void> {
+  async downloadInstaller(): Promise<string | undefined> {
     if (!this.info) throw new Error('no update available')
-    if (this.phase === 'downloading' || this.phase === 'installing') return
+    if (this.phase === 'downloading' || this.phase === 'installing') return undefined
 
     const policy = this.options.managedPolicy?.()
     const trust = this.options.managedUpdateTrust?.()
@@ -547,8 +740,7 @@ export class ProUpdater {
         if (existingHash === expectedSha) {
           this.downloadedFile = destination
           this.setPhase('downloaded')
-          await this.handoffInstall(destination, this.info.availableVersion)
-          return
+          return destination
         }
       }
 
@@ -615,12 +807,20 @@ export class ProUpdater {
       renameSync(tempFile, destination)
       this.downloadedFile = destination
       this.setPhase('downloaded')
-      await this.handoffInstall(destination, this.info.availableVersion)
+      return destination
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err)
       this.setPhase('error')
       throw err
     }
+  }
+
+  async downloadAndInstall(): Promise<void> {
+    if (!this.info) throw new Error('no update available')
+    if (this.phase === 'downloading' || this.phase === 'installing') return
+    const destination = await this.downloadInstaller()
+    if (destination === undefined) return
+    await this.handoffInstall(destination, this.info.availableVersion)
   }
 
   private async handoffInstall(installerFile: string, version: string): Promise<void> {

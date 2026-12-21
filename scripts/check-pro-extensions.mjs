@@ -1712,6 +1712,389 @@ try {
   const bundledPreloadApp = readFileSync(join(upstreamDesktopDir, 'lib', 'preload-app.cjs'), 'utf8')
   await verifySandboxedPreloadBundle(bundledPreloadApp, { label: 'apps/desktop/lib/preload-app.cjs' })
 
+  // Real Electron main-process regression test: net.request follows validated 302 redirects
+  // (both loopback HTTP and enterprise custom-CA HTTPS) and rejects forbidden redirects with clear errors.
+  {
+    const { spawn: spawnElectron } = await import('node:child_process')
+    const { createHash: createHashElectron, generateKeyPairSync: genTlsKey, sign: signTls } = await import('node:crypto')
+    const { default: electronBin } = await import('electron')
+    const { sanitizedElectronEnv } = await import('./lib/electron-env.mjs')
+
+    // Chromium/BoringSSL does not negotiate Ed25519 TLS leaf certificates; build an ECDSA P-256 test CA + leaf.
+    const buildP256TestCaAndLeaf = () => {
+      const derLen = (n) => {
+        if (n < 0x80) return Buffer.from([n])
+        const b = []
+        for (let v = n; v > 0; v >>= 8) b.unshift(v & 0xff)
+        return Buffer.from([0x80 | b.length, ...b])
+      }
+      const tag = (t, ...parts) => { const body = Buffer.concat(parts); return Buffer.concat([Buffer.from([t]), derLen(body.length), body]) }
+      const seq = (...p) => tag(0x30, ...p)
+      const set = (...p) => tag(0x31, ...p)
+      const ctx = (n, ...p) => tag(0xa0 | n, ...p)
+      const derInt = (buf) => tag(0x02, (buf[0] & 0x80) !== 0 ? Buffer.concat([Buffer.from([0]), buf]) : buf)
+      const oid = (s) => {
+        const nums = s.split('.').map(Number)
+        const out = [nums[0] * 40 + nums[1]]
+        for (let i = 2; i < nums.length; i += 1) {
+          const enc = []
+          let v = nums[i]
+          enc.unshift(v & 0x7f)
+          v >>= 7
+          while (v > 0) { enc.unshift((v & 0x7f) | 0x80); v >>= 7 }
+          out.push(...enc)
+        }
+        return tag(0x06, Buffer.from(out))
+      }
+      const utf8 = (s) => tag(0x0c, Buffer.from(s, 'utf8'))
+      const octet = (b) => tag(0x04, b)
+      const bitStr = (b) => tag(0x03, Buffer.concat([Buffer.from([0]), b]))
+      const bool = (v) => tag(0x01, Buffer.from([v ? 0xff : 0x00]))
+      const genTime = (d) => {
+        const p = (n) => String(n).padStart(2, '0')
+        return tag(0x18, Buffer.from(`${String(d.getUTCFullYear())}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`, 'ascii'))
+      }
+      const rdn = (cn) => seq(set(seq(oid('2.5.4.3'), utf8(cn))))
+      const ecdsaSha256 = () => seq(oid('1.2.840.10045.4.3.2'))
+      const toPem = (der) => `-----BEGIN CERTIFICATE-----\n${(der.toString('base64').match(/.{1,64}/g) ?? []).join('\n')}\n-----END CERTIFICATE-----\n`
+      const buildCert = ({ subjectCn, issuerCn, publicKey, signerKey, serial, isCa, sanIp }) => {
+        const exts = [seq(oid('2.5.29.19'), bool(true), octet(seq(...(isCa ? [bool(true)] : []))))]
+        if (sanIp) exts.push(seq(oid('2.5.29.17'), octet(seq(tag(0x87, Buffer.from(sanIp.split('.').map(Number)))))))
+        const now = Date.now()
+        const tbs = seq(
+          ctx(0, derInt(Buffer.from([2]))),
+          derInt(Buffer.from([serial])),
+          ecdsaSha256(),
+          rdn(issuerCn),
+          seq(genTime(new Date(now - 3600_000)), genTime(new Date(now + 86_400_000))),
+          rdn(subjectCn),
+          publicKey.export({ type: 'spki', format: 'der' }),
+          ctx(3, seq(...exts)),
+        )
+        const sig = signTls('sha256', tbs, signerKey)
+        return toPem(seq(tbs, ecdsaSha256(), bitStr(sig)))
+      }
+      const caKeys = genTlsKey('ec', { namedCurve: 'prime256v1' })
+      const leafKeys = genTlsKey('ec', { namedCurve: 'prime256v1' })
+      return {
+        caCertPem: buildCert({ subjectCn: 'DSMatrix Updater Test CA', issuerCn: 'DSMatrix Updater Test CA', publicKey: caKeys.publicKey, signerKey: caKeys.privateKey, serial: 1, isCa: true }),
+        leafCertPem: buildCert({ subjectCn: '127.0.0.1', issuerCn: 'DSMatrix Updater Test CA', publicKey: leafKeys.publicKey, signerKey: caKeys.privateKey, serial: 2, isCa: false, sanIp: '127.0.0.1' }),
+        leafKeyPem: leafKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      }
+    }
+
+    const electronUpdaterEntry = join(scratch, 'electron-updater-entry.ts')
+    writeFileSync(electronUpdaterEntry, [
+      `export { ProUpdater, platformFeedKey } from ${JSON.stringify(join(ROOT_DIR, 'src/pro/updater/index.ts'))}`,
+      `export { normalizeTlsHost, verifyPeerCertificateAgainstCa } from ${JSON.stringify(join(ROOT_DIR, 'src/pro/enterprise/tls-ca.ts'))}`,
+    ].join('\n'))
+    const electronUpdaterBundle = join(scratch, 'electron-updater-bundle.mjs')
+    await build({
+      entryPoints: [electronUpdaterEntry],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      external: ['electron'],
+      outfile: electronUpdaterBundle,
+      logLevel: 'silent',
+    })
+
+    const testCa = buildP256TestCaAndLeaf()
+    const probeDir = join(scratch, 'electron-updater-probe')
+    mkdirSync(probeDir, { recursive: true })
+    const probeConfigPath = join(probeDir, 'config.json')
+    const probeResultPath = join(probeDir, 'result.json')
+    const probeMainPath = join(probeDir, 'main.mjs')
+    const installerPayload = Buffer.from('MZ-electron-net-request-302-installer-bytes')
+    const installerSha256 = createHashElectron('sha256').update(installerPayload).digest('hex')
+    writeFileSync(probeConfigPath, JSON.stringify({
+      caPem: testCa.caCertPem,
+      leafKeyPem: testCa.leafKeyPem,
+      leafCertPem: testCa.leafCertPem,
+      installerBase64: installerPayload.toString('base64'),
+      installerSha256,
+      downloadHttpDir: join(probeDir, 'dl-http'),
+      downloadHttpsDir: join(probeDir, 'dl-https'),
+      resultPath: probeResultPath,
+    }))
+    writeFileSync(probeMainPath, `
+import assert from 'node:assert/strict'
+import { createHash, X509Certificate } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
+import { join } from 'node:path'
+import { app, session } from 'electron'
+import { ProUpdater, normalizeTlsHost, platformFeedKey, verifyPeerCertificateAgainstCa } from ${JSON.stringify(pathToFileURL(electronUpdaterBundle).href)}
+
+const cfg = JSON.parse(readFileSync(${JSON.stringify(probeConfigPath)}, 'utf8'))
+const installerBytes = Buffer.from(cfg.installerBase64, 'base64')
+const platKey = platformFeedKey(process.platform, process.arch)
+const caCerts = [new X509Certificate(cfg.caPem)]
+
+app.setPath('userData', join(${JSON.stringify(probeDir)}, 'user-data'))
+
+function collectChainPems(cert) {
+  const issuerChainPems = []
+  let cursor = cert.issuerCert
+  const seen = new Set([cert.data])
+  while (cursor && cursor.data && !seen.has(cursor.data) && issuerChainPems.length < 8) {
+    seen.add(cursor.data)
+    issuerChainPems.push(cursor.data)
+    cursor = cursor.issuerCert
+  }
+  return { peerCertPem: cert.data, issuerChainPems }
+}
+
+async function listen(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return server.address().port
+}
+
+async function closeServer(server) {
+  server.closeAllConnections?.()
+  await new Promise((resolve) => server.close(resolve))
+}
+
+async function run() {
+  await app.whenReady()
+  const hits = []
+  let httpOrigin = ''
+  let httpsOrigin = ''
+
+  const httpServer = createHttpServer((req, res) => {
+    hits.push('http:' + req.url)
+    if (req.url === '/feed-redirect') {
+      res.writeHead(302, { location: '/dsmatrix-latest.json' }).end()
+      return
+    }
+    if (req.url === '/dsmatrix-latest.json') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        version: '9.9.9',
+        notes: 'electron-302-test',
+        platforms: { [platKey]: { url: httpOrigin + '/installer-redirect', sha256: cfg.installerSha256 } },
+      }))
+      return
+    }
+    if (req.url === '/installer-redirect') {
+      res.writeHead(302, { location: '/files/dsmatrix-9.9.9.bin' }).end()
+      return
+    }
+    if (req.url === '/files/dsmatrix-9.9.9.bin') {
+      res.writeHead(200, { 'content-length': String(installerBytes.length) }).end(installerBytes)
+      return
+    }
+    if (req.url === '/disallowed-redirect') {
+      res.writeHead(302, { location: 'http://198.51.100.42/evil.json' }).end()
+      return
+    }
+    if (req.url === '/loop-redirect') {
+      res.writeHead(302, { location: '/loop-redirect' }).end()
+      return
+    }
+    res.writeHead(404).end()
+  })
+
+  const httpsServer = createHttpsServer({ key: cfg.leafKeyPem, cert: cfg.leafCertPem }, (req, res) => {
+    hits.push('https:' + req.url)
+    if (req.url === '/https-feed-redirect') {
+      res.writeHead(302, { location: '/https-feed.json' }).end()
+      return
+    }
+    if (req.url === '/https-feed.json') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        version: '9.9.9',
+        notes: 'electron-https-ca-302-test',
+        platforms: { [platKey]: { url: httpsOrigin + '/https-installer-redirect', sha256: cfg.installerSha256 } },
+      }))
+      return
+    }
+    if (req.url === '/https-installer-redirect') {
+      res.writeHead(302, { location: '/https-files/dsmatrix-9.9.9.bin' }).end()
+      return
+    }
+    if (req.url === '/https-files/dsmatrix-9.9.9.bin') {
+      res.writeHead(200, { 'content-length': String(installerBytes.length) }).end(installerBytes)
+      return
+    }
+    if (req.url === '/https-downgrade') {
+      res.writeHead(302, { location: httpOrigin + '/dsmatrix-latest.json' }).end()
+      return
+    }
+    res.writeHead(404).end()
+  })
+
+  httpOrigin = 'http://127.0.0.1:' + String(await listen(httpServer))
+  httpsOrigin = 'https://127.0.0.1:' + String(await listen(httpsServer))
+
+  session.defaultSession.setCertificateVerifyProc((request, callback) => {
+    if (request.errorCode === 0) {
+      callback(-3)
+      return
+    }
+    if (normalizeTlsHost(request.hostname) !== '127.0.0.1') {
+      callback(-3)
+      return
+    }
+    const chain = collectChainPems(request.certificate)
+    const ok = verifyPeerCertificateAgainstCa({
+      hostname: request.hostname,
+      peerCertPem: chain.peerCertPem,
+      issuerChainPems: chain.issuerChainPems,
+      trustedCaCerts: caCerts,
+    })
+    callback(ok ? 0 : -3)
+  })
+
+  try {
+    // 1. Loopback HTTP with 302 redirects on both feed check and installer download (real net.request).
+    const httpUpdater = new ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: cfg.downloadHttpDir,
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: httpOrigin + '/feed-redirect' }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+    })
+    const httpCheck = await httpUpdater.checkForUpdates(true)
+    assert.equal(httpCheck.phase, 'available', httpCheck.error ?? '')
+    assert.equal(httpCheck.info?.availableVersion, '9.9.9')
+    assert.equal(httpCheck.error, null)
+    const httpFile = await httpUpdater.downloadInstaller()
+    assert.ok(httpFile, 'expected downloaded file path')
+    assert.equal(httpUpdater.getState().phase, 'downloaded')
+    const httpSaved = readFileSync(httpFile)
+    assert.deepEqual(httpSaved, installerBytes)
+    assert.equal(createHash('sha256').update(httpSaved).digest('hex'), cfg.installerSha256)
+
+    // 2. Enterprise custom-CA HTTPS with 302 redirects on both feed check and installer download.
+    const httpsUpdater = new ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: cfg.downloadHttpsDir,
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: httpsOrigin + '/https-feed-redirect' }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+    })
+    const httpsCheck = await httpsUpdater.checkForUpdates(true)
+    assert.equal(httpsCheck.phase, 'available', httpsCheck.error ?? '')
+    assert.equal(httpsCheck.info?.availableVersion, '9.9.9')
+    assert.equal(httpsCheck.error, null)
+    const httpsFile = await httpsUpdater.downloadInstaller()
+    assert.ok(httpsFile, 'expected HTTPS downloaded file path')
+    assert.equal(httpsUpdater.getState().phase, 'downloaded')
+    assert.deepEqual(readFileSync(httpsFile), installerBytes)
+
+    // 3. Disallowed non-loopback HTTP 302 redirect surfaces validation error (not 'Redirect was cancelled').
+    const disallowedUpdater = new ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: cfg.downloadHttpDir,
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: httpOrigin + '/disallowed-redirect' }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+    })
+    const disallowedState = await disallowedUpdater.checkForUpdates(true)
+    assert.equal(disallowedState.phase, 'error')
+    assert.match(disallowedState.error ?? '', /must use HTTPS/i)
+    assert.equal((disallowedState.error ?? '').includes('Redirect was cancelled'), false)
+
+    // 4. HTTPS-to-HTTP downgrade 302 redirect is refused with downgrade message.
+    const downgradeUpdater = new ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: cfg.downloadHttpsDir,
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: httpsOrigin + '/https-downgrade' }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+    })
+    const downgradeState = await downgradeUpdater.checkForUpdates(true)
+    assert.equal(downgradeState.phase, 'error')
+    assert.match(downgradeState.error ?? '', /downgraded from HTTPS to HTTP/i)
+    assert.equal((downgradeState.error ?? '').includes('Redirect was cancelled'), false)
+
+    // 5. Redirect loop stops with 'too many update redirects'.
+    const loopUpdater = new ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: cfg.downloadHttpDir,
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: httpOrigin + '/loop-redirect' }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+    })
+    const loopState = await loopUpdater.checkForUpdates(true)
+    assert.equal(loopState.phase, 'error')
+    assert.match(loopState.error ?? '', /too many update redirects/i)
+
+    assert.ok(hits.includes('http:/feed-redirect'))
+    assert.ok(hits.includes('http:/dsmatrix-latest.json'))
+    assert.ok(hits.includes('http:/installer-redirect'))
+    assert.ok(hits.includes('http:/files/dsmatrix-9.9.9.bin'))
+    assert.ok(hits.includes('https:/https-feed-redirect'))
+    assert.ok(hits.includes('https:/https-feed.json'))
+    assert.ok(hits.includes('https:/https-installer-redirect'))
+    assert.ok(hits.includes('https:/https-files/dsmatrix-9.9.9.bin'))
+
+    writeFileSync(cfg.resultPath, JSON.stringify({ ok: true, hits }), 'utf8')
+  } finally {
+    await Promise.all([closeServer(httpServer), closeServer(httpsServer)])
+  }
+  app.exit(0)
+}
+
+run().catch((err) => {
+  console.error(err)
+  app.exit(1)
+})
+`)
+
+    const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+    const electronArgs = headlessLinux ? ['--ozone-platform=headless', probeMainPath] : [probeMainPath]
+    const electronResult = await new Promise((resolveProbe, rejectProbe) => {
+      const child = spawnElectron(electronBin, electronArgs, {
+        cwd: probeDir,
+        env: sanitizedElectronEnv({ HOME: probeDir, USERPROFILE: probeDir }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        child.kill('SIGKILL')
+        rejectProbe(new Error(`electron updater 302 probe timed out after 30000ms\nstdout=${stdout}\nstderr=${stderr}`))
+      }, 30_000)
+      child.stdout.on('data', (chunk) => { stdout += chunk.toString() })
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
+      child.once('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        rejectProbe(err)
+      })
+      child.once('close', (code, signal) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveProbe({ code, signal, stdout, stderr })
+      })
+    })
+    assert.equal(
+      electronResult.code,
+      0,
+      `electron updater 302 probe failed (code=${String(electronResult.code)}, signal=${String(electronResult.signal)})\nstdout=${electronResult.stdout}\nstderr=${electronResult.stderr}`,
+    )
+    assert.equal(existsSync(probeResultPath), true, 'electron updater 302 probe did not write result.json')
+    const probeJson = JSON.parse(readFileSync(probeResultPath, 'utf8'))
+    assert.equal(probeJson.ok, true)
+  }
+
   console.log('✓ check-pro-extensions ok')
 } finally {
   rmSync(scratch, { recursive: true, force: true })
