@@ -16,9 +16,10 @@
  * @module dsmatrix/enterprise/controller
  */
 
+import type { X509Certificate } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ENROLLMENT_SCHEMA, keyFingerprint, normalizeKeyFingerprint, usableOffline, validateDesiredState, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { API, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, normalizeKeyFingerprint, parseAndValidateCaPem, usableOffline, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
 import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
@@ -41,6 +42,17 @@ import {
 import { DESKTOP_PROFILE } from './profile-name.ts'
 import { applyDesiredState, cleanupPendingKnowledgeWipe, DENIAL_LOG_FILE, KNOWLEDGE_WIPE_PENDING_FILE, LOCKED_OVERLAY_FILENAME, readManagedSeededPlugins, removeManagedConfiguration } from './reconcile.ts'
 import { discoverServer, LOCAL_SESSION_FILE, ServerSession, SessionError, type SecretCodec } from './server-session.ts'
+import {
+  createNodeCaFetch,
+  ENTERPRISE_CA_FILE,
+  fetchSignedTlsCaUntrusted,
+  isTlsCertificateError,
+  removeUserEnterpriseCa,
+  resolveActiveEnterpriseCa,
+  writeUserEnterpriseCa,
+  type ActiveEnterpriseCa,
+  type EnterpriseCaChange,
+} from './tls-ca.ts'
 
 export { MANAGED_STATE_VARIABLE }
 
@@ -97,6 +109,12 @@ export interface EnterpriseOptions {
   beforeWipe?(): Promise<void>
   /** Override HTTP transport for organisation API calls (e.g. Electron net.fetch). */
   fetchImpl?: typeof fetch
+  /** Override untrusted bootstrap fetch for /v1/tls-ca (e.g. proxy-aware Electron session request). */
+  fetchTlsCaUntrusted?: (serverOrigin: string, timeoutMs?: number) => Promise<{ status: number; body?: unknown }>
+  /** Notifies the host shell when the active enterprise custom CA changes. */
+  onTlsCaChanged?: (state: EnterpriseCaChange | undefined) => void
+  /** Temporarily trusts a verified enterprise CA during the self-service join flow. */
+  withTrialTlsCa?: <T>(trial: { serverOrigin: string; pem: string; certs: X509Certificate[] }, fn: () => Promise<T>) => Promise<T>
   log(line: string): void
 }
 
@@ -261,7 +279,7 @@ export function parseJoinAddress(input: string): JoinAddress | { problem: JoinAd
   const code = new URLSearchParams(url.hash.replace(/^#/, '')).get('key')
   const fingerprint = code === null ? undefined : normalizeKeyFingerprint(code)
   if (code !== null && fingerprint === undefined) return { problem: 'bad-code' }
-  const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]'
+  const loopback = isLoopbackHost(url.hostname)
   if (url.protocol === 'http:' && fingerprint === undefined && !loopback) return { problem: 'needs-code' }
   return { server: url.origin, ...fingerprint !== undefined && { fingerprint } }
 }
@@ -272,6 +290,8 @@ export interface JoinCheck {
   checked: boolean
   /** The server is reached over plain HTTP. */
   plainHttp: boolean
+  /** True when the server uses an enterprise custom root CA verified via `#key=`. */
+  customCa?: boolean
 }
 
 export type JoinPreviewResult =
@@ -575,6 +595,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (session !== undefined || source.kind !== 'server') return serverSession()
     const { enrollment } = source
     const secrets = await options.secrets()
+    const ca = options.fetchImpl === undefined ? activeEnterpriseCa() : undefined
     session ??= new ServerSession({
       enrollment,
       home: root,
@@ -582,7 +603,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       openBrowser: options.openBrowser,
       clientVersion: options.clientVersion,
       chinese: options.chinese,
-      fetchImpl: options.fetchImpl,
+      fetchImpl: options.fetchImpl ?? (ca !== undefined ? createNodeCaFetch(ca.pem) : undefined),
       callbackPage: callbackPage(),
     })
     return session
@@ -696,6 +717,72 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     })
   }
 
+  function activeEnterpriseCa(): ActiveEnterpriseCa | undefined {
+    if (!active() || source.kind !== 'server') return undefined
+    const resolved = resolveActiveEnterpriseCa(options.managedDir, root)
+    if (resolved === undefined || 'invalid' in resolved) return undefined
+    return {
+      serverOrigin: new URL(source.enrollment.server).origin,
+      ...resolved,
+    }
+  }
+
+  function managedUpdateTrust(): { serverOrigin: string; organizationId: string; keys: readonly PublicKeyRecord[]; minRevision?: number } | undefined {
+    if (!active() || source.kind !== 'server') return undefined
+    const cached = readCache()
+    return {
+      serverOrigin: new URL(source.enrollment.server).origin,
+      organizationId: source.enrollment.organization.id,
+      keys: source.enrollment.keys,
+      ...(cached !== undefined ? { minRevision: cached.state.revision } : {}),
+    }
+  }
+
+  let tlsCaSynced = false
+
+  async function syncEnterpriseTlsCa(serverOrigin: string, keys: readonly PublicKeyRecord[]): Promise<void> {
+    if (activeEnterpriseCa()?.source === 'managed') {
+      tlsCaSynced = true
+      return
+    }
+    const ca = options.fetchImpl === undefined ? activeEnterpriseCa() : undefined
+    const fetcher = options.fetchImpl ?? (ca !== undefined ? createNodeCaFetch(ca.pem) : fetch)
+    try {
+      const response = await fetcher(new URL(API.tlsCa, serverOrigin), {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (response.status === 404) {
+        const userCaPath = join(root, ENTERPRISE_CA_FILE)
+        if (existsSync(userCaPath)) {
+          removeUserEnterpriseCa(root)
+          options.onTlsCaChanged?.(activeEnterpriseCa())
+        }
+        tlsCaSynced = true
+        return
+      }
+      if (!response.ok) return
+      const body = await response.json().catch(() => undefined)
+      const verified = verifyEnterpriseTlsCaBundle(body, {
+        expectedServerOrigin: serverOrigin,
+        pinnedKeys: keys,
+      })
+      if (!verified.ok) {
+        options.log(`[enterprise] ignored invalid /v1/tls-ca response: ${verified.path} ${verified.reason}`)
+        return
+      }
+      const userCaPath = join(root, ENTERPRISE_CA_FILE)
+      const existing = existsSync(userCaPath) ? readFileSync(userCaPath, 'utf8') : undefined
+      if (existing !== verified.value.caPem) {
+        writeUserEnterpriseCa(root, verified.value.caPem)
+        options.onTlsCaChanged?.(activeEnterpriseCa())
+      }
+      tlsCaSynced = true
+    } catch (err) {
+      options.log('[enterprise] /v1/tls-ca sync skipped: ' + (err instanceof Error ? err.message : String(err)))
+    }
+  }
+
   /** Decide whether the runtime may start, signing in first when asked to. */
   async function prepare(interactive: boolean, signal?: AbortSignal): Promise<Readiness> {
     cleanupPendingKnowledgeWipe(dshHome())
@@ -772,6 +859,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         }
         accept(state, 'server')
         clearRetiredNotice()
+        await syncEnterpriseTlsCa(source.enrollment.server, source.enrollment.keys)
         return { kind: 'ready' }
       } catch (error) {
         if (!(error instanceof SessionError)) throw error
@@ -1146,6 +1234,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           return 'applied'
         }
         const outcome = accept(state, 'server')
+        if (!tlsCaSynced || outcome === 'accepted') {
+          await syncEnterpriseTlsCa(enrollment.server, enrollment.keys)
+        }
         if (outcome === 'ignored') return 'unchanged'
         const changed = outcome === 'accepted'
         if (changed || (lastApplication !== undefined && lastApplication.revision < state.revision)) {
@@ -1418,6 +1509,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       dshHome: active() ? dshHome() : undefined,
       server: source.kind === 'server' ? source.enrollment.server : undefined,
       deviceId: session?.deviceId(),
+      tlsCa: (() => {
+        const ca = activeEnterpriseCa()
+        return ca === undefined ? { configured: false } : { configured: true, source: ca.source }
+      })(),
       knowledge: {
         enabled: state?.knowledge !== undefined,
         spaceCount: state?.knowledge?.spaces.length ?? 0,
@@ -1818,11 +1913,21 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (joined) {
       rmSync(joinedPath, { force: true })
       rmSync(personalChoicePath, { force: true })
+      removeUserEnterpriseCa(root)
+      options.onTlsCaChanged?.(undefined)
     }
   }
 
   async function prepareJoinTarget(input: string): Promise<
-    | { ok: true; organization: { id: string; name: string }; server: string; fingerprint?: string; check: JoinCheck; checkCodeMismatch(): string }
+    | {
+      ok: true
+      organization: { id: string; name: string }
+      server: string
+      fingerprint?: string
+      check: JoinCheck
+      trialCa?: { serverOrigin: string; pem: string; certs: X509Certificate[] }
+      checkCodeMismatch(): string
+    }
     | { ok: false; error: string }
   > {
     if (source.kind !== 'personal') return { ok: false, error: zh('这台电脑已经由组织管理', 'This computer is already managed by an organisation') }
@@ -1842,16 +1947,91 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       'The organisation\'s keys do not match the check code in the join address. The address may be mistyped or out of date after a key change, or someone may be posing as this server; ask your administrator/IT for a new complete join address.')
     let organization: { id: string; name: string }
     let discoveredFingerprint: string | undefined
+    let trialCa: { serverOrigin: string; pem: string; certs: X509Certificate[] } | undefined
     try {
       const discovered = await discoverServer(server, options.fetchImpl ?? fetch, options.chinese)
       organization = discovered.organization
       discoveredFingerprint = discovered.keyFingerprint
     } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof SessionError ? error.message : zh(
-          '无法连接这个企业服务器。请检查网络或公司 VPN 后重试；如果仍然失败，请联系管理员/IT。',
-          'This organisation server cannot be reached. Check your network or company VPN and try again; if it still fails, contact your administrator/IT.') + ' (' + errorDetail(error) + ')',
+      if (server.startsWith('https:') && isTlsCertificateError(error)) {
+        if (fingerprint === undefined) {
+          return {
+            ok: false,
+            error: zh(
+              '该 HTTPS 服务端使用了未被系统信任的自签证书。请使用管理员提供的含 #key= 校验码的完整加入地址，或先将企业根证书导入系统信任库。',
+              'This HTTPS server uses an untrusted self-signed certificate. Use the full join address with #key= from your administrator, or install the enterprise root CA in the OS trust store.',
+            ),
+          }
+        }
+        let caResponse: { status: number; body?: unknown }
+        try {
+          caResponse = await (options.fetchTlsCaUntrusted ?? fetchSignedTlsCaUntrusted)(server)
+        } catch (bootstrapError) {
+          return {
+            ok: false,
+            error: zh(
+              '无法从该自签 HTTPS 服务端拉取企业 CA 证书。',
+              'Could not fetch the enterprise CA bundle from this self-signed HTTPS server.',
+            ) + ' (' + errorDetail(bootstrapError) + ')',
+          }
+        }
+        if (caResponse.status === 404) {
+          return {
+            ok: false,
+            error: zh(
+              '该服务端使用自签 HTTPS 证书，且未配置 DSMATRIX_TLS_CA_FILE 下发根证书。请联系管理员配置企业 CA 或将根证书导入系统信任库。',
+              'This server uses a self-signed HTTPS certificate and has not configured DSMATRIX_TLS_CA_FILE. Ask your administrator to configure it or trust the root CA on this device.',
+            ),
+          }
+        }
+        if (caResponse.status !== 200) {
+          return {
+            ok: false,
+            error: zh(
+              '拉取企业 CA 证书失败（HTTP ' + String(caResponse.status) + '）。',
+              'Failed to fetch the enterprise CA bundle (HTTP ' + String(caResponse.status) + ').',
+            ),
+          }
+        }
+        const verifiedCa = verifyEnterpriseTlsCaBundle(caResponse.body, {
+          expectedServerOrigin: server,
+          expectedFingerprint: fingerprint,
+        })
+        if (!verifiedCa.ok) {
+          return { ok: false, error: checkCodeMismatch() }
+        }
+        let parsedCa: ReturnType<typeof parseAndValidateCaPem>
+        try {
+          parsedCa = parseAndValidateCaPem(verifiedCa.value.caPem)
+        } catch {
+          return { ok: false, error: checkCodeMismatch() }
+        }
+        trialCa = { serverOrigin: server, pem: parsedCa.pem, certs: parsedCa.certs }
+        try {
+          const discoverWithCa = async () => options.withTrialTlsCa !== undefined
+            ? await discoverServer(server, options.fetchImpl ?? fetch, options.chinese)
+            : await discoverServer(server, createNodeCaFetch(parsedCa.pem), options.chinese)
+          const discovered = options.withTrialTlsCa !== undefined
+            ? await options.withTrialTlsCa(trialCa, discoverWithCa)
+            : await discoverWithCa()
+          organization = discovered.organization
+          discoveredFingerprint = discovered.keyFingerprint
+        } catch (retryError) {
+          return {
+            ok: false,
+            error: retryError instanceof SessionError ? retryError.message : zh(
+              '已校验企业 CA，但连接该 HTTPS 服务端时证书校验仍未通过（请确认服务端证书 SAN 包含当前域名或 IP）。',
+              'The enterprise CA was verified, but TLS validation still failed (ensure the server certificate SAN matches this hostname or IP).',
+            ) + ' (' + errorDetail(retryError) + ')',
+          }
+        }
+      } else {
+        return {
+          ok: false,
+          error: error instanceof SessionError ? error.message : zh(
+            '无法连接这个企业服务器。请检查网络或公司 VPN 后重试；如果仍然失败，请联系管理员/IT。',
+            'This organisation server cannot be reached. Check your network or company VPN and try again; if it still fails, contact your administrator/IT.') + ' (' + errorDetail(error) + ')',
+        }
       }
     }
     if (fingerprint !== undefined && discoveredFingerprint !== undefined && discoveredFingerprint !== fingerprint) {
@@ -1862,7 +2042,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       organization,
       server,
       ...(fingerprint !== undefined && { fingerprint }),
-      check: { checked: fingerprint !== undefined, plainHttp: server.startsWith('http:') },
+      check: {
+        checked: fingerprint !== undefined,
+        plainHttp: server.startsWith('http:'),
+        ...(trialCa !== undefined && { customCa: true }),
+      },
+      ...(trialCa !== undefined && { trialCa }),
       checkCodeMismatch,
     }
   }
@@ -1889,7 +2074,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function joinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck, organizationId?: string) => Promise<boolean>): Promise<JoinResult> {
     const target = await prepareJoinTarget(input)
     if (!target.ok) return { ok: false, error: target.error }
-    const { organization, server, fingerprint, check, checkCodeMismatch } = target
+    const { organization, server, fingerprint, check, trialCa, checkCodeMismatch } = target
     if (!await confirm(organization.name, server, check, organization.id)) return { ok: false, cancelled: true }
     let secrets: SecretCodec
     try {
@@ -1897,6 +2082,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     } catch (error) {
       return { ok: false, error: zh('企业登录已暂停。', 'Organisation sign-in is paused. ') + errorDetail(error) }
     }
+    const trialFetch = trialCa !== undefined && options.withTrialTlsCa === undefined
+      ? createNodeCaFetch(trialCa.pem)
+      : options.fetchImpl
     const trial = new ServerSession({
       // Keys are not known yet; nothing signed is verified before fetchEnrollment.
       enrollment: { schema: ENROLLMENT_SCHEMA, version: 1, server, organization, keys: [] },
@@ -1905,32 +2093,48 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       openBrowser: options.openBrowser,
       clientVersion: options.clientVersion,
       chinese: options.chinese,
-      fetchImpl: options.fetchImpl,
+      fetchImpl: trialFetch,
       callbackPage: callbackPage(),
     })
-    try {
-      await trial.signIn()
-      options.focusApp?.()
-      const enrollment = await trial.fetchEnrollment()
-      if (fingerprint !== undefined && keyFingerprint(enrollment.keys) !== fingerprint) {
-        throw new SessionError('invalid-response', checkCodeMismatch())
+    const executeJoin = async (): Promise<JoinResult> => {
+      try {
+        await trial.signIn()
+        options.focusApp?.()
+        const enrollment = await trial.fetchEnrollment()
+        if (fingerprint !== undefined && keyFingerprint(enrollment.keys) !== fingerprint) {
+          throw new SessionError('invalid-response', checkCodeMismatch())
+        }
+        mkdirSync(root, { recursive: true, mode: 0o700 })
+        const temporary = joinedPath + '.' + String(process.pid) + '.tmp'
+        writeFileSync(temporary, JSON.stringify(enrollment, undefined, 2) + '\n', { mode: 0o600 })
+        renameSync(temporary, joinedPath)
+        if (trialCa !== undefined) {
+          const caPath = writeUserEnterpriseCa(root, trialCa.pem)
+          options.onTlsCaChanged?.({
+            serverOrigin: server,
+            path: caPath,
+            pem: trialCa.pem,
+            certs: trialCa.certs,
+            source: 'user',
+          })
+        }
+        rmSync(personalChoicePath, { force: true })
+        clearRetiredNotice()
+        options.log('[enterprise] joined ' + enrollment.organization.id + ' at ' + server)
+        return { ok: true, organization: enrollment.organization.name }
+      } catch (error) {
+        // Leave nothing half-joined: mark any newly registered server device as left, then clear local credentials.
+        await trial.leave().catch(() => undefined)
+        await trial.signOut().catch(() => undefined)
+        trial.forgetDevice()
+        if (error instanceof SessionError && error.kind === 'cancelled') return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
+        return { ok: false, error: explainJoinFailure(error) }
       }
-      mkdirSync(root, { recursive: true, mode: 0o700 })
-      const temporary = joinedPath + '.' + String(process.pid) + '.tmp'
-      writeFileSync(temporary, JSON.stringify(enrollment, undefined, 2) + '\n', { mode: 0o600 })
-      renameSync(temporary, joinedPath)
-      rmSync(personalChoicePath, { force: true })
-      clearRetiredNotice()
-      options.log('[enterprise] joined ' + enrollment.organization.id + ' at ' + server)
-      return { ok: true, organization: enrollment.organization.name }
-    } catch (error) {
-      // Leave nothing half-joined: mark any newly registered server device as left, then clear local credentials.
-      await trial.leave().catch(() => undefined)
-      await trial.signOut().catch(() => undefined)
-      trial.forgetDevice()
-      if (error instanceof SessionError && error.kind === 'cancelled') return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
-      return { ok: false, error: explainJoinFailure(error) }
     }
+    if (trialCa !== undefined && options.withTrialTlsCa !== undefined) {
+      return await options.withTrialTlsCa(trialCa, executeJoin)
+    }
+    return await executeJoin()
   }
 
   function managedUpdates(): DesiredState['updates'] | undefined {
@@ -2038,7 +2242,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
-    managedUpdates, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
+    managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
     stop,
   }

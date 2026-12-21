@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, type X509Certificate } from 'node:crypto'
 import { existsSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -12,6 +12,7 @@ import {
   dialog,
   ipcMain,
   nativeTheme,
+  net,
   powerMonitor,
   safeStorage,
   session,
@@ -20,7 +21,7 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron'
 import { dump } from 'js-yaml'
-import { isValidPluginPackageName } from '@dsmatrix/protocol'
+import { API, isValidPluginPackageName } from '@dsmatrix/protocol'
 import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
   buildAgentRuntimeDiagnosticsView,
@@ -62,6 +63,12 @@ import {
 import {
   applyDesiredState, cleanupPendingKnowledgeWipe, KNOWLEDGE_PACKAGE_NAME, KNOWLEDGE_PLUGIN_ID, readManagedRequiredPlugins, WORKBENCH_PLUGIN_ID,
 } from './enterprise/reconcile.ts'
+import {
+  buildNodeCaEnv,
+  normalizeTlsHost,
+  verifyPeerCertificateAgainstCa,
+  type ActiveEnterpriseCa,
+} from './enterprise/tls-ca.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import {
@@ -242,6 +249,7 @@ export function createProExtension(): ProExtensionHooks {
           version: customPkg.sha256.slice(0, 12),
           url: customPkg.url,
           sha256: customPkg.sha256,
+          fetchFn: electronOmitCredsFetch,
         }).catch((err: unknown) => { console.warn('[pro] live custom agent runtime install failed:', err) })
       }
       cachedLocalPython = undefined
@@ -337,6 +345,170 @@ export function createProExtension(): ProExtensionHooks {
     },
   })
 
+  const applyCaEnvToTarget = (env: NodeJS.ProcessEnv): void => {
+    const caOverlay = buildNodeCaEnv(env, enterprise.activeEnterpriseCa()?.path, join(clientHome, 'enterprise'), {
+      onWarn: (msg) => { console.warn('[pro]', msg) },
+    })
+    for (const [key, value] of Object.entries(caOverlay)) {
+      if (value === undefined) Reflect.deleteProperty(env, key)
+      else env[key] = value
+    }
+  }
+
+  let activeEnterpriseCa: ActiveEnterpriseCa | undefined
+  const trialEnterpriseCas = new Map<symbol, { serverOrigin: string; pem: string; certs: X509Certificate[] }>()
+
+  const collectCertificateChainPems = (cert: Electron.Certificate): { peerCertPem: string; issuerChainPems: string[] } => {
+    const issuerChainPems: string[] = []
+    let cursor = cert.issuerCert
+    const seen = new Set<string>([cert.data])
+    while (cursor && cursor.data && !seen.has(cursor.data) && issuerChainPems.length < 8) {
+      seen.add(cursor.data)
+      issuerChainPems.push(cursor.data)
+      cursor = cursor.issuerCert
+    }
+    return { peerCertPem: cert.data, issuerChainPems }
+  }
+
+  const applyEnterpriseTlsToSession = (targetSession: Electron.Session): void => {
+    targetSession.setCertificateVerifyProc((request, callback) => {
+      if (request.errorCode === 0) {
+        callback(-3)
+        return
+      }
+      const candidates = [
+        ...trialEnterpriseCas.values(),
+        ...(activeEnterpriseCa !== undefined ? [activeEnterpriseCa] : []),
+      ]
+      if (candidates.length === 0) {
+        callback(-3)
+        return
+      }
+      const reqHost = normalizeTlsHost(request.hostname)
+      const matched = candidates.filter((item) => {
+        try {
+          return normalizeTlsHost(new URL(item.serverOrigin).hostname) === reqHost
+        } catch {
+          return false
+        }
+      })
+      if (matched.length === 0) {
+        callback(-3)
+        return
+      }
+      const { peerCertPem, issuerChainPems } = collectCertificateChainPems(request.certificate)
+      const ok = matched.some((item) => verifyPeerCertificateAgainstCa({
+        hostname: request.hostname,
+        peerCertPem,
+        issuerChainPems,
+        trustedCaCerts: item.certs,
+      }))
+      callback(ok ? 0 : -3)
+    })
+  }
+
+  const applyEnterpriseTlsToAllSessions = (): void => {
+    const targets = new Set<Electron.Session>([session.defaultSession, ...managedSessions])
+    for (const sess of targets) {
+      applyEnterpriseTlsToSession(sess)
+    }
+  }
+
+  const electronFetch: typeof fetch = (input, init) => {
+    if (typeof net?.fetch === 'function') {
+      const target = typeof Request !== 'undefined' && input instanceof Request ? input : String(input)
+      return net.fetch(target, init)
+    }
+    return fetch(input, init)
+  }
+
+  const electronOmitCredsFetch: typeof fetch = (input, init) => {
+    if (typeof net?.fetch === 'function') {
+      const target = typeof Request !== 'undefined' && input instanceof Request ? input : String(input)
+      return net.fetch(target, { credentials: 'omit', ...init })
+    }
+    return fetch(input, { credentials: 'omit', ...init })
+  }
+
+  const fetchTlsCaViaElectronSession = async (
+    serverOrigin: string,
+    timeoutMs = 15_000,
+  ): Promise<{ status: number; body?: unknown }> => {
+    const target = new URL(API.tlsCa, serverOrigin)
+    if (target.protocol !== 'https:') {
+      throw new Error('TLS CA bootstrap requires HTTPS origin')
+    }
+    const targetHost = normalizeTlsHost(target.hostname)
+    const bootstrapSession = session.fromPartition(`inmemory-tls-ca-bootstrap-${randomBytes(6).toString('hex')}`, { cache: false })
+    const currentSettings = settingsStore.loadSettings()
+    await applySessionProxy(bootstrapSession, currentSettings.networkProxyMode ?? 'system', currentSettings.networkProxyUrl)
+    bootstrapSession.setCertificateVerifyProc((req, cb) => {
+      cb(normalizeTlsHost(req.hostname) === targetHost ? 0 : -3)
+    })
+    try {
+      return await new Promise<{ status: number; body?: unknown }>((resolve, reject) => {
+        const req = net.request({
+          url: target.toString(),
+          method: 'GET',
+          session: bootstrapSession,
+          redirect: 'manual',
+          credentials: 'omit',
+          headers: { accept: 'application/json' },
+        })
+        let settled = false
+        const done = (fn: () => void) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          fn()
+        }
+        const timer = setTimeout(() => {
+          req.abort()
+          done(() => reject(new Error('TLS CA bootstrap request timed out')))
+        }, timeoutMs)
+        timer.unref?.()
+        req.on('redirect', () => {
+          req.abort()
+          done(() => reject(new Error('TLS CA bootstrap refused redirect')))
+        })
+        req.on('response', (res) => {
+          const status = res.statusCode ?? 0
+          const chunks: Buffer[] = []
+          let total = 0
+          res.on('data', (chunk: Buffer) => {
+            total += chunk.length
+            if (total > 512 * 1024) {
+              req.abort()
+              done(() => reject(new Error('TLS CA response exceeds size limit')))
+              return
+            }
+            chunks.push(chunk)
+          })
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8')
+            let body: unknown
+            try {
+              body = text === '' ? undefined : JSON.parse(text)
+            } catch {
+              body = undefined
+            }
+            done(() => resolve({ status, body }))
+          })
+          res.on('error', (err) => {
+            done(() => reject(err))
+          })
+        })
+        req.on('error', (err) => {
+          done(() => reject(err))
+        })
+        req.end()
+      })
+    } finally {
+      bootstrapSession.setCertificateVerifyProc(null)
+      void bootstrapSession.clearStorageData().catch(() => undefined)
+    }
+  }
+
   const runDshPluginCommand = async (
     args: string[],
     targetHome: string,
@@ -367,6 +539,7 @@ export function createProExtension(): ProExtensionHooks {
       if (value === undefined) Reflect.deleteProperty(env, key)
       else env[key] = value
     }
+    applyCaEnvToTarget(env)
     if (extraEnv !== undefined) {
       for (const [key, value] of Object.entries(extraEnv)) {
         if (value === undefined) Reflect.deleteProperty(env, key)
@@ -424,6 +597,23 @@ export function createProExtension(): ProExtensionHooks {
       if (!activeAgentRuntime) return undefined
       const local = getLocalPythonObservation(activeAgentRuntime)
       return buildDeviceAgentRuntimeReport(activeAgentRuntime, local.probe, local.officeReady)
+    },
+    fetchImpl: electronFetch,
+    fetchTlsCaUntrusted: fetchTlsCaViaElectronSession,
+    onTlsCaChanged: (next) => {
+      activeEnterpriseCa = next
+      applyEnterpriseTlsToAllSessions()
+    },
+    withTrialTlsCa: async (trial, fn) => {
+      const token = Symbol('trial-enterprise-ca')
+      trialEnterpriseCas.set(token, trial)
+      applyEnterpriseTlsToAllSessions()
+      try {
+        return await fn()
+      } finally {
+        trialEnterpriseCas.delete(token)
+        applyEnterpriseTlsToAllSessions()
+      }
     },
     onStatusChanged: () => {
       refreshActiveAgentRuntime(settingsStore.loadSettings())
@@ -513,6 +703,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const onSessionCreated = (created: Electron.Session): void => {
     managedSessions.add(created)
+    applyEnterpriseTlsToSession(created)
     const current = settingsStore.loadSettings()
     void applySessionProxy(created, current.networkProxyMode ?? 'system', current.networkProxyUrl).catch(() => undefined)
   }
@@ -553,6 +744,7 @@ export function createProExtension(): ProExtensionHooks {
       })
     },
     managedPolicy: () => enterprise.managedUpdates(),
+    managedUpdateTrust: () => enterprise.managedUpdateTrust(),
     hostControl: () => bridgeContext?.setHostUpdateControl,
     stopRuntimeForUpdate: async () => {
       const mainWin = bridgeContext?.getMainWindow()
@@ -1120,15 +1312,18 @@ export function createProExtension(): ProExtensionHooks {
       buttons: options.buttons,
       defaultId: options.defaultId,
     })
+    const dialogWidth = options.badge || options.buttons.length >= 3 || (options.detail?.length ?? 0) > 72
+      ? 440
+      : 380
+    const initialHeight = options.detail ? 196 : 156
     return await new Promise<number>((resolveResponse) => {
       creatingInternalWindow = true
       let prompt: BrowserWindow
       try {
         prompt = new BrowserWindow({
-          width: 480,
-          height: options.detail ? 330 : 250,
-          minWidth: 360,
-          minHeight: 220,
+          width: dialogWidth,
+          height: initialHeight,
+          useContentSize: true,
           resizable: false,
           minimizable: false,
           maximizable: false,
@@ -1205,6 +1400,19 @@ export function createProExtension(): ProExtensionHooks {
       })
       void prompt.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
         .then(async () => {
+          if (prompt.isDestroyed()) return
+          const measured = await prompt.webContents.executeJavaScript(
+            '(() => { const c = document.querySelector(".content"); const inner = document.querySelector(".content-inner"); const f = document.querySelector("footer"); if (!c || !inner || !f) return 0; const pt = parseFloat(getComputedStyle(c).paddingTop) || 0; return Math.ceil(pt + inner.getBoundingClientRect().height + f.getBoundingClientRect().height); })()',
+          ).catch(() => 0)
+          if (!prompt.isDestroyed() && typeof measured === 'number' && Number.isFinite(measured) && measured > 0) {
+            const fittedHeight = Math.min(520, Math.max(140, measured))
+            if (fittedHeight !== initialHeight) {
+              prompt.setResizable(true)
+              prompt.setContentSize(dialogWidth, fittedHeight)
+              prompt.setResizable(false)
+              if (candidateParent === undefined) prompt.center()
+            }
+          }
           if (prompt.isDestroyed()) return
           await prompt.webContents.executeJavaScript('document.getElementById("default-action")?.focus()').catch(() => undefined)
           if (!prompt.isDestroyed()) bringWindowToFront(prompt)
@@ -1404,13 +1612,12 @@ export function createProExtension(): ProExtensionHooks {
           const zh = isChineseLocale()
           if (enterprise.active() && enterprise.personalOption()) {
             const answer = await openShellConfirmModal({
-              eyebrow: zh ? '故障恢复' : 'Recovery Options',
-              title: zh ? '故障恢复' : 'Recovery Options',
+              title: zh ? '故障恢复' : 'Recovery options',
               message: zh ? '选择恢复方式' : 'Choose recovery option',
               buttons: [
                 { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
-                { label: zh ? '导出诊断包' : 'Export Diagnostics', variant: 'secondary' },
-                { label: zh ? '切换到个人模式' : 'Switch to Personal Mode', variant: 'primary' },
+                { label: zh ? '导出诊断包' : 'Export diagnostics', variant: 'secondary' },
+                { label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: 'primary' },
               ],
               defaultId: 1,
               cancelId: 0,
@@ -1603,11 +1810,10 @@ export function createProExtension(): ProExtensionHooks {
         const buttons: ShellConfirmButton[] = readiness.personalAllowed === true
           ? [
               { label: zh ? '退出' : 'Quit', variant: 'secondary' },
-              { label: zh ? '切换到个人模式' : 'Switch to Personal Mode', variant: 'primary' },
+              { label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: 'primary' },
             ]
           : [{ label: zh ? '退出' : 'Quit', variant: 'primary' }]
         const answer = await openShellConfirmModal({
-          eyebrow: zh ? '企业访问受限' : 'Organisation Access',
           tone: 'error',
           title: readiness.title,
           message: readiness.title,
@@ -1645,10 +1851,9 @@ export function createProExtension(): ProExtensionHooks {
       const zh = isChineseLocale()
       if (state.phase === 'error') {
         await openShellConfirmModal({
-          eyebrow: zh ? '客户端更新' : 'Client Update',
           tone: 'error',
-          title: zh ? '检查更新失败' : 'Update Check Failed',
-          message: zh ? '检查更新失败' : 'Update Check Failed',
+          title: zh ? '检查更新失败' : 'Update check failed',
+          message: zh ? '检查更新失败' : 'Update check failed',
           detail: state.error ?? (zh ? '无法连接更新服务器' : 'Unable to reach update server'),
           buttons: [{ label: zh ? '知道了' : 'OK', variant: 'primary' }],
           defaultId: 0,
@@ -1656,8 +1861,7 @@ export function createProExtension(): ProExtensionHooks {
         })
       } else {
         await openShellConfirmModal({
-          eyebrow: zh ? '客户端更新' : 'Client Update',
-          title: zh ? '检查更新' : 'Check for Updates',
+          title: zh ? '检查更新' : 'Check for updates',
           message: zh ? '当前已是最新版本' : 'You are up to date',
           detail: `${resolveBrandName()} v${desktopVersion}`,
           buttons: [{ label: zh ? '确定' : 'OK', variant: 'primary' }],
@@ -1703,14 +1907,13 @@ export function createProExtension(): ProExtensionHooks {
         ? `会在浏览器里打开 ${server} 的登录页，使用你的企业账号登录。登录成功后客户端会重启并应用组织配置的模型、插件与工具权限，企业数据与个人数据完全隔离。`
         : `Your browser will open the sign-in page at ${server} for your organisation account. After signing in, the client restarts with organisation models, plugins, and policies, isolated from your personal data.`) + securityNote
       const response = await openShellConfirmModal({
-        eyebrow: zh ? '加入企业组织' : 'Join Organisation',
-        title: zh ? '加入企业组织' : 'Join Organisation',
+        title: zh ? '加入企业组织' : 'Join organisation',
         message: zh ? `确认加入「${org}」？` : `Join "${org}"?`,
         badge: server,
         detail,
         buttons: [
           { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
-          { label: zh ? '继续并在浏览器登录' : 'Continue in Browser', variant: 'primary' },
+          { label: zh ? '继续并在浏览器登录' : 'Continue in browser', variant: 'primary' },
         ],
         defaultId: 1,
         cancelId: 0,
@@ -1741,9 +1944,8 @@ export function createProExtension(): ProExtensionHooks {
       let answer = 0
       try {
         answer = await openShellConfirmModal({
-          eyebrow: leaving ? (zh ? '离开企业组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
           tone: 'danger',
-          title: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出企业账号' : 'Sign Out'),
+          title: leaving ? (zh ? '离开组织' : 'Leave organisation') : (zh ? '退出企业账号' : 'Sign out'),
           message: leaving
             ? (zh ? `确定离开组织「${organization}」？` : `Leave "${organization}"?`)
             : (zh ? `确定退出「${organization}」企业账号？` : `Sign out of "${organization}"?`),
@@ -1756,7 +1958,7 @@ export function createProExtension(): ProExtensionHooks {
               : 'This signs you out and clears organisation configuration and credentials. You will need to sign in again after restart.'),
           buttons: [
             { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
-            { label: leaving ? (zh ? '离开组织' : 'Leave Organisation') : (zh ? '退出账号' : 'Sign Out'), variant: 'danger' },
+            { label: leaving ? (zh ? '离开组织' : 'Leave organisation') : (zh ? '退出账号' : 'Sign out'), variant: 'danger' },
           ],
           defaultId: 0,
           cancelId: 0,
@@ -1950,15 +2152,14 @@ export function createProExtension(): ProExtensionHooks {
           } else {
             const zh = isChineseLocale()
             const answer = await openShellConfirmModal({
-              eyebrow: zh ? '切换 Python 来源' : 'Switch Python Source',
-              title: zh ? '切换 Python 来源' : 'Switch Python Source',
+              title: zh ? '切换 Python 来源' : 'Switch Python source',
               message: zh ? '立即重启以应用新的 Python 环境？' : 'Restart to apply the new Python environment?',
               detail: zh
                 ? '当前有正在执行的 Agent 任务，立即重启将会中断这些任务。'
                 : 'An Agent task is currently running. Restarting now will interrupt it.',
               buttons: [
-                { label: zh ? '稍后重启' : 'Restart Later', variant: 'secondary' },
-                { label: zh ? '立即重启' : 'Restart Now', variant: 'primary' },
+                { label: zh ? '稍后重启' : 'Restart later', variant: 'secondary' },
+                { label: zh ? '立即重启' : 'Restart now', variant: 'primary' },
               ],
               defaultId: 1,
               cancelId: 0,
@@ -2320,10 +2521,9 @@ export function createProExtension(): ProExtensionHooks {
           if (result.error) {
             const zh = isChineseLocale()
             await openShellConfirmModal({
-              eyebrow: zh ? '加入企业组织' : 'Join Organisation',
               tone: 'error',
-              title: zh ? '加入企业组织失败' : 'Failed to Join Organisation',
-              message: zh ? '加入企业组织失败' : 'Failed to Join Organisation',
+              title: zh ? '加入企业组织失败' : 'Failed to join organisation',
+              message: zh ? '加入企业组织失败' : 'Failed to join organisation',
               detail: result.error,
               buttons: [{ label: zh ? '知道了' : 'OK', variant: 'primary' }],
               defaultId: 0,
@@ -2398,9 +2598,8 @@ export function createProExtension(): ProExtensionHooks {
           closeBootSplash()
           const zh = isChineseLocale()
           await openShellConfirmModal({
-            eyebrow: resolveBrandName(),
             tone: 'warning',
-            title: zh ? '旧版数据导入未完成' : 'Legacy Data Import Failed',
+            title: zh ? '旧版数据导入未完成' : 'Legacy data import failed',
             message: zh ? '未能完成旧版数据导入，已保留当前数据继续启动' : 'Could not complete legacy import; starting with current data',
             detail: error instanceof Error ? error.message : String(error),
             buttons: [{ label: zh ? '继续启动' : 'Continue', variant: 'primary' }],
@@ -2463,6 +2662,8 @@ export function createProExtension(): ProExtensionHooks {
       }
 
       resolvedSystemProxy = await applyProxyToAllSessions(settings)
+      activeEnterpriseCa = enterprise.activeEnterpriseCa()
+      applyEnterpriseTlsToAllSessions()
 
       if (shouldShowOnboarding({
         hasSettingsFile,
@@ -2478,6 +2679,8 @@ export function createProExtension(): ProExtensionHooks {
         } else if (choice === 'enterprise') {
           settingsStore.patchSettings({ onboardingCompleted: true })
           enterprise.reloadManagedSource()
+          activeEnterpriseCa = enterprise.activeEnterpriseCa()
+          applyEnterpriseTlsToAllSessions()
           settings = settingsStore.loadSettings()
         } else {
           closeBootSplash()
@@ -2499,6 +2702,8 @@ export function createProExtension(): ProExtensionHooks {
           }
           const choice = await openShellModal('enterprise')
           enterprise.reloadManagedSource()
+          activeEnterpriseCa = enterprise.activeEnterpriseCa()
+          applyEnterpriseTlsToAllSessions()
           if (enterprise.active()) {
             readiness = choice === 'enterprise' && enterprise.currentDesiredState() !== undefined
               ? { kind: 'ready' }
@@ -2510,11 +2715,10 @@ export function createProExtension(): ProExtensionHooks {
           const buttons: ShellConfirmButton[] = readiness.personalAllowed === true
             ? [
                 { label: zh ? '退出' : 'Quit', variant: 'secondary' },
-                { label: zh ? '切换到个人模式' : 'Switch to Personal Mode', variant: 'primary' },
+                { label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: 'primary' },
               ]
             : [{ label: zh ? '退出' : 'Quit', variant: 'primary' }]
           const answer = await openShellConfirmModal({
-            eyebrow: zh ? '企业访问受限' : 'Organisation Access',
             tone: 'error',
             title: readiness.title,
             message: readiness.title,
@@ -2552,6 +2756,7 @@ export function createProExtension(): ProExtensionHooks {
           version: customPkg.sha256.slice(0, 12),
           url: customPkg.url,
           sha256: customPkg.sha256,
+          fetchFn: electronOmitCredsFetch,
         }).catch((err: unknown) => { console.warn('[pro] custom agent runtime install failed:', err) })
       }
       const resolvedRuntime = refreshActiveAgentRuntime(settings, options.defaultPrimaryRuntime)
@@ -2714,6 +2919,7 @@ export function createProExtension(): ProExtensionHooks {
         if (value === undefined) Reflect.deleteProperty(env, key)
         else env[key] = value
       }
+      applyCaEnvToTarget(env)
       if (policySnapshotPath !== undefined) {
         env[DESKTOP_PLUGIN_POLICY_ENV] = policySnapshotPath
         env[DESKTOP_PLUGIN_POLICY_KEY_ENV] = policyHmacKey

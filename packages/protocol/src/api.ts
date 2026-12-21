@@ -30,6 +30,8 @@ export const API = {
   account: '/v1/account',
   changePassword: '/v1/account/password',
   discovery: '/v1/discovery',
+  /** Signed enterprise custom root CA bundle for self-signed HTTPS deployments. */
+  tlsCa: '/v1/tls-ca',
   /**
    * The organisation's enrollment (server origin, organisation, signing keys)
    * for a signed-in device. A person who joins from the client's settings

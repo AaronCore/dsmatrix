@@ -77,6 +77,52 @@ export function missingFleetPlatforms(fleetByPlatform, assets) {
   return missing
 }
 
+export function hostedFeedTransportState(rawUrl) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl ?? ''))
+  } catch {
+    return 'intranet-http'
+  }
+  if (parsed.protocol === 'https:') return 'https'
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || host === '::1'
+    || (() => {
+      const parts = host.split('.')
+      return parts.length === 4 && Number(parts[0]) === 127 && parts.every(p => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)
+    })()
+  return isLoopback ? 'loopback-http' : 'intranet-http'
+}
+
+function compareSimpleSemver(a, b) {
+  const parse = (v) => {
+    const withoutBuild = String(v ?? '').trim().replace(/^v/i, '').split('+', 1)[0] ?? ''
+    const dashIndex = withoutBuild.indexOf('-')
+    const core = dashIndex === -1 ? withoutBuild : withoutBuild.slice(0, dashIndex)
+    const pre = dashIndex === -1 ? '' : withoutBuild.slice(dashIndex + 1)
+    const parts = core.split('.').map(n => Number(n))
+    if (parts.length !== 3 || parts.some(n => !Number.isInteger(n) || n < 0)) return undefined
+    return { parts, pre }
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa || !pb) return undefined
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.parts[i] !== pb.parts[i]) return pa.parts[i] < pb.parts[i] ? -1 : 1
+  }
+  if (pa.pre === pb.pre) return 0
+  if (pa.pre === '') return 1
+  if (pb.pre === '') return -1
+  return pa.pre.localeCompare(pb.pre)
+}
+
+export function isLegacyHttpBlockedClientVersion(version) {
+  const clean = String(version ?? '').trim()
+  if (clean === '' || clean === 'unknown') return false
+  const cmp = compareSimpleSemver(clean, '2.0.6')
+  return cmp !== undefined && cmp < 0
+}
+
 function formatMb(bytes) {
   return (Number(bytes) / 1024 / 1024).toFixed(1) + ' MB'
 }
@@ -91,6 +137,13 @@ export async function render(ctx) {
   const data = await api('GET', '/admin/api/client-updates')
   const writable = ctx.canWrite()
   const published = data.releases.find(item => item.status === 'published') ?? null
+  const feedTransport = hostedFeedTransportState(data.hostedFeedUrl)
+  const isIntranetHttpFeed = data.hostedFeedSecure === false && data.hostedFeedLoopback === false
+    ? true
+    : feedTransport === 'intranet-http'
+  const legacyHttpBlockedCount = (data.fleet?.byVersion ?? [])
+    .filter(row => isLegacyHttpBlockedClientVersion(row.version))
+    .reduce((sum, row) => sum + Number(row.count ?? 0), 0)
 
   const draft = {
     mode: data.policy.mode ?? 'official',
@@ -191,6 +244,9 @@ export async function render(ctx) {
           t('开启强制升级时，客户端收到新策略会立即检查，不受 12 小时自动检查间隔限制'),
         ),
       ),
+      draft.mode === 'hosted' && isIntranetHttpFeed && callout('warn', legacyHttpBlockedCount > 0
+        ? tf('当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；当前有 {n} 台在用设备运行 v2.0.5 及更早版本，这些设备仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。', { n: legacyHttpBlockedCount })
+        : t('当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；v2.0.5 及更早版本客户端仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。')),
       draft.mode === 'hosted' && !published && callout('info', t('当前尚未发布任何客户端版本。客户端切换到服务端托管模式后将保持现有版本不升级，待您上传并发布新版本后才会一起升级。')),
       draft.force && data.fleet.legacyProtocolCount > 0 && callout('warn', tf('当前有 {n} 台在用设备运行旧版客户端（协议低于 v7）。这些设备会先通过已下发的内网更新源升级到新版，升级完成后即可全程受强制升级策略管控。', { n: data.fleet.legacyProtocolCount })),
       saveBtn && h('div', { class: 'inline-add' }, saveBtn),
@@ -399,6 +455,9 @@ export async function render(ctx) {
               }
               if (data.policy.force) {
                 warnings.push(t('当前已开启强制升级，发布后低于该版本的在线客户端将立即弹出强制升级提示。'))
+              }
+              if (data.policy.mode === 'hosted' && isIntranetHttpFeed && legacyHttpBlockedCount > 0) {
+                warnings.push(tf('当前为内网 HTTP 更新源，{n} 台 v2.0.5 及更早版本客户端无法直接拉取更新，需先手动覆盖升级一次或启用 HTTPS。', { n: legacyHttpBlockedCount }))
               }
               if (!await confirmAction({
                 title: tf('发布客户端 v{ver}？', { ver: release.version }),

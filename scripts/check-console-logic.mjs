@@ -14,7 +14,7 @@ const { loc } = await import('../apps/console/localized.js')
 const { buildOrgTree } = await import('../apps/console/org-tree.js')
 const { sameDirtyScope } = await import('../apps/console/hash-scope.js')
 const { diffLines, safeHttpUrl, timestamp } = await import('../apps/console/ui.js')
-const { missingFleetPlatforms, parseInstallerFilename } = await import('../apps/console/page-updates.js')
+const { hostedFeedTransportState, isLegacyHttpBlockedClientVersion, missingFleetPlatforms, parseInstallerFilename } = await import('../apps/console/page-updates.js')
 const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageStatusMeta } = await import('../apps/console/page-usage.js')
 const {
   addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
@@ -905,6 +905,34 @@ console.log('✓ usage detail status filters include success and are validated b
   assert.deepEqual(emptyLabelLink[0].children, [{ type: 'text', value: 'https://dsmatrix.app/a_b_c*d*' }], 'empty-label link must not parse URL characters as inline formatting')
 
   console.log('✓ console Markdown parser handles blocks, tables, formatting and rejects unsafe URLs/HTML')
+}
+
+// Intranet HTTP feed state, legacy client version check & new console EN translations.
+{
+  assert.equal(hostedFeedTransportState('https://dsmatrix.example.com/v1/client-updates/dsmatrix-latest.json'), 'https')
+  assert.equal(hostedFeedTransportState('http://127.0.0.1:8080/v1/client-updates/dsmatrix-latest.json'), 'loopback-http')
+  assert.equal(hostedFeedTransportState('http://localhost:8080/v1/client-updates/dsmatrix-latest.json'), 'loopback-http')
+  assert.equal(hostedFeedTransportState('http://10.188.199.22:8080/v1/client-updates/dsmatrix-latest.json'), 'intranet-http')
+  assert.equal(isLegacyHttpBlockedClientVersion('2.0.0'), true)
+  assert.equal(isLegacyHttpBlockedClientVersion('2.0.5'), true)
+  assert.equal(isLegacyHttpBlockedClientVersion('2.0.5+build.1'), true)
+  assert.equal(isLegacyHttpBlockedClientVersion('2.0.6-rc.1'), true)
+  assert.equal(isLegacyHttpBlockedClientVersion('2.0.6-rc-1'), true)
+  assert.equal(isLegacyHttpBlockedClientVersion('2.0.6'), false)
+  assert.equal(isLegacyHttpBlockedClientVersion('2.1.0'), false)
+  assert.equal(isLegacyHttpBlockedClientVersion('unknown'), false)
+  for (const key of [
+    '当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；当前有 {n} 台在用设备运行 v2.0.5 及更早版本，这些设备仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。',
+    '当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；v2.0.5 及更早版本客户端仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。',
+    '当前为内网 HTTP 更新源，{n} 台 v2.0.5 及更早版本客户端无法直接拉取更新，需先手动覆盖升级一次或启用 HTTPS。',
+    '服务端已配置企业自定义 CA（DSMATRIX_TLS_CA_FILE）。员工粘贴上方含校验码的完整加入地址即可自动建立应用内信任，无需向操作系统导入根证书。',
+    '下载 ca.pem',
+    '已配置企业自定义 CA，请将下载的 ca.pem 与 enrollment.json 置于同一系统托管目录。',
+    '非托管第三方更新源须使用 https://；明文 HTTP 仅支持与管理服务端同源且带组织签名的托管清单',
+  ]) {
+    assert.ok(Object.hasOwn(EN, key), 'missing EN translation for intranet HTTP / CA key: ' + key)
+  }
+  console.log('✓ console intranet HTTP feed state, legacy version gate and EN translations verified')
 }
 
 console.log('console-logic: PASS')

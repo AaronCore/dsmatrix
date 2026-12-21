@@ -4,7 +4,9 @@
  * @module @dsmatrix/server/config
  */
 
+import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { parseAndValidateCaPem } from '@dsmatrix/protocol'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, parseClaimMappings } from './attributes.ts'
 import type { DingTalkConfig } from './identity/dingtalk.ts'
 import type { FeishuConfig } from './identity/feishu.ts'
@@ -80,6 +82,8 @@ export interface ServerConfig {
   host: string
   /** Origin clients and browsers use, e.g. https://dsmatrix.example.com */
   publicUrl: string
+  /** Optional custom root CA PEM served via /v1/tls-ca and /admin/api/tls-ca.pem. */
+  tlsCaPem?: string
   /** 32+ random bytes; encrypts stored secrets and derives cookie keys. */
   secret: string
   databaseUrl: string
@@ -347,5 +351,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     }
   }
   if (env['DSMATRIX_CONSOLE_DIR'] !== undefined) config.consoleDir = env['DSMATRIX_CONSOLE_DIR']
+  const tlsCaFile = env['DSMATRIX_TLS_CA_FILE']?.trim()
+  if (tlsCaFile !== undefined && tlsCaFile !== '') {
+    let rawCa: string
+    try {
+      rawCa = readFileSync(tlsCaFile, 'utf8')
+    } catch (err) {
+      throw new Error(`DSMATRIX_TLS_CA_FILE could not be read (${tlsCaFile}): ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
+      config.tlsCaPem = parseAndValidateCaPem(rawCa, { checkValidity: true }).pem
+    } catch (err) {
+      throw new Error(`DSMATRIX_TLS_CA_FILE is invalid (${tlsCaFile}): ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
   return config
 }

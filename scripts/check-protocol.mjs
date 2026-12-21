@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict'
 import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import {
-  canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, logoToSafeImageUrl, mergeProfiles,
-  OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, signDocument, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
-  validateSafeLogoSvg, verifyDocument,
+  canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
+  OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
+  validateSafeLogoSvg, verifyClientUpdateFeed, verifyDocument, verifyEnterpriseTlsCaBundle,
 } from '@dsmatrix/protocol'
+import { generateTestCaAndLeaf } from './lib/test-x509.mjs'
 
 const base = {
   schema: 'dsmatrix/desired-state', version: 1, revision: 3, issuedAt: '2026-11-15T00:00:00Z',
@@ -374,3 +375,74 @@ assert.deepEqual(kbFolders.value.knowledgeLibrary, ['kbs_alpha'], 'whole-space r
 assert.equal(validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: 'eng//frontend' }] }).ok, false)
 assert.equal(validateProfileSpec({ knowledgeLibrary: ['invalid-id'] }).ok, false)
 console.log('✓ knowledge desired-state config and ProfileSpec.knowledgeLibrary validation/merge verified')
+
+// Signed client update feed (Ed25519) & enterprise TLS CA bundle contract.
+{
+  const feedKey = generateOrganizationKey()
+  const otherKey = generateOrganizationKey()
+  const feedPayload = {
+    version: '2.0.6',
+    pubDate: '2026-12-21T00:00:00.000Z',
+    notes: '### v2.0.6',
+    server: 'http://10.188.199.22:8080',
+    organizationId: 'acme',
+    revision: 7,
+    issuedAt: '2026-12-21T00:00:00.000Z',
+    platforms: {
+      'win-x64': {
+        url: 'http://10.188.199.22:8080/v1/client-updates/files/' + 'a'.repeat(64) + '/dsmatrix-2.0.6-win-x64.exe',
+        sha256: 'a'.repeat(64),
+      },
+    },
+  }
+  const signedFeed = signClientUpdateFeed(feedPayload, feedKey.privateKeyPem, feedKey.record.keyId)
+  const verifiedFeed = verifyClientUpdateFeed(signedFeed, [feedKey.record])
+  assert.equal(verifiedFeed.ok, true, JSON.stringify(verifiedFeed))
+  assert.equal(verifiedFeed.value.version, '2.0.6')
+  assert.equal(verifiedFeed.value.revision, 7)
+  assert.equal(verifiedFeed.value.server, 'http://10.188.199.22:8080')
+  assert.equal(verifiedFeed.value.organizationId, 'acme')
+  assert.equal(verifyClientUpdateFeed(feedPayload, [feedKey.record]).ok, false, 'unsigned feed rejected')
+  assert.equal(verifyClientUpdateFeed({ ...signedFeed, version: '2.0.7' }, [feedKey.record]).ok, false, 'tampered version rejected')
+  assert.equal(verifyClientUpdateFeed({ ...signedFeed, revision: 8 }, [feedKey.record]).ok, false, 'tampered revision rejected')
+  assert.equal(verifyClientUpdateFeed({ ...signedFeed, server: 'http://10.188.199.99:8080' }, [feedKey.record]).ok, false, 'tampered server rejected')
+  assert.equal(verifyClientUpdateFeed({ ...signedFeed, organizationId: 'other' }, [feedKey.record]).ok, false, 'tampered org id rejected')
+  assert.equal(verifyClientUpdateFeed({ ...signedFeed, platforms: { 'win-x64': { url: 'http://evil/a.exe', sha256: 'a'.repeat(64) } } }, [feedKey.record]).ok, false, 'tampered url rejected')
+  assert.equal(verifyClientUpdateFeed(signedFeed, [otherKey.record]).ok, false, 'unknown key rejected')
+
+  assert.equal(isLoopbackHost('localhost'), true)
+  assert.equal(isLoopbackHost('sub.localhost'), true)
+  assert.equal(isLoopbackHost('127.0.0.1'), true)
+  assert.equal(isLoopbackHost('127.0.0.2'), true)
+  assert.equal(isLoopbackHost('::1'), true)
+  assert.equal(isLoopbackHost('[::1]'), true)
+  assert.equal(isLoopbackHost('10.188.199.22'), false)
+
+  const { caCertPem, leafCertPem, leafKeyPem } = generateTestCaAndLeaf()
+  const expiredLeaf = generateTestCaAndLeaf({
+    notBefore: new Date(Date.now() - 48 * 3600_000),
+    notAfter: new Date(Date.now() - 24 * 3600_000),
+  })
+  assert.equal(parseAndValidateCaPem(caCertPem, { checkValidity: true }).certs.length, 1)
+  assert.equal(parseAndValidateCaPem(caCertPem + '\n' + caCertPem).certs.length, 2)
+  assert.throws(() => parseAndValidateCaPem(leafCertPem, { checkValidity: true }), /neither a CA certificate nor self-signed/i)
+  assert.throws(() => parseAndValidateCaPem(expiredLeaf.leafCertPem, { checkValidity: true }), /not currently valid/i)
+  assert.throws(() => parseAndValidateCaPem(''), /empty/i)
+  assert.throws(() => parseAndValidateCaPem(caCertPem + '\n' + leafKeyPem), /only X\.509/i)
+
+  const caDoc = {
+    schema: TLS_CA_SCHEMA,
+    version: 1,
+    server: 'https://10.188.199.22:8443',
+    organization: { id: 'acme', name: 'Acme' },
+    keys: [feedKey.record],
+    caPem: caCertPem,
+  }
+  const signedCa = signDocument(caDoc, feedKey.privateKeyPem, feedKey.record.keyId)
+  const fp = keyFingerprint([feedKey.record])
+  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', pinnedKeys: [feedKey.record] }).ok, true)
+  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: fp }).ok, true)
+  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: '0000-0000-0000-0000-0000-0000-0000-0000' }).ok, false, 'wrong fingerprint rejected')
+  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://other.example:8443', expectedFingerprint: fp }).ok, false, 'server origin mismatch rejected')
+  console.log('✓ signed client update feed and enterprise TLS CA bundle verification passed')
+}

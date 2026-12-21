@@ -41,8 +41,8 @@ export type SessionErrorKind = 'sign-in-required' | 'device-revoked' | 'network'
 
 export class SessionError extends Error {
   readonly kind: SessionErrorKind
-  constructor(kind: SessionErrorKind, message: string) {
-    super(message)
+  constructor(kind: SessionErrorKind, message: string, options?: ErrorOptions) {
+    super(message, options)
     this.kind = kind
   }
 }
@@ -54,7 +54,18 @@ function zh(chinese: ChinesePreference, chineseText: string, englishText: string
 }
 
 function errorDetail(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  if (!(error instanceof Error)) return String(error)
+  const cause = error.cause
+  if (cause !== undefined && cause !== null && typeof cause === 'object') {
+    const record = cause as { code?: unknown; message?: unknown }
+    const detail = typeof record.code === 'string' && record.code !== ''
+      ? record.code
+      : typeof record.message === 'string' && record.message !== ''
+        ? record.message
+        : ''
+    if (detail !== '') return `${error.message}: ${detail}`
+  }
+  return error.message
 }
 
 /** Employee-facing copy first; the precise protocol fact stays available for support in parentheses. */
@@ -312,7 +323,7 @@ export async function discoverServer(server: string, fetchImpl: typeof fetch = f
   try {
     response = await fetchImpl(new URL(API.discovery, server), { headers: { [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) }, signal: AbortSignal.timeout(15_000) })
   } catch (error) {
-    throw new SessionError('network', unreachableMessage(chinese, 'cannot reach ' + server + ': ' + errorDetail(error)))
+    throw new SessionError('network', unreachableMessage(chinese, 'cannot reach ' + server + ': ' + errorDetail(error)), { cause: error })
   }
   if (!response.ok) {
     throw new SessionError('invalid-response', withDetail(zh(chinese,

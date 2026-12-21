@@ -20,12 +20,14 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
+import { verifyClientUpdateFeed, type PublicKeyRecord } from '@dsmatrix/protocol'
 import {
   DEFAULT_ALLOWED_UPDATE_HOSTS,
   buildMacInstallScript,
   compareVersions,
   fallbackReleaseAssetName,
   isMandatoryUpdate,
+  isPlainHttpNonLoopback,
   isValidSha256,
   parseSha256Sums,
   platformFeedKey,
@@ -43,6 +45,7 @@ export {
   compareVersions,
   fallbackReleaseAssetName,
   isMandatoryUpdate,
+  isPlainHttpNonLoopback,
   isValidSha256,
   parseSha256Sums,
   platformFeedKey,
@@ -64,6 +67,7 @@ export interface UpdateInfo {
   downloadUrl: string
   sha256?: string
   fileName: string
+  verifiedByOrgSignature?: boolean
 }
 
 export interface UpdateProgress {
@@ -105,12 +109,20 @@ async function defaultFetch(input: string, init?: RequestInit): Promise<Response
   return await fetch(input, { credentials: 'omit', ...init })
 }
 
+export interface ManagedUpdateTrust {
+  serverOrigin: string
+  organizationId?: string
+  keys: readonly PublicKeyRecord[]
+  minRevision?: number
+}
+
 export interface ProUpdaterOptions {
   currentVersion: string
   downloadDir: string
   loadPersistence: () => { dismissedVersion?: string; lastCheckedAt?: number }
   savePersistence: (next: { dismissedVersion?: string; lastCheckedAt?: number }) => void
   managedPolicy?: () => ManagedUpdatePolicy | undefined
+  managedUpdateTrust?: () => ManagedUpdateTrust | undefined
   hostControl?: () => HostUpdateControl | undefined
   stopRuntimeForUpdate: () => Promise<void>
   quitForUpdate?: () => void
@@ -127,6 +139,7 @@ export class ProUpdater {
   private error: string | null = null
   private dismissed = false
   private downloadedFile: string | undefined
+  private lastVerifiedFeedRevision: number | undefined
   private readonly fetchImpl: typeof fetch
 
   constructor(private readonly options: ProUpdaterOptions) {
@@ -170,14 +183,17 @@ export class ProUpdater {
     this.error = null
     this.setPhase('checking')
     const policy = this.options.managedPolicy?.()
+    const trust = this.options.managedUpdateTrust?.()
+    const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
     const isManagedFeed = Boolean(policy?.feedUrl)
     const feedUrl = policy?.feedUrl || DEFAULT_FEED_URL
     try {
       const validatedFeedUrl = validateUpdateUrl(feedUrl, {
         allowHttpLoopback: isManagedFeed,
+        ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
         ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
       })
-      const parsed = await this.fetchFeed(validatedFeedUrl, !isManagedFeed)
+      const parsed = await this.fetchFeed(validatedFeedUrl, !isManagedFeed, isManagedFeed ? trust : undefined)
       const persisted = this.options.loadPersistence()
       this.options.savePersistence({ ...persisted, lastCheckedAt: Date.now() })
 
@@ -197,8 +213,28 @@ export class ProUpdater {
 
       const validatedDownloadUrl = validateUpdateUrl(platformEntry.url, {
         allowHttpLoopback: isManagedFeed,
+        ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
         ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
       })
+      const downloadUsesIntranetHttp = isPlainHttpNonLoopback(validatedDownloadUrl)
+      if (downloadUsesIntranetHttp) {
+        const chinese = this.options.chinese()
+        if (!parsed.verifiedByOrgSignature) {
+          throw new Error(chinese
+            ? '内网 HTTP 安装包要求更新清单通过组织签名校验，已拒绝下载。'
+            : 'Intranet HTTP installer downloads require an organisation-signed update manifest.')
+        }
+        if (trust === undefined || new URL(validatedDownloadUrl).origin !== trust.serverOrigin) {
+          throw new Error(chinese
+            ? '内网 HTTP 安装包地址必须与已登记的企业服务端同源，已拒绝下载。'
+            : 'Intranet HTTP installer URL must share the origin of the enrolled management server.')
+        }
+        if (!isValidSha256(platformEntry.sha256)) {
+          throw new Error(chinese
+            ? '内网 HTTP 更新清单缺少有效的 SHA-256 校验值，已拒绝下载。'
+            : 'Intranet HTTP update manifest is missing a valid SHA-256 checksum.')
+        }
+      }
       const urlName = decodeURIComponent(new URL(validatedDownloadUrl).pathname.split('/').pop() || '')
       const fileName = safeDownloadFileName(urlName || `dsmatrix-${parsed.version}`)
       this.info = {
@@ -209,6 +245,7 @@ export class ProUpdater {
         downloadUrl: validatedDownloadUrl,
         sha256: isValidSha256(platformEntry.sha256) ? platformEntry.sha256.trim().toLowerCase() : undefined,
         fileName,
+        ...(parsed.verifiedByOrgSignature ? { verifiedByOrgSignature: true } : {}),
       }
       const mandatory = isMandatoryUpdate(policy, this.options.currentVersion, parsed.version)
       this.dismissed = !manual && !mandatory && persisted.dismissedVersion === parsed.version
@@ -221,31 +258,177 @@ export class ProUpdater {
     }
   }
 
-  private async fetchFeed(feedUrl: string, allowGithubFallback: boolean): Promise<{
+  private async fetchWithValidatedRedirects(
+    initialUrl: string,
+    init: RequestInit,
+    options: {
+      allowHttpLoopback: boolean
+      allowHttpOrigins?: ReadonlySet<string>
+      allowedHosts?: ReadonlySet<string>
+      forbidHttpsDowngrade: boolean
+      maxRedirects?: number
+    },
+  ): Promise<{ response: Response; finalUrl: string }> {
+    const maxRedirects = options.maxRedirects ?? 5
+    let currentUrl = validateUpdateUrl(initialUrl, {
+      allowHttpLoopback: options.allowHttpLoopback,
+      ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
+      ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
+    })
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const response = await this.fetchImpl(currentUrl, { ...init, redirect: 'manual' })
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location')
+        if (!location) {
+          throw new Error(`update redirect missing Location header (HTTP ${String(response.status)})`)
+        }
+        if (hop === maxRedirects) {
+          throw new Error('too many update redirects')
+        }
+        let nextRaw: string
+        try {
+          nextRaw = new URL(location, currentUrl).toString()
+        } catch {
+          throw new Error(`invalid update redirect URL: ${location}`)
+        }
+        if (options.forbidHttpsDowngrade && currentUrl.startsWith('https:') && nextRaw.startsWith('http:')) {
+          throw new Error(`update redirect downgraded from HTTPS to HTTP: ${nextRaw}`)
+        }
+        currentUrl = validateUpdateUrl(nextRaw, {
+          allowHttpLoopback: options.allowHttpLoopback,
+          ...(options.allowHttpOrigins !== undefined ? { allowHttpOrigins: options.allowHttpOrigins } : {}),
+          ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
+        })
+        continue
+      }
+      return { response, finalUrl: currentUrl }
+    }
+    throw new Error('too many update redirects')
+  }
+
+  private async fetchFeed(
+    feedUrl: string,
+    allowGithubFallback: boolean,
+    trust?: ManagedUpdateTrust,
+  ): Promise<{
     version: string
     notes?: string
     pubDate?: string
     platforms: Record<string, { url: string; sha256?: string }>
+    verifiedByOrgSignature: boolean
   }> {
     const headers = {
       'user-agent': `dsmatrix/${this.options.currentVersion}`,
       accept: 'application/json',
     }
-    const res = await this.fetchImpl(feedUrl, { headers, signal: AbortSignal.timeout(20_000) })
+    const isManaged = !allowGithubFallback
+    const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
+    const { response: res, finalUrl } = await this.fetchWithValidatedRedirects(
+      feedUrl,
+      { headers, signal: AbortSignal.timeout(20_000) },
+      {
+        allowHttpLoopback: isManaged,
+        ...(isManaged && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
+        ...(isManaged ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+        forbidHttpsDowngrade: true,
+      },
+    )
     if (res.ok) {
-      const body = await res.json() as { version?: string; notes?: string; pubDate?: string; platforms?: Record<string, { url?: string; sha256?: string }> }
-      if (typeof body.version === 'string' && body.platforms) {
-        const platforms: Record<string, { url: string; sha256?: string }> = {}
-        for (const [k, v] of Object.entries(body.platforms)) {
-          if (v && typeof v.url === 'string') platforms[k] = { url: v.url, sha256: v.sha256 }
+      const rawBody = await res.json() as unknown
+      if (rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+        const body = rawBody as { version?: string; notes?: string; pubDate?: string; platforms?: Record<string, { url?: string; sha256?: string }>; signature?: unknown }
+        const feedOrigin = new URL(finalUrl).origin
+        const feedUsesIntranetHttp = isPlainHttpNonLoopback(finalUrl)
+        const sameAsOrgServer = trust !== undefined && feedOrigin === trust.serverOrigin
+        const assertSignedFeedBinding = (verified: {
+          server?: string
+          organizationId?: string
+          revision?: number
+        }): void => {
+          if (trust === undefined) return
+          const chinese = this.options.chinese()
+          if (verified.server !== undefined && verified.server !== trust.serverOrigin) {
+            throw new Error(chinese
+              ? '企业更新清单的服务端地址与已登记组织不匹配，已拒绝应用。'
+              : 'Enterprise update feed server origin does not match the enrolled server.')
+          }
+          if (verified.organizationId !== undefined && trust.organizationId !== undefined && verified.organizationId !== trust.organizationId) {
+            throw new Error(chinese
+              ? '企业更新清单的组织 ID 与已登记组织不匹配，已拒绝应用。'
+              : 'Enterprise update feed organization ID does not match the enrolled organization.')
+          }
+          if (verified.revision !== undefined) {
+            const minRev = Math.max(trust.minRevision ?? 0, this.lastVerifiedFeedRevision ?? 0)
+            if (verified.revision < minRev) {
+              throw new Error(chinese
+                ? `检测到旧版本更新清单重放（revision ${String(verified.revision)} < ${String(minRev)}），已拒绝应用。`
+                : `Rejected replayed enterprise update feed (revision ${String(verified.revision)} < ${String(minRev)}).`)
+            }
+            this.lastVerifiedFeedRevision = verified.revision
+          }
         }
-        return { version: body.version.replace(/^v/iu, ''), notes: body.notes, pubDate: body.pubDate, platforms }
+        let verifiedByOrgSignature = false
+        if (feedUsesIntranetHttp) {
+          const chinese = this.options.chinese()
+          if (trust === undefined || !sameAsOrgServer) {
+            throw new Error(chinese
+              ? '明文 HTTP 更新源仅支持已登记的同源企业管理服务端。'
+              : 'Plain HTTP update feeds are only allowed from the enrolled management server origin.')
+          }
+          const check = verifyClientUpdateFeed(rawBody, trust.keys)
+          if (!check.ok) {
+            throw new Error(chinese
+              ? `企业更新清单签名校验失败（${check.path}: ${check.reason}），请升级服务端或改用 HTTPS。`
+              : `Enterprise update feed signature verification failed (${check.path}: ${check.reason}).`)
+          }
+          const verified = check.value
+          assertSignedFeedBinding(verified)
+          return {
+            version: verified.version.replace(/^v/iu, ''),
+            notes: verified.notes,
+            pubDate: verified.pubDate,
+            platforms: verified.platforms,
+            verifiedByOrgSignature: true,
+          }
+        }
+        if (sameAsOrgServer && Object.hasOwn(body, 'signature')) {
+          const check = verifyClientUpdateFeed(rawBody, trust.keys)
+          if (!check.ok) {
+            const chinese = this.options.chinese()
+            throw new Error(chinese
+              ? `企业更新清单签名校验失败（${check.path}: ${check.reason}）。`
+              : `Enterprise update feed signature verification failed (${check.path}: ${check.reason}).`)
+          }
+          assertSignedFeedBinding(check.value)
+          verifiedByOrgSignature = true
+        }
+        if (typeof body.version === 'string' && body.platforms) {
+          const platforms: Record<string, { url: string; sha256?: string }> = {}
+          for (const [k, v] of Object.entries(body.platforms)) {
+            if (v && typeof v.url === 'string') platforms[k] = { url: v.url, sha256: v.sha256 }
+          }
+          return {
+            version: body.version.replace(/^v/iu, ''),
+            notes: body.notes,
+            pubDate: body.pubDate,
+            platforms,
+            verifiedByOrgSignature,
+          }
+        }
       }
     }
     if (!allowGithubFallback) {
       throw new Error(`update feed HTTP ${String(res.status)}`)
     }
-    const ghRes = await this.fetchImpl(DEFAULT_GITHUB_API_URL, { headers, signal: AbortSignal.timeout(20_000) })
+    const { response: ghRes } = await this.fetchWithValidatedRedirects(
+      DEFAULT_GITHUB_API_URL,
+      { headers, signal: AbortSignal.timeout(20_000) },
+      {
+        allowHttpLoopback: false,
+        allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
+        forbidHttpsDowngrade: true,
+      },
+    )
     if (!ghRes.ok) throw new Error(`GitHub Releases API HTTP ${String(ghRes.status)}`)
     const gh = await ghRes.json() as {
       tag_name?: string
@@ -259,19 +442,24 @@ export class ProUpdater {
     const assetName = fallbackReleaseAssetName(version, process.platform, process.arch, this.options.resourcesPath)
     const asset = (gh.assets ?? []).find((item) => item.name === assetName)
     if (!asset?.browser_download_url) {
-      return { version, notes: gh.body, pubDate: gh.published_at, platforms: {} }
+      return { version, notes: gh.body, pubDate: gh.published_at, platforms: {}, verifiedByOrgSignature: false }
     }
     let sha256: string | undefined
     const sumsAsset = (gh.assets ?? []).find((item) => item.name === 'SHA256SUMS.txt')
     if (sumsAsset?.browser_download_url) {
       try {
-        const sumsUrl = validateUpdateUrl(sumsAsset.browser_download_url, {
-          allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
-        })
-        const sumsRes = await this.fetchImpl(sumsUrl, {
-          headers: { 'user-agent': headers['user-agent'] },
-          signal: AbortSignal.timeout(20_000),
-        })
+        const { response: sumsRes } = await this.fetchWithValidatedRedirects(
+          sumsAsset.browser_download_url,
+          {
+            headers: { 'user-agent': headers['user-agent'] },
+            signal: AbortSignal.timeout(20_000),
+          },
+          {
+            allowHttpLoopback: false,
+            allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
+            forbidHttpsDowngrade: true,
+          },
+        )
         if (sumsRes.ok) {
           sha256 = parseSha256Sums(await sumsRes.text(), assetName)
         }
@@ -284,6 +472,7 @@ export class ProUpdater {
       notes: gh.body,
       pubDate: gh.published_at,
       platforms: { [key]: { url: asset.browser_download_url, ...(sha256 ? { sha256 } : {}) } },
+      verifiedByOrgSignature: false,
     }
   }
 
@@ -292,6 +481,8 @@ export class ProUpdater {
     if (this.phase === 'downloading' || this.phase === 'installing') return
 
     const policy = this.options.managedPolicy?.()
+    const trust = this.options.managedUpdateTrust?.()
+    const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
     const isManagedFeed = Boolean(policy?.feedUrl)
     const chinese = this.options.chinese()
     if (!isValidSha256(this.info.sha256)) {
@@ -305,8 +496,19 @@ export class ProUpdater {
     const expectedSha = this.info.sha256.trim().toLowerCase()
     const downloadUrl = validateUpdateUrl(this.info.downloadUrl, {
       allowHttpLoopback: isManagedFeed,
+      ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
       ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
     })
+    if (isPlainHttpNonLoopback(downloadUrl)) {
+      if (this.info.verifiedByOrgSignature !== true || trust === undefined || new URL(downloadUrl).origin !== trust.serverOrigin) {
+        const msg = chinese
+          ? '内网 HTTP 安装包未通过组织签名与同源校验，已拒绝下载。'
+          : 'Intranet HTTP installer download failed organisation signature or origin verification.'
+        this.error = msg
+        this.setPhase('error')
+        throw new Error(msg)
+      }
+    }
 
     mkdirSync(this.options.downloadDir, { recursive: true })
     const destination = join(this.options.downloadDir, this.info.fileName)
@@ -325,7 +527,21 @@ export class ProUpdater {
         }
       }
 
-      const res = await this.fetchImpl(downloadUrl, { signal: AbortSignal.timeout(600_000) })
+      const { response: res, finalUrl: finalDownloadUrl } = await this.fetchWithValidatedRedirects(
+        downloadUrl,
+        { signal: AbortSignal.timeout(600_000) },
+        {
+          allowHttpLoopback: isManagedFeed,
+          ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
+          ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+          forbidHttpsDowngrade: true,
+        },
+      )
+      if (isPlainHttpNonLoopback(finalDownloadUrl) && (trust === undefined || new URL(finalDownloadUrl).origin !== trust.serverOrigin)) {
+        throw new Error(chinese
+          ? '内网 HTTP 安装包重定向至非同源地址，已拒绝下载。'
+          : 'Intranet HTTP installer redirected to a different origin.')
+      }
       if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${String(res.status)}`)
       const total = Number(res.headers.get('content-length') ?? '0')
       const tempFile = `${destination}.${randomUUID().slice(0, 8)}.part`

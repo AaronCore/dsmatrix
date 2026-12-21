@@ -38,7 +38,7 @@ flowchart LR
      - `data-home.ts`、`client-settings.ts`、`tray-and-dock.ts`、`resources.ts`、`ipc-validation.ts`：管理默认数据目录（`~/.dsmatrix` 或 `DSMATRIX_HOME`）、托盘开关、Dock/菜单定制、IPC 来源与载荷校验及历史旧运行时残留清理。
      - `migration/`：`web-to-desktop.ts`（写入 `.dsmatrix-migrated-from-web.json` 标记的一次性幂等 `profiles/web -> profiles/desktop` 迁移）与 `legacy-import.ts`（从旧版 DSH Desktop Pro 显式手动导入个人数据）。
      - `enterprise/` 与 `security/`：面向 `profiles/desktop` 的文件/服务端/SSO 企业期望状态对账，`LOCKED_PATCH_IDS` 支持可选 `cua.disabled` 策略（`ui-cua` / `cua-runtime`），生成 HMAC 签名的 `DSH_DESKTOP_PLUGIN_POLICY` 缓存，并提供全平台默认 fail-closed 的 `secret-codec.ts`（`mac-keychain.ts` / `safeStorage`）与 `mac-folder-access.ts`。
-     - `network/`、`agent-runtime/`、`bundled-market/`、`updater/`、`shell-pages/`：负责企业代理与 `NO_PROXY` 注入、Agent Python 运行时装配、DSH Market Pro 叠加、强制 HTTPS + SHA-256 校验的 GitHub Release `dsmatrix-latest.json` 更新流及受控扩展壳页面。
+     - `network/`、`agent-runtime/`、`bundled-market/`、`updater/`、`shell-pages/`：负责企业代理与 `NO_PROXY` 注入、Agent Python 运行时装配、DSH Market Pro 叠加、强制 HTTPS + SHA-256 校验（以及支持组织 Ed25519 签名清单的已登记同源内网 HTTP 更新）的 `dsmatrix-latest.json` 更新流、全链路系统 CA 继承（`net.fetch` + `NODE_USE_SYSTEM_CA=1`）与应用内企业 CA 信任（`enterprise/tls-ca.ts`）及受控扩展壳页面。
 
 4. **单一扩展运行时（`primary-runtime`）**
    - 打包阶段通过 `scripts/extend-primary-runtime.mjs` 依据锁定的 `runtime-packs/agent/requirements.lock` 与 `runtime-packs/agent/pnpm-lock.yaml` 向单一 `primary-runtime` 注入办公依赖；Pro 产物（`policy-plugin.mjs`、`workbench-plugin`、`pro-overlay.patch.yml`、`bundled-plugins`）由 `scripts/pro-builder-overlay.mjs` 随安装包资源目录一并封装。

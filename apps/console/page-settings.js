@@ -122,6 +122,7 @@ export async function renderDistribution(ctx) {
           t('配置尚未就绪，员工加入后暂无法收到配置，缺少：'), gaps.flatMap((link, index) => (index === 0 ? [link] : [lang === 'en' ? ', ' : '、', link])))),
         h('p', { class: 'muted' }, t('地址末尾的校验码用于验证组织身份，请通过邮件或企业 IM 等可信渠道发送给员工')),
         ...joining.secure ? [] : [callout('warn', t('当前使用 HTTP 协议，员工必须通过含校验码的完整地址加入。为保障凭据传输安全，建议尽快启用 HTTPS'))],
+        ...(joining.secure && joining.hasCustomCa === true) ? [callout('info', t('服务端已配置企业自定义 CA（DSMATRIX_TLS_CA_FILE）。员工粘贴上方含校验码的完整加入地址即可自动建立应用内信任，无需向操作系统导入根证书。'))] : [],
       ],
     }),
     panel({
@@ -152,7 +153,10 @@ export async function renderDistribution(ctx) {
     panel({
       title: t('配置文件 enrollment.json'),
       description: t('按设备归属选择个人模式权限，下载后部署至系统目录'),
-      actions: [h('a', { class: 'btn primary small', href: '/admin/api/enrollment' + (personal ? '?personal=1' : ''), download: 'enrollment.json' }, icon('download'), t('下载 enrollment.json'))],
+      actions: [
+        joining.hasCustomCa === true && h('a', { class: 'btn small', href: '/admin/api/tls-ca.pem', download: 'ca.pem' }, icon('download'), t('下载 ca.pem')),
+        h('a', { class: 'btn primary small', href: '/admin/api/enrollment' + (personal ? '?personal=1' : ''), download: 'enrollment.json' }, icon('download'), t('下载 enrollment.json')),
+      ].filter(Boolean),
       body: [
         h('div', { class: 'filters' },
           h('div', { class: 'segmented small', role: 'group', 'aria-label': t('个人模式权限') }, [
@@ -164,6 +168,7 @@ export async function renderDistribution(ctx) {
           h('dt', {}, t('组织')), h('dd', {}, enrollment.organization.name),
           h('dt', {}, t('个人模式')), h('dd', {}, personal ? t('允许') : t('禁止')),
           h('dt', {}, t('签名公钥')), h('dd', {}, tf('{n} 把', { n: enrollment.keys.length }), h('span', { class: 'faint mono' }, ' / ' + enrollment.keys.map(key => key.keyId).join(', ')))),
+        joining.hasCustomCa === true && callout('info', t('已配置企业自定义 CA，请将下载的 ca.pem 与 enrollment.json 置于同一系统托管目录。')),
         h('details', { class: 'details-box' },
           h('summary', {}, t('查看 JSON 内容（不含密钥）')),
           h('pre', { class: 'code' }, JSON.stringify(enrollment, null, 2))),

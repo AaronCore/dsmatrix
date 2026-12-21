@@ -21,8 +21,11 @@ services:
       DSMATRIX_RUNTIME_PACKS_DIR: /data/runtime-packs
       DSMATRIX_CLIENT_RELEASES_DIR: /data/client-releases
       DSMATRIX_KNOWLEDGE_DIR: /data/knowledge-blobs
+      # Optional internal root CA for self-signed HTTPS reverse proxies (mount the PEM read-only below):
+      # DSMATRIX_TLS_CA_FILE: /etc/dsmatrix/ca.pem
     volumes:
       - server-data:/data
+      # - ./ca.pem:/etc/dsmatrix/ca.pem:ro
     ports:
       - "${DSMATRIX_PORT:-8080}:8080"
     depends_on:

@@ -10,8 +10,9 @@ import { extname, join, normalize, sep } from 'node:path'
 import { createPublicKey, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
-  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
-  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
+  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  signClientUpdateFeed, signDocument, TLS_CA_SCHEMA,
+  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
 import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
@@ -58,18 +59,11 @@ function redactProfileSpec(spec: ProfileSpec): ProfileSpec {
   return spec.mcp === undefined ? spec : { ...spec, mcp: spec.mcp.map(redactMcpConfig) }
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase()
-  if (host === 'localhost' || host.endsWith('.localhost') || host === '[::1]') return true
-  const octets = host.split('.')
-  return octets.length === 4 && Number(octets[0]) === 127 && octets.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255)
-}
-
 function normalizeOidcIssuer(value: string): string | undefined {
   let url: URL
   try { url = new URL(value) } catch { return undefined }
   if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return undefined
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHostname(url.hostname))) return undefined
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) return undefined
   return url.href.replace(/\/$/, '')
 }
 
@@ -2515,11 +2509,43 @@ export async function createApp(options: AppOptions): Promise<App> {
    * clients never send it to the server, and over plain HTTP it is what tells
    * the client the keys it received are this organisation's.
    */
+  router.get(API.tlsCa, async (ctx) => {
+    if (config.tlsCaPem === undefined) throw new HttpError(404, 'tls_ca_not_configured')
+    const [tenant, publicKeys, key] = await Promise.all([store.tenant(), store.publicKeys(), store.signingKey()])
+    const payload: EnterpriseTlsCaDocument = {
+      schema: TLS_CA_SCHEMA,
+      version: 1,
+      server: new URL(config.publicUrl).origin,
+      organization: { id: tenant.id, name: tenant.name },
+      keys: publicKeys,
+      caPem: config.tlsCaPem,
+    }
+    ctx.res.setHeader('cache-control', 'no-cache')
+    sendJson(ctx.res, 200, signDocument(payload, key.privateKey, key.record.keyId))
+  })
+
+  router.get('/admin/api/tls-ca.pem', async (ctx) => {
+    await admin(ctx, false)
+    if (config.tlsCaPem === undefined) throw new HttpError(404, 'tls_ca_not_configured')
+    ctx.res.writeHead(200, {
+      'content-type': 'application/x-pem-file; charset=utf-8',
+      'content-disposition': 'attachment; filename="ca.pem"',
+      'cache-control': 'no-store',
+    })
+    ctx.res.end(config.tlsCaPem)
+  })
+
   router.get('/admin/api/join-address', async (ctx) => {
     await admin(ctx, false)
     const fingerprint = keyFingerprint(await store.publicKeys())
     const server = new URL(config.publicUrl).origin
-    sendJson(ctx.res, 200, { server, fingerprint, address: server + '/#key=' + fingerprint, secure: server.startsWith('https:') })
+    sendJson(ctx.res, 200, {
+      server,
+      fingerprint,
+      address: server + '/#key=' + fingerprint,
+      secure: server.startsWith('https:'),
+      hasCustomCa: config.tlsCaPem !== undefined,
+    })
   })
 
   /** Built-in gateway: requests per person over the last days. */
@@ -3431,8 +3457,15 @@ export async function createApp(options: AppOptions): Promise<App> {
   // ---------- server-hosted desktop client updates & releases ----------
 
   router.get('/v1/client-updates/dsmatrix-latest.json', async (ctx) => {
+    const [feed, tenant, key] = await Promise.all([clientReleases.publishedFeed(), store.tenant(), store.signingKey()])
     ctx.res.setHeader('cache-control', 'no-cache')
-    sendJson(ctx.res, 200, await clientReleases.publishedFeed())
+    sendJson(ctx.res, 200, signClientUpdateFeed({
+      ...feed,
+      server: new URL(config.publicUrl).origin,
+      organizationId: tenant.id,
+      revision: tenant.config_revision,
+      issuedAt: new Date().toISOString(),
+    }, key.privateKey, key.record.keyId))
   })
 
   router.get('/v1/client-updates/files/:sha256/:filename', async (ctx) => {
@@ -3505,9 +3538,14 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (Number(dev.protocol ?? 2) < 7) legacyProtocolCount += 1
     }
     const base = config.publicUrl.replace(/\/$/, '')
+    const baseUrl = new URL(base)
     sendJson(ctx.res, 200, {
       policy: tenantClientUpdatePolicy(tenant),
       hostedFeedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
+      hostedFeedSecure: baseUrl.protocol === 'https:',
+      hostedFeedLoopback: isLoopbackHost(baseUrl.hostname),
+      signedFeed: true,
+      hasCustomCa: config.tlsCaPem !== undefined,
       serverVersion: SERVER_VERSION,
       maxBytes: config.clientReleaseMaxBytes,
       releases,

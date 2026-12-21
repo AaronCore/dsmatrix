@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isLoopbackHost } from '@dsmatrix/protocol'
 import gt from 'semver/functions/gt.js'
 import gte from 'semver/functions/gte.js'
 import parseSemver from 'semver/functions/parse.js'
@@ -58,9 +59,19 @@ export function parseSha256Sums(content: string, assetName: string): string | un
   return undefined
 }
 
+export function isPlainHttpNonLoopback(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:') return false
+    return !isLoopbackHost(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
 export function validateUpdateUrl(
   rawUrl: string,
-  options: { allowHttpLoopback?: boolean; allowedHosts?: ReadonlySet<string> } = {},
+  options: { allowHttpLoopback?: boolean; allowHttpOrigins?: ReadonlySet<string>; allowedHosts?: ReadonlySet<string> } = {},
 ): string {
   let parsed: URL
   try {
@@ -68,9 +79,10 @@ export function validateUpdateUrl(
   } catch {
     throw new Error(`invalid update URL: ${rawUrl}`)
   }
-  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+  const isLoopback = isLoopbackHost(parsed.hostname)
+  const isAllowedHttpOrigin = options.allowHttpOrigins !== undefined && options.allowHttpOrigins.has(parsed.origin)
   if (parsed.protocol !== 'https:') {
-    if (!(options.allowHttpLoopback === true && parsed.protocol === 'http:' && isLoopback)) {
+    if (!(parsed.protocol === 'http:' && ((options.allowHttpLoopback === true && isLoopback) || isAllowedHttpOrigin))) {
       throw new Error(`update URL must use HTTPS: ${parsed.origin}`)
     }
   }

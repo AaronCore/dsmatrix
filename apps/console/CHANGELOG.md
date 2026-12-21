@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+升级兼容性说明：本版本保持协议版本 `PROTOCOL_VERSION = 9` 与既有 `enrollment.json` / `DesiredState` 结构不变，无新增数据库迁移。既有 `v2.0.0`–`v2.0.5` 客户端可继续正常连接；内网 HTTP 签名更新与免导系统库的应用内企业 CA 信任需搭配桌面客户端 `v2.0.6` 及以上版本使用（先升级服务端，再升级客户端）。
+
+### 新功能
+
+- **更新清单 Ed25519 签名与企业 CA 下发接口**：`GET /v1/client-updates/dsmatrix-latest.json` 自动附带组织 Ed25519 `signature` 字段（兼容旧端忽略未知字段）；新增环境变量 `DSMATRIX_TLS_CA_FILE`（启动时校验 PEM 格式与证书有效性）、签名 CA 分发端点 `GET /v1/tls-ca` 及管理员下载接口 `GET /admin/api/tls-ca.pem`，并扩展 `GET /admin/api/join-address` 与 `GET /admin/api/client-updates` 的传输状态元数据。
+
+### 改进
+
+- **控制台内网 HTTP 与企业 CA 提示**：「客户端更新」页在内网 HTTP 托管源下提示 `v2.0.6+` 签名更新支持与存量 `<= v2.0.5` 客户端台数及过渡方案；「员工接入」页在配置 `DSMATRIX_TLS_CA_FILE` 时展示自助加入免导系统 CA 说明并提供 MDM `ca.pem` 下载入口；场景包「客户端更新源」字段在填入非回环 `http://` 地址时给出提醒。
+
 ## [2.0.6] - 2026-12-21
 
 本版本为管理控制台与服务端的独立维护发布，桌面客户端保持 `v2.0.5`（协议版本 `PROTOCOL_VERSION = 9`，无新增数据库迁移）。既有部署直接拉取新镜像并重启服务端即可生效，无需修改已有 `docker-compose.yml` 或升级桌面客户端。

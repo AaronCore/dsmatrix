@@ -1548,6 +1548,29 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
     changed()
   }, t('强制升级'))
   forceSelect.disabled = !writable
+  const feedUrlNotice = h('div')
+  const updateFeedUrlNotice = (raw) => {
+    let insecureNonLoopback = false
+    const trimmed = String(raw ?? '').trim()
+    if (trimmed !== '') {
+      try {
+        const parsed = new URL(trimmed)
+        const host = parsed.hostname.toLowerCase()
+        const isLoopback = host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || host === '::1'
+          || (() => {
+            const parts = host.split('.')
+            return parts.length === 4 && Number(parts[0]) === 127 && parts.every(p => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)
+          })()
+        insecureNonLoopback = parsed.protocol === 'http:' && !isLoopback
+      } catch {
+        insecureNonLoopback = false
+      }
+    }
+    feedUrlNotice.replaceChildren(...(insecureNonLoopback
+      ? [callout('warn', t('非托管第三方更新源须使用 https://；明文 HTTP 仅支持与管理服务端同源且带组织签名的托管清单'))]
+      : []))
+  }
+  updateFeedUrlNotice(draft.spec.updates?.feedUrl ?? '')
   return h('div', {},
     panel({
       title: t('客户端更新与离线策略'),
@@ -1560,10 +1583,12 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
             current.updates ??= {}
             if (event.target.value === '') delete current.updates.feedUrl; else current.updates.feedUrl = event.target.value
             if (Object.keys(current.updates).length === 0) delete current.updates
+            updateFeedUrlNotice(event.target.value)
             changed()
           } }), t('内网更新镜像的 dsmatrix-latest.json 地址')),
           field(t('自动检查更新'), autoCheckSelect, t('关闭后客户端不再自动提示更新，由 IT 统一升级')),
           field(t('离线宽限（天）'), graceInput, t('无法连接服务端时，允许继续使用本地缓存配置的天数'), graceError)),
+        feedUrlNotice,
         h('div', { class: 'field-row' },
           field(t('强制升级'), forceSelect, t('开启后，低于目标版本的客户端必须升级后才能继续使用')),
           field(t('最低要求版本（可选）'), h('input', { value: draft.spec.updates?.minVersion ?? '', disabled: !writable, placeholder: t('例如：0.11.0（留空跟随组织或更新源）'), oninput: (event) => {

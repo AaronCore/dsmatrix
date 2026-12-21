@@ -29,6 +29,7 @@ import {
   isSignedDocument, validateDesiredState, validateEnrollment, verifyDocument,
   type DesiredState, type Enrollment, type PublicKeyRecord,
 } from '@dsmatrix/protocol'
+import { ENTERPRISE_CA_FILE, readEnterpriseCaPemFile } from './tls-ca.ts'
 
 export const ENROLLMENT_FILE = 'enrollment.json'
 export const MANAGED_FILE = 'managed.json'
@@ -98,6 +99,11 @@ function loadSystemSource(dir: string): ManagedSource {
     if (!parsed.ok) return { kind: 'invalid', dir, file: enrollmentFile, reason: parsed.reason }
     const enrollment = validateEnrollment(parsed.value)
     if (!enrollment.ok) return { kind: 'invalid', dir, file: enrollmentFile, reason: enrollment.path + ' ' + enrollment.reason }
+    const caFile = join(dir, ENTERPRISE_CA_FILE)
+    const caCheck = readEnterpriseCaPemFile(caFile)
+    if (caCheck !== undefined && !caCheck.ok) {
+      return { kind: 'invalid', dir, file: caFile, reason: caCheck.reason }
+    }
     return { kind: 'server', dir, enrollment: enrollment.value }
   }
   const managedFile = join(dir, MANAGED_FILE)

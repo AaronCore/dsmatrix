@@ -86,6 +86,14 @@ export function stringArray(value: unknown, path: string, options: { max?: numbe
   return items
 }
 
+export function isLoopbackHost(hostname: string): boolean {
+  const cleaned = hostname.trim().toLowerCase()
+  const host = cleaned.startsWith('[') && cleaned.endsWith(']') ? cleaned.slice(1, -1) : cleaned
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true
+  const octets = host.split('.')
+  return octets.length === 4 && Number(octets[0]) === 127 && octets.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255)
+}
+
 /** An absolute http(s) URL without credentials or a fragment. */
 export function httpUrl(value: unknown, path: string): string {
   const text = string(value, path, { max: 2048 })

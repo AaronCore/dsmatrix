@@ -63,6 +63,11 @@ const ORG_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" str
 const CHECK_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<path d="M3.5 8.5l3 3 6-7"></path></svg>'
 
+const ALERT_CIRCLE_SVG = '<svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true">'
+  + '<path vector-effect="non-scaling-stroke" d="M8 14.5C11.5899 14.5 14.5 11.5899 14.5 8C14.5 4.41015 11.5899 1.5 8 1.5C4.41015 1.5 1.5 4.41015 1.5 8C1.5 11.5899 4.41015 14.5 8 14.5Z"></path>'
+  + '<path vector-effect="non-scaling-stroke" d="M8 4.29199V9.79199"></path>'
+  + '<path vector-effect="non-scaling-stroke" d="M8 10.708V11.708"></path></svg>'
+
 function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -324,11 +329,11 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
 export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
   const zh = opts.chinese
   const defaultId = opts.defaultId ?? 0
-  const toneColor = opts.tone === 'danger' || opts.tone === 'error'
-    ? 'var(--dsw-alias-state-error-primary)'
-    : opts.tone === 'warning'
-      ? 'var(--dsw-alias-state-warn-label)'
-      : 'var(--dsw-alias-state-business-primary)'
+  const toneIconHtml = opts.tone === 'warning'
+    ? `<span class="tone-icon is-warning">${ALERT_CIRCLE_SVG}</span>`
+    : opts.tone === 'error' || opts.tone === 'danger'
+      ? `<span class="tone-icon is-error">${ALERT_CIRCLE_SVG}</span>`
+      : ''
   const buttonsHtml = opts.buttons.map((button, index) => {
     const cls = button.variant === 'primary'
       ? 'primary'
@@ -345,30 +350,38 @@ export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
     <style>
       ${hostTokensCss()}
       * { box-sizing: border-box; font-family: var(--dsw-font-family); }
-      html, body { height: 100%; margin: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
       body:not(.kbd) a:focus-visible { outline: none; }
-      main { min-height: 100vh; padding: 24px 24px 20px; display: flex; flex-direction: column; gap: 16px; }
-      .content { flex: 1; overflow: auto; }
-      .eyebrow { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; line-height: 17px; font-weight: 500; color: ${toneColor}; margin-bottom: 8px; }
-      h1 { margin: 0 0 8px; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
-      .badge { display: inline-block; margin: 0 0 10px; padding: 4px 10px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-markdown-code-block); border: .5px solid var(--dsw-alias-border-l2); font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); word-break: break-all; }
-      p { margin: 0; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
-      footer { flex-shrink: 0; margin-top: auto; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-      a { display: inline-flex; align-items: center; justify-content: center; min-width: 88px; height: 36px; padding: 0 14px; text-decoration: none; font: inherit; font-size: 14px; line-height: 22px; font-weight: 400; border-radius: var(--dsw-radius-md); color: var(--dsw-alias-label-primary); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+      main { width: 100%; height: 100%; display: flex; flex-direction: column; }
+      .content { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 24px 0; scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
+      .content-inner { display: flex; flex-direction: column; }
+      .eyebrow { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--dsw-alias-label-tertiary); margin-bottom: 4px; overflow-wrap: anywhere; }
+      h1 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+      h1.has-icon { display: flex; align-items: flex-start; gap: 8px; }
+      .tone-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; margin-top: 3px; }
+      .tone-icon.is-warning { color: var(--dsw-alias-state-warn-primary); }
+      .tone-icon.is-error { color: var(--dsw-alias-state-error-primary); }
+      .badge { align-self: flex-start; max-width: 100%; margin: 10px 0 0; padding: 4px 10px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); border: .5px solid var(--dsw-alias-border-l2); font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); word-break: break-all; }
+      p { margin: 6px 0 0; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .badge + p { margin-top: 10px; }
+      footer { flex: 0 0 auto; padding: 20px 24px 24px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+      a { display: inline-flex; align-items: center; justify-content: center; min-width: 72px; height: 36px; padding: 0 14px; text-decoration: none; font: inherit; font-size: 14px; line-height: 22px; font-weight: 400; border: .5px solid transparent; border-radius: var(--dsw-radius-md); color: var(--dsw-alias-label-primary); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
       @media (hover: hover) { a:hover { background: var(--dsw-alias-interactive-bg-hover); } }
       a:active { background: var(--dsw-alias-interactive-bg-active); }
-      a.primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; box-shadow: none; }
+      a.primary { border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; box-shadow: none; }
       @media (hover: hover) { a.primary:hover { background: var(--dsw-alias-button-primary-hover); } }
       a.primary:active { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
-      a.danger { background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-on-color); font-weight: 500; box-shadow: none; }
-      @media (hover: hover) { a.danger:hover { opacity: .9; background: var(--dsw-alias-state-error-primary); } }
-      a.danger:active { opacity: .82; }
+      a.danger { border: .5px solid transparent; background: transparent; color: var(--dsw-alias-state-error-primary); font-weight: 500; box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 36%, transparent); }
+      @media (hover: hover) { a.danger:hover { background: var(--dsw-alias-interactive-bg-hover-danger); } }
+      a.danger:active { background: var(--dsw-alias-interactive-bg-hover-danger); opacity: .88; }
     </style></head><body><main>
       <div class="content">
-        ${opts.eyebrow ? `<div class="eyebrow">${escapeHtml(opts.eyebrow)}</div>` : ''}
-        <h1>${escapeHtml(opts.message)}</h1>
-        ${opts.badge ? `<div class="badge">${escapeHtml(opts.badge)}</div>` : ''}
-        ${opts.detail ? `<p>${escapeHtml(opts.detail)}</p>` : ''}
+        <div class="content-inner">
+          ${opts.eyebrow ? `<div class="eyebrow">${escapeHtml(opts.eyebrow)}</div>` : ''}
+          <h1${toneIconHtml ? ' class="has-icon"' : ''}>${toneIconHtml}<span>${escapeHtml(opts.message)}</span></h1>
+          ${opts.badge ? `<div class="badge">${escapeHtml(opts.badge)}</div>` : ''}
+          ${opts.detail ? `<p>${escapeHtml(opts.detail)}</p>` : ''}
+        </div>
       </div>
       <footer>${buttonsHtml}</footer>
     </main></body></html>`

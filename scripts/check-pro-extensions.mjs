@@ -10,7 +10,7 @@ import { verifySandboxedPreloadBundle } from './lib/verify-sandboxed-preload.mjs
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const scratch = mkdtempSync(join(tmpdir(), 'dsmatrix-pro-ext-'))
 
-async function bundleAndImport(relPath, outName) {
+async function bundleAndImport(relPath, outName, extraOptions = {}) {
   const out = join(scratch, `${outName}.mjs`)
   await build({
     entryPoints: [join(ROOT_DIR, relPath)],
@@ -20,6 +20,7 @@ async function bundleAndImport(relPath, outName) {
     external: ['electron'],
     outfile: out,
     logLevel: 'silent',
+    ...extraOptions,
   })
   return import(pathToFileURL(out).href)
 }
@@ -541,9 +542,327 @@ try {
     /HTTPS/i,
   )
   assert.throws(
+    () => updaterMod.validateUpdateUrl('http://10.188.199.22:8080/v1/client-updates/dsmatrix-latest.json', { allowHttpLoopback: true }),
+    /HTTPS/i,
+  )
+  assert.equal(
+    updaterMod.validateUpdateUrl('http://10.188.199.22:8080/v1/client-updates/dsmatrix-latest.json', {
+      allowHttpOrigins: new Set(['http://10.188.199.22:8080']),
+    }),
+    'http://10.188.199.22:8080/v1/client-updates/dsmatrix-latest.json',
+  )
+  assert.throws(
     () => updaterMod.validateUpdateUrl('https://evil.example/app.dmg', { allowedHosts: updaterMod.DEFAULT_ALLOWED_UPDATE_HOSTS }),
     /allowed|host/i,
   )
+
+  // Intranet HTTP signed feed integration & enterprise X.509 CA verification checks.
+  {
+    const { createHash } = await import('node:crypto')
+    const { createServer: createHttpServer } = await import('node:http')
+    const { generateOrganizationKey, signClientUpdateFeed } = await import('@dsmatrix/protocol')
+    const { buildNodeCaEnv, verifyPeerCertificateAgainstCa } = await import('../src/pro/enterprise/tls-ca.ts')
+    const { generateTestCaAndLeaf, generateTestThreeTierChain } = await import('./lib/test-x509.mjs')
+    const electronStubPlugin = {
+      name: 'electron-stub',
+      setup(buildCtx) {
+        buildCtx.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'electron-stub' }))
+        buildCtx.onLoad({ filter: /.*/, namespace: 'electron-stub' }, () => ({
+          contents: 'export const app = { quit() {} }; export const dialog = { async showMessageBox() { return { response: 1 } } }; export const net = {}; export const shell = { showItemInFolder() {}, async openExternal() {} };',
+          loader: 'js',
+        }))
+      },
+    }
+    const proUpdaterMod = await bundleAndImport('src/pro/updater/index.ts', 'updater-class', {
+      external: [],
+      plugins: [electronStubPlugin],
+    })
+
+    const orgKey = generateOrganizationKey()
+    const otherOrgKey = generateOrganizationKey()
+    const intranetOrigin = 'http://10.188.199.22:8080'
+    const installerBytes = Buffer.from('MZ-signed-intranet-installer-bytes')
+    const installerSha = createHash('sha256').update(installerBytes).digest('hex')
+    const platKey = updaterMod.platformFeedKey(process.platform, process.arch)
+    const feedBody = {
+      version: '2.0.6',
+      server: intranetOrigin,
+      organizationId: 'acme',
+      revision: 5,
+      platforms: {
+        [platKey]: {
+          url: `${intranetOrigin}/v1/client-updates/files/${installerSha}/dsmatrix-2.0.6.bin`,
+          sha256: installerSha,
+        },
+      },
+    }
+    const signedFeedBody = signClientUpdateFeed(feedBody, orgKey.privateKeyPem, orgKey.record.keyId)
+
+    // Real local HTTP server test for checkForUpdates + downloadAndInstall streaming & SHA-256 verification.
+    let localServerOrigin = ''
+    const localUpdateServer = createHttpServer((req, res) => {
+      if (req.url === '/v1/client-updates/dsmatrix-latest.json') {
+        const localFeed = signClientUpdateFeed({
+          version: '2.0.6',
+          server: localServerOrigin,
+          organizationId: 'acme',
+          revision: 6,
+          platforms: {
+            [platKey]: {
+              url: `${localServerOrigin}/v1/client-updates/files/${installerSha}/dsmatrix-2.0.6.bin`,
+              sha256: installerSha,
+            },
+          },
+        }, orgKey.privateKeyPem, orgKey.record.keyId)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(localFeed))
+        return
+      }
+      if (req.url?.startsWith('/v1/client-updates/files/')) {
+        res.writeHead(200, { 'content-length': String(installerBytes.length) })
+        res.end(installerBytes)
+        return
+      }
+      if (req.url === '/redirect-evil') {
+        res.writeHead(302, { location: 'http://evil.example/payload.exe' })
+        res.end()
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise((r) => localUpdateServer.listen(0, '127.0.0.1', r))
+    localServerOrigin = `http://127.0.0.1:${String(localUpdateServer.address().port)}`
+    try {
+      const localDownloadDir = join(scratch, 'real-http-updates')
+      const realUpdater = new proUpdaterMod.ProUpdater({
+        currentVersion: '2.0.5',
+        downloadDir: localDownloadDir,
+        loadPersistence: () => ({}),
+        savePersistence: () => undefined,
+        managedPolicy: () => ({ feedUrl: `${localServerOrigin}/v1/client-updates/dsmatrix-latest.json`, force: true, minVersion: '2.0.6' }),
+        managedUpdateTrust: () => ({ serverOrigin: localServerOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+        hostControl: () => ({ updateTasks: async () => true }),
+        stopRuntimeForUpdate: async () => undefined,
+        chinese: () => true,
+        fetchImpl: fetch,
+      })
+      const realCheck = await realUpdater.checkForUpdates(true)
+      assert.equal(realCheck.phase, 'available', realCheck.error ?? '')
+      assert.equal(realCheck.info?.verifiedByOrgSignature, true)
+      await realUpdater.downloadAndInstall()
+      assert.equal(realUpdater.getState().phase, 'downloaded')
+      assert.deepEqual(readFileSync(join(localDownloadDir, 'dsmatrix-2.0.6.bin')), installerBytes)
+    } finally {
+      await new Promise((r) => localUpdateServer.close(r))
+    }
+
+    const fakeOriginFetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/dsmatrix-latest.json')) {
+        return new Response(JSON.stringify(signedFeedBody), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(installerBytes, { status: 200 })
+    }
+    const intranetUpdater = new proUpdaterMod.ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: join(scratch, 'intranet-updates'),
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json`, force: true, minVersion: '2.0.6' }),
+      managedUpdateTrust: () => ({ serverOrigin: intranetOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+      hostControl: () => ({ updateTasks: async () => true }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+      fetchImpl: fakeOriginFetch,
+    })
+    const okCheck = await intranetUpdater.checkForUpdates(true)
+    assert.equal(okCheck.phase, 'available', okCheck.error ?? '')
+    assert.equal(okCheck.info?.verifiedByOrgSignature, true)
+    assert.equal(okCheck.mandatory, true)
+    await intranetUpdater.downloadAndInstall()
+    assert.equal(intranetUpdater.getState().phase, 'downloaded')
+    assert.deepEqual(readFileSync(join(scratch, 'intranet-updates', 'dsmatrix-2.0.6.bin')), installerBytes)
+
+    // Replay of lower revision manifest over intranet HTTP must be rejected.
+    const staleRevSigned = signClientUpdateFeed({ ...feedBody, revision: 4 }, orgKey.privateKeyPem, orgKey.record.keyId)
+    const staleUpdater = new proUpdaterMod.ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: join(scratch, 'intranet-updates-stale'),
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => ({ feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` }),
+      managedUpdateTrust: () => ({ serverOrigin: intranetOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+      fetchImpl: async () => new Response(JSON.stringify(staleRevSigned), { status: 200, headers: { 'content-type': 'application/json' } }),
+    })
+    const staleCheck = await staleUpdater.checkForUpdates(true)
+    assert.equal(staleCheck.phase, 'error')
+    assert.match(staleCheck.error ?? '', /重放|revision/)
+
+    // Unsigned, tampered, and wrong-key manifests over intranet HTTP must be rejected.
+    const makeTestUpdater = (dirName, policy, trust, fetcher) => new proUpdaterMod.ProUpdater({
+      currentVersion: '2.0.5',
+      downloadDir: join(scratch, dirName),
+      loadPersistence: () => ({}),
+      savePersistence: () => undefined,
+      managedPolicy: () => policy,
+      managedUpdateTrust: () => trust,
+      stopRuntimeForUpdate: async () => undefined,
+      chinese: () => true,
+      fetchImpl: fetcher,
+    })
+    const unsignedCheck = await makeTestUpdater(
+      'intranet-updates-unsigned',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(JSON.stringify(feedBody), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ).checkForUpdates(true)
+    assert.equal(unsignedCheck.phase, 'error')
+    assert.match(unsignedCheck.error ?? '', /签名/)
+
+    const tamperedCheck = await makeTestUpdater(
+      'intranet-updates-tampered',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(JSON.stringify({ ...signedFeedBody, version: '9.9.9' }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ).checkForUpdates(true)
+    assert.equal(tamperedCheck.phase, 'error')
+    assert.match(tamperedCheck.error ?? '', /签名/)
+
+    const wrongKeySigned = signClientUpdateFeed(feedBody, otherOrgKey.privateKeyPem, otherOrgKey.record.keyId)
+    const wrongKeyCheck = await makeTestUpdater(
+      'intranet-updates-wrongkey',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(JSON.stringify(wrongKeySigned), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ).checkForUpdates(true)
+    assert.equal(wrongKeyCheck.phase, 'error')
+    assert.match(wrongKeyCheck.error ?? '', /签名/)
+
+    // Invalid signature on an HTTPS same-origin feed must also fail closed.
+    const httpsSameOrigin = 'https://intranet.acme.test:8443'
+    const badHttpsSigCheck = await makeTestUpdater(
+      'https-updates-badsig',
+      { feedUrl: `${httpsSameOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: httpsSameOrigin, keys: [orgKey.record] },
+      async () => new Response(JSON.stringify({ ...signedFeedBody, version: '2.0.9' }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ).checkForUpdates(true)
+    assert.equal(badHttpsSigCheck.phase, 'error')
+    assert.match(badHttpsSigCheck.error ?? '', /签名/)
+
+    // Cross-origin 302 redirect & HTTPS->HTTP downgrade redirect must be rejected.
+    const crossRedirectCheck = await makeTestUpdater(
+      'intranet-updates-redirect',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(null, { status: 302, headers: { location: 'http://10.188.199.99:8080/evil.json' } }),
+    ).checkForUpdates(true)
+    assert.equal(crossRedirectCheck.phase, 'error')
+    assert.match(crossRedirectCheck.error ?? '', /HTTPS/i)
+
+    const downgradeRedirectCheck = await makeTestUpdater(
+      'https-updates-downgrade',
+      { feedUrl: `${httpsSameOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: httpsSameOrigin, keys: [orgKey.record] },
+      async () => new Response(null, { status: 302, headers: { location: 'http://intranet.acme.test:8443/v1/client-updates/dsmatrix-latest.json' } }),
+    ).checkForUpdates(true)
+    assert.equal(downgradeRedirectCheck.phase, 'error')
+    assert.match(downgradeRedirectCheck.error ?? '', /downgraded/i)
+
+    // Cross-origin download URL in a signed intranet HTTP manifest must be rejected.
+    const crossOriginSigned = signClientUpdateFeed({
+      version: '2.0.6',
+      platforms: { [platKey]: { url: 'http://10.188.199.99:8080/evil.exe', sha256: installerSha } },
+    }, orgKey.privateKeyPem, orgKey.record.keyId)
+    const crossCheck = await makeTestUpdater(
+      'intranet-updates-cross',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(JSON.stringify(crossOriginSigned), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ).checkForUpdates(true)
+    assert.equal(crossCheck.phase, 'error')
+    assert.match(crossCheck.error ?? '', /HTTPS/i)
+
+    // Missing SHA-256 over intranet HTTP must be rejected even when manifest is signed.
+    const noShaSigned = signClientUpdateFeed({
+      version: '2.0.6',
+      platforms: { [platKey]: { url: `${intranetOrigin}/v1/client-updates/files/no-sha.exe` } },
+    }, orgKey.privateKeyPem, orgKey.record.keyId)
+    const noShaCheck = await makeTestUpdater(
+      'intranet-updates-nosha',
+      { feedUrl: `${intranetOrigin}/v1/client-updates/dsmatrix-latest.json` },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      async () => new Response(JSON.stringify(noShaSigned), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ).checkForUpdates(true)
+    assert.equal(noShaCheck.phase, 'error')
+    assert.match(noShaCheck.error ?? '', /SHA-256/)
+
+    // Non-matching origin HTTP feed is still rejected.
+    const foreignCheck = await makeTestUpdater(
+      'intranet-updates-foreign',
+      { feedUrl: 'http://10.188.199.99:8080/dsmatrix-latest.json' },
+      { serverOrigin: intranetOrigin, keys: [orgKey.record] },
+      fakeOriginFetch,
+    ).checkForUpdates(true)
+    assert.equal(foreignCheck.phase, 'error')
+    assert.match(foreignCheck.error ?? '', /HTTPS/i)
+
+    // X.509 peer certificate verification (including 3-tier intermediate chains) & Node CA env merging.
+    const validPair = generateTestCaAndLeaf({ dns: ['intranet.acme.test'], ips: ['10.188.199.22'] })
+    const otherCa = generateTestCaAndLeaf({ caCn: 'Other CA', dns: ['intranet.acme.test'], ips: ['10.188.199.22'] })
+    const expiredPair = generateTestCaAndLeaf({
+      dns: ['intranet.acme.test'],
+      ips: ['10.188.199.22'],
+      notBefore: new Date(Date.now() - 48 * 3600_000),
+      notAfter: new Date(Date.now() - 24 * 3600_000),
+    })
+    const validChain = generateTestThreeTierChain({ dns: ['intranet.acme.test'], ips: ['10.188.199.22'] })
+    const expiredInterChain = generateTestThreeTierChain({
+      dns: ['intranet.acme.test'],
+      ips: ['10.188.199.22'],
+      intermediateNotBefore: new Date(Date.now() - 48 * 3600_000),
+      intermediateNotAfter: new Date(Date.now() - 24 * 3600_000),
+    })
+    const nonCaInterChain = generateTestThreeTierChain({
+      dns: ['intranet.acme.test'],
+      ips: ['10.188.199.22'],
+      intermediateIsCa: false,
+    })
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: validPair.leafCertPem, trustedCaCerts: [validPair.caCert] }), true)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: 'intranet.acme.test', peerCertPem: validPair.leafCertPem, trustedCaCerts: [validPair.caCert] }), true)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.99', peerCertPem: validPair.leafCertPem, trustedCaCerts: [validPair.caCert] }), false)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: 'wrong.acme.test', peerCertPem: validPair.leafCertPem, trustedCaCerts: [validPair.caCert] }), false)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: validPair.leafCertPem, trustedCaCerts: [otherCa.caCert] }), false)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: expiredPair.leafCertPem, trustedCaCerts: [expiredPair.caCert] }), false)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: validPair.caCertPem, trustedCaCerts: [validPair.caCert] }), false)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: validChain.leafCertPem, issuerChainPems: [validChain.intermediateCertPem], trustedCaCerts: [validChain.rootCert] }), true)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: expiredInterChain.leafCertPem, issuerChainPems: [expiredInterChain.intermediateCertPem], trustedCaCerts: [expiredInterChain.rootCert] }), false)
+    assert.equal(verifyPeerCertificateAgainstCa({ hostname: '10.188.199.22', peerCertPem: nonCaInterChain.leafCertPem, issuerChainPems: [nonCaInterChain.intermediateCertPem], trustedCaCerts: [nonCaInterChain.rootCert] }), false)
+
+    const caDir = join(scratch, 'ca-env')
+    mkdirSync(caDir, { recursive: true })
+    const existingCaPath = join(caDir, 'existing.pem')
+    const entCaPath = join(caDir, 'enterprise.pem')
+    // Include comment header and 20 certs (>16) to verify loose merging of standard CA bundles.
+    const bigExistingBundle = '# Corporate CA bundle\n' + Array.from({ length: 20 }, () => otherCa.caCertPem.trim()).join('\n') + '\n'
+    writeFileSync(existingCaPath, bigExistingBundle, 'utf8')
+    writeFileSync(entCaPath, validPair.caCertPem, 'utf8')
+    const defaultEnv = buildNodeCaEnv({}, entCaPath, caDir)
+    assert.equal(defaultEnv['NODE_USE_SYSTEM_CA'], '1')
+    assert.equal(defaultEnv['NODE_EXTRA_CA_CERTS'], entCaPath)
+    const warnings = []
+    const mergedEnv = buildNodeCaEnv({ NODE_USE_SYSTEM_CA: '0', node_extra_ca_certs: existingCaPath }, entCaPath, caDir, { onWarn: (m) => warnings.push(m) })
+    assert.equal(mergedEnv['NODE_USE_SYSTEM_CA'], undefined, 'explicit NODE_USE_SYSTEM_CA preserved')
+    assert.equal(mergedEnv['node_extra_ca_certs'], undefined, 'non-canonical casing key cleared')
+    assert.ok(mergedEnv['NODE_EXTRA_CA_CERTS']?.endsWith('merged-extra-ca.pem'))
+    assert.equal(warnings.length, 0)
+    const mergedText = readFileSync(mergedEnv['NODE_EXTRA_CA_CERTS'], 'utf8')
+    assert.ok(mergedText.includes('# Corporate CA bundle') && mergedText.includes(otherCa.caCertPem.trim()) && mergedText.includes(validPair.caCertPem.trim()))
+    const missingEnv = buildNodeCaEnv({ NODE_EXTRA_CA_CERTS: join(caDir, 'missing.pem') }, entCaPath, caDir, { onWarn: (m) => warnings.push(m) })
+    assert.equal(missingEnv['NODE_EXTRA_CA_CERTS'], entCaPath)
+    assert.equal(warnings.length, 1, 'fallback emits warning when existing NODE_EXTRA_CA_CERTS cannot be merged')
+  }
   const safeName = updaterMod.safeDownloadFileName('../../evil/app.dmg')
   assert.equal(safeName.includes('/') || safeName.includes('\\'), false)
   const macScript = updaterMod.buildMacInstallScript()
@@ -1061,6 +1380,57 @@ try {
   assert.ok(lockedEnterpriseHtml.includes('https://dsh.acme.example'))
   assert.ok(confirmHtml.includes('dsmatrix-confirm:0') && confirmHtml.includes('dsmatrix-confirm:1'))
   assert.ok(confirmHtml.includes('--dsw-alias-button-primary-fill') && confirmHtml.includes('Acme &lt;Corp&gt;'))
+  assert.equal(confirmHtml.includes('background: var(--dsw-alias-state-error-primary)'), false, 'confirm danger button must not use solid error fill')
+  assert.ok(confirmHtml.includes('color: var(--dsw-alias-state-error-primary)') && confirmHtml.includes('--dsw-alias-interactive-bg-hover-danger'), 'confirm danger button must follow outline error text + hover-danger spec')
+  assert.ok(confirmHtml.includes('font-variant-numeric: tabular-nums') && confirmHtml.includes('class="content-inner"') && confirmHtml.includes('--dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2)'), 'confirm dialog must expose tabular-nums, .content-inner, and l2 scrollbar tokens')
+  const defaultConfirmHtml = shellMod.renderConfirmDialogHtml({
+    chinese: true,
+    dark: false,
+    title: '检查更新',
+    message: '当前已是最新版本',
+    detail: 'DSMatrix v2.0.5',
+    buttons: [{ label: '确定', variant: 'primary' }],
+    defaultId: 0,
+  })
+  assert.equal(defaultConfirmHtml.includes('<div class="eyebrow">'), false, 'default confirm dialog without eyebrow must not render .eyebrow')
+  assert.equal(defaultConfirmHtml.includes('class="tone-icon'), false, 'default confirm dialog must not render a tone icon')
+  assert.match(defaultConfirmHtml, /\.eyebrow\s*\{[^}]*color:\s*var\(--dsw-alias-label-tertiary\)/, 'confirm dialog .eyebrow must use neutral tertiary label color')
+  assert.doesNotMatch(defaultConfirmHtml, /\.eyebrow\s*\{[^}]*--dsw-alias-state-business-primary/, 'confirm dialog .eyebrow must not use blue business color')
+  const warningConfirmHtml = shellMod.renderConfirmDialogHtml({
+    chinese: true,
+    dark: false,
+    tone: 'warning',
+    title: '提示',
+    message: '注意',
+    buttons: [{ label: '确定', variant: 'primary' }],
+  })
+  assert.ok(warningConfirmHtml.includes('class="tone-icon is-warning"') && warningConfirmHtml.includes('class="has-icon"'), 'warning confirm dialog must render warning icon')
+  const errorConfirmHtml = shellMod.renderConfirmDialogHtml({
+    chinese: true,
+    dark: false,
+    tone: 'error',
+    title: '错误',
+    message: '失败',
+    buttons: [{ label: '确定', variant: 'primary' }],
+  })
+  const dangerConfirmHtml = shellMod.renderConfirmDialogHtml({
+    chinese: true,
+    dark: false,
+    tone: 'danger',
+    title: '危险操作',
+    message: '确定离开？',
+    buttons: [
+      { label: '取消', variant: 'secondary' },
+      { label: '离开', variant: 'danger' },
+    ],
+  })
+  assert.ok(errorConfirmHtml.includes('class="tone-icon is-error"'), 'error confirm dialog must render error icon')
+  assert.ok(dangerConfirmHtml.includes('class="tone-icon is-error"'), 'danger confirm dialog must render error icon')
+  const confirmModalStart = extSource.indexOf('const openShellConfirmModal =')
+  assert.ok(confirmModalStart >= 0, 'openShellConfirmModal must be defined in src/pro/extension.ts')
+  const confirmModalEnd = extSource.indexOf('const openShellModal =', confirmModalStart)
+  const confirmModalSource = extSource.slice(confirmModalStart, confirmModalEnd > confirmModalStart ? confirmModalEnd : confirmModalStart + 6000)
+  assert.ok(confirmModalSource.includes('useContentSize: true') && confirmModalSource.includes('.content-inner') && confirmModalSource.includes('setContentSize(dialogWidth, fittedHeight)'), 'openShellConfirmModal must use content sizing and measure .content-inner height')
   assert.ok(shellMod.renderConfirmDialogHtml({
     chinese: false,
     dark: true,

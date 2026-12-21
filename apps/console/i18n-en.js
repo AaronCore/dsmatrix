@@ -3706,4 +3706,11 @@ export const EN = {
   '已保存目录权限': 'Folder permissions saved',
   '子目录专项授权': 'Subfolder permissions',
   '文件夹前缀': 'Folder prefix',
+  '当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；当前有 {n} 台在用设备运行 v2.0.5 及更早版本，这些设备仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。': 'The hosted update feed uses plain intranet HTTP (the server signs manifests with Ed25519). Clients on v2.0.6 and later can update and enforce upgrades directly over intranet HTTP; {n} active device(s) are running v2.0.5 or earlier, which still require HTTPS and must be upgraded manually once or placed behind an HTTPS reverse proxy.',
+  '当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；v2.0.5 及更早版本客户端仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。': 'The hosted update feed uses plain intranet HTTP (the server signs manifests with Ed25519). Clients on v2.0.6 and later can update and enforce upgrades directly over intranet HTTP; clients on v2.0.5 or earlier still require HTTPS and must be upgraded manually once or placed behind an HTTPS reverse proxy.',
+  '当前为内网 HTTP 更新源，{n} 台 v2.0.5 及更早版本客户端无法直接拉取更新，需先手动覆盖升级一次或启用 HTTPS。': 'This server uses an intranet HTTP update feed; {n} client(s) on v2.0.5 or earlier cannot fetch updates directly and must be upgraded manually once or use HTTPS.',
+  '服务端已配置企业自定义 CA（DSMATRIX_TLS_CA_FILE）。员工粘贴上方含校验码的完整加入地址即可自动建立应用内信任，无需向操作系统导入根证书。': 'This server is configured with a custom enterprise CA (DSMATRIX_TLS_CA_FILE). Employees pasting the full join address with its check code automatically establish in-app trust without installing the root certificate in the OS trust store.',
+  '下载 ca.pem': 'Download ca.pem',
+  '已配置企业自定义 CA，请将下载的 ca.pem 与 enrollment.json 置于同一系统托管目录。': 'A custom enterprise CA is configured. Place the downloaded ca.pem alongside enrollment.json in the same system managed directory.',
+  '非托管第三方更新源须使用 https://；明文 HTTP 仅支持与管理服务端同源且带组织签名的托管清单': 'Third-party update feeds must use https://; plain HTTP is only allowed for organisation-signed manifests on the same origin as the management server.',
 }
