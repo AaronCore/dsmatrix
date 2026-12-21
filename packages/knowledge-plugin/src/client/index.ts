@@ -101,7 +101,7 @@ export async function apply(ctx: KnowledgeClientContext): Promise<() => Promise<
       })
     }))
 
-    fibers.push(childCtx.inject(['inputTriggers'], (triggerCtx) => registerKnowledgeAtSource(triggerCtx)))
+    fibers.push(childCtx.inject(['inputTriggers'], (triggerCtx) => registerKnowledgeAtSource(triggerCtx, t)))
     fibers.push(childCtx.inject(['contextMenus'], (menuCtx) => registerShareContextMenu(menuCtx, store, t)))
     fibers.push(childCtx.inject(['sidebarRightTabs'], (tabCtx) => {
       const tabDisposers: Array<() => void> = []

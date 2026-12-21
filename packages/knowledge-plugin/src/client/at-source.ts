@@ -1,10 +1,10 @@
 import { formatFileMention, normalizePosixPath, sessionFileAddress } from '../shared/types.ts'
 import { safeGetClientService } from './store.ts'
-import type { KnowledgeClientContext } from './types.ts'
+import type { KnowledgeClientContext, TranslateFn } from './types.ts'
 
 export const AT_SOURCE_NAME = 'knowledge'
 
-export function registerKnowledgeAtSource(ctx: KnowledgeClientContext): () => void {
+export function registerKnowledgeAtSource(ctx: KnowledgeClientContext, t: TranslateFn): () => void {
   const inputTriggers = safeGetClientService<KnowledgeClientContext['inputTriggers']>(ctx, 'inputTriggers')
   if (inputTriggers === undefined) return () => {}
   return inputTriggers.registerSource({
@@ -34,6 +34,7 @@ export function registerKnowledgeAtSource(ctx: KnowledgeClientContext): () => vo
           name: item.name,
           label: item.name,
           description: `${item.slug}/${item.relPath}`,
+          section: t('mention.section'),
           icon: isDir ? 'folder' : 'file',
           value: isDir ? normAbs + '/' : normAbs,
         }
