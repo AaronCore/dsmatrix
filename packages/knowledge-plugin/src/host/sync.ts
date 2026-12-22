@@ -31,6 +31,10 @@ const RANGE_CHUNK_BYTES = 8 * 1024 * 1024
 const DOWNLOAD_CONCURRENCY = 3
 const LOCK_RETRY_DELAYS_MS = [50, 150, 350]
 const LOCKED_SPACE_RETRY_MS = 10_000
+const LOCKED_SPACE_RETRY_MAX_MS = 300_000
+const FETCH_DEFAULT_TIMEOUT_MS = 30_000
+const FETCH_BLOB_TIMEOUT_MS = 120_000
+const FETCH_UPLOAD_TIMEOUT_MS = 300_000
 const WATCHER_RESTART_MS = 2_000
 const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
 const PREVIEW_IMAGE_MAX_BYTES = 10 * 1024 * 1024
@@ -339,9 +343,13 @@ export class KnowledgeSyncEngine {
   private watcher: FSWatcher | undefined
   private watcherRestartTimer: ReturnType<typeof setTimeout> | undefined
   private lockedRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private lockedRetryAttempt = 0
   private debounceTimer: ReturnType<typeof setTimeout> | undefined
   private activeAbort: AbortController | undefined
   private syncChain: Promise<void> = Promise.resolve()
+  private pendingSyncPromise: Promise<void> | undefined
+  private pendingForceManifest = false
+  private syncRunning = false
   private ledgerChain: Promise<void> = Promise.resolve()
   private inFlightDownloads = new Map<string, Promise<string>>()
   private listeners = new Set<(snapshot: KnowledgeSnapshot) => void>()
@@ -455,11 +463,21 @@ export class KnowledgeSyncEngine {
 
   private scheduleLockedRetry(): void {
     if (this.disposed || this.lockedRetryTimer !== undefined) return
+    const delay = Math.min(LOCKED_SPACE_RETRY_MAX_MS, LOCKED_SPACE_RETRY_MS * (2 ** Math.min(this.lockedRetryAttempt, 5)))
+    this.lockedRetryAttempt = Math.min(this.lockedRetryAttempt + 1, 5)
     this.lockedRetryTimer = setTimeout(() => {
       this.lockedRetryTimer = undefined
       void this.syncNow({ forceManifest: false })
-    }, LOCKED_SPACE_RETRY_MS)
+    }, delay)
     this.lockedRetryTimer.unref?.()
+  }
+
+  private resetLockedRetry(): void {
+    this.lockedRetryAttempt = 0
+    if (this.lockedRetryTimer !== undefined) {
+      clearTimeout(this.lockedRetryTimer)
+      this.lockedRetryTimer = undefined
+    }
   }
 
   private scheduleSync(delayMs: number): void {
@@ -814,7 +832,16 @@ export class KnowledgeSyncEngine {
     return !existsSync(dir)
   }
 
-  private async fetchWithAuth(path: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+  private async cancelBody(res: Response): Promise<void> {
+    if (res.body === null) return
+    try {
+      await res.body.cancel()
+    } catch {
+      // Ignore already-closed or errored streams during cleanup.
+    }
+  }
+
+  private async fetchWithAuth(path: string, init: RequestInit, signal?: AbortSignal, timeoutMs = FETCH_DEFAULT_TIMEOUT_MS): Promise<Response> {
     const token = await this.resolveToken(this.credentialName)
     if (token === undefined || token === '') {
       const error = new Error('knowledge credential missing') as Error & { status?: number }
@@ -823,7 +850,11 @@ export class KnowledgeSyncEngine {
     }
     const headers = new Headers(init.headers)
     headers.set('authorization', 'Bearer ' + token)
-    return fetch(this.serverUrl + path, { ...init, headers, signal })
+    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined
+    const effectiveSignal = signal !== undefined && timeoutSignal !== undefined
+      ? AbortSignal.any([signal, timeoutSignal])
+      : (signal ?? timeoutSignal)
+    return fetch(this.serverUrl + path, { ...init, headers, signal: effectiveSignal })
   }
 
   private async downloadBlobToObject(sha256: string, sizeBytes: number, signal: AbortSignal): Promise<string> {
@@ -866,11 +897,15 @@ export class KnowledgeSyncEngine {
           }
         }
         if (sizeBytes <= RANGE_CHUNK_BYTES) {
-          const res = await this.fetchWithAuth(`/v1/knowledge/blobs/${encoded}`, { method: 'GET' }, signal)
+          const res = await this.fetchWithAuth(`/v1/knowledge/blobs/${encoded}`, { method: 'GET' }, signal, FETCH_BLOB_TIMEOUT_MS)
           if (res.status === 401 || res.status === 403) {
+            await this.cancelBody(res)
             throw Object.assign(new Error(`blob download unauthorized (${res.status})`), { status: res.status })
           }
-          if (!res.ok) throw new Error(`blob download failed (${res.status})`)
+          if (!res.ok) {
+            await this.cancelBody(res)
+            throw new Error(`blob download failed (${res.status})`)
+          }
           await streamIntoFile(res, sizeBytes)
         } else {
           for (let start = 0; start < sizeBytes; start += RANGE_CHUNK_BYTES) {
@@ -879,18 +914,26 @@ export class KnowledgeSyncEngine {
             const res = await this.fetchWithAuth(`/v1/knowledge/blobs/${encoded}`, {
               method: 'GET',
               headers: { range: `bytes=${start}-${end}` },
-            }, signal)
+            }, signal, FETCH_BLOB_TIMEOUT_MS)
             if (res.status === 401 || res.status === 403) {
+              await this.cancelBody(res)
               throw Object.assign(new Error(`blob download unauthorized (${res.status})`), { status: res.status })
             }
             if (res.status === 200) {
-              if (start > 0) throw new Error('server returned 200 for non-initial range request')
+              if (start > 0) {
+                await this.cancelBody(res)
+                throw new Error('server returned 200 for non-initial range request')
+              }
               await streamIntoFile(res, sizeBytes)
               break
             }
-            if (res.status !== 206) throw new Error(`blob range failed (${res.status})`)
+            if (res.status !== 206) {
+              await this.cancelBody(res)
+              throw new Error(`blob range failed (${res.status})`)
+            }
             const range = parseContentRange(res.headers.get('content-range'))
             if (range === undefined || range.start !== start || range.end !== end) {
+              await this.cancelBody(res)
               throw new Error('invalid content-range response header')
             }
             await streamIntoFile(res, expectedChunk)
@@ -934,16 +977,54 @@ export class KnowledgeSyncEngine {
     await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()))
   }
 
-  private updateSpaceState(spaceId: string, patch: Partial<KnowledgeSpaceState>): void {
-    this.snapshot = {
-      ...this.snapshot,
-      spaces: this.snapshot.spaces.map(s => (s.id === spaceId ? { ...s, ...patch } : s)),
+  private sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+    if (a === b) return true
+    if (a === undefined || b === undefined || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false
     }
+    return true
+  }
+
+  private updateSpaceState(spaceId: string, patch: Partial<KnowledgeSpaceState>): boolean {
+    let changed = false
+    const nextSpaces = this.snapshot.spaces.map((s) => {
+      if (s.id !== spaceId) return s
+      for (const key of Object.keys(patch) as Array<keyof KnowledgeSpaceState>) {
+        if (key === 'lockedFiles') {
+          if (!this.sameStringArray(s.lockedFiles, patch.lockedFiles)) { changed = true; break }
+        } else if (s[key] !== patch[key]) {
+          changed = true
+          break
+        }
+      }
+      return changed ? { ...s, ...patch } : s
+    })
+    if (!changed) return false
+    this.snapshot = { ...this.snapshot, spaces: nextSpaces }
     this.emit()
+    return true
   }
 
   async syncNow(options?: { forceManifest?: boolean }): Promise<KnowledgeSnapshot> {
-    const run = this.syncChain.then(() => this.performSync(options))
+    const forceManifest = options?.forceManifest === true
+    if (forceManifest) this.resetLockedRetry()
+    if (this.syncRunning) {
+      this.pendingForceManifest = this.pendingForceManifest || forceManifest
+      if (this.pendingSyncPromise === undefined) {
+        const queued = this.syncChain.then(async () => {
+          const nextForce = this.pendingForceManifest
+          this.pendingForceManifest = false
+          this.pendingSyncPromise = undefined
+          await this.performSync({ forceManifest: nextForce })
+        })
+        this.pendingSyncPromise = queued
+        this.syncChain = queued.catch(() => undefined)
+      }
+      await this.pendingSyncPromise
+      return this.snapshot
+    }
+    const run = this.syncChain.then(() => this.performSync({ forceManifest }))
     this.syncChain = run.catch(() => undefined)
     await run
     return this.snapshot
@@ -954,6 +1035,7 @@ export class KnowledgeSyncEngine {
     const forceManifest = options?.forceManifest === true
     const abort = new AbortController()
     this.activeAbort = abort
+    this.syncRunning = true
     this.snapshot = { ...this.snapshot, syncing: true }
     const desired = this.refreshSpacesFromDesired()
     const ledger = this.readLedgerSync()
@@ -1008,9 +1090,11 @@ export class KnowledgeSyncEngine {
 
         if (!needsManifest && led !== undefined) {
           const lockedFiles: string[] = []
+          let ledgerDirty = false
           for (const file of Object.values(led.files)) {
             if (!isValidSha256(file.sha256) || !isSafeSize(file.sizeBytes)) {
               led.manifestHash = ''
+              ledgerDirty = true
               break
             }
             let abs: string
@@ -1018,6 +1102,7 @@ export class KnowledgeSyncEngine {
               abs = this.safeSpaceFilePath(space.slug, file.relPath)
             } catch {
               led.manifestHash = ''
+              ledgerDirty = true
               continue
             }
             let intact = false
@@ -1035,12 +1120,17 @@ export class KnowledgeSyncEngine {
                   await copyFileFromObject(obj, abs, resolve(this.knowledgeDir, space.slug))
                   const info = lstatSync(abs)
                   file.mtimeMs = info.mtimeMs
+                  ledgerDirty = true
                 } catch (error) {
                   if (isLockError(error)) lockedFiles.push(file.relPath)
-                  else led.manifestHash = ''
+                  else {
+                    led.manifestHash = ''
+                    ledgerDirty = true
+                  }
                 }
               } else {
                 led.manifestHash = ''
+                ledgerDirty = true
               }
             }
           }
@@ -1051,15 +1141,20 @@ export class KnowledgeSyncEngine {
             const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
             totalLocalBytes += spaceBytes
             if (mergedLocked.length > 0) sawLockedSpace = true
-            this.updateSpaceState(space.id, {
-              status: pruned.failed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced'),
+            const prevState = this.snapshot.spaces.find(s => s.id === space.id)
+            const nextStatus: KnowledgeSpaceState['status'] = pruned.failed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced')
+            const nextLocked = mergedLocked.length > 0 ? mergedLocked : undefined
+            const stateChanged = this.updateSpaceState(space.id, {
+              status: nextStatus,
               fileCount: files.length,
               syncedFiles: Math.max(0, files.length - lockedFiles.length),
               totalBytes: spaceBytes,
-              lockedFiles: mergedLocked.length > 0 ? mergedLocked : undefined,
+              lockedFiles: nextLocked,
               lastError: pruned.firstError,
             })
-            await this.writeLedgerAtomic(ledger)
+            if (ledgerDirty || stateChanged || prevState === undefined || pruned.locked.length > 0 || pruned.failed.length > 0 || lockedFiles.length > 0) {
+              await this.writeLedgerAtomic(ledger)
+            }
             continue
           }
         }
@@ -1080,12 +1175,14 @@ export class KnowledgeSyncEngine {
           continue
         }
         if (res.status === 401 || res.status === 403) {
+          await this.cancelBody(res)
           sawAuthError = true
           this.snapshot = { ...this.snapshot, authError: `HTTP ${res.status}` }
           this.updateSpaceState(space.id, { status: 'auth_error', lastError: `HTTP ${res.status}` })
           break
         }
         if (!res.ok) {
+          await this.cancelBody(res)
           this.updateSpaceState(space.id, { status: 'error', lastError: `HTTP ${res.status}` })
           continue
         }
@@ -1235,6 +1332,7 @@ export class KnowledgeSyncEngine {
         this.snapshot = { ...this.snapshot, authError: undefined }
       }
       if (sawLockedSpace) this.scheduleLockedRetry()
+      else this.resetLockedRetry()
 
       // 3. Local CAS GC for unreferenced objects.
       const referenced = new Set<string>()
@@ -1255,6 +1353,7 @@ export class KnowledgeSyncEngine {
       }
       await this.attachments.pruneRemovedSpaces(activeIds)
     } finally {
+      this.syncRunning = false
       if (this.activeAbort === abort) this.activeAbort = undefined
       this.snapshot = { ...this.snapshot, syncing: false }
       this.emit()
@@ -1354,6 +1453,7 @@ export class KnowledgeSyncEngine {
       signal,
     )
     if (!res.ok) {
+      await this.cancelBody(res)
       throw Object.assign(new Error(`manifest request failed (${res.status})`), { status: res.status })
     }
     return await res.json() as ManifestResponse
@@ -1365,8 +1465,10 @@ export class KnowledgeSyncEngine {
       `/v1/knowledge/blobs/${encodeURIComponent(sha256)}`,
       { method: 'GET' },
       signal,
+      FETCH_BLOB_TIMEOUT_MS,
     )
     if (!res.ok) {
+      await this.cancelBody(res)
       throw Object.assign(new Error(`blob request failed (${res.status})`), { status: res.status })
     }
     const contentLengthHeader = res.headers.get('content-length')
@@ -1681,6 +1783,7 @@ export class KnowledgeSyncEngine {
       { method: subscribed ? 'PUT' : 'DELETE' },
       signal,
     )
+    await this.cancelBody(res)
     if (!res.ok) throw new Error(`subscription update failed (${res.status})`)
     this.subscriptionOverrides.set(spaceId, subscribed)
     this.snapshot = {
@@ -1724,6 +1827,7 @@ export class KnowledgeSyncEngine {
         path,
         { method: 'POST', headers, body: bodyStream, duplex: 'half' } as RequestInit,
         params.signal,
+        FETCH_UPLOAD_TIMEOUT_MS,
       )
       if (!res.ok) {
         const text = await res.text()
@@ -1743,6 +1847,7 @@ export class KnowledgeSyncEngine {
       { method: 'DELETE' },
       signal,
     )
+    await this.cancelBody(res)
     if (!res.ok) throw new Error(`delete failed (${res.status})`)
     void this.syncNow({ forceManifest: true })
     return { ok: true }
@@ -1753,7 +1858,10 @@ export class KnowledgeSyncEngine {
       ? `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/submissions`
       : '/v1/knowledge/submissions'
     const res = await this.fetchWithAuth(path, { method: 'GET' }, signal)
-    if (!res.ok) throw new Error(`list submissions failed (${res.status})`)
+    if (!res.ok) {
+      await this.cancelBody(res)
+      throw new Error(`list submissions failed (${res.status})`)
+    }
     const data = await res.json() as { submissions?: KnowledgeSubmissionView[] }
     return data.submissions ?? []
   }
@@ -1768,6 +1876,7 @@ export class KnowledgeSyncEngine {
       },
       signal,
     )
+    await this.cancelBody(res)
     if (!res.ok) throw new Error(`review failed (${res.status})`)
     if (decision === 'approve') void this.syncNow({ forceManifest: true })
     return { ok: true }

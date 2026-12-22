@@ -23,7 +23,7 @@ import { parseStoredIdentityHeaders, validateIdentityHeaders, type McpIdentityHe
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256, type Sealer } from './crypto.ts'
 import { retryTransaction, type Db } from './db.ts'
-import { HttpError } from './http.ts'
+import { cancelResponseBody, HttpError } from './http.ts'
 import type { User } from './store.ts'
 import { parsePluginTarball } from './tarball.ts'
 
@@ -416,16 +416,23 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     } catch (error) {
       throw new HttpError(502, 'index_unreachable', error instanceof Error ? error.message : String(error))
     }
-    if (!response.ok) throw new HttpError(502, 'index_unreachable', 'HTTP ' + String(response.status))
+    if (!response.ok) {
+      await cancelResponseBody(response)
+      throw new HttpError(502, 'index_unreachable', 'HTTP ' + String(response.status))
+    }
     const chunks: Buffer[] = []
     let bytes = 0
     try {
       for await (const chunk of response.body ?? []) {
         bytes += chunk.byteLength
-        if (bytes > MAX_SOURCE_BYTES) throw new HttpError(422, 'invalid_index', 'larger than 64 MB')
+        if (bytes > MAX_SOURCE_BYTES) {
+          await cancelResponseBody(response)
+          throw new HttpError(422, 'invalid_index', 'larger than 64 MB')
+        }
         chunks.push(Buffer.from(chunk))
       }
     } catch (error) {
+      await cancelResponseBody(response)
       if (error instanceof HttpError) throw error
       throw new HttpError(502, 'index_unreachable', error instanceof Error ? error.message : String(error))
     }
@@ -803,12 +810,35 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     }
   }
 
+  const tarballInFlight = new Map<string, Promise<Buffer | undefined>>()
+  const mcpRowCache = new Map<string, { at: number; value: LibraryMcp | undefined }>()
+  let mcpCacheGeneration = 0
+  const MCP_CACHE_TTL_MS = 2_000
+  const MAX_MCP_CACHE = 1_000
+
+  function invalidateMcpCache(id?: string): void {
+    mcpCacheGeneration += 1
+    if (id === undefined) mcpRowCache.clear()
+    else mcpRowCache.delete(id)
+  }
+
   async function tarballBlob(name: string, version: string): Promise<Buffer | undefined> {
-    const blob = await db.get<{ tarball_b64: string }>(
-      'SELECT tarball_b64 FROM market_package_blobs WHERE tenant_id = $1 AND name = $2 AND version = $3',
-      [tenantId, name, version],
-    )
-    return blob === undefined ? undefined : Buffer.from(blob.tarball_b64, 'base64')
+    const key = name + '\0' + version
+    const running = tarballInFlight.get(key)
+    if (running !== undefined) return running
+    const task = (async (): Promise<Buffer | undefined> => {
+      const blob = await db.get<{ tarball_b64: string }>(
+        'SELECT tarball_b64 FROM market_package_blobs WHERE tenant_id = $1 AND name = $2 AND version = $3',
+        [tenantId, name, version],
+      )
+      return blob === undefined ? undefined : Buffer.from(blob.tarball_b64, 'base64')
+    })()
+    tarballInFlight.set(key, task)
+    try {
+      return await task
+    } finally {
+      tarballInFlight.delete(key)
+    }
   }
 
   /** A format 1 plugin index of the approved plugins, recommended ones first. */
@@ -872,7 +902,11 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   }
 
   async function skill(id: string): Promise<LibrarySkill | undefined> {
-    return (await skills()).find(item => item.id === id)
+    const [row, countRow] = await Promise.all([
+      db.get<SkillRow>('SELECT * FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id]),
+      db.get<{ n: number }>('SELECT COUNT(*) AS n FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, id]),
+    ])
+    return row === undefined ? undefined : toSkill(row, Number(countRow?.n ?? 0))
   }
 
   function skillValues(id: string, input: Record<string, unknown>): { title: string; distribution: SkillDistribution; files: Record<string, string>; description: string | null } {
@@ -1308,7 +1342,28 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   }
 
   async function mcp(id: string): Promise<LibraryMcp | undefined> {
-    return (await mcps()).find(item => item.id === id)
+    const [row, countRow] = await Promise.all([
+      db.get<McpRow>('SELECT * FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id]),
+      db.get<{ n: number }>('SELECT COUNT(*) AS n FROM mcp_subscriptions WHERE tenant_id = $1 AND mcp_id = $2', [tenantId, id]),
+    ])
+    return row === undefined ? undefined : toMcp(row, Number(countRow?.n ?? 0))
+  }
+
+  async function mcpForProxy(id: string): Promise<LibraryMcp | undefined> {
+    const now = Date.now()
+    const cached = mcpRowCache.get(id)
+    if (cached !== undefined && now - cached.at < MCP_CACHE_TTL_MS) return cached.value
+    const gen = mcpCacheGeneration
+    const row = await db.get<McpRow>('SELECT * FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    const value = row === undefined ? undefined : toMcp(row, 0)
+    if (mcpCacheGeneration === gen) {
+      if (mcpRowCache.size >= MAX_MCP_CACHE && !mcpRowCache.has(id)) {
+        const oldest = mcpRowCache.keys().next().value
+        if (oldest !== undefined) mcpRowCache.delete(oldest)
+      }
+      mcpRowCache.set(id, { at: now, value })
+    }
+    return value
   }
 
   async function saveMcp(
@@ -1386,6 +1441,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       }
       return { created: current === undefined, configChanged: cfgChanged }
     })
+    invalidateMcpCache(id)
     const saved = await mcp(id)
     if (saved === undefined) throw new Error('mcp vanished after saving')
     return { mcp: saved, created, configChanged }
@@ -1393,6 +1449,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
 
   async function deleteMcp(id: string): Promise<void> {
     const removed = await db.run('DELETE FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+    invalidateMcpCache(id)
     if (removed === 0) throw new HttpError(404, 'mcp_not_found')
     await db.run('DELETE FROM mcp_subscriptions WHERE tenant_id = $1 AND mcp_id = $2', [tenantId, id])
     await db.run("DELETE FROM quotas WHERE tenant_id = $1 AND target_type = 'mcp' AND target_id = $2", [tenantId, id])
@@ -1548,7 +1605,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     skills, skill, createSkill, saveSkill, validateSkillBatch, importSkillBatchInTx, deleteSkill, skillsForClient, subscribe, subscribers,
     submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, approveSkillSubmission, rejectSkillSubmission,
     ensureSkillDeviceToken, authenticateSkillToken, revokeSkillDeviceToken, revokeUserSkillTokens, revokeOtherUserSkillTokens,
-    mcps, mcp, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
+    mcps, mcp, mcpForProxy, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
     forPerson,
   }
 }

@@ -1,6 +1,6 @@
 import { t, tf } from './i18n.js'
 import { actionLabel, actionTone, api, deviceState } from './api.js'
-import { effectiveProfilesForUser } from './page-profiles.js'
+import { createProfileResolver } from './page-profiles.js'
 import { rolloutPanel, tally } from './rollout.js'
 import { absolute, badge, busy, button, callout, empty, field, h, icon, openDialog, pageHead, panel, relative, setFieldError, toast } from './ui.js'
 import { compact, full, percent, shiftDay, yuan } from './format.js'
@@ -180,22 +180,24 @@ function miniTrendChart(summary, today) {
 
 export async function render(ctx) {
   const isDirect = ctx.me.gateway === 'direct'
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const canViewAudit = ctx.canViewAudit()
   const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, kbSpaces, usage, quotas] = await Promise.all([
-    api('GET', '/admin/api/users'),
-    api('GET', '/admin/api/departments').catch(() => []),
-    api('GET', '/admin/api/devices'),
-    api('GET', '/admin/api/profiles'),
-    ctx.canViewAudit() ? api('GET', '/admin/api/audit?limit=120').catch(() => []) : Promise.resolve([]),
-    api('GET', '/admin/api/catalog').catch(() => ({ upstreams: [], models: [] })),
-    api('GET', '/admin/api/bindings'),
-    api('GET', '/admin/api/join-address').catch(() => null),
-    api('GET', '/admin/api/identity').catch(() => null),
-    api('GET', '/admin/api/market').catch(() => ({ plugins: [], sources: [] })),
-    api('GET', '/admin/api/skills').catch(() => []),
-    api('GET', '/admin/api/mcps').catch(() => []),
-    api('GET', '/admin/api/kb/spaces?includeArchived=1').catch(() => []),
-    isDirect ? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(ctx.me.today, -29), to: ctx.me.today })).catch(() => null) : Promise.resolve(null),
-    isDirect ? api('GET', '/admin/api/quotas').catch(() => []) : Promise.resolve([]),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/devices', undefined, reqOpts),
+    api('GET', '/admin/api/profiles', undefined, reqOpts),
+    canViewAudit ? api('GET', '/admin/api/audit?limit=120', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
+    isDirect || canViewAudit ? api('GET', '/admin/api/catalog', undefined, reqOpts).catch(() => ({ upstreams: [], models: [] })) : Promise.resolve({ upstreams: [], models: [] }),
+    api('GET', '/admin/api/bindings', undefined, reqOpts),
+    ctx.canWrite() ? api('GET', '/admin/api/join-address', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
+    api('GET', '/admin/api/identity', undefined, reqOpts).catch(() => null),
+    api('GET', '/admin/api/market', undefined, reqOpts).catch(() => ({ plugins: [], sources: [] })),
+    api('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/kb/spaces?includeArchived=1', undefined, reqOpts).catch(() => []),
+    isDirect ? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(ctx.me.today, -29), to: ctx.me.today }), undefined, reqOpts).catch(() => null) : Promise.resolve(null),
+    isDirect ? api('GET', '/admin/api/quotas', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
   ])
 
   const revision = ctx.me.organization.revision
@@ -212,9 +214,10 @@ export async function render(ctx) {
   const unpricedEnabled = enabledModels.filter(model => model.prices.input === null || model.prices.output === null)
   const approvedPlugins = (market.plugins ?? []).filter(plugin => plugin.status === 'approved')
 
+  const resolveProfiles = createProfileResolver(profiles, bindings, departments)
   let coveredActive = 0
   for (const user of activeUsers) {
-    if (effectiveProfilesForUser(user, profiles, bindings, departments).length > 0) coveredActive += 1
+    if (resolveProfiles(user).length > 0) coveredActive += 1
   }
   const unassignedActive = activeUsers.length - coveredActive
 

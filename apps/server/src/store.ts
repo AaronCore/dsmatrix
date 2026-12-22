@@ -9,7 +9,7 @@
 
 import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
-import { appendAudit, appendAuditInTransaction, type AuditInput } from './audit.ts'
+import { appendAudit, appendAuditBatch, appendAuditInTransaction, type AuditInput } from './audit.ts'
 import { MAX_USER_ATTRIBUTES, normalizeUserAttributes, parseStoredAttributes } from './attributes.ts'
 import { newId, type Sealer } from './crypto.ts'
 import { retryTransaction, type Db, type Param } from './db.ts'
@@ -259,11 +259,18 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   let tenantCache: { at: number; value: TenantRecord } | undefined
   let signingKeyCache: { at: number; value: { record: PublicKeyRecord; privateKeyPem: string; privateKey: KeyObject } } | undefined
   let departmentsCache: { at: number; value: Department[] } | undefined
+  let attributeKeysCache: { at: number; value: string[] } | undefined
+  let attributeKeysVersion = 0
   let profileSnapshotCache: {
     at: number
     bindings: Binding[]
     specsById: Map<string, { version: number; spec: ProfileSpec }>
   } | undefined
+
+  function invalidateAttributeKeysCache(): void {
+    attributeKeysVersion += 1
+    attributeKeysCache = undefined
+  }
 
   function invalidateCache(): void {
     version += 1
@@ -271,6 +278,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     tenantCache = undefined
     signingKeyCache = undefined
     departmentsCache = undefined
+    invalidateAttributeKeysCache()
     profileSnapshotCache = undefined
   }
 
@@ -279,12 +287,24 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     tenantCache = undefined
   }
 
+  function invalidateTenantCacheIfStale(revision: number, kbRevision: number): void {
+    if (tenantCache === undefined) return
+    const cached = tenantCache.value
+    if (Number(cached.config_revision) < revision || (kbRevision > 0 && Number(cached.kb_revision) < kbRevision)) {
+      invalidateTenantCache()
+    }
+  }
+
   function cacheVersion(): number {
     return version
   }
 
   async function audit(input: AuditInput): Promise<void> {
     await appendAudit(db, tenantId, input)
+  }
+
+  async function auditBatch(inputs: readonly AuditInput[]): Promise<void> {
+    await appendAuditBatch(db, tenantId, inputs)
   }
 
   async function bumpRevision(inner: Db = db): Promise<void> {
@@ -579,10 +599,18 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       const found = await user(id)
       return found === undefined ? [] : [found]
     }
-    const params: Param[] = [tenantId, ...unique]
-    return (await db.all<UserRow>(
-      'SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND id IN (' + unique.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
-      params)).map(toUser)
+    const out: User[] = []
+    const BATCH_SIZE = 500
+    for (let offset = 0; offset < unique.length; offset += BATCH_SIZE) {
+      const slice = unique.slice(offset, offset + BATCH_SIZE)
+      const params: Param[] = [tenantId, ...slice]
+      const rows = await db.all<UserRow>(
+        'SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND id IN (' + slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
+        params,
+      )
+      for (const row of rows) out.push(toUser(row))
+    }
+    return out
   }
 
   async function recoverAdmin(id: string, targetRole?: 'admin' | 'sysadmin' | 'secadmin'): Promise<Role> {
@@ -706,8 +734,19 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     return link === undefined ? undefined : user(link.user_id)
   }
 
+  function escapeLike(value: string): string {
+    return value.replace(/[!%_]/g, char => '!' + char)
+  }
+
   async function userByAttribute(key: string, value: string): Promise<{ match?: User; ambiguous: boolean }> {
-    const matches = (await users()).filter(entry => Object.hasOwn(entry.attributes, key) && entry.attributes[key] === value)
+    const keyToken = JSON.stringify(key)
+    const valueToken = JSON.stringify(value)
+    const pattern = '%' + escapeLike(keyToken + ':' + valueToken) + '%'
+    const rows = await db.all<UserRow>(
+      "SELECT " + USER_COLUMNS + " FROM users WHERE tenant_id = $1 AND attributes <> '{}' AND attributes LIKE $2 ESCAPE '!'",
+      [tenantId, pattern],
+    )
+    const matches = rows.map(toUser).filter(entry => Object.hasOwn(entry.attributes, key) && entry.attributes[key] === value)
     if (matches.length === 0) return { ambiguous: false }
     if (matches.length > 1) return { ambiguous: true }
     return { match: matches[0], ambiguous: false }
@@ -722,11 +761,17 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   }
 
   async function attributeKeys(): Promise<string[]> {
+    const now = Date.now()
+    if (attributeKeysCache !== undefined && now - attributeKeysCache.at < CACHE_TTL_MS) return attributeKeysCache.value
+    const fetchedAttrVersion = attributeKeysVersion
+    const rows = await db.all<{ attributes: string | null }>("SELECT attributes FROM users WHERE tenant_id = $1 AND attributes <> '{}'", [tenantId])
     const keys = new Set<string>()
-    for (const entry of await users()) {
-      for (const key of Object.keys(entry.attributes)) keys.add(key)
+    for (const row of rows) {
+      for (const key of Object.keys(parseStoredAttributes(row.attributes))) keys.add(key)
     }
-    return [...keys].sort()
+    const sorted = [...keys].sort()
+    if (attributeKeysVersion === fetchedAttrVersion) attributeKeysCache = { at: now, value: sorted }
+    return sorted
   }
 
   async function linkIdentity(userId: string, provider: string, subject: string): Promise<void> {
@@ -744,6 +789,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     attributes?: Record<string, string>
     password?: { hash: string; mustChangePassword: boolean }
     canCreateKbSpace?: boolean
+    bumpRevision?: boolean
   }): Promise<User> {
     const id = newId('usr')
     const now = Date.now()
@@ -756,7 +802,8 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
         input.password?.mustChangePassword === true ? 1 : 0, input.canCreateKbSpace === true ? 1 : 0, now,
       ],
     )
-    await bumpRevision()
+    if (input.attributes !== undefined) invalidateAttributeKeysCache()
+    if (input.bumpRevision !== false) await bumpRevision()
     return (await user(id)) as User
   }
 
@@ -765,7 +812,11 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
    * directory owns the name, email and department; role, status and extended
    * attributes stay editable here.
    */
-  async function updateUser(id: string, patch: { role?: Role; status?: 'active' | 'disabled'; departmentId?: string | null; name?: string; email?: string; attributes?: Record<string, string>; canCreateKbSpace?: boolean }): Promise<User> {
+  async function updateUser(
+    id: string,
+    patch: { role?: Role; status?: 'active' | 'disabled'; departmentId?: string | null; name?: string; email?: string; attributes?: Record<string, string>; canCreateKbSpace?: boolean },
+    options?: { bumpRevision?: boolean },
+  ): Promise<User> {
     await db.transaction(async (tx) => {
       const row = await tx.get<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND id = $2', [tenantId, id])
       if (row === undefined) throw new HttpError(404, 'user_not_found')
@@ -793,7 +844,8 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
         nextCanCreateKbSpace ? 1 : 0, Date.now(), tenantId, id,
       ])
     })
-    await bumpRevision()
+    if (patch.attributes !== undefined) invalidateAttributeKeysCache()
+    if (options?.bumpRevision !== false) await bumpRevision()
     return (await user(id)) as User
   }
 
@@ -837,6 +889,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       changedKeys = diff
       await tx.run('UPDATE users SET attributes = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [JSON.stringify(next), Date.now(), tenantId, userId])
     })
+    if (changedKeys.length > 0) invalidateAttributeKeysCache()
     return changedKeys
   }
 
@@ -1141,7 +1194,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
   }
 
   return {
-    db, tenantId, invalidateCache, invalidateTenantCache, cacheVersion, audit, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
+    db, tenantId, invalidateCache, invalidateTenantCache, invalidateTenantCacheIfStale, cacheVersion, audit, auditBatch, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
     departments, createDepartment, departmentByPath, departmentPath, departmentChain,

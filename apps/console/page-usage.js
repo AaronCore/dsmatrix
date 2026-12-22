@@ -2,7 +2,7 @@
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
 import { compact, duration, full, percent, shareBar, shiftDay, yuan } from './format.js'
-import { badge, busy, button, empty, h, icon, orgDisplayName, pageHead, panel, select, table, tabs, timestampCell } from './ui.js'
+import { badge, busy, button, empty, h, icon, orgDisplayName, pageHead, panel, select, table, tableRow, tabs, timestampCell } from './ui.js'
 import { orgTreePopover } from './org-tree.js'
 
 const RANGES = [['1', t('今天')], ['7', t('7 天')], ['30', t('30 天')], ['90', t('90 天')]]
@@ -41,21 +41,26 @@ export async function render(ctx) {
     return
   }
   const { range, params } = usageQuery(ctx)
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [summary, users, departments, catalog] = await Promise.all([
-    api('GET', '/admin/api/usage/summary?' + params), api('GET', '/admin/api/users'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/catalog'),
+    api('GET', '/admin/api/usage/summary?' + params, undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts),
+    api('GET', '/admin/api/catalog', undefined, reqOpts),
   ])
   const people = new Map(users.map(user => [user.id, user]))
   const deptName = new Map(departments.map(dep => [dep.id, dep.name]))
   const modelName = new Map(catalog.models.map(model => [model.id, model.name]))
   const totals = summary.totals
+  const viewQuery = new URLSearchParams(ctx.query)
   const here = (changes) => {
-    const next = new URLSearchParams(ctx.query)
+    const next = new URLSearchParams(viewQuery)
     for (const [key, value] of Object.entries(changes)) { if (value === '' || value === null) next.delete(key); else next.set(key, value) }
     return '#/usage' + (next.toString() ? '?' + next : '')
   }
   const go = (changes) => { location.hash = here(changes) }
-  const measure = MEASURES[ctx.query.get('measure')] ? ctx.query.get('measure') : 'cost'
-  const breakdown = ['user', 'department', 'model', 'client'].includes(ctx.query.get('by')) ? ctx.query.get('by') : 'user'
+  let measure = MEASURES[viewQuery.get('measure')] ? viewQuery.get('measure') : 'cost'
+  let breakdown = ['user', 'department', 'model', 'client'].includes(viewQuery.get('by')) ? viewQuery.get('by') : 'user'
   const filtered = ['user', 'department', 'model', 'status'].some(key => params.has(key))
 
   const orgFilterValue = ctx.query.get('user')
@@ -64,8 +69,10 @@ export async function render(ctx) {
       ? { type: 'department', id: ctx.query.get('department') }
       : { type: 'tenant', id: '' }
 
+  const rangeLinks = RANGES.map(([value, label]) => h('a', { href: here({ range: value }), class: value === range ? 'active' : null, 'aria-current': value === range ? 'true' : null }, label))
+  const clearLink = filtered ? h('a', { class: 'btn ghost small', href: here({ user: '', department: '', model: '', status: '' }) }, icon('x'), t('清除筛选')) : null
   const filters = h('div', { class: 'filters' },
-    h('div', { class: 'segmented', role: 'group', 'aria-label': t('时间范围') }, RANGES.map(([value, label]) => h('a', { href: here({ range: value }), class: value === range ? 'active' : null, 'aria-current': value === range ? 'true' : null }, label))),
+    h('div', { class: 'segmented', role: 'group', 'aria-label': t('时间范围') }, rangeLinks),
     orgTreePopover({
       orgName: orgDisplayName(ctx.me.organization.name),
       departments,
@@ -78,7 +85,7 @@ export async function render(ctx) {
       },
     }),
     select([['', t('全部模型')], ...[...new Set([...catalog.models.map(model => model.id), ...summary.byModel.map(row => row.key)])].filter(Boolean).map(id => [id, modelName.get(id) ?? id])], ctx.query.get('model') ?? '', (value) => go({ model: value }), t('模型')),
-    filtered && h('a', { class: 'btn ghost small', href: here({ user: '', department: '', model: '', status: '' }) }, icon('x'), t('清除筛选')),
+    clearLink,
     h('span', { class: 'spacer' }),
     h('span', { class: 'faint' }, summary.from === summary.to ? summary.to : summary.from + ' — ' + summary.to))
 
@@ -89,15 +96,85 @@ export async function render(ctx) {
     kpi(t('费用'), yuan(totals.costMicros), totals.unpriced > 0 ? tf('{n} 次请求使用了未定价模型', { n: full(totals.unpriced) }) : t('按模型库单价估算'), totals.unpriced > 0 ? 'warn' : ''),
     kpi(t('活跃成员'), full(totals.people), totals.refused > 0 ? tf('被拦截 {n} 次', { n: full(totals.refused) }) : t('无拦截请求')))
 
-  const breakdownRows = { user: summary.byUser, department: summary.byDepartment, model: summary.byModel, client: summary.byClient }[breakdown]
-  const nameOf = (row) => {
-    if (breakdown === 'user') return h('a', { href: '#/members/' + row.key }, people.get(row.key)?.name ?? row.key)
-    if (breakdown === 'department') return row.key === null ? h('span', { class: 'faint' }, t('未分配部门')) : h('a', { href: here({ department: row.key }) }, deptName.get(row.key) ?? row.key)
-    if (breakdown === 'model') return h('a', { href: here({ model: row.key }) }, h('div', { class: 'cell-title' }, modelName.get(row.key) ?? row.key), modelName.has(row.key) && h('div', { class: 'cell-sub mono' }, row.key))
-    return row.key === null ? h('span', { class: 'faint' }, t('未知')) : row.key
+  const chartHost = h('div')
+  const breakdownTableHost = h('div')
+  const breakdownTabItems = [
+    { id: 'user', label: t('按成员') },
+    { id: 'department', label: t('按部门') },
+    { id: 'model', label: t('按模型') },
+    { id: 'client', label: t('按客户端') },
+  ]
+  const measureEntries = Object.entries(MEASURES)
+  const measureLinks = measureEntries.map(([value, label]) => h('a', { href: here({ measure: value }), class: value === measure ? 'active' : null }, label))
+  const breakdownTabsNav = tabs(breakdownTabItems.map(item => ({ ...item, href: here({ by: item.id }) })), breakdown)
+  const breakdownTabLinks = [...breakdownTabsNav.querySelectorAll('a')]
+
+  const drawTrendAndBreakdown = () => {
+    chartHost.replaceChildren(trendChart(summary, measure))
+    const breakdownRows = { user: summary.byUser, department: summary.byDepartment, model: summary.byModel, client: summary.byClient }[breakdown]
+    const nameOf = (row) => {
+      if (breakdown === 'user') return h('a', { href: '#/members/' + row.key }, people.get(row.key)?.name ?? row.key)
+      if (breakdown === 'department') return row.key === null ? h('span', { class: 'faint' }, t('未分配部门')) : h('a', { href: here({ department: row.key }) }, deptName.get(row.key) ?? row.key)
+      if (breakdown === 'model') return h('a', { href: here({ model: row.key }) }, h('div', { class: 'cell-title' }, modelName.get(row.key) ?? row.key), modelName.has(row.key) && h('div', { class: 'cell-sub mono' }, row.key))
+      return row.key === null ? h('span', { class: 'faint' }, t('未知')) : row.key
+    }
+    const shareBase = measure === 'cost' ? totals.costMicros : measure === 'tokens' ? totals.tokens : totals.requests
+    const shareOf = (row) => (measure === 'cost' ? row.costMicros : measure === 'tokens' ? row.tokens : row.requests)
+    breakdownTableHost.replaceChildren(table([
+      { label: { user: t('成员'), department: t('部门'), model: t('模型'), client: t('客户端') }[breakdown], cell: nameOf },
+      { label: t('请求'), className: 'num', cell: row => full(row.requests) },
+      { label: 'Token', className: 'num', cell: row => compact(row.tokens) },
+      { label: t('费用'), className: 'num', cell: row => yuan(row.costMicros) },
+      { label: t('失败 / 拦截'), className: 'num', cell: row => (row.errors + row.refused > 0 ? h('span', { class: 'bad-text' }, full(row.errors) + ' / ' + full(row.refused)) : h('span', { class: 'faint' }, '0 / 0')) },
+      { label: tf('占比（{m}）', { m: MEASURES[measure] }), cell: row => shareBar(shareOf(row), shareBase, percent(shareOf(row), shareBase)) },
+    ], breakdownRows.slice(0, 20)))
   }
-  const shareBase = measure === 'cost' ? totals.costMicros : measure === 'tokens' ? totals.tokens : totals.requests
-  const shareOf = (row) => (measure === 'cost' ? row.costMicros : measure === 'tokens' ? row.tokens : row.requests)
+
+  const syncViewLinks = () => {
+    RANGES.forEach(([value], idx) => rangeLinks[idx]?.setAttribute('href', here({ range: value })))
+    clearLink?.setAttribute('href', here({ user: '', department: '', model: '', status: '' }))
+    measureEntries.forEach(([value], idx) => {
+      const link = measureLinks[idx]
+      if (!link) return
+      link.setAttribute('href', here({ measure: value }))
+      link.classList.toggle('active', value === measure)
+    })
+    breakdownTabItems.forEach((item, idx) => {
+      const link = breakdownTabLinks[idx]
+      if (!link) return
+      link.setAttribute('href', here({ by: item.id }))
+      const active = item.id === breakdown
+      link.classList.toggle('active', active)
+      if (active) link.setAttribute('aria-current', 'page')
+      else link.removeAttribute('aria-current')
+    })
+  }
+
+  measureEntries.forEach(([value], idx) => {
+    measureLinks[idx]?.addEventListener('click', (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+      event.preventDefault()
+      if (measure === value) return
+      measure = value
+      viewQuery.set('measure', value)
+      syncViewLinks()
+      drawTrendAndBreakdown()
+      ctx.replaceHash(here({}))
+    })
+  })
+  breakdownTabItems.forEach((item, idx) => {
+    breakdownTabLinks[idx]?.addEventListener('click', (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+      event.preventDefault()
+      if (breakdown === item.id) return
+      breakdown = item.id
+      viewQuery.set('by', item.id)
+      syncViewLinks()
+      drawTrendAndBreakdown()
+      ctx.replaceHash(here({}))
+    })
+  })
+  drawTrendAndBreakdown()
 
   ctx.render([{ label: t('用量与额度') }], [
     pageHead({
@@ -109,36 +186,24 @@ export async function render(ctx) {
     totals.requests === 0
       ? [
         panel({ body: empty({ iconName: 'chart', title: t('暂无请求记录'), text: t('调整时间范围或筛选条件') }) }),
-        filtered ? await requestsPanel(ctx, params, people, modelName) : null,
+        filtered ? await requestsPanel(ctx, params, people, modelName, here) : null,
       ].filter(Boolean)
       : [
         kpis,
         panel({
           title: t('趋势'),
-          actions: [h('div', { class: 'segmented small', role: 'group', 'aria-label': t('指标') }, Object.entries(MEASURES).map(([value, label]) => h('a', { href: here({ measure: value }), class: value === measure ? 'active' : null }, label)))],
-          body: trendChart(summary, measure),
+          actions: [h('div', { class: 'segmented small', role: 'group', 'aria-label': t('指标') }, measureLinks)],
+          body: chartHost,
         }),
         panel({
           title: t('分布'),
           flush: true,
           body: [
-            h('div', { class: 'toolbar' }, tabs([
-              { id: 'user', label: t('按成员'), href: here({ by: 'user' }) },
-              { id: 'department', label: t('按部门'), href: here({ by: 'department' }) },
-              { id: 'model', label: t('按模型'), href: here({ by: 'model' }) },
-              { id: 'client', label: t('按客户端'), href: here({ by: 'client' }) },
-            ], breakdown)),
-            table([
-              { label: { user: t('成员'), department: t('部门'), model: t('模型'), client: t('客户端') }[breakdown], cell: nameOf },
-              { label: t('请求'), className: 'num', cell: row => full(row.requests) },
-              { label: 'Token', className: 'num', cell: row => compact(row.tokens) },
-              { label: t('费用'), className: 'num', cell: row => yuan(row.costMicros) },
-              { label: t('失败 / 拦截'), className: 'num', cell: row => (row.errors + row.refused > 0 ? h('span', { class: 'bad-text' }, full(row.errors) + ' / ' + full(row.refused)) : h('span', { class: 'faint' }, '0 / 0')) },
-              { label: tf('占比（{m}）', { m: MEASURES[measure] }), cell: row => shareBar(shareOf(row), shareBase, percent(shareOf(row), shareBase)) },
-            ], breakdownRows.slice(0, 20)),
+            h('div', { class: 'toolbar' }, breakdownTabsNav),
+            breakdownTableHost,
           ],
         }),
-        await requestsPanel(ctx, params, people, modelName),
+        await requestsPanel(ctx, params, people, modelName, here),
       ],
   ])
 }
@@ -180,14 +245,8 @@ const ERROR_TEXT = {
   stream_interrupted: t('响应流中断'),
 }
 
-function detailHash(ctx, basePath, changes) {
-  const next = new URLSearchParams(ctx.query)
-  for (const [key, value] of Object.entries(changes)) { if (value === '' || value === null) next.delete(key); else next.set(key, value) }
-  return basePath + (next.toString() ? '?' + next : '')
-}
-
-function detailFilterControls(ctx, people, basePath, statusOptions, status) {
-  const go = (changes) => { location.hash = detailHash(ctx, basePath, changes) }
+function detailFilterControls(ctx, people, here, statusOptions, status) {
+  const go = (changes) => { location.hash = here(changes) }
   return [
     select(statusOptions, status, value => go({ status: value }), t('状态')),
     select([['', t('全部成员')], ...[...people.values()].map(user => [user.id, user.name])], ctx.query.get('user') ?? '', value => {
@@ -198,11 +257,12 @@ function detailFilterControls(ctx, people, basePath, statusOptions, status) {
   ]
 }
 
-async function requestsPanel(ctx, params, people, modelName) {
+async function requestsPanel(ctx, params, people, modelName, here) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const status = MODEL_USAGE_STATUS_FILTERS.some(([value]) => value === ctx.query.get('status')) ? ctx.query.get('status') ?? '' : ''
   const query = new URLSearchParams(params)
   query.set('limit', '12')
-  const rows = await api('GET', '/admin/api/usage/requests?' + query)
+  const rows = await api('GET', '/admin/api/usage/requests?' + query, undefined, reqOpts)
   const host = h('div')
   const result = h('span', { class: 'result' })
   const columns = [
@@ -222,22 +282,37 @@ async function requestsPanel(ctx, params, people, modelName) {
         detail && h('div', { class: 'cell-sub' }, detail))
     } },
   ]
+  let tbody = null
+  const moreWrap = h('div', { class: 'panel-more' })
   let cursor = rows.at(-1) === undefined ? '' : rows.at(-1).started_at + ':' + rows.at(-1).id
   const more = button(t('加载更多'), { kind: 'small', onclick: () => busy(more, async () => {
-    const next = await api('GET', '/admin/api/usage/requests?' + query + '&cursor=' + encodeURIComponent(cursor))
+    const next = await api('GET', '/admin/api/usage/requests?' + query + '&cursor=' + encodeURIComponent(cursor), undefined, reqOpts)
     rows.push(...next)
     cursor = rows.at(-1) === undefined ? '' : rows.at(-1).started_at + ':' + rows.at(-1).id
-    draw(next.length === 12)
+    if (tbody && next.length > 0) {
+      const frag = document.createDocumentFragment()
+      for (const row of next) frag.append(tableRow(columns, row))
+      tbody.append(frag)
+      result.textContent = tf('{n} 条', { n: rows.length })
+      moreWrap.classList.toggle('hidden', next.length !== 12)
+    } else if (tbody) {
+      moreWrap.classList.toggle('hidden', next.length !== 12)
+    } else {
+      draw(next.length === 12)
+    }
   }) })
+  moreWrap.append(more)
   const draw = (hasMore) => {
     result.textContent = tf('{n} 条', { n: rows.length })
-    host.replaceChildren(...[table(columns, rows, { emptyState: empty({ iconName: 'check', title: t('没有符合条件的请求') }) }), hasMore && h('div', { class: 'panel-more' }, more)].filter(Boolean))
+    host.replaceChildren(...[table(columns, rows, { emptyState: empty({ iconName: 'check', title: t('没有符合条件的请求') }) }), moreWrap].filter(Boolean))
+    tbody = host.querySelector('tbody')
+    moreWrap.classList.toggle('hidden', !hasMore)
   }
   draw(rows.length === 12)
   return panel({
     title: t('请求明细'),
     flush: true,
-    body: [h('div', { class: 'toolbar' }, ...detailFilterControls(ctx, people, '#/usage', MODEL_USAGE_STATUS_FILTERS, status), h('span', { class: 'spacer' }), result), host],
+    body: [h('div', { class: 'toolbar' }, ...detailFilterControls(ctx, people, here, MODEL_USAGE_STATUS_FILTERS, status), h('span', { class: 'spacer' }), result), host],
   })
 }
 
@@ -274,20 +349,25 @@ export async function renderMcp(ctx) {
     return
   }
   const { range, params } = mcpUsageQuery(ctx)
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [summary, users, departments, mcps] = await Promise.all([
-    api('GET', '/admin/api/usage/mcp/summary?' + params), api('GET', '/admin/api/users'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/mcps'),
+    api('GET', '/admin/api/usage/mcp/summary?' + params, undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts),
+    api('GET', '/admin/api/mcps', undefined, reqOpts),
   ])
   const people = new Map(users.map(user => [user.id, user]))
   const deptName = new Map(departments.map(dep => [dep.id, dep.name]))
   const mcpTitle = new Map(mcps.map(item => [item.id, item.title]))
   const totals = summary.totals
+  const viewQuery = new URLSearchParams(ctx.query)
   const here = (changes) => {
-    const next = new URLSearchParams(ctx.query)
+    const next = new URLSearchParams(viewQuery)
     for (const [key, value] of Object.entries(changes)) { if (value === '' || value === null) next.delete(key); else next.set(key, value) }
     return '#/usage/mcp' + (next.toString() ? '?' + next : '')
   }
   const go = (changes) => { location.hash = here(changes) }
-  const breakdown = ['mcp', 'tool', 'user', 'department'].includes(ctx.query.get('by')) ? ctx.query.get('by') : 'mcp'
+  let breakdown = ['mcp', 'tool', 'user', 'department'].includes(viewQuery.get('by')) ? viewQuery.get('by') : 'mcp'
   const filtered = ['user', 'department', 'mcp', 'status'].some(key => params.has(key))
   const orgFilterValue = ctx.query.get('user')
     ? { type: 'user', id: ctx.query.get('user') }
@@ -295,8 +375,10 @@ export async function renderMcp(ctx) {
       ? { type: 'department', id: ctx.query.get('department') }
       : { type: 'tenant', id: '' }
 
+  const rangeLinks = RANGES.map(([value, label]) => h('a', { href: here({ range: value }), class: value === range ? 'active' : null, 'aria-current': value === range ? 'true' : null }, label))
+  const clearLink = filtered ? h('a', { class: 'btn ghost small', href: here({ user: '', department: '', mcp: '', status: '' }) }, icon('x'), t('清除筛选')) : null
   const filters = h('div', { class: 'filters' },
-    h('div', { class: 'segmented', role: 'group', 'aria-label': t('时间范围') }, RANGES.map(([value, label]) => h('a', { href: here({ range: value }), class: value === range ? 'active' : null, 'aria-current': value === range ? 'true' : null }, label))),
+    h('div', { class: 'segmented', role: 'group', 'aria-label': t('时间范围') }, rangeLinks),
     orgTreePopover({
       orgName: orgDisplayName(ctx.me.organization.name),
       departments,
@@ -309,7 +391,7 @@ export async function renderMcp(ctx) {
       },
     }),
     select([['', t('全部 MCP')], ...[...new Set([...mcps.map(item => item.id), ...summary.byMcp.map(row => row.key)])].filter(Boolean).map(id => [id, mcpTitle.get(id) ?? id])], ctx.query.get('mcp') ?? '', (value) => go({ mcp: value }), 'MCP'),
-    filtered && h('a', { class: 'btn ghost small', href: here({ user: '', department: '', mcp: '', status: '' }) }, icon('x'), t('清除筛选')),
+    clearLink,
     h('span', { class: 'spacer' }),
     h('span', { class: 'faint' }, summary.from === summary.to ? summary.to : summary.from + ' — ' + summary.to))
 
@@ -320,13 +402,57 @@ export async function renderMcp(ctx) {
     kpi(t('活跃成员'), full(totals.people), totals.ok > 0 ? tf('成功 {n} 次', { n: full(totals.ok) }) : t('暂无成功调用')),
     kpi(t('失败 / 拦截'), full(totals.errors) + ' / ' + full(totals.refused), totals.refused > 0 ? tf('含限额或权限拦截 {n} 次', { n: full(totals.refused) }) : t('无失败或拦截'), totals.errors + totals.refused > 0 ? 'warn' : ''))
 
-  const breakdownRows = { mcp: summary.byMcp, tool: summary.byTool, user: summary.byUser, department: summary.byDepartment }[breakdown]
-  const nameOf = (row) => {
-    if (breakdown === 'mcp') return h('a', { href: here({ mcp: row.key }) }, h('div', { class: 'cell-title' }, mcpTitle.get(row.key) ?? row.key), mcpTitle.has(row.key) && h('div', { class: 'cell-sub mono' }, row.key))
-    if (breakdown === 'tool') return h('div', {}, h('div', { class: 'cell-title mono' }, row.toolName), h('div', { class: 'cell-sub' }, mcpTitle.get(row.mcpId) ?? row.mcpId))
-    if (breakdown === 'user') return h('a', { href: '#/members/' + row.key }, people.get(row.key)?.name ?? row.key)
-    return row.key === null ? h('span', { class: 'faint' }, t('未分配部门')) : h('a', { href: here({ department: row.key }) }, deptName.get(row.key) ?? row.key)
+  const breakdownTableHost = h('div')
+  const breakdownTabItems = [
+    { id: 'mcp', label: t('按 MCP') },
+    { id: 'tool', label: t('按工具') },
+    { id: 'user', label: t('按成员') },
+    { id: 'department', label: t('按部门') },
+  ]
+  const breakdownTabsNav = tabs(breakdownTabItems.map(item => ({ ...item, href: here({ by: item.id }) })), breakdown)
+  const breakdownTabLinks = [...breakdownTabsNav.querySelectorAll('a')]
+
+  const drawBreakdown = () => {
+    const breakdownRows = { mcp: summary.byMcp, tool: summary.byTool, user: summary.byUser, department: summary.byDepartment }[breakdown]
+    const nameOf = (row) => {
+      if (breakdown === 'mcp') return h('a', { href: here({ mcp: row.key }) }, h('div', { class: 'cell-title' }, mcpTitle.get(row.key) ?? row.key), mcpTitle.has(row.key) && h('div', { class: 'cell-sub mono' }, row.key))
+      if (breakdown === 'tool') return h('div', {}, h('div', { class: 'cell-title mono' }, row.toolName), h('div', { class: 'cell-sub' }, mcpTitle.get(row.mcpId) ?? row.mcpId))
+      if (breakdown === 'user') return h('a', { href: '#/members/' + row.key }, people.get(row.key)?.name ?? row.key)
+      return row.key === null ? h('span', { class: 'faint' }, t('未分配部门')) : h('a', { href: here({ department: row.key }) }, deptName.get(row.key) ?? row.key)
+    }
+    breakdownTableHost.replaceChildren(table([
+      { label: { mcp: 'MCP', tool: t('工具'), user: t('成员'), department: t('部门') }[breakdown], cell: nameOf },
+      { label: t('调用次数'), className: 'num', cell: row => full(row.calls) },
+      { label: t('成功率'), className: 'num', cell: row => percent(row.ok, row.calls) },
+      { label: t('失败 / 拦截'), className: 'num', cell: row => (row.errors + row.refused > 0 ? h('span', { class: 'bad-text' }, full(row.errors) + ' / ' + full(row.refused)) : h('span', { class: 'faint' }, '0 / 0')) },
+      { label: t('平均耗时'), className: 'num', cell: row => duration(row.avgDurationMs) },
+      { label: t('占比'), cell: row => shareBar(row.calls, totals.calls, percent(row.calls, totals.calls)) },
+    ], breakdownRows.slice(0, 20)))
   }
+
+  breakdownTabItems.forEach((item, idx) => {
+    breakdownTabLinks[idx]?.addEventListener('click', (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+      event.preventDefault()
+      if (breakdown === item.id) return
+      breakdown = item.id
+      viewQuery.set('by', item.id)
+      RANGES.forEach(([value], rIdx) => rangeLinks[rIdx]?.setAttribute('href', here({ range: value })))
+      clearLink?.setAttribute('href', here({ user: '', department: '', mcp: '', status: '' }))
+      breakdownTabItems.forEach((entry, tIdx) => {
+        const link = breakdownTabLinks[tIdx]
+        if (!link) return
+        link.setAttribute('href', here({ by: entry.id }))
+        const active = entry.id === breakdown
+        link.classList.toggle('active', active)
+        if (active) link.setAttribute('aria-current', 'page')
+        else link.removeAttribute('aria-current')
+      })
+      drawBreakdown()
+      ctx.replaceHash(here({}))
+    })
+  })
+  drawBreakdown()
 
   ctx.render([{ label: t('用量与额度') }], [
     pageHead({
@@ -343,7 +469,7 @@ export async function renderMcp(ctx) {
           text: filtered ? t('调整时间范围或筛选条件') : t('在「MCP 库」中为远程 MCP 开启服务端代理后，工具调用记录将显示在此'),
           action: filtered ? null : h('a', { class: 'btn', href: '#/mcps' }, t('前往 MCP 库')),
         }) }),
-        filtered ? await mcpRequestsPanel(ctx, params, people, mcpTitle) : null,
+        filtered ? await mcpRequestsPanel(ctx, params, people, mcpTitle, here) : null,
       ].filter(Boolean)
       : [
         kpis,
@@ -352,23 +478,11 @@ export async function renderMcp(ctx) {
           title: t('分布'),
           flush: true,
           body: [
-            h('div', { class: 'toolbar' }, tabs([
-              { id: 'mcp', label: t('按 MCP'), href: here({ by: 'mcp' }) },
-              { id: 'tool', label: t('按工具'), href: here({ by: 'tool' }) },
-              { id: 'user', label: t('按成员'), href: here({ by: 'user' }) },
-              { id: 'department', label: t('按部门'), href: here({ by: 'department' }) },
-            ], breakdown)),
-            table([
-              { label: { mcp: 'MCP', tool: t('工具'), user: t('成员'), department: t('部门') }[breakdown], cell: nameOf },
-              { label: t('调用次数'), className: 'num', cell: row => full(row.calls) },
-              { label: t('成功率'), className: 'num', cell: row => percent(row.ok, row.calls) },
-              { label: t('失败 / 拦截'), className: 'num', cell: row => (row.errors + row.refused > 0 ? h('span', { class: 'bad-text' }, full(row.errors) + ' / ' + full(row.refused)) : h('span', { class: 'faint' }, '0 / 0')) },
-              { label: t('平均耗时'), className: 'num', cell: row => duration(row.avgDurationMs) },
-              { label: t('占比'), cell: row => shareBar(row.calls, totals.calls, percent(row.calls, totals.calls)) },
-            ], breakdownRows.slice(0, 20)),
+            h('div', { class: 'toolbar' }, breakdownTabsNav),
+            breakdownTableHost,
           ],
         }),
-        await mcpRequestsPanel(ctx, params, people, mcpTitle),
+        await mcpRequestsPanel(ctx, params, people, mcpTitle, here),
       ],
   ])
 }
@@ -392,11 +506,12 @@ function mcpTrendChart(summary) {
     h('div', { class: 'chart-axis' }, ticks.map(day => h('span', {}, day.slice(5)))))
 }
 
-async function mcpRequestsPanel(ctx, params, people, mcpTitle) {
+async function mcpRequestsPanel(ctx, params, people, mcpTitle, here) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const status = MCP_USAGE_STATUS_FILTERS.some(([value]) => value === ctx.query.get('status')) ? ctx.query.get('status') ?? '' : ''
   const query = new URLSearchParams(params)
   query.set('limit', '12')
-  const rows = await api('GET', '/admin/api/usage/mcp/requests?' + query)
+  const rows = await api('GET', '/admin/api/usage/mcp/requests?' + query, undefined, reqOpts)
   const host = h('div')
   const result = h('span', { class: 'result' })
   const columns = [
@@ -413,21 +528,36 @@ async function mcpRequestsPanel(ctx, params, people, mcpTitle) {
       return h('div', {}, badge(meta.label, meta.tone), detail && h('div', { class: 'cell-sub' }, detail))
     } },
   ]
+  let tbody = null
+  const moreWrap = h('div', { class: 'panel-more' })
   let cursor = rows.at(-1) === undefined ? '' : rows.at(-1).started_at + ':' + rows.at(-1).id
   const more = button(t('加载更多'), { kind: 'small', onclick: () => busy(more, async () => {
-    const next = await api('GET', '/admin/api/usage/mcp/requests?' + query + '&cursor=' + encodeURIComponent(cursor))
+    const next = await api('GET', '/admin/api/usage/mcp/requests?' + query + '&cursor=' + encodeURIComponent(cursor), undefined, reqOpts)
     rows.push(...next)
     cursor = rows.at(-1) === undefined ? '' : rows.at(-1).started_at + ':' + rows.at(-1).id
-    draw(next.length === 12)
+    if (tbody && next.length > 0) {
+      const frag = document.createDocumentFragment()
+      for (const row of next) frag.append(tableRow(columns, row))
+      tbody.append(frag)
+      result.textContent = tf('{n} 条', { n: rows.length })
+      moreWrap.classList.toggle('hidden', next.length !== 12)
+    } else if (tbody) {
+      moreWrap.classList.toggle('hidden', next.length !== 12)
+    } else {
+      draw(next.length === 12)
+    }
   }) })
+  moreWrap.append(more)
   const draw = (hasMore) => {
     result.textContent = tf('{n} 条', { n: rows.length })
-    host.replaceChildren(...[table(columns, rows, { emptyState: empty({ iconName: 'check', title: t('没有符合条件的调用') }) }), hasMore && h('div', { class: 'panel-more' }, more)].filter(Boolean))
+    host.replaceChildren(...[table(columns, rows, { emptyState: empty({ iconName: 'check', title: t('没有符合条件的调用') }) }), moreWrap].filter(Boolean))
+    tbody = host.querySelector('tbody')
+    moreWrap.classList.toggle('hidden', !hasMore)
   }
   draw(rows.length === 12)
   return panel({
     title: t('调用明细'),
     flush: true,
-    body: [h('div', { class: 'toolbar' }, ...detailFilterControls(ctx, people, '#/usage/mcp', MCP_USAGE_STATUS_FILTERS, status), h('span', { class: 'spacer' }), result), host],
+    body: [h('div', { class: 'toolbar' }, ...detailFilterControls(ctx, people, here, MCP_USAGE_STATUS_FILTERS, status), h('span', { class: 'spacer' }), result), host],
   })
 }

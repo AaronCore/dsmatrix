@@ -350,7 +350,10 @@ try {
   const device = (await admin('GET', '/admin/api/devices')).body.find(row => row.id === session.deviceId())
   assert.deepEqual([device.applied_revision, device.applied_result, device.applied_problems[0]], [state.revision, 'partial', 'could not install dsh-im@1.2.3'])
   assert.deepEqual(device.profiles, [{ id: company.id, name: 'Company', version: 1 }, { id: financeProfile.id, name: 'Finance', version: 1 }], 'FIX-032: devices endpoint includes active profile versions')
-  await session.sendAudit([{ at: new Date().toISOString(), action: 'tool.denied', target: 'bash' }])
+  await session.sendAudit([
+    { at: new Date().toISOString(), action: 'tool.denied', target: 'bash' },
+    { at: new Date().toISOString(), action: 'tool.batch-check', target: 'second-event' },
+  ])
   console.log('✓ status reports and client audit events reach the console')
 
   // ---- change, rollback ----
@@ -501,6 +504,84 @@ try {
     console.log('✓ steady device watches reuse the computed fingerprint and wake when a gateway key changes without a revision bump')
   }
 
+  // ---- partial prefetched expected() reloads person and watch ignores unrelated revision bumps ----
+  {
+    const { revision } = await session.fetchDesiredState()
+    const db = app.store.db
+    const deviceRow = await db.get(
+      'SELECT id, user_id, protocol FROM devices WHERE tenant_id = $1 AND id = $2',
+      [app.store.tenantId, session.deviceId()],
+    )
+    assert.ok(deviceRow)
+    const keyRow = await db.get(
+      'SELECT created_at FROM device_keys WHERE tenant_id = $1 AND device_id = $2',
+      [app.store.tenantId, deviceRow.id],
+    )
+    const kbRow = await db.get(
+      'SELECT created_at, token_hash FROM kb_device_tokens WHERE tenant_id = $1 AND device_id = $2',
+      [app.store.tenantId, deviceRow.id],
+    )
+    const skillRow = await db.get(
+      'SELECT created_at, token_hash FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2',
+      [app.store.tenantId, deviceRow.id],
+    )
+    const fullExpected = await app.composer.expected([{
+      id: deviceRow.id,
+      user_id: deviceRow.user_id,
+      protocol: deviceRow.protocol,
+    }])
+    const partialExpected = await app.composer.expected([{
+      id: deviceRow.id,
+      user_id: deviceRow.user_id,
+      protocol: deviceRow.protocol,
+      prefetched: {
+        keyCreatedAt: keyRow?.created_at ?? null,
+        kbToken: kbRow === undefined ? undefined : { created_at: kbRow.created_at, token_hash: kbRow.token_hash },
+        skillToken: skillRow === undefined ? undefined : { created_at: skillRow.created_at, token_hash: skillRow.token_hash },
+      },
+    }])
+    assert.ok(fullExpected.get(deviceRow.id))
+    assert.equal(partialExpected.get(deviceRow.id), fullExpected.get(deviceRow.id), 'partial prefetched without person must still reload person and compute identical fingerprint')
+
+    const keyParams = [app.store.tenantId, deviceRow.id]
+    const rotateKey = 'UPDATE device_keys SET created_at = $1 WHERE tenant_id = $2 AND device_id = $3'
+    const { promise: initialPoll, resolve: reachedInitialPoll } = Promise.withResolvers()
+    const { promise: bumpedSteadyPoll, resolve: reachedBumpedSteadyPoll } = Promise.withResolvers()
+    const get = db.get
+    let bumpedRevision = -1
+    let bumpedPolls = 0
+    let sawInitial = false
+    db.get = async (...args) => {
+      const row = await get(...args)
+      if (args[0].includes('AS device_status')) {
+        if (!sawInitial) {
+          sawInitial = true
+          reachedInitialPoll()
+        } else if (bumpedRevision > 0 && row?.revision === bumpedRevision && ++bumpedPolls === 2) {
+          reachedBumpedSteadyPoll()
+        }
+      }
+      return row
+    }
+    const timeout = new Promise((_, reject) => {
+      setTimeout(() => reject(new Error('watch after unrelated bump timed out')), 15_000).unref()
+    })
+    try {
+      const watch = session.watch(revision)
+      await Promise.race([initialPoll, timeout, watch.then(() => assert.fail('unchanged watch must not wake before bump'))])
+      await app.store.bumpRevision()
+      bumpedRevision = (await app.store.tenant()).config_revision
+      assert.equal(bumpedRevision, revision + 1)
+      await Promise.race([bumpedSteadyPoll, timeout, watch.then(() => assert.fail('unrelated revision bump must not wake watch with changed:true'))])
+      await db.run(rotateKey, [keyRow.created_at + 1, ...keyParams])
+      assert.deepEqual(await Promise.race([watch, timeout]), { revision: bumpedRevision, changed: true })
+    } finally {
+      db.get = get
+      await db.run(rotateKey, [keyRow.created_at, ...keyParams])
+    }
+    console.log('✓ partial prefetched expected() reloads person and watch stays quiet across unrelated revision bumps')
+  }
+
   // ---- console writes come from the console's own pages ----
   const forged = await fetch(base + '/admin/api/users', { method: 'POST', headers: { cookie: consoleCookie, origin: 'https://evil.example', 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Mallory' }) })
   assert.equal(forged.status, 403, 'a write sent by another site is refused')
@@ -600,6 +681,7 @@ try {
   assert.equal(verified.ok, true)
   assert.equal((await verifyAudit(app.store.db, app.store.tenantId)).ok, true, 'concurrent batched audit writes preserve hash chain')
   const actions = (await admin('GET', '/admin/api/audit?limit=1000')).body.map(event => event.action)
+  assert.ok(actions.includes('client.tool.batch-check'), 'batched client audit event persisted')
   for (const action of ['users.imported', 'login.succeeded', 'device.enrolled', 'gateway.key.issued', 'desired-state.served', 'desired-state.partial', 'client.tool.denied', 'profile.rolled-back', 'login.refused', 'device.revoked', 'gateway.key.revoked']) {
     assert.ok(actions.includes(action), 'audited: ' + action)
   }
@@ -2143,5 +2225,63 @@ if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
     if (backendApp) await backendApp.close()
     else if (tlsDb) await tlsDb.close()
     rmSync(tlsWork, { recursive: true, force: true })
+  }
+}
+
+// ---- malformed URI/Cookie handling & multi-batch verifyAudit (>1,000 events) ----
+{
+  const edgeWork = mkdtempSync(join(tmpdir(), 'dsmatrix-edge-audit-'))
+  const edgeDb = await openDb('sqlite:' + join(edgeWork, 'edge.sqlite'))
+  const edgeCfg = loadConfig({
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'e'.repeat(48),
+    DATABASE_URL: 'sqlite:' + join(edgeWork, 'edge.sqlite'),
+    PORT: '0',
+    HOST: '127.0.0.1',
+    DSMATRIX_BOOTSTRAP_TOKEN: 'boot-edge-audit',
+    DSMATRIX_GATEWAY: 'none',
+    DSMATRIX_DEV_LOGIN: '1',
+  })
+  const edgeApp = await createApp({ config: edgeCfg, db: edgeDb })
+  try {
+    const edgeBase = await edgeApp.listen()
+    const badPath = await fetch(edgeBase + '/admin/api/users/%ZZ', { method: 'PATCH' })
+    assert.equal(badPath.status, 400, 'malformed percent-encoding in route path must return 400')
+    const { request: rawHttpRequest } = await import('node:http')
+    const edgePort = Number(new URL(edgeBase).port)
+    for (const rawTarget of ['///evil.com/healthz', '/\\evil.com/healthz']) {
+      const status = await new Promise((resolve, reject) => {
+        const req = rawHttpRequest({ host: '127.0.0.1', port: edgePort, path: rawTarget, method: 'GET' }, (res) => {
+          res.resume()
+          resolve(res.statusCode)
+        })
+        req.on('error', reject)
+        req.end()
+      })
+      assert.equal(status, 400, `malformed leading slash target ${rawTarget} must return 400`)
+    }
+    const badCookie = await fetch(edgeBase + '/admin/api/me', { headers: { cookie: 'bad=%ZZ' } })
+    assert.equal(badCookie.status, 401, 'malformed percent-encoding in Cookie header must not crash server')
+    const stillAlive = await fetch(edgeBase + '/healthz')
+    assert.equal(stillAlive.status, 200)
+
+    const batchEvents = Array.from({ length: 1_050 }, (_, i) => ({
+      actorType: 'system',
+      action: 'audit.multibatch',
+      target: 'item-' + String(i),
+    }))
+    await edgeApp.store.auditBatch(batchEvents)
+    const okRes = await verifyAudit(edgeDb, edgeApp.store.tenantId)
+    assert.equal(okRes.ok, true, 'verifyAudit must pass across >1,000 events')
+    assert.equal(okRes.events, 1_050)
+
+    await edgeDb.run("UPDATE audit_events SET action = 'audit.tampered' WHERE seq = 1025")
+    const badRes = await verifyAudit(edgeDb, edgeApp.store.tenantId)
+    assert.equal(badRes.ok, false, 'verifyAudit must detect tampering in second keyset batch')
+    assert.equal(badRes.brokenAt, 1025)
+    console.log('✓ malformed URI/Cookie return safe errors and multi-batch verifyAudit detects tampering beyond seq 1000')
+  } finally {
+    await edgeApp.close()
+    rmSync(edgeWork, { recursive: true, force: true })
   }
 }

@@ -12,7 +12,7 @@
  * @module @dsmatrix/server/identity/dingtalk
  */
 
-import { cachedToken, callJson, IdentityError, type DirectoryConnector, type DirectoryDepartment, type DirectoryUser, type SignInConnector } from './types.ts'
+import { cachedToken, callJson, IdentityError, mapWithConcurrency, type DirectoryConnector, type DirectoryDepartment, type DirectoryUser, type SignInConnector } from './types.ts'
 
 export interface DingTalkConfig {
   /** The app's Client ID (AppKey). */
@@ -121,43 +121,56 @@ export function createDingTalk(config: DingTalkConfig, fetchImpl: typeof fetch =
     source: 'dingtalk',
     async fetch() {
       try {
-        // listsub returns one level; walk the tree breadth first.
+        // listsub returns one level; walk the tree breadth first with bounded concurrency per level.
         const departments: DirectoryDepartment[] = []
-        const queue = [ROOT]
-        const seen = new Set(queue)
-        while (queue.length > 0) {
-          const parent = queue.shift() as string
-          const children = await topapi<Array<{ dept_id?: number; name?: string; parent_id?: number }>>('/topapi/v2/department/listsub', { dept_id: Number(parent) }, 'DingTalk departments')
-          for (const child of children) {
-            if (child.dept_id === undefined) continue
-            const id = String(child.dept_id)
-            if (seen.has(id)) continue
-            seen.add(id)
-            queue.push(id)
-            departments.push({ externalId: id, name: child.name ?? id, parentExternalId: parent === ROOT ? null : parent })
+        let level = [ROOT]
+        const seen = new Set(level)
+        while (level.length > 0) {
+          const parents = level
+          const results = await mapWithConcurrency(parents, 4, parent =>
+            topapi<Array<{ dept_id?: number; name?: string; parent_id?: number }>>('/topapi/v2/department/listsub', { dept_id: Number(parent) }, 'DingTalk departments'))
+          const nextLevel: string[] = []
+          for (let i = 0; i < parents.length; i += 1) {
+            const parent = parents[i] as string
+            const children = results[i] ?? []
+            for (const child of children) {
+              if (child.dept_id === undefined) continue
+              const id = String(child.dept_id)
+              if (seen.has(id)) continue
+              seen.add(id)
+              nextLevel.push(id)
+              departments.push({ externalId: id, name: child.name ?? id, parentExternalId: parent === ROOT ? null : parent })
+            }
           }
+          level = nextLevel
         }
         const users = new Map<string, DirectoryUser>()
-        for (const departmentId of [ROOT, ...departments.map(dep => dep.externalId)]) {
+        const departmentIds = [ROOT, ...departments.map(dep => dep.externalId)]
+        const memberBatches = await mapWithConcurrency(departmentIds, 4, async (departmentId) => {
+          const collected: Array<{ unionid?: string; name?: string; email?: string; org_email?: string; dept_id_list?: number[] }> = []
           let cursor = 0
           for (let page = 0; page < 10_000; page += 1) {
             const result = await topapi<{ has_more?: boolean; next_cursor?: number; list?: Array<{ unionid?: string; name?: string; email?: string; org_email?: string; dept_id_list?: number[] }> }>(
               '/topapi/v2/user/list', { dept_id: Number(departmentId), cursor, size: 50 }, 'DingTalk department members')
-            for (const member of result.list ?? []) {
-              if (typeof member.unionid !== 'string' || users.has(member.unionid)) continue
-              const primary = member.dept_id_list?.map(String).find(id => id !== ROOT) ?? null
-              users.set(member.unionid, {
-                externalId: member.unionid,
-                name: member.name ?? member.unionid,
-                email: (member.org_email || member.email || '').toLowerCase() || null,
-                // Listed means still in the organisation; leaving removes them from the list.
-                active: true,
-                departmentExternalId: primary,
-              })
-            }
+            for (const member of result.list ?? []) collected.push(member)
             if (result.has_more !== true) break
             if (result.next_cursor === undefined) throw new IdentityError('idp_error', 'DingTalk department members answered an incomplete page cursor', 502)
             cursor = result.next_cursor
+          }
+          return collected
+        })
+        for (const members of memberBatches) {
+          for (const member of members) {
+            if (typeof member.unionid !== 'string' || users.has(member.unionid)) continue
+            const primary = member.dept_id_list?.map(String).find(id => id !== ROOT) ?? null
+            users.set(member.unionid, {
+              externalId: member.unionid,
+              name: member.name ?? member.unionid,
+              email: (member.org_email || member.email || '').toLowerCase() || null,
+              // Listed means still in the organisation; leaving removes them from the list.
+              active: true,
+              departmentExternalId: primary,
+            })
           }
         }
         return { departments, users: [...users.values()] }

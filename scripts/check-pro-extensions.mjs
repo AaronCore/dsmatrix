@@ -1052,6 +1052,114 @@ try {
     const missingEnv = buildNodeCaEnv({ NODE_EXTRA_CA_CERTS: join(caDir, 'missing.pem') }, entCaPath, caDir, { onWarn: (m) => warnings.push(m) })
     assert.equal(missingEnv['NODE_EXTRA_CA_CERTS'], entCaPath)
     assert.equal(warnings.length, 1, 'fallback emits warning when existing NODE_EXTRA_CA_CERTS cannot be merged')
+
+    // Concurrent checkForUpdates calls must coalesce to a single HTTP request.
+    {
+      const { createServer } = await import('node:http')
+      const coalesceKey = generateOrganizationKey()
+      const signedOkFeed = signClientUpdateFeed({ version: '2.0.5', platforms: {} }, coalesceKey.privateKeyPem, coalesceKey.record.keyId)
+      let feedHits = 0
+      const server = createServer((_req, res) => {
+        feedHits += 1
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(signedOkFeed))
+        }, 60)
+      })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const origin = `http://127.0.0.1:${String(server.address().port)}`
+        const coalesceUpdater = new proUpdaterMod.ProUpdater({
+          currentVersion: '2.0.5',
+          downloadDir: join(scratch, 'coalesce-updates'),
+          loadPersistence: () => ({}),
+          savePersistence: () => undefined,
+          managedPolicy: () => ({ feedUrl: `${origin}/v1/client-updates/dsmatrix-latest.json` }),
+          managedUpdateTrust: () => ({ serverOrigin: origin, keys: [coalesceKey.record] }),
+          stopRuntimeForUpdate: async () => undefined,
+          chinese: () => true,
+        })
+        const results = await Promise.all([
+          coalesceUpdater.checkForUpdates(true),
+          coalesceUpdater.checkForUpdates(true),
+          coalesceUpdater.checkForUpdates(false),
+        ])
+        assert.equal(feedHits, 1, 'concurrent checkForUpdates calls must coalesce to a single HTTP request')
+        assert.ok(results.every(r => r.phase === 'upToDate'), 'all coalesced checks receive valid upToDate state')
+
+        // Manual upgrade while an auto check is in flight must clear dismissedVersion and expose available update.
+        const signedNewFeed = signClientUpdateFeed({
+          version: '2.0.9',
+          platforms: { [platKey]: { url: `${origin}/v1/client-updates/files/dsmatrix-2.0.9.bin`, sha256: installerSha } },
+        }, coalesceKey.privateKeyPem, coalesceKey.record.keyId)
+        let promoHits = 0
+        const promoServer = createServer((_req, res) => {
+          promoHits += 1
+          setTimeout(() => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(signedNewFeed))
+          }, 60)
+        })
+        await new Promise((resolve) => promoServer.listen(0, '127.0.0.1', resolve))
+        try {
+          const promoOrigin = `http://127.0.0.1:${String(promoServer.address().port)}`
+          let savedPromo = { dismissedVersion: '2.0.9' }
+          const promoUpdater = new proUpdaterMod.ProUpdater({
+            currentVersion: '2.0.5',
+            downloadDir: join(scratch, 'promo-updates'),
+            loadPersistence: () => savedPromo,
+            savePersistence: (next) => { savedPromo = { ...next } },
+            managedPolicy: () => ({ feedUrl: `${promoOrigin}/v1/client-updates/dsmatrix-latest.json` }),
+            managedUpdateTrust: () => ({ serverOrigin: promoOrigin, keys: [coalesceKey.record] }),
+            stopRuntimeForUpdate: async () => undefined,
+            chinese: () => true,
+          })
+          const [autoRes, manualRes] = await Promise.all([
+            promoUpdater.checkForUpdates(false),
+            promoUpdater.checkForUpdates(true),
+          ])
+          assert.equal(promoHits, 1, 'auto+manual concurrent checks coalesce to one HTTP request')
+          assert.equal(autoRes.phase, 'available')
+          assert.equal(manualRes.phase, 'available')
+          assert.equal(autoRes.dismissed, false, 'manual promotion clears in-memory dismissed state')
+          assert.equal(manualRes.dismissed, false, 'manual promotion clears in-memory dismissed state')
+        } finally {
+          await new Promise((resolve) => promoServer.close(resolve))
+        }
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+      }
+
+      // ServerSession must report signed-out when session.json fails decryption and cache negative result per file stamp.
+      const { ServerSession } = await bundleAndImport('src/pro/enterprise/server-session.ts', 'server-session-check')
+      const badHome = join(scratch, 'bad-session-home')
+      mkdirSync(badHome, { recursive: true })
+      writeFileSync(join(badHome, 'session.json'), JSON.stringify({
+        server: 'https://ent.example.com',
+        user: { id: 'u1', name: 'Alice', email: 'alice@example.com', role: 'member' },
+        sealed: 'corrupted-ciphertext',
+        encrypted: true,
+      }), 'utf8')
+      let openCalls = 0
+      const badSession = new ServerSession({
+        home: badHome,
+        enrollment: { schema: 'dsmatrix/enrollment', version: 1, server: 'https://ent.example.com', organization: { id: 'org', name: 'Org' }, keys: [coalesceKey.record] },
+        secrets: {
+          encrypted: true,
+          seal: (v) => v,
+          open: () => { openCalls += 1; throw new Error('decrypt failed') },
+        },
+        openBrowser: async () => undefined,
+        chinese: () => true,
+        clientVersion: '2.0.5',
+        dshVersion: () => '0.3.0',
+        log: () => undefined,
+      })
+      assert.equal(badSession.isSignedIn(), false, 'undecryptable session must report signed out')
+      assert.equal(badSession.user(), undefined, 'undecryptable session must not expose stale user')
+      assert.equal(badSession.isSignedIn(), false)
+      assert.equal(openCalls, 1, 'negative decryption result must be cached per file stamp')
+    }
   }
   const safeName = updaterMod.safeDownloadFileName('../../evil/app.dmg')
   assert.equal(safeName.includes('/') || safeName.includes('\\'), false)

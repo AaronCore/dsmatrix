@@ -622,7 +622,12 @@ export function createMetering(
     }
   }
 
+  const PENDING_RECORDS_LIMIT = 10_000
+
   function recordWithDaily(entry: RequestRecord, daily?: DailyUsageDelta): Promise<void> {
+    if (pendingRecords.length >= PENDING_RECORDS_LIMIT) {
+      return Promise.reject(new Error('metering queue capacity reached (' + String(PENDING_RECORDS_LIMIT) + ')'))
+    }
     const day = localDay(entry.startedAt, timeZone)
     return new Promise<void>((resolve, reject) => {
       pendingRecords.push({ entry, day, daily, resolve, reject })
@@ -673,9 +678,19 @@ export function createMetering(
     }
   }
 
-  async function percentile(table: 'gateway_requests' | 'mcp_requests', clause: { sql: string; params: Param[] }, column: string, fraction: number, extraSql = ''): Promise<number | null> {
-    const count = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM ' + table + ' WHERE ' + clause.sql + ' AND ' + column + ' IS NOT NULL' + extraSql, clause.params)
-    const total = Number(count?.n ?? 0)
+  async function percentile(
+    table: 'gateway_requests' | 'mcp_requests',
+    clause: { sql: string; params: Param[] },
+    column: string,
+    fraction: number,
+    extraSql = '',
+    knownTotal?: number,
+  ): Promise<number | null> {
+    let total = knownTotal
+    if (total === undefined) {
+      const count = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM ' + table + ' WHERE ' + clause.sql + ' AND ' + column + ' IS NOT NULL' + extraSql, clause.params)
+      total = Number(count?.n ?? 0)
+    }
     if (total === 0) return null
     const row = await db.get<{ v: number }>('SELECT ' + column + ' AS v FROM ' + table + ' WHERE ' + clause.sql + ' AND ' + column + ' IS NOT NULL' + extraSql + ' ORDER BY ' + column
       + ' LIMIT 1 OFFSET ' + String(Math.min(total - 1, Math.floor(total * fraction))), clause.params)
@@ -687,24 +702,47 @@ export function createMetering(
     const group = async (column: string) => (await db.all<Record<string, unknown>>('SELECT ' + column + ' AS k, ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql
       + ' GROUP BY ' + column, clause.params)).map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...sums(row) }))
       .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests)
-    const totals = sums(await db.get<Record<string, unknown>>('SELECT ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql, clause.params))
-    const speed = await db.get<{ out: number; ms: number }>("SELECT SUM(output_tokens) AS out, SUM(duration_ms - ttft_ms) AS ms FROM gateway_requests WHERE " + clause.sql
-      + " AND status = 'ok' AND stream = 1 AND ttft_ms IS NOT NULL AND duration_ms - ttft_ms >= 1000", clause.params)
+    const [totalsRow, seriesRows, byUser, byDepartment, byModel, byClient, byStatus] = await Promise.all([
+      db.get<Record<string, unknown>>(
+        'SELECT ' + SUMS
+        + ", SUM(CASE WHEN status = 'ok' AND stream = 1 AND ttft_ms IS NOT NULL AND duration_ms - ttft_ms >= 1000 THEN output_tokens ELSE 0 END) AS speed_out"
+        + ", SUM(CASE WHEN status = 'ok' AND stream = 1 AND ttft_ms IS NOT NULL AND duration_ms - ttft_ms >= 1000 THEN duration_ms - ttft_ms ELSE 0 END) AS speed_ms"
+        + ', SUM(CASE WHEN ttft_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_count'
+        + ' FROM gateway_requests WHERE ' + clause.sql,
+        clause.params,
+      ),
+      group('day'),
+      group('user_id'),
+      group('department_id'),
+      group('model'),
+      group('client'),
+      group('error'),
+    ])
+    const totals = sums(totalsRow)
+    const ttftCount = Number(totalsRow?.['ttft_count'] ?? 0)
+    const [ttftP50, ttftP95] = ttftCount === 0
+      ? [null, null]
+      : await Promise.all([
+          percentile('gateway_requests', clause, 'ttft_ms', 0.5, '', ttftCount),
+          percentile('gateway_requests', clause, 'ttft_ms', 0.95, '', ttftCount),
+        ])
+    const speedMs = Number(totalsRow?.['speed_ms'] ?? 0)
+    const speedOut = Number(totalsRow?.['speed_out'] ?? 0)
     return {
       from: filter.from,
       to: filter.to,
       totals: {
         ...totals,
-        ttftP50: await percentile('gateway_requests', clause, 'ttft_ms', 0.5),
-        ttftP95: await percentile('gateway_requests', clause, 'ttft_ms', 0.95),
-        outputSpeed: Number(speed?.ms ?? 0) > 0 ? Math.round(Number(speed?.out ?? 0) / (Number(speed?.ms) / 1000)) : null,
+        ttftP50,
+        ttftP95,
+        outputSpeed: speedMs > 0 ? Math.round(speedOut / (speedMs / 1000)) : null,
       },
-      series: (await group('day')).sort((a, b) => String(a.key).localeCompare(String(b.key))),
-      byUser: await group('user_id'),
-      byDepartment: await group('department_id'),
-      byModel: await group('model'),
-      byClient: await group('client'),
-      byStatus: await group('error'),
+      series: seriesRows.sort((a, b) => String(a.key).localeCompare(String(b.key))),
+      byUser,
+      byDepartment,
+      byModel,
+      byClient,
+      byStatus,
     }
   }
 
@@ -728,12 +766,35 @@ export function createMetering(
 
   // ---------- mcp requests ----------
 
+  async function recordMcpBatch(entries: readonly McpRequestRecord[]): Promise<void> {
+    if (entries.length === 0) return
+    const BATCH_SIZE = 200
+    for (let offset = 0; offset < entries.length; offset += BATCH_SIZE) {
+      const slice = entries.slice(offset, offset + BATCH_SIZE)
+      const valuesSql: string[] = []
+      const params: Param[] = []
+      for (const entry of slice) {
+        const base = params.length
+        valuesSql.push(
+          '($' + String(base + 1) + ', $' + String(base + 2) + ', $' + String(base + 3) + ', $' + String(base + 4) + ', $' + String(base + 5)
+          + ', $' + String(base + 6) + ', $' + String(base + 7) + ', $' + String(base + 8) + ', $' + String(base + 9) + ', $' + String(base + 10)
+          + ', $' + String(base + 11) + ', $' + String(base + 12) + ', $' + String(base + 13) + ', $' + String(base + 14) + ', $' + String(base + 15) + ')',
+        )
+        params.push(
+          newId('mreq'), tenantId, entry.userId, entry.deviceId ?? null, entry.departmentId, entry.startedAt, localDay(entry.startedAt, timeZone),
+          entry.mcpId, entry.method, entry.toolName ?? null, entry.client ?? null, entry.status, entry.httpStatus, entry.error ?? null, entry.durationMs,
+        )
+      }
+      await db.run(
+        'INSERT INTO mcp_requests (id, tenant_id, user_id, device_id, department_id, started_at, day, mcp_id, method, tool_name, client, status, http_status, error, duration_ms) VALUES '
+        + valuesSql.join(', '),
+        params,
+      )
+    }
+  }
+
   async function recordMcp(entry: McpRequestRecord): Promise<void> {
-    await db.run('INSERT INTO mcp_requests (id, tenant_id, user_id, device_id, department_id, started_at, day, mcp_id, method, tool_name, client, status, http_status, error, duration_ms) '
-      + 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)', [
-      newId('mreq'), tenantId, entry.userId, entry.deviceId ?? null, entry.departmentId, entry.startedAt, localDay(entry.startedAt, timeZone),
-      entry.mcpId, entry.method, entry.toolName ?? null, entry.client ?? null, entry.status, entry.httpStatus, entry.error ?? null, entry.durationMs,
-    ])
+    await recordMcpBatch([entry])
   }
 
   function mcpWhere(filter: McpUsageFilter): { sql: string; params: Param[] } {
@@ -769,9 +830,29 @@ export function createMetering(
       'SELECT ' + column + ' AS k, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + extraSql + ' GROUP BY ' + column, clause.params))
       .map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...mcpSums(row) }))
       .sort((a, b) => b.calls - a.calls || b.ok - a.ok)
-    const totals = mcpSums(await db.get<Record<string, unknown>>('SELECT ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql, clause.params))
-    const toolRows = await db.all<Record<string, unknown>>(
-      'SELECT mcp_id, tool_name, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + ' AND tool_name IS NOT NULL GROUP BY mcp_id, tool_name', clause.params)
+    const [totalsRow, toolRows, seriesRows, byMcp, byUser, byDepartment, byError] = await Promise.all([
+      db.get<Record<string, unknown>>(
+        'SELECT ' + MCP_SUMS
+        + ", SUM(CASE WHEN status <> 'refused' AND duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS dur_count"
+        + ' FROM mcp_requests WHERE ' + clause.sql,
+        clause.params,
+      ),
+      db.all<Record<string, unknown>>(
+        'SELECT mcp_id, tool_name, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + ' AND tool_name IS NOT NULL GROUP BY mcp_id, tool_name', clause.params),
+      group('day'),
+      group('mcp_id'),
+      group('user_id'),
+      group('department_id'),
+      group('error', ' AND error IS NOT NULL'),
+    ])
+    const totals = mcpSums(totalsRow)
+    const durCount = Number(totalsRow?.['dur_count'] ?? 0)
+    const [p50DurationMs, p95DurationMs] = durCount === 0
+      ? [null, null]
+      : await Promise.all([
+          percentile('mcp_requests', clause, 'duration_ms', 0.5, " AND status <> 'refused'", durCount),
+          percentile('mcp_requests', clause, 'duration_ms', 0.95, " AND status <> 'refused'", durCount),
+        ])
     const byTool = toolRows.map(row => {
       const mcpId = String(row['mcp_id'])
       const toolName = String(row['tool_name'])
@@ -782,15 +863,15 @@ export function createMetering(
       to: filter.to,
       totals: {
         ...totals,
-        p50DurationMs: await percentile('mcp_requests', clause, 'duration_ms', 0.5, " AND status <> 'refused'"),
-        p95DurationMs: await percentile('mcp_requests', clause, 'duration_ms', 0.95, " AND status <> 'refused'"),
+        p50DurationMs,
+        p95DurationMs,
       },
-      series: (await group('day')).sort((a, b) => String(a.key).localeCompare(String(b.key))),
-      byMcp: await group('mcp_id'),
+      series: seriesRows.sort((a, b) => String(a.key).localeCompare(String(b.key))),
+      byMcp,
       byTool,
-      byUser: await group('user_id'),
-      byDepartment: await group('department_id'),
-      byError: await group('error', ' AND error IS NOT NULL'),
+      byUser,
+      byDepartment,
+      byError,
     }
   }
 
@@ -960,6 +1041,63 @@ export function createMetering(
     return out
   }
 
+  async function usedByGroup(quotasInGroup: readonly Quota[], personId: string | undefined, now: number): Promise<Array<{ quota: Quota; used: number; reset: number | null }>> {
+    const first = quotasInGroup[0]
+    if (first === undefined) return []
+    if (quotasInGroup.length === 1) {
+      const { used, reset } = await usedBy(first, personId, now)
+      return [{ quota: first, used, reset }]
+    }
+    const window = periodWindow(first.period, now, timeZone)
+    const params: Param[] = [tenantId, window.start]
+    let scope = ''
+    if (first.scopeType === 'department' && first.scopeId !== null) {
+      scope = ' AND department_id IN (' + (await subtree(first.scopeId)).map(id => { params.push(id); return '$' + String(params.length) }).join(', ') + ')'
+    } else if (first.scopeType === 'user' || first.scopeType === 'member_default') {
+      params.push(personId ?? first.scopeId ?? '')
+      scope = ' AND user_id = $' + String(params.length)
+    }
+    if (first.targetType === 'mcp') {
+      let mcpClause = ''
+      if (first.targetId !== null) {
+        params.push(first.targetId)
+        mcpClause = ' AND mcp_id = $' + String(params.length)
+      }
+      const row = await db.get<{ used: number; oldest: number }>(
+        "SELECT COUNT(*) AS used, MIN(started_at) AS oldest FROM mcp_requests WHERE tenant_id = $1 AND started_at >= $2 AND method = 'tools/call' AND status <> 'refused'"
+        + scope + mcpClause, params)
+      const used = Number(row?.used ?? 0) || 0
+      const reset = window.rolling ? (row?.oldest !== null && row?.oldest !== undefined ? Number(row.oldest) + (window.length ?? 0) : null) : window.reset ?? null
+      return quotasInGroup.map(quota => ({ quota, used, reset }))
+    }
+    const metrics = [...new Set(quotasInGroup.map(q => q.metric))]
+    const selectCols = metrics.map((metric, idx) => metricSql(metric) + ' AS m' + String(idx)).join(', ')
+    const row = await db.get<Record<string, unknown>>(
+      'SELECT ' + selectCols + ", MIN(started_at) AS oldest FROM gateway_requests WHERE tenant_id = $1 AND started_at >= $2"
+      + scope + " AND status <> 'refused'",
+      params,
+    )
+    const oldest = row?.['oldest']
+    const reset = window.rolling ? (oldest !== null && oldest !== undefined ? Number(oldest) + (window.length ?? 0) : null) : window.reset ?? null
+    return quotasInGroup.map((quota) => {
+      const idx = metrics.indexOf(quota.metric)
+      const used = Number(row?.['m' + String(idx)] ?? 0) || 0
+      return { quota, used, reset }
+    })
+  }
+
+  async function usageForApplicable(applicable: readonly Quota[], personId: string, now: number): Promise<Array<{ quota: Quota; used: number; reset: number | null }>> {
+    const groups = new Map<string, Quota[]>()
+    for (const quota of applicable) {
+      const key = quota.targetType + '|' + (quota.targetId ?? '') + '|' + quota.scopeType + '|' + (quota.scopeId ?? '') + '|' + quota.period
+      const list = groups.get(key) ?? []
+      list.push(quota)
+      groups.set(key, list)
+    }
+    const nested = await Promise.all([...groups.values()].map(group => usedByGroup(group, personId, now)))
+    return nested.flat()
+  }
+
   /**
    * Whether a request may go ahead. A spent blocking limit refuses it; a
    * spent fallback limit sends it to its fallback model instead.
@@ -967,11 +1105,8 @@ export function createMetering(
   async function check(person: { id: string; department_id: string | null }, now = Date.now()) {
     const applicable = await quotasFor(person, { targetType: 'llm' })
     if (applicable.length === 0) return { kind: 'ok' as const }
-    const status = []
-    for (const quota of applicable) {
-      const { used, reset } = await usedBy(quota, person.id, now)
-      status.push({ quota, used, reset, spent: used >= quota.amount })
-    }
+    const measured = await usageForApplicable(applicable, person.id, now)
+    const status = measured.map(item => ({ ...item, spent: item.used >= item.quota.amount }))
     const blocking = status.filter(item => item.spent && item.quota.action === 'block').sort((a, b) => (b.reset ?? Infinity) - (a.reset ?? Infinity))[0]
     if (blocking !== undefined) return { kind: 'blocked' as const, ...blocking }
     const fallback = status.find(item => item.spent && item.quota.action === 'fallback' && item.quota.fallbackModel !== null)
@@ -983,11 +1118,8 @@ export function createMetering(
   async function checkMcp(person: { id: string; department_id: string | null }, mcpId: string, now = Date.now(), count = 1) {
     const applicable = await quotasFor(person, { targetType: 'mcp', targetId: mcpId })
     if (applicable.length === 0) return { kind: 'ok' as const }
-    const status = []
-    for (const quota of applicable) {
-      const { used, reset } = await usedBy(quota, person.id, now)
-      status.push({ quota, used, reset, spent: used + count > quota.amount })
-    }
+    const measured = await usageForApplicable(applicable, person.id, now)
+    const status = measured.map(item => ({ ...item, spent: item.used + count > item.quota.amount }))
     const blocking = status.filter(item => item.spent && item.quota.action === 'block').sort((a, b) => (b.reset ?? Infinity) - (a.reset ?? Infinity))[0]
     if (blocking !== undefined) return { kind: 'blocked' as const, ...blocking }
     return { kind: 'ok' as const }
@@ -1029,7 +1161,7 @@ export function createMetering(
 
   return {
     timeZone, invalidateCache, flush, upstreams, upstreamTarget, baseUrl, saveUpstream, deleteUpstream, models, model, saveModel, deleteModel, addUpstreamModels,
-    record, recordWithDaily, summary, requests, recordMcp, mcpSummary, mcpRequests, subtree, quotas, saveQuota, deleteQuota, quotasFor, statusFor, check, checkMcp, overview,
+    record, recordWithDaily, summary, requests, recordMcp, recordMcpBatch, mcpSummary, mcpRequests, subtree, quotas, saveQuota, deleteQuota, quotasFor, statusFor, check, checkMcp, overview,
   }
 }
 

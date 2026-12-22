@@ -55,6 +55,10 @@ export function SessionKnowledgeSection({
     () => new Map(snap.spaces.map(space => [space.id, space.name])),
     [snap.spaces],
   )
+  const syncedSpacesKey = useMemo(
+    () => snap.spaces.filter(s => s.syncPolicy === 'auto' || s.subscribed).map(s => s.id).sort().join('\0'),
+    [snap.spaces],
+  )
 
   useEffect(() => {
     const remote = ctx.remote.knowledge
@@ -75,7 +79,7 @@ export function SessionKnowledgeSection({
       })
     }).catch(() => undefined)
     return () => { alive = false }
-  }, [attachVersion, ctx, sessionId, snap.updatedAt, store])
+  }, [attachVersion, ctx, sessionId, store, syncedSpacesKey])
 
   if (state.effective.length === 0) return null
 

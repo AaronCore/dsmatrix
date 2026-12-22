@@ -296,11 +296,14 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         outgoing['stream_options'] = { ...baseOptions, include_usage: true }
         rewroteStreamOptions = true
       }
-      const forwarded = entry === undefined && fallbackFrom === null && !rewroteStreamOptions ? text : JSON.stringify(outgoing)
+      const forwarded = entry.upstreamModel === asked && fallbackFrom === null && !rewroteStreamOptions ? text : JSON.stringify(outgoing)
       const record = { ...base, model, fallbackFrom, upstreamId }
 
+      if (ctx.res.destroyed || ctx.res.closed) return
       const abort = new AbortController()
-      ctx.res.on('close', () => { if (!ctx.res.writableFinished) abort.abort() })
+      const onClose = (): void => { if (!ctx.res.writableFinished) abort.abort() }
+      ctx.res.on('close', onClose)
+      if (!ctx.res.writableFinished && (ctx.res.destroyed || ctx.res.closed)) abort.abort()
       const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
       let upstream: Response
       try {
@@ -312,6 +315,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           signal: abort.signal,
         })
       } catch (error) {
+        ctx.res.off('close', onClose)
         if (idle.hasTimedOut()) {
           idle.dispose()
           await recorded({ ...record, status: 'error', httpStatus: 504, error: 'upstream_timeout', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
@@ -319,6 +323,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           return
         }
         idle.dispose()
+        if (ctx.res.destroyed || ctx.res.closed) return
         const message = error instanceof Error ? error.message : String(error)
         await recorded({ ...record, status: 'error', httpStatus: 502, error: 'upstream_unreachable', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
         openAiError(ctx.res, 502, 'upstream_unreachable', 'The organisation model service is unreachable: ' + message)
@@ -406,12 +411,14 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             streamedBytes += buf.length
             if (sseDecoder !== undefined) {
               sseLineBuf += sseDecoder.write(buf)
-              let nl = sseLineBuf.indexOf('\n')
+              let lineStart = 0
+              let nl = sseLineBuf.indexOf('\n', lineStart)
               while (nl >= 0) {
-                accumulateSseDataLine(sseLineBuf.slice(0, nl))
-                sseLineBuf = sseLineBuf.slice(nl + 1)
-                nl = sseLineBuf.indexOf('\n')
+                accumulateSseDataLine(sseLineBuf.slice(lineStart, nl))
+                lineStart = nl + 1
+                nl = sseLineBuf.indexOf('\n', lineStart)
               }
+              sseLineBuf = lineStart > 0 ? sseLineBuf.slice(lineStart) : sseLineBuf
               if (sseLineBuf.length > 65_536) sseLineBuf = ''
             }
             tailChunks.push(buf)
@@ -431,23 +438,32 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           cut = true
         } finally {
           idle.dispose()
+          ctx.res.off('close', onClose)
           await iterator.return?.().catch(() => undefined)
         }
       } else {
         idle.dispose()
+        ctx.res.off('close', onClose)
       }
       if (sseDecoder !== undefined) {
         sseLineBuf += sseDecoder.end()
-        let nl = sseLineBuf.indexOf('\n')
+        let lineStart = 0
+        let nl = sseLineBuf.indexOf('\n', lineStart)
         while (nl >= 0) {
-          accumulateSseDataLine(sseLineBuf.slice(0, nl))
-          sseLineBuf = sseLineBuf.slice(nl + 1)
-          nl = sseLineBuf.indexOf('\n')
+          accumulateSseDataLine(sseLineBuf.slice(lineStart, nl))
+          lineStart = nl + 1
+          nl = sseLineBuf.indexOf('\n', lineStart)
         }
-        if (sseLineBuf.length > 0) accumulateSseDataLine(sseLineBuf)
+        if (lineStart < sseLineBuf.length) accumulateSseDataLine(sseLineBuf.slice(lineStart))
       }
       const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
-      const tail = (joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail).toString('utf8')
+      let tailSlice = joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail
+      if (joinedTail.length > TAIL_LIMIT_BYTES) {
+        let start = 0
+        while (start < tailSlice.length && start < 3 && ((tailSlice[start] ?? 0) & 0xc0) === 0x80) start += 1
+        if (start > 0) tailSlice = tailSlice.subarray(start)
+      }
+      const tail = tailSlice.toString('utf8')
       const reply = readReply(tail, type)
       const interrupted = cut && !reply.done
       let tokens = tokensFrom(reply.usage)

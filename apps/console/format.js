@@ -3,6 +3,15 @@ import { lang, t } from './i18n.js'
 import { h } from './ui.js'
 
 const numberLocale = () => (lang === 'en' ? 'en-US' : 'zh-CN')
+const numberFormatters = new Map()
+function getNumberFormatter(key, options) {
+  let fmt = numberFormatters.get(key)
+  if (fmt === undefined) {
+    fmt = new Intl.NumberFormat(numberLocale(), options)
+    numberFormatters.set(key, fmt)
+  }
+  return fmt
+}
 const finite = (value) => (value === null || value === undefined || value === '' ? null : Number.isFinite(Number(value)) ? Number(value) : null)
 
 /** 12,345 → 1.2万 / 12.3K; small numbers in full. */
@@ -15,17 +24,17 @@ export function compact(value) {
   if (lang === 'zh') {
     if (abs >= 1e8) return sign + fixed(abs / 1e8) + '亿'
     if (abs >= 1e4) return sign + fixed(abs / 1e4) + '万'
-    return n.toLocaleString(numberLocale())
+    return getNumberFormatter(numberLocale() + '|plain').format(n)
   }
   if (abs >= 1e9) return sign + fixed(abs / 1e9) + 'B'
   if (abs >= 1e6) return sign + fixed(abs / 1e6) + 'M'
   if (abs >= 1e4) return sign + fixed(abs / 1e3) + 'K'
-  return n.toLocaleString(numberLocale())
+  return getNumberFormatter(numberLocale() + '|plain').format(n)
 }
 
 export const full = (value) => {
   const n = finite(value)
-  return n === null ? '—' : n.toLocaleString(numberLocale())
+  return n === null ? '—' : getNumberFormatter(numberLocale() + '|plain').format(n)
 }
 
 /** Context window in standard K/M Token notation (e.g. 128000 → 128K Token). */
@@ -45,14 +54,14 @@ export function yuan(micros) {
   const value = raw / 1e6
   const abs = Math.abs(value)
   const digits = abs === 0 || abs >= 0.01 ? 2 : 4
-  return (value < 0 ? '-¥' : '¥') + abs.toLocaleString(numberLocale(), { minimumFractionDigits: digits, maximumFractionDigits: digits })
+  return (value < 0 ? '-¥' : '¥') + getNumberFormatter(numberLocale() + '|yuan|' + String(digits), { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(abs)
 }
 
 /** Yuan per million tokens, as entered in the catalog. */
 export const price = (value) => {
   const n = finite(value)
   if (n === null) return '—'
-  return (n < 0 ? '-¥' : '¥') + Math.abs(n).toLocaleString(numberLocale(), { maximumFractionDigits: 4 })
+  return (n < 0 ? '-¥' : '¥') + getNumberFormatter(numberLocale() + '|price', { maximumFractionDigits: 4 }).format(Math.abs(n))
 }
 
 export function percent(part, whole) {

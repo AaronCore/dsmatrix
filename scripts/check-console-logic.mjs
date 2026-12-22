@@ -13,13 +13,13 @@ const { parseMcpJson } = await import('../apps/console/mcp-json.js')
 const { loc } = await import('../apps/console/localized.js')
 const { buildOrgTree } = await import('../apps/console/org-tree.js')
 const { sameDirtyScope } = await import('../apps/console/hash-scope.js')
-const { diffLines, safeHttpUrl, timestamp } = await import('../apps/console/ui.js')
+const { absolute, diffLines, safeHttpUrl, timestamp } = await import('../apps/console/ui.js')
 const { hostedFeedTransportState, isLegacyHttpBlockedClientVersion, missingFleetPlatforms, parseInstallerFilename } = await import('../apps/console/page-updates.js')
 const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageStatusMeta } = await import('../apps/console/page-usage.js')
 const {
   addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
 } = await import('../apps/console/presets.js')
-const { installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning } = await import('../apps/console/page-profiles.js')
+const { createProfileResolver, effectiveProfilesForUser, installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning } = await import('../apps/console/page-profiles.js')
 const {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, keywordMatches, matchDepartments, pickDefaultModel, shouldAutoSelectPack,
 } = await import('../apps/console/scene-packs.js')
@@ -32,7 +32,8 @@ const {
   ALLOWED_SVG_ATTRS: CONSOLE_SVG_ATTRS, ALLOWED_SVG_ELEMENTS: CONSOLE_SVG_ELEMENTS, MAX_SVG_DEPTH: CONSOLE_MAX_SVG_DEPTH,
 } = await import('../apps/console/page-branding.js')
 const { isAllowedOidcIssuer } = await import('../apps/console/page-identity.js')
-const { actionTone, deviceState } = await import('../apps/console/api.js')
+const { actionTone, createRequestSignal, deviceState } = await import('../apps/console/api.js')
+const { resetText } = await import('../apps/console/page-quotas.js')
 const {
   chunkSkillBatch, deriveSkillId, discoverSkillFolders, isIgnoredSkillPath, normalizeSkillId, parseSkillFrontmatter,
 } = await import('../apps/console/skill-import.js')
@@ -933,6 +934,74 @@ console.log('✓ usage detail status filters include success and are validated b
     assert.ok(Object.hasOwn(EN, key), 'missing EN translation for intranet HTTP / CA key: ' + key)
   }
   console.log('✓ console intranet HTTP feed state, legacy version gate and EN translations verified')
+}
+
+// createProfileResolver matches effectiveProfilesForUser, preserves merge order and guards cycles.
+{
+  const profiles = [
+    { id: 'p-tenant', name: 'Tenant' },
+    { id: 'p-root', name: 'Root' },
+    { id: 'p-child', name: 'Child' },
+    { id: 'p-user', name: 'User' },
+  ]
+  const departments = [
+    { id: 'd-root', name: 'HQ', parent_id: null },
+    { id: 'd-child', name: 'Eng', parent_id: 'd-root' },
+    { id: 'd-cycle-a', name: 'CycleA', parent_id: 'd-cycle-b' },
+    { id: 'd-cycle-b', name: 'CycleB', parent_id: 'd-cycle-a' },
+  ]
+  const bindings = [
+    { id: 'b1', profile_id: 'p-tenant', target_type: 'tenant', target_id: null },
+    { id: 'b2', profile_id: 'p-root', target_type: 'department', target_id: 'd-root' },
+    { id: 'b3', profile_id: 'p-child', target_type: 'department', target_id: 'd-child' },
+    { id: 'b4', profile_id: 'p-user', target_type: 'user', target_id: 'u-1' },
+    { id: 'b5', profile_id: 'p-tenant', target_type: 'user', target_id: 'u-1' },
+  ]
+  const resolve = createProfileResolver(profiles, bindings, departments)
+  const users = [
+    { id: 'u-1', department_id: 'd-child' },
+    { id: 'u-2', department_id: 'd-cycle-a' },
+    { id: 'u-3', department_id: null },
+  ]
+  for (const user of users) {
+    assert.deepEqual(
+      resolve(user).map(entry => ({ id: entry.profile.id, sourceType: entry.sourceType, sourceName: entry.sourceName })),
+      effectiveProfilesForUser(user, profiles, bindings, departments).map(entry => ({ id: entry.profile.id, sourceType: entry.sourceType, sourceName: entry.sourceName })),
+    )
+  }
+  assert.deepEqual(resolve(users[0]).map(entry => entry.profile.id), ['p-tenant', 'p-root', 'p-child', 'p-user'])
+  assert.deepEqual(resolve(users[1]).map(entry => entry.profile.id), ['p-tenant'])
+  console.log('✓ createProfileResolver matches effectiveProfilesForUser, merge order and cycle guard')
+}
+
+// Blind-review regressions: timeout EN copy, absolute() 4-digit year in en-US, createRequestSignal, and resetText timezone fallback.
+{
+  for (const key of ['请求超时，请检查网络连接后重试', '上传或请求超时，请检查网络连接后重试']) {
+    assert.ok(Object.hasOwn(EN, key), 'missing EN translation for timeout error key: ' + key)
+  }
+  const enFmt = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+  })
+  assert.match(enFmt.format(new Date(Date.parse('2026-04-05T14:05:06Z'))), /2026/)
+  assert.match(absolute(Date.parse('2026-04-05T14:05:06Z')), /2026/)
+
+  const preAborted = new AbortController()
+  preAborted.abort(new Error('route-cancelled'))
+  const reqPreAborted = createRequestSignal(preAborted.signal, 5_000)
+  assert.equal(reqPreAborted.signal.aborted, true)
+  assert.equal(reqPreAborted.isTimeout(), false)
+  reqPreAborted.cleanup()
+
+  const reqTimeout = createRequestSignal(undefined, 20)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(reqTimeout.signal.aborted, true)
+  assert.equal(reqTimeout.isTimeout(), true)
+  reqTimeout.cleanup()
+
+  const futureMs = Date.parse('2026-05-01T00:00:00Z')
+  assert.ok(resetText(futureMs, 'Asia/Shanghai').length > 0)
+  assert.ok(resetText(futureMs, 'Invalid/Zone').length > 0)
+  console.log('✓ timeout EN copy, absolute() year format, createRequestSignal and resetText timezone fallback verified')
 }
 
 console.log('console-logic: PASS')

@@ -382,6 +382,7 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 ## 2.x 版本间升级与回滚说明
 
 - **常规升级流程**：备份数据库与 `/data` 持久卷后拉取新镜像重启服务端，启动时自动执行增量数据库迁移（例如 Migration 27）；协议版本保持 `PROTOCOL_VERSION = 9` 时，常规 HTTPS 部署下服务端与桌面端可独立升级。若启用内网 HTTP 签名更新或 `DSMATRIX_TLS_CA_FILE`，须先升级服务端，再升级桌面客户端（`v2.0.5` 及更早客户端须手动覆盖升级一次或经 HTTPS 反向代理过渡）。
+- **PostgreSQL 单语句超时保护**：PostgreSQL 连接池默认设置 `statement_timeout = 60000` 毫秒（启动迁移事务内自动放宽为无限制），可通过环境变量 `DSMATRIX_DB_STATEMENT_TIMEOUT_MS` 调整阈值或设为 `0` 关闭。若存在超大范围用量汇总、审计链校验或目录同步慢查询，可按需调大该值。
 - **从 `console-v2.0.5` 跨版本升级至 `console-v2.0.6+`**：Docker 镜像与 `deploy/docker-compose.yml` 已将 `DSMATRIX_KNOWLEDGE_DIR` 默认指向 `/data/knowledge-blobs`。如原 PostgreSQL 容器曾将知识库文件写入相对路径 `./data/knowledge-blobs`，升级前须先迁移目录至持久卷挂载路径或显式将 `DSMATRIX_KNOWLEDGE_DIR` 固定为原路径。
 - **回滚前提**：未开启三员分立模式且未在 `kb_permissions` 中写入 `manage` 权限时，可直接回滚至 `console-v2.0.6`。若已启用上述能力，回滚前须先在数据库中将 `sysadmin` / `secadmin` 角色还原为 `admin`，并清理 `kb_permissions.permission = 'manage'` 记录；若从旧备份恢复数据库导致 `config_revision` 回退，客户端签名更新清单防重放校验会拒绝旧清单，直至服务端修订号追平客户端已见值。
 

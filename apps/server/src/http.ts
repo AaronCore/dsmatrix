@@ -51,7 +51,7 @@ export function createRouter() {
     const pattern = new RegExp('^' + path.replace(/:(\w+)/g, (_match, key: string) => { keys.push(key); return '([^/]+)' }) + '$')
     dynamicRoutes.push({ method, pattern, keys, handler })
   }
-  function match(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | 'method' | undefined {
+  function match(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | 'method' | 'bad_request' | undefined {
     let pathMatched = false
     const staticMethods = staticRoutes.get(pathname)
     if (staticMethods !== undefined) {
@@ -65,7 +65,11 @@ export function createRouter() {
       pathMatched = true
       if (route.method !== method && !(route.method === 'GET' && method === 'HEAD')) continue
       const params: Record<string, string> = {}
-      route.keys.forEach((key, index) => { params[key] = decodeURIComponent(found[index + 1] ?? '') })
+      try {
+        route.keys.forEach((key, index) => { params[key] = decodeURIComponent(found[index + 1] ?? '') })
+      } catch {
+        return 'bad_request'
+      }
       return { handler: route.handler, params }
     }
     return pathMatched ? 'method' : undefined
@@ -233,11 +237,57 @@ export async function readMultipart(req: IncomingMessage, limit: number): Promis
   return { fields, files }
 }
 
+export async function cancelResponseBody(res: Response | undefined): Promise<void> {
+  if (res === undefined || res.body === null) return
+  try {
+    await res.body.cancel()
+  } catch {
+    // Ignore already-closed or errored streams during cleanup.
+  }
+}
+
+export async function readBoundedText(res: Response, maxBytes: number, what: string): Promise<string> {
+  const rawLen = res.headers.get('content-length')
+  if (rawLen !== null) {
+    const parsed = Number(rawLen)
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      await cancelResponseBody(res)
+      throw new Error(what + ' response exceeded ' + String(maxBytes) + ' bytes')
+    }
+  }
+  if (res.body === null) return ''
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error(what + ' response exceeded ' + String(maxBytes) + ' bytes')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
+}
+
 export function cookies(req: IncomingMessage): Record<string, string> {
   const out: Record<string, string> = {}
   for (const part of (req.headers.cookie ?? '').split(';')) {
     const index = part.indexOf('=')
-    if (index > 0) out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim())
+    if (index <= 0) continue
+    const key = part.slice(0, index).trim()
+    const rawValue = part.slice(index + 1).trim()
+    try {
+      out[key] = decodeURIComponent(rawValue)
+    } catch {
+      out[key] = rawValue
+    }
   }
   return out
 }

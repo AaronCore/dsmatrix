@@ -11,7 +11,10 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { ATTRIBUTE_KEY_RE, CONTROL_CHARS_RE, MAX_ATTRIBUTE_VALUE_LEN, MAX_USER_ATTRIBUTES } from '../attributes.ts'
 import type { OidcConfig } from '../config.ts'
+import { cancelResponseBody, readBoundedText } from '../http.ts'
 import { callJson, IdentityError, type SignInConnector } from './types.ts'
+
+const MAX_OIDC_RESPONSE_BYTES = 2 * 1024 * 1024
 
 interface Metadata {
   authorization_endpoint: string
@@ -93,8 +96,17 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
       } catch (error) {
         throw new IdentityError('idp_unreachable', 'The identity provider is unreachable: ' + (error instanceof Error ? error.message : String(error)), 502)
       }
-      if (!response.ok) throw new IdentityError('idp_token', 'The identity provider did not issue a token (HTTP ' + String(response.status) + ')', 502)
-      const tokens = await response.json() as { id_token?: string; access_token?: string }
+      if (!response.ok) {
+        await cancelResponseBody(response)
+        throw new IdentityError('idp_token', 'The identity provider did not issue a token (HTTP ' + String(response.status) + ')', 502)
+      }
+      let tokenText: string
+      try {
+        tokenText = await readBoundedText(response, MAX_OIDC_RESPONSE_BYTES, 'OIDC token')
+      } catch (error) {
+        throw new IdentityError('idp_token', 'The identity provider returned an unreadable token response: ' + (error instanceof Error ? error.message : String(error)), 502)
+      }
+      const tokens = JSON.parse(tokenText) as { id_token?: string; access_token?: string }
       if (typeof tokens.id_token !== 'string') throw new IdentityError('idp_token', 'The identity provider returned no ID token', 502)
       jwks ??= createRemoteJWKSet(new URL(found.jwks_uri))
       const { payload } = await jwtVerify(tokens.id_token, jwks, { issuer: found.issuer, audience: config.clientId })
@@ -110,7 +122,7 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
             signal: AbortSignal.timeout(10_000),
           })
           if (uiRes.ok) {
-            const parsed = await uiRes.json() as unknown
+            const parsed = JSON.parse(await readBoundedText(uiRes, MAX_OIDC_RESPONSE_BYTES, 'OIDC userinfo')) as unknown
             if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
               const candidate = parsed as Record<string, unknown>
               // OIDC Core §5.3.4: sub returned by UserInfo MUST match the ID Token's sub.
@@ -120,6 +132,8 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
                 console.warn('[oidc] ignoring userinfo response whose sub does not match id_token sub')
               }
             }
+          } else {
+            await cancelResponseBody(uiRes)
           }
         } catch (error) {
           console.warn('[oidc] userinfo fetch failed, continuing with id_token claims:', error instanceof Error ? error.message : String(error))

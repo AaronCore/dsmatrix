@@ -112,13 +112,25 @@ export interface CatalogSnapshot {
   upstreams: Array<{ id: string; name: string; builtin: boolean }>
 }
 
+export interface ExpectedDeviceInput {
+  id: string
+  user_id: string
+  protocol?: number | null
+  prefetched?: {
+    person?: User
+    keyCreatedAt: number | null
+    kbToken?: { created_at: number; token_hash: string }
+    skillToken?: { created_at: number; token_hash: string }
+  }
+}
+
 export interface Composer {
   /** Without a device this is a preview: nothing is issued, the key is a placeholder. */
   compose(person: User, deviceId?: string, capabilities?: ComposeCapabilities): Promise<DesiredState>
   /** The signed document for a device, and the fingerprint of what it carries. */
   signedFor(person: User, deviceId: string, capabilities?: ComposeCapabilities): Promise<{ signed: SignedDocument<DesiredState>; fingerprint: string }>
   /** The fingerprint each device should currently hold. Read-only: issues nothing. */
-  expected(devices: ReadonlyArray<{ id: string; user_id: string; protocol?: number | null }>): Promise<Map<string, string>>
+  expected(devices: ReadonlyArray<ExpectedDeviceInput>): Promise<Map<string, string>>
   /** End one device's gateway key. */
   revokeDeviceKey(deviceId: string): Promise<void>
   /** End every gateway key of a person. */
@@ -149,7 +161,9 @@ export function createComposer(
   knowledgeStore?: KnowledgeStore,
 ): Composer {
   /** One entry per person, valid for one tenant revision, market-token rotation bucket, and (for v9+) kb_revision. */
+  const MAX_COMPOSE_CACHE = 5_000
   const cache = new Map<string, { revision: number; marketBucket: number; kbRevision: number; content: Content }>()
+  const contentInFlight = new Map<string, Promise<Content>>()
   const issuingKeys = new Map<string, Promise<{ key: string; createdAt: number }>>()
   const skillDigests = new WeakMap<ManagedSkill['files'], string>()
   let cacheScope = ''
@@ -167,8 +181,14 @@ export function createComposer(
     const cached = cache.get(cacheKey)
     const kbRevision = includeKnowledge ? tenant.kb_revision : 0
     if (cached !== undefined && cached.revision === tenant.config_revision && cached.marketBucket === marketBucket && (!includeKnowledge || cached.kbRevision === kbRevision)) {
+      cache.delete(cacheKey)
+      cache.set(cacheKey, cached)
       return cached.content
     }
+    const flightKey = scope + '|' + String(kbRevision) + '|' + cacheKey
+    const running = contentInFlight.get(flightKey)
+    if (running !== undefined) return running
+    const task = (async (): Promise<Content> => {
     const layers = await store.profilesFor(person)
     // The market goes under every profile: a profile's skill of the same name
     // wins, and its blocked plugins only add to the market's.
@@ -406,7 +426,7 @@ export function createComposer(
           profileSpaceIds.set(ref.spaceId, prefixes)
         }
       }
-      const userSpaces = await knowledgeStore.resolveUserSpaces(person, profileSpaceIds)
+      const userSpaces = await knowledgeStore.resolveUserSpaces(person, profileSpaceIds, { includeDocuments: true, includeStats: false })
       if (userSpaces.length > 0) {
         const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
         const maxLocalBytes = Math.min(107_374_182_400, Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes))
@@ -447,8 +467,28 @@ export function createComposer(
       ? { ...state, credentials: previewCredentials }
       : state)
     if (!baseChecked.ok) throw new Error('composed state is invalid at ' + baseChecked.path + ': ' + baseChecked.reason)
-    cache.set(cacheKey, { revision: tenant.config_revision, marketBucket, kbRevision, content: result })
+    if (scope === cacheScope) {
+      const existing = cache.get(cacheKey)
+      const keepNewer = existing !== undefined
+        && existing.revision === tenant.config_revision
+        && existing.marketBucket === marketBucket
+        && existing.kbRevision > kbRevision
+      if (!keepNewer) {
+        if (cache.size >= MAX_COMPOSE_CACHE && existing === undefined) {
+          const oldest = cache.keys().next().value
+          if (oldest !== undefined) cache.delete(oldest)
+        }
+        cache.set(cacheKey, { revision: tenant.config_revision, marketBucket, kbRevision, content: result })
+      }
+    }
     return result
+    })()
+    contentInFlight.set(flightKey, task)
+    try {
+      return await task
+    } finally {
+      contentInFlight.delete(flightKey)
+    }
   }
 
   interface KeyRow { key_sealed: string; expires_at: number | null; created_at: number }
@@ -606,47 +646,87 @@ export function createComposer(
     async expected(devices) {
       const out = new Map<string, string>()
       if (devices.length === 0) return out
-      // Watch is one device; the admin list is a batch. Neither path should scan the whole tenant.
-      const deviceIds = [...new Set(devices.map(device => device.id))]
-      const userIds = [...new Set(devices.map(device => device.user_id))]
-      const [keys, kbTokens, skillTokens, peopleRows] = await Promise.all([
-        gateway === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number }>(
-          'SELECT device_id, created_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
-            deviceIds.map((_, index) => '$' + String(index + 3)).join(', ') + ')',
-          [store.tenantId, gateway.kind, ...deviceIds]),
-        knowledgeStore === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
-          'SELECT device_id, created_at, token_hash FROM kb_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
-            deviceIds.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
-          [store.tenantId, ...deviceIds]),
-        market === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
-          'SELECT device_id, created_at, token_hash FROM skill_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
-            deviceIds.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
-          [store.tenantId, ...deviceIds]),
-        store.usersByIds(userIds),
-      ])
+      const unprefetched = devices.filter(device => device.prefetched === undefined)
+      const deviceIds = [...new Set(unprefetched.map(device => device.id))]
+      const userIds = [...new Set(devices.filter(device => device.prefetched?.person === undefined).map(device => device.user_id))]
+      const BATCH_SIZE = 500
+      const queryBatched = async <T extends object>(ids: readonly string[], runBatch: (slice: readonly string[]) => Promise<T[]>): Promise<T[]> => {
+        if (ids.length === 0) return []
+        const rows: T[] = []
+        for (let offset = 0; offset < ids.length; offset += BATCH_SIZE) {
+          rows.push(...await runBatch(ids.slice(offset, offset + BATCH_SIZE)))
+        }
+        return rows
+      }
+      const [keys, kbTokens, skillTokens, peopleRows] = deviceIds.length === 0 && userIds.length === 0
+        ? [[], [], [], []]
+        : await Promise.all([
+            deviceIds.length === 0 || gateway === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number }>(
+              'SELECT device_id, created_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
+                slice.map((_, index) => '$' + String(index + 3)).join(', ') + ')',
+              [store.tenantId, gateway.kind, ...slice])),
+            deviceIds.length === 0 || knowledgeStore === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
+              'SELECT device_id, created_at, token_hash FROM kb_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
+                slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
+              [store.tenantId, ...slice])),
+            deviceIds.length === 0 || market === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
+              'SELECT device_id, created_at, token_hash FROM skill_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
+                slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
+              [store.tenantId, ...slice])),
+            userIds.length === 0 ? Promise.resolve([]) : store.usersByIds(userIds),
+          ])
       const keyOf = new Map(keys.map(row => [row.device_id, row]))
       const kbTokenOf = new Map(kbTokens.map(row => [row.device_id, row]))
       const skillTokenOf = new Map(skillTokens.map(row => [row.device_id, row]))
       const people = new Map(peopleRows.map(person => [person.id, person]))
+      const uniqueContentKeys = new Map<string, { person: User; proto: number }>()
       for (const device of devices) {
-        const person = people.get(device.user_id)
+        const person = device.prefetched?.person ?? people.get(device.user_id)
+        if (person === undefined) continue
+        const proto = device.protocol ?? 2
+        const key = person.id + '|' + String(proto)
+        if (!uniqueContentKeys.has(key)) uniqueContentKeys.set(key, { person, proto })
+      }
+      const contentByKey = new Map<string, Content>()
+      const entries = [...uniqueContentKeys.entries()]
+      const CONCURRENCY = Math.min(8, entries.length)
+      let cursor = 0
+      await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+        while (cursor < entries.length) {
+          const item = entries[cursor++]
+          if (item === undefined) break
+          const [key, { person, proto }] = item
+          contentByKey.set(key, await content(
+            person,
+            proto >= 3,
+            proto >= 4,
+            proto >= 5,
+            proto >= 6,
+            proto >= 7,
+            proto >= 8,
+            proto >= 9,
+          ))
+        }
+      }))
+      for (const device of devices) {
+        const pre = device.prefetched
+        const person = pre?.person ?? people.get(device.user_id)
         if (person !== undefined) {
-          // Rows without protocol information are conservative legacy clients.
           const proto = device.protocol ?? 2
-          const includeMcp = proto >= 3
-          const includeBranding = proto >= 4
-          const includeModelCapabilities = proto >= 5
-          const includeAgentRuntime = proto >= 6
-          const includeForceUpdates = proto >= 7
-          const includePluginPolicies = proto >= 8
-          const includeKnowledge = proto >= 9
+          const resolved = contentByKey.get(person.id + '|' + String(proto))
+          if (resolved === undefined) continue
+          const keyRowForDevice = pre !== undefined
+            ? (pre.keyCreatedAt === null ? undefined : { created_at: pre.keyCreatedAt })
+            : keyOf.get(device.id)
+          const kbRowForDevice = pre !== undefined ? pre.kbToken : kbTokenOf.get(device.id)
+          const skillRowForDevice = pre !== undefined ? pre.skillToken : skillTokenOf.get(device.id)
           out.set(
             device.id,
             deviceFingerprint(
-              await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies, includeKnowledge),
-              keyOf.get(device.id),
-              includeKnowledge ? kbTokenOf.get(device.id) : undefined,
-              skillTokenOf.get(device.id),
+              resolved,
+              keyRowForDevice,
+              proto >= 9 ? kbRowForDevice : undefined,
+              skillRowForDevice,
             ),
           )
         }

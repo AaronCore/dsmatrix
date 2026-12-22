@@ -15,7 +15,7 @@
  */
 
 import { createPrivateKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -189,6 +189,15 @@ function writePrivate(file: string, content: string): void {
   }
 }
 
+function fileStamp(file: string): string | undefined {
+  try {
+    const info = statSync(file, { bigint: true })
+    return `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`
+  } catch {
+    return undefined
+  }
+}
+
 function readJson<T>(file: string): T | undefined {
   try { return JSON.parse(readFileSync(file, 'utf8')) as T } catch { return undefined }
 }
@@ -327,6 +336,7 @@ export async function discoverServer(server: string, fetchImpl: typeof fetch = f
     throw new SessionError('network', unreachableMessage(chinese, 'cannot reach ' + server + ': ' + errorDetail(error)), { cause: error })
   }
   if (!response.ok) {
+    await drainResponse(response)
     throw new SessionError('invalid-response', withDetail(zh(chinese,
       '这个地址不是 DSMatrix 企业服务器。请向管理员/IT 索取完整的加入地址。',
       'This address is not a DSMatrix organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSMatrix management server (HTTP ' + String(response.status) + ')'))
@@ -358,6 +368,9 @@ export class ServerSession {
   private accessExpiresAt = 0
   private signInInFlight: Promise<void> | undefined
   private activitySupported = true
+  private sessionDecryptedCache: { stamp: string; value: SessionFile | undefined } | undefined
+  private deviceDecryptedCache: { stamp: string; value: { record: DeviceFile; privateKey: KeyObject } } | undefined
+  private deviceIdCache: { stamp: string; value: string | undefined } | undefined
 
   constructor(options: ServerSessionOptions) {
     this.options = options
@@ -371,11 +384,25 @@ export class ServerSession {
   credentialProtection(): 'os' | 'file-permissions' { return this.options.secrets.encrypted ? 'os' : 'file-permissions' }
 
   private readSession(): SessionFile | undefined {
+    const stamp = fileStamp(this.sessionFile)
+    if (stamp === undefined) {
+      this.sessionDecryptedCache = undefined
+      return undefined
+    }
+    if (this.sessionDecryptedCache !== undefined && this.sessionDecryptedCache.stamp === stamp) {
+      return this.sessionDecryptedCache.value
+    }
     const stored = readJson<SessionFile & { sealed?: string }>(this.sessionFile)
-    if (stored?.server !== this.server || typeof stored.sealed !== 'string') return undefined
+    if (stored?.server !== this.server || typeof stored.sealed !== 'string') {
+      this.sessionDecryptedCache = { stamp, value: undefined }
+      return undefined
+    }
     try {
-      return { server: stored.server, user: stored.user, refreshToken: this.options.secrets.open(stored.sealed) }
+      const value: SessionFile = { server: stored.server, user: stored.user, refreshToken: this.options.secrets.open(stored.sealed) }
+      this.sessionDecryptedCache = { stamp, value }
+      return value
     } catch {
+      this.sessionDecryptedCache = { stamp, value: undefined }
       return undefined
     }
   }
@@ -385,14 +412,22 @@ export class ServerSession {
       server: session.server, user: session.user, sealed: this.options.secrets.seal(session.refreshToken),
       encrypted: this.options.secrets.encrypted,
     }, undefined, 2) + '\n')
+    const stamp = fileStamp(this.sessionFile)
+    this.sessionDecryptedCache = stamp !== undefined ? { stamp, value: session } : undefined
   }
 
   /** The device key for this server, created on first use. */
   private device(): { record: DeviceFile; privateKey: KeyObject } {
-    const stored = readJson<DeviceFile>(this.deviceFile)
+    const stamp = fileStamp(this.deviceFile)
+    if (stamp !== undefined && this.deviceDecryptedCache !== undefined && this.deviceDecryptedCache.stamp === stamp) {
+      return this.deviceDecryptedCache.value
+    }
+    const stored = stamp === undefined ? undefined : readJson<DeviceFile>(this.deviceFile)
     if (stored?.server === this.server) {
       try {
-        return { record: stored, privateKey: createPrivateKey(this.options.secrets.open(stored.privateKey)) }
+        const value = { record: stored, privateKey: createPrivateKey(this.options.secrets.open(stored.privateKey)) }
+        if (stamp !== undefined) this.deviceDecryptedCache = { stamp, value }
+        return value
       } catch (error) {
         if (error instanceof CredentialEncryptionError || error instanceof MacKeychainAccessError) throw error
         throw new CredentialEncryptionError('Failed to decrypt enterprise device private key: ' + errorDetail(error))
@@ -405,12 +440,29 @@ export class ServerSession {
       privateKey: this.options.secrets.seal(privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
     }
     writePrivate(this.deviceFile, JSON.stringify(record, undefined, 2) + '\n')
-    return { record, privateKey }
+    const nextStamp = fileStamp(this.deviceFile)
+    const value = { record, privateKey }
+    this.deviceDecryptedCache = nextStamp !== undefined ? { stamp: nextStamp, value } : undefined
+    this.deviceIdCache = undefined
+    return value
   }
 
   isSignedIn(): boolean { return this.readSession() !== undefined }
   user(): TokenResponse['user'] | undefined { return this.readSession()?.user }
-  deviceId(): string | undefined { return readJson<DeviceFile>(this.deviceFile)?.deviceId }
+  deviceId(): string | undefined {
+    const stamp = fileStamp(this.deviceFile)
+    if (stamp === undefined) {
+      this.deviceIdCache = undefined
+      this.deviceDecryptedCache = undefined
+      return undefined
+    }
+    if (this.deviceIdCache !== undefined && this.deviceIdCache.stamp === stamp) {
+      return this.deviceIdCache.value
+    }
+    const value = readJson<DeviceFile>(this.deviceFile)?.deviceId
+    this.deviceIdCache = { stamp, value }
+    return value
+  }
 
   /** Sign in through the system browser. Concurrent calls share one attempt. */
   signIn(signal?: AbortSignal): Promise<void> {
@@ -615,6 +667,7 @@ export class ServerSession {
     this.accessToken = undefined
     this.accessExpiresAt = 0
     rmSync(this.sessionFile, { force: true })
+    this.sessionDecryptedCache = undefined
   }
 
   private enrolling: Promise<void> | undefined
@@ -648,6 +701,8 @@ export class ServerSession {
     if (enrolled === undefined || typeof enrolled.deviceId !== 'string') throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'enrollment returned no device id'))
     if (enrolled.deviceId !== record.deviceId) {
       writePrivate(this.deviceFile, JSON.stringify({ ...record, deviceId: enrolled.deviceId }, undefined, 2) + '\n')
+      this.deviceDecryptedCache = undefined
+      this.deviceIdCache = undefined
     }
   }
 
@@ -971,5 +1026,7 @@ export class ServerSession {
   forgetDevice(): void {
     this.forgetSession()
     rmSync(this.deviceFile, { force: true })
+    this.deviceDecryptedCache = undefined
+    this.deviceIdCache = undefined
   }
 }

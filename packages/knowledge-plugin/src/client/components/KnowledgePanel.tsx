@@ -125,6 +125,10 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
 
   const activeSpace: KnowledgeSpaceState | undefined = snap.spaces.find(s => s.id === selectedSpaceId) ?? snap.spaces[0]
   const activeSpaceSynced = activeSpace !== undefined && (activeSpace.syncPolicy === 'auto' || activeSpace.subscribed)
+  const syncedSpacesKey = useMemo(
+    () => snap.spaces.filter(s => s.syncPolicy === 'auto' || s.subscribed).map(s => s.id).sort().join('\0'),
+    [snap.spaces],
+  )
 
   useEffect(() => {
     const remote = ctx.remote.knowledge
@@ -140,7 +144,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       store.setEffectiveCount(activeSessionId, res.value.effective.length)
     }).catch(() => undefined)
     return () => { alive = false }
-  }, [activeSessionId, attachVersion, ctx, snap.updatedAt, store])
+  }, [activeSessionId, attachVersion, ctx, store, syncedSpacesKey])
 
   const loadDir = useCallback(async (spaceId: string, relPath: string): Promise<KnowledgeEntryItem[] | undefined> => {
     const remote = ctx.remote.knowledge
@@ -170,10 +174,14 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const activeSpaceId = activeSpace?.id
   const activeSpaceHasScopedMaintain = activeSpace !== undefined
     && (activeSpace.maintainPrefixes ?? []).some(p => normalizePrefixKey(p) !== '')
+  const activeSpaceContentKey = activeSpace === undefined || activeSpace.status === 'syncing'
+    ? ''
+    : `${activeSpace.id}|${String(activeSpace.manifestRevision ?? '')}|${activeSpace.manifestHash ?? ''}|${String(activeSpace.syncedFiles)}`
 
   useEffect(() => {
     const remote = ctx.remote.knowledge
     if (activeSpaceId === undefined || !activeSpaceSynced || !activeSpaceHasScopedMaintain) return
+    if (activeSpaceContentKey === '') return
     if (typeof remote?.listSpaceDocuments !== 'function') return
     let alive = true
     void remote.listSpaceDocuments(activeSpaceId).then((res) => {
@@ -189,7 +197,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       setKnownFilePathsBySpace(prev => (prev[activeSpaceId] !== undefined ? prev : { ...prev, [activeSpaceId]: new Set<string>() }))
     })
     return () => { alive = false }
-  }, [activeSpaceHasScopedMaintain, activeSpaceId, activeSpaceSynced, ctx, snap.updatedAt])
+  }, [activeSpaceContentKey, activeSpaceHasScopedMaintain, activeSpaceId, activeSpaceSynced, ctx])
 
   const activeKnownFilePaths = useMemo(() => {
     if (activeSpaceId === undefined) return undefined
@@ -210,9 +218,13 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
 
   const expandedDirsRef = useRef(expandedDirs)
   expandedDirsRef.current = expandedDirs
+  const entriesByNodeRef = useRef(entriesByNode)
+  entriesByNodeRef.current = entriesByNode
+  const lastSearchKeyRef = useRef<string>('')
 
   useEffect(() => {
     if (activeSpaceId === undefined || !activeSpaceSynced) return
+    if (activeSpaceContentKey === '' && entriesByNodeRef.current[nodeStorageKey(activeSpaceId, '')] !== undefined) return
     void loadDir(activeSpaceId, '')
     for (const dirKey of expandedDirsRef.current) {
       if (dirKey.startsWith(`${activeSpaceId}:`)) {
@@ -220,7 +232,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         if (rel !== '') void loadDir(activeSpaceId, rel)
       }
     }
-  }, [activeSpaceId, activeSpaceSynced, loadDir, snap.updatedAt])
+  }, [activeSpaceContentKey, activeSpaceId, activeSpaceSynced, loadDir])
 
   useEffect(() => {
     if (!searchOpen) return
@@ -233,6 +245,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   useEffect(() => {
     const trimmed = search.trim()
     if (trimmed === '') {
+      lastSearchKeyRef.current = ''
       searchSeqRef.current += 1
       setSearchResults([])
       setSearching(false)
@@ -240,6 +253,9 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     }
     const remote = ctx.remote.knowledge
     if (remote === undefined) return
+    const searchKey = `${activeSpaceId ?? ''}\0${trimmed}`
+    if (activeSpaceContentKey === '' && lastSearchKeyRef.current === searchKey) return
+    lastSearchKeyRef.current = searchKey
     const seq = ++searchSeqRef.current
     setSearching(true)
     const timer = setTimeout(() => {
@@ -260,7 +276,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       })
     }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [activeSpaceId, ctx, search, snap.updatedAt, t])
+  }, [activeSpaceContentKey, activeSpaceId, ctx, search, t])
 
   useEffect(() => () => {
     const uploadId = activeUploadIdRef.current
@@ -444,7 +460,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       } else if (okCount > 0) {
         setNotice(formatText(t, directCount === okCount ? 'browse.uploadedBatch' : 'browse.submittedBatch', { ok: String(okCount) }))
       }
-      if (okCount > 0) {
+      if (directCount > 0) {
         const synced = await remote.syncNow()
         if (!synced.ok) setErrorMsg(remoteErrorMessage(synced.error, t('browse.syncFail'), t))
       }

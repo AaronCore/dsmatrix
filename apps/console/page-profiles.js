@@ -77,39 +77,75 @@ function targetLabel(binding, departments, users) {
   return users.find(user => user.id === binding.target_id)?.name ?? t('已删除的成员')
 }
 
-function departmentChain(departmentId, departments) {
-  const byId = new Map(departments.map(dep => [dep.id, dep]))
+function departmentChain(departmentId, deptById) {
   const chain = []
   let current = departmentId
   for (let guard = 0; current && guard < 50; guard += 1) {
     chain.unshift(current)
-    current = byId.get(current)?.parent_id ?? null
+    current = deptById.get(current)?.parent_id ?? null
   }
   return chain
 }
 
-/** Profiles that apply to one member, in merge order: tenant → parent depts → dept → personal. */
-export function effectiveProfilesForUser(user, profiles, bindings, departments) {
+/** Build a memoized resolver computing effective profiles per user in merge order: tenant → parent depts → dept → personal. */
+export function createProfileResolver(profiles, bindings, departments) {
   const profileById = new Map(profiles.map(profile => [profile.id, profile]))
   const deptById = new Map(departments.map(dep => [dep.id, dep]))
-  const chain = departmentChain(user.department_id, departments)
-  const ordered = [
-    ...bindings.filter(binding => binding.target_type === 'tenant').map(binding => ({ binding, sourceType: 'tenant', sourceName: t('全员') })),
-    ...chain.flatMap(depId => bindings
-      .filter(binding => binding.target_type === 'department' && binding.target_id === depId)
-      .map(binding => ({ binding, sourceType: 'department', sourceName: deptById.get(depId)?.name ?? depId }))),
-    ...bindings.filter(binding => binding.target_type === 'user' && binding.target_id === user.id)
-      .map(binding => ({ binding, sourceType: 'user', sourceName: t('个人') })),
-  ]
-  const out = []
-  const seen = new Set()
-  for (const entry of ordered) {
-    const profile = profileById.get(entry.binding.profile_id)
-    if (!profile || seen.has(profile.id)) continue
-    seen.add(profile.id)
-    out.push({ profile, ...entry })
+  const tenantBindings = []
+  const deptBindingsByDeptId = new Map()
+  const userBindingsByUserId = new Map()
+  for (const binding of bindings) {
+    if (binding.target_type === 'tenant') {
+      tenantBindings.push(binding)
+    } else if (binding.target_type === 'department') {
+      let list = deptBindingsByDeptId.get(binding.target_id)
+      if (!list) { list = []; deptBindingsByDeptId.set(binding.target_id, list) }
+      list.push(binding)
+    } else if (binding.target_type === 'user') {
+      let list = userBindingsByUserId.get(binding.target_id)
+      if (!list) { list = []; userBindingsByUserId.set(binding.target_id, list) }
+      list.push(binding)
+    }
   }
-  return out
+  const chainCache = new Map()
+  const getChain = (departmentId) => {
+    if (!departmentId) return []
+    let chain = chainCache.get(departmentId)
+    if (!chain) {
+      chain = departmentChain(departmentId, deptById)
+      chainCache.set(departmentId, chain)
+    }
+    return chain
+  }
+  const tenantLabel = t('全员')
+  const userLabel = t('个人')
+  return (user) => {
+    const out = []
+    const seen = new Set()
+    const push = (binding, sourceType, sourceName) => {
+      const profile = profileById.get(binding.profile_id)
+      if (!profile || seen.has(profile.id)) return
+      seen.add(profile.id)
+      out.push({ profile, binding, sourceType, sourceName })
+    }
+    for (const binding of tenantBindings) push(binding, 'tenant', tenantLabel)
+    for (const depId of getChain(user.department_id)) {
+      const list = deptBindingsByDeptId.get(depId)
+      if (!list) continue
+      const sourceName = deptById.get(depId)?.name ?? depId
+      for (const binding of list) push(binding, 'department', sourceName)
+    }
+    const personal = userBindingsByUserId.get(user.id)
+    if (personal) {
+      for (const binding of personal) push(binding, 'user', userLabel)
+    }
+    return out
+  }
+}
+
+/** Profiles that apply to one member, in merge order: tenant → parent depts → dept → personal. */
+export function effectiveProfilesForUser(user, profiles, bindings, departments) {
+  return createProfileResolver(profiles, bindings, departments)(user)
 }
 
 // ---------- list ----------
@@ -425,8 +461,13 @@ function clearStoredDraft(id) {
 }
 
 export async function renderDetail(ctx, id, tab = 'config') {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [profile, bindings, departments, users, devices] = await Promise.all([
-    api('GET', '/admin/api/profiles/' + id), api('GET', '/admin/api/bindings'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/users'), api('GET', '/admin/api/devices'),
+    api('GET', '/admin/api/profiles/' + id, undefined, reqOpts),
+    api('GET', '/admin/api/bindings', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/devices', undefined, reqOpts),
   ])
   const saved = profile.versions[0]?.spec ?? {}
   const writable = ctx.canWrite()
@@ -453,6 +494,14 @@ export async function renderDetail(ctx, id, tab = 'config') {
   const saveNote = h('input', { placeholder: t('备注本次修改（选填，记入版本历史）'), autocomplete: 'off' })
   const validity = h('span', { class: 'muted' })
   let validateTimer
+  let validateController
+  let validateSeq = 0
+  if (ctx.signal) {
+    ctx.signal.addEventListener('abort', () => {
+      clearTimeout(validateTimer)
+      validateController?.abort()
+    }, { once: true })
+  }
   const savebar = h('div', { class: 'savebar hidden', role: 'region', 'aria-label': t('未保存的修改') },
     h('span', { class: 'savebar-dot', 'aria-hidden': 'true' }), h('span', {}, t('有未保存的修改')), validity, h('span', { class: 'spacer' }), saveNote,
     button(t('放弃修改'), { onclick: () => { drafts.delete(id); clearStoredDraft(id); ctx.setDirty(false); ctx.refresh() } }),
@@ -509,6 +558,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
     tabsHost.replaceChildren(tabs(tabItems, normalizedTab))
   }
   const changed = () => {
+    if (ctx.signal?.aborted) return
     const value = isDirty()
     if (value) saveStoredDraft(id, draft)
     else clearStoredDraft(id)
@@ -516,25 +566,33 @@ export async function renderDetail(ctx, id, tab = 'config') {
     ctx.setDirty(value, scope)
     drawTabs()
     clearTimeout(validateTimer)
+    validateController?.abort()
+    const seq = ++validateSeq
     validateTimer = setTimeout(async () => {
-      if (!savebar.isConnected) return
+      if (!savebar.isConnected || ctx.signal?.aborted) return
+      const controller = new AbortController()
+      validateController = controller
       try {
-        const result = await api('POST', '/admin/api/profiles/validate', draft.spec)
-        if (!savebar.isConnected) return
+        const result = await api('POST', '/admin/api/profiles/validate', draft.spec, { signal: controller.signal })
+        if (seq !== validateSeq || !savebar.isConnected || controller.signal.aborted) return
         validity.textContent = result.ok ? '' : tf('有问题：{path} {reason}', { path: result.path, reason: result.reason })
         validity.className = result.ok ? 'muted' : 'error'
       } catch (error) {
-        if (!savebar.isConnected || error?.status === 401) return
+        if (seq !== validateSeq || error?.name === 'AbortError' || !savebar.isConnected || error?.status === 401) return
         validity.textContent = tf('有问题：{path} {reason}', { path: '', reason: error.message })
         validity.className = 'error'
+      } finally {
+        if (validateController === controller) validateController = undefined
       }
     }, 300)
   }
 
+  const activeUsers = users.filter(item => item.status === 'active')
+  const deptById = new Map(departments.map(dep => [dep.id, dep]))
   const reach = mine.reduce((set, binding) => {
-    for (const user of users.filter(item => item.status === 'active')) {
+    for (const user of activeUsers) {
       if (binding.target_type === 'tenant' || (binding.target_type === 'user' && user.id === binding.target_id)
-        || (binding.target_type === 'department' && inDepartment(user.department_id, binding.target_id, departments))) set.add(user.id)
+        || (binding.target_type === 'department' && inDepartment(user.department_id, binding.target_id, departments, deptById))) set.add(user.id)
     }
     return set
   }, new Set())
@@ -544,16 +602,17 @@ export async function renderDetail(ctx, id, tab = 'config') {
   else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable)
   else if (normalizedTab === 'extensions') {
     const [librarySkills, libraryMcps, marketData, libraryKbSpaces] = await Promise.all([
-      api('GET', '/admin/api/skills').catch(() => []),
-      api('GET', '/admin/api/mcps').catch(() => []),
-      api('GET', '/admin/api/market').catch(() => null),
-      api('GET', '/admin/api/kb/spaces?includeArchived=0').catch(() => []),
+      api('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
+      api('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
+      api('GET', '/admin/api/market', undefined, reqOpts).catch(() => null),
+      api('GET', '/admin/api/kb/spaces?includeArchived=0', undefined, reqOpts).catch(() => []),
     ])
+    if (ctx.signal?.aborted) return
     body = extensionsTab(draft, changed, editable, librarySkills, libraryMcps, marketData, libraryKbSpaces)
   }
   else if (normalizedTab === 'advanced') body = advancedTab(ctx, profile, users, draft, changed, editable, tab === 'json')
   else {
-    const catalog = ctx.me.gateway === 'direct' ? await api('GET', '/admin/api/catalog') : { upstreams: [], models: [] }
+    const catalog = ctx.me.gateway === 'direct' ? await api('GET', '/admin/api/catalog', undefined, reqOpts) : { upstreams: [], models: [] }
     body = modelsTab(ctx, draft, changed, editable, catalog)
   }
 
@@ -605,11 +664,12 @@ export async function renderDetail(ctx, id, tab = 'config') {
     body,
     savebar,
   ])
+  if (ctx.signal?.aborted) return
   changed()
 }
 
-function inDepartment(userDepartment, target, departments) {
-  const byId = new Map(departments.map(dep => [dep.id, dep]))
+function inDepartment(userDepartment, target, departments, deptById) {
+  const byId = deptById ?? new Map(departments.map(dep => [dep.id, dep]))
   let current = userDepartment
   for (let guard = 0; current && guard < 50; guard += 1) {
     if (current === target) return true
@@ -1014,7 +1074,7 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
       title: 'Skill',
       description: t('随场景包自动下发至员工电脑，不会覆盖员工同名的个人 Skill'),
       actions: writable ? [
-        button(t('从 Skill 库选择'), { kind: 'small', iconName: 'book', onclick: () => pickSkillFromLibrary(spec, libraryRef, redraw) }),
+        button(t('从 Skill 库选择'), { kind: 'small', iconName: 'book', onclick: (event) => busy(event.currentTarget, () => pickSkillFromLibrary(spec, libraryRef, redraw)) }),
         button(t('新建内嵌 Skill'), { kind: 'small', iconName: 'plus', onclick: () => {
           spec.skills ??= []
           let name = 'new-skill'
@@ -1055,7 +1115,7 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
       title: 'MCP',
       description: t('随场景包自动同步到员工客户端；若与 MCP 库同名，以场景包配置为准'),
       actions: writable ? [
-        button(t('从 MCP 库选择'), { kind: 'small', iconName: 'plug', onclick: () => pickMcpFromLibrary(spec, mcpLibraryRef, redraw) }),
+        button(t('从 MCP 库选择'), { kind: 'small', iconName: 'plug', onclick: (event) => busy(event.currentTarget, () => pickMcpFromLibrary(spec, mcpLibraryRef, redraw)) }),
         button(t('粘贴 JSON'), { kind: 'small', iconName: 'copy', onclick: () => pasteMcpToProfile(spec, redraw) }),
       ] : [],
       body: [
@@ -1088,7 +1148,7 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
       title: t('知识库'),
       description: t('命中此场景包的成员自动获得对应知识空间的访问与自动同步权限'),
       actions: writable ? [
-        button(t('从知识库选择'), { kind: 'small', iconName: 'folder', onclick: () => pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) }),
+        button(t('从知识库选择'), { kind: 'small', iconName: 'folder', onclick: (event) => busy(event.currentTarget, () => pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw)) }),
       ] : [],
       body: [
         (spec.knowledgeLibrary ?? []).length > 0 && table([
@@ -1122,9 +1182,29 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
 }
 
 async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
-  const list = await api('GET', '/admin/api/kb/spaces?includeArchived=0')
+  const list = await api('GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
   kbLibraryRef.items = list
-  const docsBySpace = new Map(await Promise.all(list.map(async (space) => [space.id, await api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/documents').catch(() => [])])))
+  const foldersBySpace = new Map()
+  const missingFolders = []
+  for (const space of list) {
+    if (Array.isArray(space.folders)) {
+      foldersBySpace.set(space.id, ['', ...space.folders])
+    } else {
+      missingFolders.push(space)
+    }
+  }
+  for (let i = 0; i < missingFolders.length; i += 4) {
+    const batch = missingFolders.slice(i, i + 4)
+    await Promise.all(batch.map(async (space) => {
+      const docs = await api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/documents').catch(() => [])
+      const folders = new Set([''])
+      for (const doc of docs) {
+        const parts = doc.relPath.split('/')
+        for (let j = 1; j < parts.length; j += 1) folders.add(parts.slice(0, j).join('/'))
+      }
+      foldersBySpace.set(space.id, [...folders])
+    }))
+  }
   const refOf = (entry) => typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
   const keyOf = (entry) => { const ref = refOf(entry); return ref.spaceId + '\0' + (ref.pathPrefix ?? '').toLowerCase() }
   const chosen = new Set((spec.knowledgeLibrary ?? []).map(keyOf))
@@ -1147,11 +1227,8 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
           return
         }
         const options = matched.flatMap(item => {
-          const folders = new Set([''])
-          for (const doc of docsBySpace.get(item.id) ?? []) {
-            const parts = doc.relPath.split('/')
-            for (let i = 1; i < parts.length; i += 1) folders.add(parts.slice(0, i).join('/'))
-          }
+          const folders = new Set(foldersBySpace.get(item.id) ?? [''])
+          folders.add('')
           return [...folders].sort().map(pathPrefix => ({ item, pathPrefix }))
         })
         listHost.replaceChildren(h('div', { class: 'checks' }, options.map(({ item, pathPrefix }) => {

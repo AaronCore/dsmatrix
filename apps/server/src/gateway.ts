@@ -13,6 +13,9 @@
 import type { GatewayConfig } from './config.ts'
 import { randomToken, sha256 } from './crypto.ts'
 import type { Db } from './db.ts'
+import { cancelResponseBody, readBoundedText } from './http.ts'
+
+const MAX_LITELLM_RESPONSE_BYTES = 1024 * 1024
 
 export interface IssuedKey { key: string; expiresAt?: number }
 
@@ -40,8 +43,12 @@ function litellm(config: GatewayConfig, fetchImpl: typeof fetch): GatewayAdapter
         }),
         signal: AbortSignal.timeout(20_000),
       })
-      if (!response.ok) throw new Error('LiteLLM /key/generate answered HTTP ' + String(response.status))
-      const body = await response.json() as { key?: unknown; expires?: unknown }
+      if (!response.ok) {
+        await cancelResponseBody(response)
+        throw new Error('LiteLLM /key/generate answered HTTP ' + String(response.status))
+      }
+      const raw = await readBoundedText(response, MAX_LITELLM_RESPONSE_BYTES, 'LiteLLM /key/generate')
+      const body = JSON.parse(raw) as { key?: unknown; expires?: unknown }
       if (typeof body.key !== 'string') throw new Error('LiteLLM returned no key')
       const expiresAt = typeof body.expires === 'string' ? Date.parse(body.expires) : Number.NaN
       return { key: body.key, ...Number.isFinite(expiresAt) && { expiresAt } }
@@ -50,6 +57,7 @@ function litellm(config: GatewayConfig, fetchImpl: typeof fetch): GatewayAdapter
       const response = await fetchImpl(config.url + '/key/delete', {
         method: 'POST', headers, body: JSON.stringify({ keys: [key] }), signal: AbortSignal.timeout(20_000),
       })
+      await cancelResponseBody(response)
       if (!response.ok && response.status !== 404) throw new Error('LiteLLM /key/delete answered HTTP ' + String(response.status))
     },
   }

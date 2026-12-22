@@ -219,7 +219,9 @@ async function streamUpstreamResponse(
     'cache-control': 'no-store',
     ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
   })
-  let tail = ''
+  const TAIL_LIMIT_BYTES = 24_000
+  const tailChunks: Buffer[] = []
+  let tailBytes = 0
   let cut = false
   if (upstream.body !== null) {
     const iterator = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream<Uint8Array>)[Symbol.asyncIterator]()
@@ -243,7 +245,12 @@ async function streamUpstreamResponse(
         idle.disarm()
         if (next.done) break
         const chunk = next.value as Uint8Array
-        tail = (tail + Buffer.from(chunk).toString('utf8')).slice(-24_000)
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        tailChunks.push(buf)
+        tailBytes += buf.length
+        while (tailChunks.length > 1 && tailBytes - (tailChunks[0]?.length ?? 0) >= TAIL_LIMIT_BYTES) {
+          tailBytes -= tailChunks.shift()?.length ?? 0
+        }
         if (!ctx.res.write(chunk)) {
           idle.arm()
           try { await waitForDrain() } finally { idle.disarm() }
@@ -258,7 +265,14 @@ async function streamUpstreamResponse(
   } else {
     idle.dispose()
   }
-  return { tail, cut, type }
+  const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
+  let tailSlice = joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail
+  if (joinedTail.length > TAIL_LIMIT_BYTES) {
+    let start = 0
+    while (start < tailSlice.length && ((tailSlice[start] ?? 0) & 0xc0) === 0x80) start += 1
+    if (start > 0) tailSlice = tailSlice.subarray(start)
+  }
+  return { tail: tailSlice.toString('utf8'), cut, type }
 }
 
 export function installMcpProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, market: Market, auth?: Auth): void {
@@ -267,6 +281,9 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
 
   const inFlight = new Map<string, number>()
   const sseInFlight = new Map<string, number>()
+  const mcpAccessCache = new Map<string, { at: number; storeVersion: number; allowed: boolean }>()
+  const MCP_ACCESS_CACHE_TTL_MS = 2_000
+  const MAX_MCP_ACCESS_CACHE = 10_000
   let unrecorded = 0
 
   const recorded = async (entry: McpRequestRecord): Promise<boolean> => {
@@ -281,8 +298,28 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     }
   }
 
+  const recordedBatch = async (entries: readonly McpRequestRecord[]): Promise<boolean> => {
+    if (entries.length === 0) return true
+    try {
+      await metering.recordMcpBatch(entries)
+      unrecorded = 0
+      return true
+    } catch (error) {
+      unrecorded += 1
+      console.error('[mcp-proxy] could not record calls (' + String(unrecorded) + ' in a row)', error)
+      return false
+    }
+  }
+
   /** Real-time permission check combining library distribution/subscription with bound profiles. */
   async function personCanUseMcp(person: User, item: LibraryMcp): Promise<boolean> {
+    const now = Date.now()
+    const storeVersion = store.cacheVersion()
+    const cacheKey = person.id + '|' + (person.department_id ?? '') + '|' + item.id + '|' + String(item.version)
+    const cached = mcpAccessCache.get(cacheKey)
+    if (cached !== undefined && cached.storeVersion === storeVersion && now - cached.at < MCP_ACCESS_CACHE_TTL_MS) {
+      return cached.allowed
+    }
     let allowed = item.distribution === 'everyone' || (item.distribution === 'optional' && await market.isSubscribedMcp(person.id, item.id))
     let enabled = item.config.enabled !== false
     for (const layer of await store.profilesFor(person)) {
@@ -297,7 +334,15 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         }
       }
     }
-    return allowed && enabled
+    const verdict = allowed && enabled
+    if (store.cacheVersion() === storeVersion) {
+      if (mcpAccessCache.size >= MAX_MCP_ACCESS_CACHE && !mcpAccessCache.has(cacheKey)) {
+        const oldest = mcpAccessCache.keys().next().value
+        if (oldest !== undefined) mcpAccessCache.delete(oldest)
+      }
+      mcpAccessCache.set(cacheKey, { at: now, storeVersion, allowed: verdict })
+    }
+    return verdict
   }
 
   async function authorize(ctx: Context, recordRefusal: boolean): Promise<{ person: User; deviceId: string; item: LibraryMcp } | undefined> {
@@ -308,7 +353,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       return undefined
     }
     const mcpId = ctx.params['id'] ?? ''
-    const item = await market.mcp(mcpId)
+    const item = await market.mcpForProxy(mcpId)
     if (item === undefined) {
       sendJsonError(ctx.res, 404, 'mcp_not_found', 'MCP server "' + mcpId + '" was not found')
       return undefined
@@ -368,8 +413,11 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         )
         return
       }
+      if (ctx.res.destroyed || ctx.res.closed) return
       const abort = new AbortController()
-      ctx.res.on('close', () => { if (!ctx.res.writableFinished) abort.abort() })
+      const onClose = (): void => { if (!ctx.res.writableFinished) abort.abort() }
+      ctx.res.on('close', onClose)
+      if (!ctx.res.writableFinished && (ctx.res.destroyed || ctx.res.closed)) abort.abort()
       const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
       let upstream: Response
       try {
@@ -380,19 +428,25 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           signal: abort.signal,
         })
       } catch (error) {
+        ctx.res.off('close', onClose)
         if (idle.hasTimedOut()) {
           idle.dispose()
           sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
           return
         }
         idle.dispose()
+        if (ctx.res.destroyed || ctx.res.closed) return
         const message = error instanceof Error ? error.message : String(error)
         sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
         return
       } finally {
         idle.disarm()
       }
-      await streamUpstreamResponse(ctx, upstream, abort, idle)
+      try {
+        await streamUpstreamResponse(ctx, upstream, abort, idle)
+      } finally {
+        ctx.res.off('close', onClose)
+      }
       if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
       if (method === 'GET') {
@@ -428,13 +482,11 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       const mcpId = item.id
       const recordCalls = async (status: McpRequestRecord['status'], httpStatus: number, error: string | null): Promise<void> => {
         const durationMs = Date.now() - startedAt
-        for (const call of parsed.toolCalls) {
-          await recorded({
-            userId: person.id, deviceId, departmentId: person.department_id, startedAt,
-            mcpId, method: 'tools/call', toolName: call.toolName || null, client,
-            status, httpStatus, error, durationMs,
-          })
-        }
+        await recordedBatch(parsed.toolCalls.map(call => ({
+          userId: person.id, deviceId, departmentId: person.department_id, startedAt,
+          mcpId, method: 'tools/call', toolName: call.toolName || null, client,
+          status, httpStatus, error, durationMs,
+        })))
       }
 
       if (parsed.toolCalls.length > 0) {
@@ -471,8 +523,11 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         return
       }
 
+      if (ctx.res.destroyed || ctx.res.closed) return
       const abort = new AbortController()
-      ctx.res.on('close', () => { if (!ctx.res.writableFinished) abort.abort() })
+      const onClose = (): void => { if (!ctx.res.writableFinished) abort.abort() }
+      ctx.res.on('close', onClose)
+      if (!ctx.res.writableFinished && (ctx.res.destroyed || ctx.res.closed)) abort.abort()
       const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
       let upstream: Response
       try {
@@ -484,6 +539,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           signal: abort.signal,
         })
       } catch (error) {
+        ctx.res.off('close', onClose)
         if (idle.hasTimedOut()) {
           idle.dispose()
           if (parsed.toolCalls.length > 0) await recordCalls('error', 504, 'upstream_timeout')
@@ -491,6 +547,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           return
         }
         idle.dispose()
+        if (ctx.res.destroyed || ctx.res.closed) return
         const message = error instanceof Error ? error.message : String(error)
         if (parsed.toolCalls.length > 0) await recordCalls('error', 502, 'upstream_unreachable')
         sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
@@ -499,7 +556,13 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         idle.disarm()
       }
 
-      const { tail, cut, type } = await streamUpstreamResponse(ctx, upstream, abort, idle)
+      let streamed: { tail: string; cut: boolean; type: string }
+      try {
+        streamed = await streamUpstreamResponse(ctx, upstream, abort, idle)
+      } finally {
+        ctx.res.off('close', onClose)
+      }
+      const { tail, cut, type } = streamed
       if (parsed.toolCalls.length > 0) {
         const expectedIds = parsed.toolCalls.map(call => call.id).filter((id): id is string | number | null => id !== undefined)
         const rpc = readRpcReply(tail, type, expectedIds)

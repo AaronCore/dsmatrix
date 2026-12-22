@@ -13,7 +13,7 @@
  * @module @dsmatrix/server/identity/wecom
  */
 
-import { cachedToken, callJson, IdentityError, type DirectoryConnector, type DirectoryUser, type SignInConnector } from './types.ts'
+import { cachedToken, callJson, IdentityError, mapWithConcurrency, type DirectoryConnector, type DirectoryUser, type SignInConnector } from './types.ts'
 
 export interface WeComConfig {
   corpId: string
@@ -116,9 +116,10 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
           parentExternalId: roots.has(String(dep.parentid)) ? null : String(dep.parentid),
         }))
         const users = new Map<string, DirectoryUser>()
-        for (const department of all) {
-          const members = await get<WeComAnswer & { userlist?: Array<{ userid?: string; name?: string; email?: string; biz_mail?: string; department?: number[]; main_department?: number; status?: number }> }>(
-            '/cgi-bin/user/list', { department_id: String(department.id) }, 'WeCom department members')
+        const memberLists = await mapWithConcurrency(all, 4, department =>
+          get<WeComAnswer & { userlist?: Array<{ userid?: string; name?: string; email?: string; biz_mail?: string; department?: number[]; main_department?: number; status?: number }> }>(
+            '/cgi-bin/user/list', { department_id: String(department.id) }, 'WeCom department members'))
+        for (const members of memberLists) {
           for (const member of members.userlist ?? []) {
             if (typeof member.userid !== 'string' || users.has(member.userid)) continue
             const primary = member.main_department ?? member.department?.[0]

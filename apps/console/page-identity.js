@@ -193,7 +193,7 @@ function planBody(plan) {
 }
 
 async function syncNow(ctx, force) {
-  const run = await api('POST', '/admin/api/identity/directory/sync', { force })
+  const run = await api('POST', '/admin/api/identity/directory/sync', { force }, { timeoutMs: 120_000 })
   const state = RUN_STATE[run.status] ?? RUN_STATE.failed
   toast(state.label + (run.status === 'applied' || run.status === 'blocked' || run.status === 'failed' ? '：' + runSummary(run) : ''), run.status === 'failed' || run.status === 'blocked' ? 'bad' : '')
   ctx.refresh()
@@ -211,7 +211,7 @@ function previewDialog(ctx, source) {
         await syncNow(ctx, plan.blocked !== null)
         close(true)
       }) })
-      api('POST', '/admin/api/identity/directory/preview').then((result) => {
+      api('POST', '/admin/api/identity/directory/preview', undefined, { timeoutMs: 120_000 }).then((result) => {
         plan = result
         host.replaceChildren(...planBody(result).filter(Boolean))
         apply.disabled = result.blocked ? !ctx.canManageSecurity() : !ctx.canManageSystem()
@@ -278,7 +278,7 @@ export function imConfigDialog(ctx, kind, info) {
           testResult.replaceChildren()
           const payload = buildPayload()
           try {
-            const res = await api('POST', '/admin/api/identity/directory/test', payload)
+            const res = await api('POST', '/admin/api/identity/directory/test', payload, { timeoutMs: 120_000 })
             testedPayload = JSON.stringify(payload)
             testResult.replaceChildren(callout('ok', res?.summaries?.[lang] || res?.summary || t('连通性测试通过')))
           } catch (error) {
@@ -418,7 +418,7 @@ export function oidcConfigDialog(ctx, info) {
           testResult.replaceChildren()
           const payload = buildOidcPayload()
           try {
-            const res = await api('POST', '/admin/api/identity/oidc/test', payload)
+            const res = await api('POST', '/admin/api/identity/oidc/test', payload, { timeoutMs: 120_000 })
             testedPayload = JSON.stringify(payload)
             testResult.replaceChildren(callout('ok', res?.summaries?.[lang] || res?.summary || t('连通性测试通过')))
           } catch (error) {

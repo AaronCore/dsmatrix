@@ -5,6 +5,8 @@
  * @module @dsmatrix/server/identity/types
  */
 
+import { cancelResponseBody, readBoundedText } from '../http.ts'
+
 /** Who the provider says signed in. */
 export interface SignedInIdentity {
   /** The provider's name, also the `external_identities.provider` key. */
@@ -118,18 +120,49 @@ function errorSummary(body: unknown, text: string): string {
   return (summary === '' ? text : summary).slice(0, 300)
 }
 
+const DEFAULT_JSON_MAX_BYTES = 16 * 1024 * 1024
+
+/** Run async work across items with a bounded worker pool, preserving input order. */
+export async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number, work: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return []
+  const out = new Array<R>(items.length)
+  let cursor = 0
+  const workers = Math.max(1, Math.min(concurrency, items.length))
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++
+      out[idx] = await work(items[idx] as T, idx)
+    }
+  }))
+  return out
+}
+
 /** A JSON call to a provider API, failing with the provider's own error text. */
-export async function callJson<T>(fetchImpl: typeof fetch, url: string, init: RequestInit & { what: string }): Promise<T> {
+export async function callJson<T>(fetchImpl: typeof fetch, url: string, init: RequestInit & { what: string; maxBytes?: number }): Promise<T> {
+  const { maxBytes = DEFAULT_JSON_MAX_BYTES, what, ...requestInit } = init
   let response: Response
-  try {
-    response = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(20_000) })
-  } catch (error) {
-    throw new IdentityError('idp_unreachable', init.what + ' is unreachable: ' + (error instanceof Error ? error.message : String(error)), 502)
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      response = await fetchImpl(url, { ...requestInit, signal: AbortSignal.timeout(20_000) })
+    } catch (error) {
+      throw new IdentityError('idp_unreachable', what + ' is unreachable: ' + (error instanceof Error ? error.message : String(error)), 502)
+    }
+    if (response.status === 429 && attempt < 2) {
+      await cancelResponseBody(response)
+      await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)))
+      continue
+    }
+    break
   }
-  const text = await response.text()
+  let text: string
+  try {
+    text = await readBoundedText(response, maxBytes, what)
+  } catch (error) {
+    throw new IdentityError('idp_error', what + ' response error: ' + (error instanceof Error ? error.message : String(error)), 502)
+  }
   let body: unknown
-  try { body = JSON.parse(text) } catch { throw new IdentityError('idp_error', init.what + ' answered HTTP ' + String(response.status) + ' with no JSON', 502) }
-  if (!response.ok) throw new IdentityError('idp_error', init.what + ' answered HTTP ' + String(response.status) + ': ' + errorSummary(body, text), 502)
+  try { body = JSON.parse(text) } catch { throw new IdentityError('idp_error', what + ' answered HTTP ' + String(response.status) + ' with no JSON', 502) }
+  if (!response.ok) throw new IdentityError('idp_error', what + ' answered HTTP ' + String(response.status) + ': ' + errorSummary(body, text), 502)
   return body as T
 }
 

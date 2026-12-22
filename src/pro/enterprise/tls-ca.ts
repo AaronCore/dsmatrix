@@ -410,8 +410,28 @@ function defaultAndExtraCas(caPem: string): string[] {
   return [...base, caPem]
 }
 
-export function createNodeCaFetch(caPem: string): typeof fetch {
-  const caList = defaultAndExtraCas(caPem)
+const MAX_NODE_CA_CACHE = 8
+const MAX_CA_FETCH_BODY_BYTES = 32 * 1024 * 1024
+const secureContextCache = new Map<string, tls.SecureContext>()
+
+function getOrCreateSecureContext(caPem: string): tls.SecureContext {
+  const cached = secureContextCache.get(caPem)
+  if (cached !== undefined) {
+    secureContextCache.delete(caPem)
+    secureContextCache.set(caPem, cached)
+    return cached
+  }
+  const ctx = tls.createSecureContext({ ca: defaultAndExtraCas(caPem) })
+  if (secureContextCache.size >= MAX_NODE_CA_CACHE) {
+    const oldest = secureContextCache.keys().next().value
+    if (oldest !== undefined) secureContextCache.delete(oldest)
+  }
+  secureContextCache.set(caPem, ctx)
+  return ctx
+}
+
+export function createNodeCaFetch(caPem: string, maxBodyBytes = MAX_CA_FETCH_BODY_BYTES): typeof fetch {
+  const secureContext = getOrCreateSecureContext(caPem)
   const impl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const isReqObj = typeof input === 'object' && !(input instanceof URL)
     const rawUrl = input instanceof URL ? input.toString() : typeof input === 'string' ? input : input.url
@@ -447,16 +467,36 @@ export function createNodeCaFetch(caPem: string): typeof fetch {
     }
 
     return await new Promise<Response>((resolve, reject) => {
+      let settled = false
+      const settleError = (error: unknown): void => {
+        if (settled) return
+        settled = true
+        reject(error)
+      }
       const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest
       const req = requestFn(target, {
         method,
         headers,
-        ...(target.protocol === 'https:' ? { ca: caList, rejectUnauthorized: true } : {}),
+        agent: false,
+        ...(target.protocol === 'https:' ? { secureContext, rejectUnauthorized: true } : {}),
         ...(init?.signal ? { signal: init.signal } : {}),
       }, (res) => {
         const chunks: Buffer[] = []
-        res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+        let totalBytes = 0
+        res.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.byteLength
+          if (totalBytes > maxBodyBytes) {
+            const err = new Error(`enterprise CA fetch response exceeded ${String(maxBodyBytes)} bytes`)
+            res.destroy(err)
+            req.destroy(err)
+            settleError(err)
+            return
+          }
+          chunks.push(chunk)
+        })
         res.on('end', () => {
+          if (settled) return
+          settled = true
           const responseHeaders = new Headers()
           for (const [k, v] of Object.entries(res.headers)) {
             if (Array.isArray(v)) {
@@ -466,12 +506,12 @@ export function createNodeCaFetch(caPem: string): typeof fetch {
             }
           }
           const status = res.statusCode ?? 200
-          const payload = status === 204 || status === 304 || method === 'HEAD' ? null : Buffer.concat(chunks)
+          const payload = status === 204 || status === 304 || method === 'HEAD' ? null : Buffer.concat(chunks, totalBytes)
           resolve(new Response(payload, { status, statusText: res.statusMessage ?? '', headers: responseHeaders }))
         })
-        res.on('error', reject)
+        res.on('error', settleError)
       })
-      req.on('error', reject)
+      req.on('error', settleError)
       if (bodyBuf !== undefined) req.write(bodyBuf)
       req.end()
     })

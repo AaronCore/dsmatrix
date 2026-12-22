@@ -164,17 +164,21 @@ export function tabs(items, active) {
       item.label, item.count !== undefined && h('span', { class: 'count' }, item.count), item.dirty && h('span', { class: 'dot', title: t('有未保存的修改') }))))
 }
 
+export function tableRow(columns, row, { onRow } = {}) {
+  return h('tr', {
+    class: onRow ? 'clickable' : null,
+    tabindex: onRow ? '0' : null,
+    onclick: onRow ? (event) => { if (!event.target.closest('button, a, select, input')) onRow(row) } : null,
+    onkeydown: onRow ? (event) => { if (event.key === 'Enter' && !event.target.closest('button, a, select, input')) onRow(row) } : null,
+  }, columns.map(column => h('td', { class: column.className ?? null }, column.cell(row))))
+}
+
 /** A data table. columns: [{ label, cell(row), className }]; onRow(row) makes rows open details. */
 export function table(columns, rows, { onRow, emptyState } = {}) {
   if (rows.length === 0 && emptyState) return emptyState
   return h('div', { class: 'table-wrap' }, h('table', { class: 'data' },
     h('thead', {}, h('tr', {}, columns.map(column => h('th', { class: column.className ?? null }, column.label)))),
-    h('tbody', {}, rows.map(row => h('tr', {
-      class: onRow ? 'clickable' : null,
-      tabindex: onRow ? '0' : null,
-      onclick: onRow ? (event) => { if (!event.target.closest('button, a, select, input')) onRow(row) } : null,
-      onkeydown: onRow ? (event) => { if (event.key === 'Enter' && !event.target.closest('button, a, select, input')) onRow(row) } : null,
-    }, columns.map(column => h('td', { class: column.className ?? null }, column.cell(row))))))))
+    h('tbody', {}, rows.map(row => tableRow(columns, row, { onRow })))))
 }
 
 /** A two-up grid of rich resource cards. renderCard(row) should return resourceCard(). */
@@ -236,20 +240,39 @@ export function select(options, value, onchange, label) {
 
 // ---------- time ----------
 const dateLocale = () => (lang === 'en' ? 'en-US' : 'zh-CN')
-export function relative(ms) {
-  if (!ms) return t('从未')
-  const seconds = Math.round((Date.now() - ms) / 1000)
-  if (seconds < 60) return t('刚刚')
-  if (seconds < 3600) return tf('{n} 分钟前', { n: Math.floor(seconds / 60) })
-  if (seconds < 86_400) return tf('{n} 小时前', { n: Math.floor(seconds / 3600) })
-  if (seconds < 86_400 * 30) return tf('{n} 天前', { n: Math.floor(seconds / 86_400) })
-  return new Date(ms).toLocaleDateString(dateLocale())
+const dateFormatters = new Map()
+const dateTimeFormatters = new Map()
+const timestampFormatters = new Map()
+
+function getDateFormatter(locale) {
+  let fmt = dateFormatters.get(locale)
+  if (fmt === undefined) {
+    fmt = new Intl.DateTimeFormat(locale)
+    dateFormatters.set(locale, fmt)
+  }
+  return fmt
 }
-export const absolute = (ms) => (ms ? new Date(ms).toLocaleString(dateLocale()) : '—')
-export function timestamp(ms, timeZone) {
-  if (!ms || !Number.isFinite(Number(ms))) return '—'
-  const date = new Date(Number(ms))
-  if (Number.isNaN(date.getTime())) return '—'
+
+function getDateTimeFormatter(locale) {
+  let fmt = dateTimeFormatters.get(locale)
+  if (fmt === undefined) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+    })
+    dateTimeFormatters.set(locale, fmt)
+  }
+  return fmt
+}
+
+function getTimestampFormatter(timeZone) {
+  const key = timeZone || ''
+  let fmt = timestampFormatters.get(key)
+  if (fmt !== undefined) return fmt
   const options = {
     year: 'numeric',
     month: '2-digit',
@@ -259,12 +282,30 @@ export function timestamp(ms, timeZone) {
     second: '2-digit',
     hourCycle: 'h23',
   }
-  let parts
   try {
-    parts = new Intl.DateTimeFormat('en-US', timeZone ? { ...options, timeZone } : options).formatToParts(date)
+    fmt = new Intl.DateTimeFormat('en-US', key ? { ...options, timeZone: key } : options)
   } catch {
-    parts = new Intl.DateTimeFormat('en-US', options).formatToParts(date)
+    fmt = new Intl.DateTimeFormat('en-US', options)
   }
+  timestampFormatters.set(key, fmt)
+  return fmt
+}
+
+export function relative(ms) {
+  if (!ms) return t('从未')
+  const seconds = Math.round((Date.now() - ms) / 1000)
+  if (seconds < 60) return t('刚刚')
+  if (seconds < 3600) return tf('{n} 分钟前', { n: Math.floor(seconds / 60) })
+  if (seconds < 86_400) return tf('{n} 小时前', { n: Math.floor(seconds / 3600) })
+  if (seconds < 86_400 * 30) return tf('{n} 天前', { n: Math.floor(seconds / 86_400) })
+  return getDateFormatter(dateLocale()).format(new Date(ms))
+}
+export const absolute = (ms) => (ms ? getDateTimeFormatter(dateLocale()).format(new Date(ms)) : '—')
+export function timestamp(ms, timeZone) {
+  if (!ms || !Number.isFinite(Number(ms))) return '—'
+  const date = new Date(Number(ms))
+  if (Number.isNaN(date.getTime())) return '—'
+  const parts = getTimestampFormatter(timeZone).formatToParts(date)
   const byType = Object.fromEntries(parts.map(part => [part.type, part.value]))
   return `${byType.year}-${byType.month}-${byType.day} ${byType.hour}:${byType.minute}:${byType.second}`
 }
@@ -418,6 +459,7 @@ export async function busy(buttonNode, run) {
   try {
     return await run()
   } catch (error) {
+    if (error?.name === 'AbortError') return undefined
     toast(error.message, 'bad')
     return undefined
   } finally {

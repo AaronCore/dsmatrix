@@ -1,6 +1,6 @@
 import { SOURCE_LABEL } from './page-identity.js'
 import { deviceDrawer } from './page-devices.js'
-import { assignTargetProfilesDialog, effectiveProfilesForUser, toolLabel } from './page-profiles.js'
+import { assignTargetProfilesDialog, createProfileResolver, effectiveProfilesForUser, toolLabel } from './page-profiles.js'
 import { t, tf } from './i18n.js'
 import { actionLabel, actionTone, api, DEVICE_STATE, deviceState, ROLE_LABEL } from './api.js'
 import {
@@ -109,7 +109,8 @@ export async function renderList(ctx) {
     deviceCount.set(device.user_id, (deviceCount.get(device.user_id) ?? 0) + 1)
     lastSeen.set(device.user_id, Math.max(lastSeen.get(device.user_id) ?? 0, device.last_seen_at))
   }
-  const effectiveByUser = new Map(users.map(user => [user.id, effectiveProfilesForUser(user, profiles, bindings, departments)]))
+  const resolveProfiles = createProfileResolver(profiles, bindings, departments)
+  const effectiveByUser = new Map(users.map(user => [user.id, resolveProfiles(user)]))
 
   const treeHost = h('div', {
     class: 'org-nav-tree',
@@ -750,7 +751,7 @@ function importDialog(ctx, users = [], deptPath = () => '') {
         }
         await busy(run, async () => {
           const endpoint = generatePasswords ? '/admin/api/users/import?generatePasswords=1' : '/admin/api/users/import'
-          const result = await api('POST', endpoint, text.value)
+          const result = await api('POST', endpoint, text.value, { timeoutMs: 0 })
           toast(tf('新增 {created} 人，更新 {updated} 人', { created: result.created, updated: result.updated }) + (result.errors.length ? tf('，{n} 行没有导入', { n: result.errors.length }) : ''), result.errors.length ? 'bad' : '')
           close(true)
           ctx.refresh()
@@ -1018,9 +1019,14 @@ function passwordDialog(ctx, person, options = {}) {
 }
 
 export async function renderDetail(ctx, id, tab = 'config') {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [users, departments, devices, events, profiles, bindings] = await Promise.all([
-    api('GET', '/admin/api/users'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/devices'),
-    ctx.canViewAudit() ? api('GET', '/admin/api/audit?limit=50&actor=' + encodeURIComponent(id)).catch(() => []) : Promise.resolve([]), api('GET', '/admin/api/profiles'), api('GET', '/admin/api/bindings'),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts),
+    api('GET', '/admin/api/devices', undefined, reqOpts),
+    ctx.canViewAudit() ? api('GET', '/admin/api/audit?limit=50&actor=' + encodeURIComponent(id), undefined, reqOpts).catch(() => []) : Promise.resolve([]),
+    api('GET', '/admin/api/profiles', undefined, reqOpts),
+    api('GET', '/admin/api/bindings', undefined, reqOpts),
   ])
   const person = users.find(user => user.id === id)
   if (!person) throw new Error(t('未找到该成员'))
@@ -1058,7 +1064,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
     : (lastThreeRoleReason || t('组织至少需要保留一位在职管理员'))
   const isDirect = ctx.me.gateway === 'direct'
   const validTabs = ['config', 'devices', ...(isDirect ? ['usage'] : []), 'activity']
-  const activeTab = validTabs.includes(tab) ? tab : 'config'
+  let currentTab = validTabs.includes(tab) ? tab : 'config'
   const scope = '#/members/' + encodeURIComponent(id)
 
   const preview = h('div', {}, h('p', { class: 'muted' }, t('正在计算…')))
@@ -1161,110 +1167,167 @@ export async function renderDetail(ctx, id, tab = 'config') {
     { id: 'activity', label: t('最近活动'), href: scope + '/activity', count: events.length },
   ]
 
-  let body
-  if (activeTab === 'devices') {
-    body = panel({
-      title: t('设备'),
-      description: t('该成员名下已接入的客户端设备与配置同步状态'),
+  const tabBarHost = h('div')
+  const tabBodyHost = h('div')
+  let desiredStatePromise
+  let usageDetailPromise
+  let summaryPromise
+
+  const ensureDesiredState = () => {
+    if (desiredStatePromise) return
+    desiredStatePromise = api('GET', '/admin/api/users/' + id + '/desired-state', undefined, reqOpts).then((state) => {
+      if (ctx.signal?.aborted) return
+      preview.replaceChildren(summarizeState(state, person.id))
+    }, (error) => {
+      if (error?.name === 'AbortError' || ctx.signal?.aborted) return
+      desiredStatePromise = undefined
+      preview.replaceChildren(callout('bad', error.message))
+    })
+  }
+
+  const ensureUsageDetail = () => {
+    if (!isDirect || usageDetailPromise) return
+    usageDetailPromise = loadMemberUsage(ctx, person, departments, users, summaryPromise, reqOpts).then(({ node }) => {
+      if (ctx.signal?.aborted) return
+      usageHost.replaceChildren(node)
+    }, (error) => {
+      if (error?.name === 'AbortError' || ctx.signal?.aborted) return
+      usageDetailPromise = undefined
+      usageHost.replaceChildren(callout('bad', error.message))
+    })
+  }
+
+  const devicesPanel = panel({
+    title: t('设备'),
+    description: t('该成员名下已接入的客户端设备与配置同步状态'),
+    flush: true,
+    body: table([
+      { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, platformLabel(device))) },
+      { label: t('同步状态'), cell: device => { const state = DEVICE_STATE[deviceState(device)]; return badge(state.label, state.tone) } },
+      { label: t('配置版本'), cell: device => h('span', { class: 'num', title: device.applied_revision === null ? '' : 'r' + device.applied_revision }, device.applied_revision === null ? '—' : 'r' + device.applied_revision) },
+      { label: t('最后在线'), cell: device => timeCell(device.last_seen_at) },
+      { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
+    ], mine, { onRow: device => deviceDrawer(ctx, device, ctx.me.organization.revision), emptyState: empty({ iconName: 'device', title: t('暂无设备') }) }),
+  })
+
+  const activityPanel = panel({
+    title: t('最近活动'),
+    flush: true,
+    body: events.length === 0
+      ? empty({ iconName: 'history', title: t('暂无活动记录') })
+      : h('ul', { class: 'feed' }, events.slice(0, 30).map(event => h('li', {},
+        h('div', { class: 'feed-icon ' + actionTone(event.action) }, icon('history')),
+        h('div', { class: 'feed-text' }, actionLabel(event.action)),
+        h('div', { class: 'feed-time' }, relative(event.at))))),
+  })
+
+  const configPanels = [
+    panel({
+      title: t('已生效的场景包'),
+      description: t('按「全员 → 上级部门 → 所属部门 → 个人」顺序合并，越具体越优先'),
+      actions: writable && effectiveProfiles.length > 0 ? [button(t('分配个人场景包'), { kind: 'small', iconName: 'layers', onclick: assignPersonal })] : [],
       flush: true,
       body: table([
-        { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, platformLabel(device))) },
-        { label: t('同步状态'), cell: device => { const state = DEVICE_STATE[deviceState(device)]; return badge(state.label, state.tone) } },
-        { label: t('配置版本'), cell: device => h('span', { class: 'num', title: device.applied_revision === null ? '' : 'r' + device.applied_revision }, device.applied_revision === null ? '—' : 'r' + device.applied_revision) },
-        { label: t('最后在线'), cell: device => timeCell(device.last_seen_at) },
-        { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
-      ], mine, { onRow: device => deviceDrawer(ctx, device, ctx.me.organization.revision), emptyState: empty({ iconName: 'device', title: t('暂无设备') }) }),
-    })
-  } else if (activeTab === 'usage') {
-    body = usageHost
-  } else if (activeTab === 'activity') {
-    body = panel({
-      title: t('最近活动'),
-      flush: true,
-      body: events.length === 0
-        ? empty({ iconName: 'history', title: t('暂无活动记录') })
-        : h('ul', { class: 'feed' }, events.slice(0, 30).map(event => h('li', {},
-          h('div', { class: 'feed-icon ' + actionTone(event.action) }, icon('history')),
-          h('div', { class: 'feed-text' }, actionLabel(event.action)),
-          h('div', { class: 'feed-time' }, relative(event.at))))),
-    })
-  } else {
-    body = [
-      panel({
-        title: t('已生效的场景包'),
-        description: t('按「全员 → 上级部门 → 所属部门 → 个人」顺序合并，越具体越优先'),
-        actions: writable && effectiveProfiles.length > 0 ? [button(t('分配个人场景包'), { kind: 'small', iconName: 'layers', onclick: assignPersonal })] : [],
-        flush: true,
-        body: table([
-          { label: t('场景包'), cell: item => h('a', { class: 'cell-title', href: '#/profiles/' + item.profile.id }, item.profile.name) },
-          { label: t('来源'), cell: item => badge(
-            item.sourceType === 'tenant' ? t('全员') : item.sourceType === 'user' ? t('个人分配') : tf('部门：{name}', { name: item.sourceName }),
-            'plain') },
-          { label: '', className: 'right', cell: item => item.sourceType === 'user' && writable
-            ? button(t('移除'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
-              try {
-                for (const binding of bindings) {
-                  if (binding.profile_id === item.profile.id && binding.target_type === 'user' && binding.target_id === id) {
-                    await api('DELETE', '/admin/api/bindings/' + binding.id)
-                  }
+        { label: t('场景包'), cell: item => h('a', { class: 'cell-title', href: '#/profiles/' + item.profile.id }, item.profile.name) },
+        { label: t('来源'), cell: item => badge(
+          item.sourceType === 'tenant' ? t('全员') : item.sourceType === 'user' ? t('个人分配') : tf('部门：{name}', { name: item.sourceName }),
+          'plain') },
+        { label: '', className: 'right', cell: item => item.sourceType === 'user' && writable
+          ? button(t('移除'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
+            try {
+              for (const binding of bindings) {
+                if (binding.profile_id === item.profile.id && binding.target_type === 'user' && binding.target_id === id) {
+                  await api('DELETE', '/admin/api/bindings/' + binding.id)
                 }
-                toast(t('已取消分配'))
-              } finally {
-                ctx.refresh()
               }
-            }) })
-            : h('a', { class: 'btn small ghost', href: '#/profiles/' + item.profile.id + '/assign' }, t('查看分配')) },
-        ], effectiveProfiles, {
-          emptyState: empty({
-            iconName: 'layers',
-            title: t('暂未分配场景包'),
-            text: t('可分配个人场景包，或为全员、所属部门配置'),
-            action: writable && button(t('分配个人场景包'), { kind: 'primary small', iconName: 'layers', onclick: assignPersonal }),
-          }),
+              toast(t('已取消分配'))
+            } finally {
+              ctx.refresh()
+            }
+          }) })
+          : h('a', { class: 'btn small ghost', href: '#/profiles/' + item.profile.id + '/assign' }, t('查看分配')) },
+      ], effectiveProfiles, {
+        emptyState: empty({
+          iconName: 'layers',
+          title: t('暂未分配场景包'),
+          text: t('可分配个人场景包，或为全员、所属部门配置'),
+          action: writable && button(t('分配个人场景包'), { kind: 'primary small', iconName: 'layers', onclick: assignPersonal }),
         }),
       }),
-      panel({
-        title: t('生效配置'),
-        body: preview,
-      }),
-    ]
+    }),
+    panel({
+      title: t('生效配置'),
+      body: preview,
+    }),
+  ]
+
+  const renderTabBody = (targetTab) => {
+    if (targetTab === 'devices') tabBodyHost.replaceChildren(devicesPanel)
+    else if (targetTab === 'usage') {
+      tabBodyHost.replaceChildren(usageHost)
+      ensureUsageDetail()
+    } else if (targetTab === 'activity') tabBodyHost.replaceChildren(activityPanel)
+    else {
+      tabBodyHost.replaceChildren(...configPanels)
+      ensureDesiredState()
+    }
   }
+
+  const tabsNav = tabs(tabItems, currentTab)
+  const tabLinks = [...tabsNav.querySelectorAll('a')]
+  tabItems.forEach((item, index) => {
+    const link = tabLinks[index]
+    if (!link) return
+    link.addEventListener('click', (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+      event.preventDefault()
+      if (currentTab === item.id) return
+      currentTab = item.id
+      tabLinks.forEach((node, idx) => {
+        const active = tabItems[idx].id === currentTab
+        node.classList.toggle('active', active)
+        if (active) node.setAttribute('aria-current', 'page')
+        else node.removeAttribute('aria-current')
+      })
+      ctx.replaceHash(item.href)
+      renderTabBody(currentTab)
+    })
+  })
+  tabBarHost.replaceChildren(tabsNav)
 
   ctx.render([{ label: t('成员与组织'), href: '#/members' }, { label: person.name }], [
     person.status !== 'active' ? callout('warn', t('该成员已停用，无法登录且访问密钥已吊销')) : null,
     hero,
-    tabs(tabItems, activeTab),
-    body,
+    tabBarHost,
+    tabBodyHost,
   ])
 
   if (isDirect) {
-    void loadMemberUsage(ctx, person, departments).then(({ summary, node }) => {
+    const to = ctx.me.today
+    summaryPromise = api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(to, -29), to, user: person.id }), undefined, reqOpts)
+    void summaryPromise.then((summary) => {
+      if (ctx.signal?.aborted) return
       usageStatValue.textContent = yuan(summary.totals.costMicros)
       usageStatSub.textContent = tf('{req} 次请求 / {tok} Token', { req: full(summary.totals.requests), tok: compact(summary.totals.tokens) })
-      if (activeTab === 'usage') usageHost.replaceChildren(node)
     }, (error) => {
+      if (error?.name === 'AbortError' || ctx.signal?.aborted) return
+      summaryPromise = undefined
       usageStatValue.textContent = '—'
       usageStatSub.textContent = error.message
-      if (activeTab === 'usage') usageHost.replaceChildren(callout('bad', error.message))
     })
   }
 
-  if (activeTab === 'config') {
-    try {
-      const state = await api('GET', '/admin/api/users/' + id + '/desired-state')
-      preview.replaceChildren(summarizeState(state, person.id))
-    } catch (error) {
-      preview.replaceChildren(callout('bad', error.message))
-    }
-  }
+  renderTabBody(currentTab)
 }
 
 /** Thirty days of one person's usage, their top models, and every limit that covers them. */
-async function loadMemberUsage(ctx, person, departments) {
+async function loadMemberUsage(ctx, person, departments, users, summaryPromise, reqOpts) {
   const to = ctx.me.today
-  const [summary, status, catalog, users, mcps] = await Promise.all([
-    api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(to, -29), to, user: person.id })),
-    api('GET', '/admin/api/users/' + person.id + '/quotas'), api('GET', '/admin/api/catalog'), api('GET', '/admin/api/users'), api('GET', '/admin/api/mcps'),
+  const [summary, status, catalog, mcps] = await Promise.all([
+    summaryPromise ?? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(to, -29), to, user: person.id }), undefined, reqOpts),
+    api('GET', '/admin/api/users/' + person.id + '/quotas', undefined, reqOpts),
+    api('GET', '/admin/api/catalog', undefined, reqOpts),
+    api('GET', '/admin/api/mcps', undefined, reqOpts),
   ])
   const modelName = new Map(catalog.models.map(model => [model.id, model.name]))
   const mcpName = new Map(mcps.map(item => [item.id, item.title]))

@@ -1151,6 +1151,51 @@ try {
     // auditor: can read audit log, cannot write.
     assert.equal((await callAs(audCookie2, 'GET', '/admin/api/audit')).status, 200)
     assert.equal((await callAs(audCookie2, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 10 * 1024 * 1024 })).status, 403)
+    // Regression: includeFolders=1 returns folder lists for normal admin and [] for secadmin; canReadBlob enforces space permissions.
+    const sysSpacesWithFolders = await callAs(sysCookie, 'GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
+    assert.equal(sysSpacesWithFolders.status, 200)
+    const sysSelfSpace = sysSpacesWithFolders.body.find(s => s.id === selfSpace.body.id)
+    assert.ok(sysSelfSpace && Array.isArray(sysSelfSpace.folders), 'sysadmin space response must include folders array')
+    assert.ok(sysSelfSpace.folders.includes('secret'), 'sysadmin must see secret folder in includeFolders=1')
+    const secSpacesWithFolders = await callAs(secCookie, 'GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
+    assert.equal(secSpacesWithFolders.status, 200)
+    const secSelfSpace = secSpacesWithFolders.body.find(s => s.id === selfSpace.body.id)
+    assert.ok(secSelfSpace && Array.isArray(secSelfSpace.folders), 'secadmin space response must explicitly include folders array')
+    assert.deepEqual(secSelfSpace.folders, [], 'secadmin must receive empty folders array')
+
+    const sysPerson = await app.store.user(sysUser.id)
+    const auditorPerson = await app.store.user(auditor.id)
+    const peerBPerson = await app.store.user(peerB.id)
+    assert.ok(sysPerson && auditorPerson && peerBPerson)
+    assert.equal(await gcStore.canReadBlob(auditorPerson, sysDoc.sha256), true, 'authorized member can read blob')
+    assert.equal(await gcStore.canReadBlob(peerBPerson, sysDoc.sha256), false, 'unauthorized member cannot read blob')
+    assert.equal(await gcStore.canReadBlob(sysPerson, '0'.repeat(64)), false, 'unknown sha256 returns false')
+
+    // Prefix-scoped access: manifestHash from resolveUserSpaces must match buildManifest, and canReadBlob must enforce prefix.
+    const pubDocRes = await fetch(base + `/admin/api/kb/spaces/${selfSpace.body.id}/documents`, {
+      method: 'POST',
+      headers: {
+        cookie: sysCookie,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('public/open.txt'),
+        'X-KB-Title': encodeURIComponent('open.txt'),
+      },
+      body: Buffer.from('public-kb-payload'),
+    })
+    assert.equal(pubDocRes.status, 201)
+    const pubDoc = await pubDocRes.json()
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+      pathPrefix: 'public',
+      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'read', pathPrefix: 'public' }],
+    })).status, 200)
+    assert.equal(await gcStore.canReadBlob(peerBPerson, pubDoc.sha256), true, 'prefix-scoped member can read allowed prefix blob')
+    assert.equal(await gcStore.canReadBlob(peerBPerson, sysDoc.sha256), false, 'prefix-scoped member cannot read disallowed prefix blob')
+    const scopedSpaces = await gcStore.resolveUserSpaces(peerBPerson, undefined, { includeDocuments: true })
+    const scopedSummary = scopedSpaces.find(s => s.id === selfSpace.body.id)
+    const scopedManifest = await gcStore.buildManifest(selfSpace.body.id, peerBPerson)
+    assert.ok(scopedSummary, 'prefix-scoped member must see space in resolveUserSpaces')
+    assert.equal(scopedSummary.manifestHash, scopedManifest.manifestHash, 'resolveUserSpaces manifestHash must match buildManifest for prefix-scoped space')
+
     // secadmin disables three-admin mode cleanly.
     assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 200)
 

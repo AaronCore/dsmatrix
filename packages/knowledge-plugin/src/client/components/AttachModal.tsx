@@ -117,6 +117,12 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     () => new Map<string, KnowledgeSpaceState>(syncedSpaces.map(s => [s.id, s])),
     [syncedSpaces],
   )
+  const spaceByIdRef = useRef(spaceById)
+  spaceByIdRef.current = spaceById
+  const syncedSpacesKey = useMemo(
+    () => syncedSpaces.map(s => s.id).sort().join('\0'),
+    [syncedSpaces],
+  )
   const activeSelected = selectedByScope[scope]
 
   const loadModalData = useCallback(async (targetSessionId: string) => {
@@ -294,7 +300,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       void remote.searchFiles(trimmed, 50, undefined).then((res) => {
         if (seq !== searchSeqRef.current) return
         if (res.ok) {
-          setSearchResults(res.value.filter(entry => spaceById.has(entry.spaceId)))
+          setSearchResults(res.value.filter(entry => spaceByIdRef.current.has(entry.spaceId)))
         } else {
           setSearchResults([])
         }
@@ -306,7 +312,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       })
     }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [ctx, open, searchQuery, spaceById])
+  }, [ctx, open, searchQuery, syncedSpacesKey])
 
   const handleScopeChange = (next: AttachScope) => {
     if (next === 'workspace' && workspacePath === undefined) return

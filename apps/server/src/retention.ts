@@ -74,14 +74,29 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   return { signIn, requests, audit }
 }
 
-/** Run now and then every hour until the returned function is called. */
+/** Run now and then every hour after the previous pass finishes until stopped. */
 export function startRetention(db: Db, tenantId: string, config: RetentionConfig): () => Promise<void> {
+  let stopped = false
+  let timer: ReturnType<typeof setTimeout> | undefined
   let running: Promise<unknown> = Promise.resolve()
+  const schedule = (): void => {
+    if (stopped) return
+    timer = setTimeout(run, HOUR_MS)
+    timer.unref()
+  }
   const run = (): void => {
-    running = runRetention(db, tenantId, config).catch((error: unknown) => { console.error('[retention]', error) })
+    if (stopped) return
+    running = runRetention(db, tenantId, config)
+      .catch((error: unknown) => { console.error('[retention]', error) })
+      .finally(() => { schedule() })
   }
   run()
-  const timer = setInterval(run, HOUR_MS)
-  timer.unref()
-  return async () => { clearInterval(timer); await running }
+  return async () => {
+    stopped = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    await running
+  }
 }

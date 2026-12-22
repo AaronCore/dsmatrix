@@ -67,7 +67,7 @@ export async function renderList(ctx) {
           danger: false,
         })
         if (!confirmed) return
-        const result = await api('POST', '/admin/api/office-skills/seed')
+        const result = await api('POST', '/admin/api/office-skills/seed', undefined, { timeoutMs: 120_000 })
         toast(result.created.length > 0
           ? tf('已启用 {n} 个办公 Skill，在线设备将自动同步', { n: result.created.length })
           : t('没有可启用的缺失办公 Skill'))
@@ -302,7 +302,7 @@ async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
                     distribution,
                     onConflict: 'skip',
                     skills: chunk,
-                  })
+                  }, { timeoutMs: 120_000 })
                   const chunkCreated = res.created ?? []
                   const chunkUpdated = res.updated ?? []
                   created.push(...chunkCreated)
@@ -777,7 +777,7 @@ function presetCatalogDialog(ctx, presetCatalog) {
           if (selected.size === 0) return
           try {
             await busy(importBtn, async () => {
-              const result = await api('POST', '/admin/api/preset-skills/seed', { ids: [...selected], distribution })
+              const result = await api('POST', '/admin/api/preset-skills/seed', { ids: [...selected], distribution }, { timeoutMs: 120_000 })
               const createdCount = result.created?.length ?? 0
               toast(createdCount > 0
                 ? tf('已导入 {n} 个预置 Skill 到 Skill 库', { n: createdCount })

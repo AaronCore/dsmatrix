@@ -17,7 +17,7 @@
  */
 
 import type { X509Certificate } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { API, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, normalizeKeyFingerprint, parseAndValidateCaPem, usableOffline, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
@@ -305,18 +305,19 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   const joinedPath = join(root, ENROLLMENT_FILE)
   let joined = source.kind === 'server' && source.joined === true
   const statePath = join(root, 'state.json')
+  let cacheMemo: { stamp: string; value: CachedState } | undefined
   const retiredNoticePath = join(root, 'retired-notice.json')
   /** Present when the person chose personal mode on an enrolled machine that allows it. */
   const personalChoicePath = join(root, 'personal-mode.json')
   /** Dedicated read-only `--patch-file` overlay for enterprise locked settings. */
   const lockedOverlayFile = join(root, LOCKED_OVERLAY_FILENAME)
   // Server mode: synced DesiredState overrides enrollment default so IT can tighten or relax centrally.
-  function isPersonalAllowed(): boolean {
+  function isPersonalAllowed(cached?: CachedState): boolean {
     if (source.kind === 'file') return source.state.allowPersonal === true
     if (source.kind === 'server') {
-      const cached = readCache()
-      if (cached !== undefined && cached.source === 'server' && cached.state.allowPersonal !== undefined) {
-        return cached.state.allowPersonal === true
+      const state = cached !== undefined ? cached : readCache()
+      if (state !== undefined && state.source === 'server' && state.state.allowPersonal !== undefined) {
+        return state.state.allowPersonal === true
       }
       return joined || source.enrollment.allowPersonal === true
     }
@@ -621,12 +622,31 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
+  function stateFileStamp(): string | undefined {
+    try {
+      const info = statSync(statePath, { bigint: true })
+      return `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`
+    } catch {
+      return undefined
+    }
+  }
+
   function readCache(): CachedState | undefined {
+    const stamp = stateFileStamp()
+    if (stamp === undefined) {
+      cacheMemo = undefined
+      return undefined
+    }
+    if (cacheMemo !== undefined && cacheMemo.stamp === stamp) {
+      return cacheMemo.value
+    }
     try {
       const cached = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<CachedState>
       const state = validateDesiredState(cached.state)
       if (!state.ok || typeof cached.receivedAt !== 'number' || (cached.source !== 'file' && cached.source !== 'server')) return undefined
-      return { receivedAt: cached.receivedAt, source: cached.source, state: state.value }
+      const value: CachedState = { receivedAt: cached.receivedAt, source: cached.source, state: state.value }
+      cacheMemo = { stamp, value }
+      return value
     } catch {
       return undefined
     }
@@ -635,9 +655,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function writeCache(state: DesiredState, from: 'file' | 'server'): void {
     mkdirSync(root, { recursive: true, mode: 0o700 })
     const temporary = statePath + '.' + String(process.pid) + '.tmp'
+    const receivedAt = Date.now()
     // The document can carry credentials; the cache is private to this user.
-    writeFileSync(temporary, JSON.stringify({ receivedAt: Date.now(), source: from, state } satisfies CachedState) + '\n', { mode: 0o600 })
+    writeFileSync(temporary, JSON.stringify({ receivedAt, source: from, state } satisfies CachedState) + '\n', { mode: 0o600 })
     renameSync(temporary, statePath)
+    const stamp = stateFileStamp()
+    cacheMemo = stamp !== undefined ? { stamp, value: { receivedAt, source: from, state } } : undefined
   }
 
   /**
@@ -701,6 +724,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
       removeManagedConfiguration({ dshHome: dshHome(), lockedOverlayPath: lockedOverlayFile })
       rmSync(statePath, { force: true })
+      cacheMemo = undefined
       rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
       if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
       else clearRetiredNotice()
@@ -753,6 +777,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         signal: AbortSignal.timeout(15_000),
       })
       if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined)
         const userCaPath = join(root, ENTERPRISE_CA_FILE)
         if (existsSync(userCaPath)) {
           removeUserEnterpriseCa(root)
@@ -761,7 +786,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         tlsCaSynced = true
         return
       }
-      if (!response.ok) return
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
       const body = await response.json().catch(() => undefined)
       const verified = verifyEnterpriseTlsCaBundle(body, {
         expectedServerOrigin: serverOrigin,
@@ -1478,18 +1506,19 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const cached = readCache()
     const organization = organizationName(cached)
     const policy = summarizePolicy(cached?.state)
+    const userName = session?.user()?.name
     return {
       mode: source.kind,
       ...organization !== undefined && { organization },
       ...source.kind === 'file' && { signed: source.signed },
-      ...session?.user()?.name !== undefined && { user: session.user()?.name },
+      ...userName !== undefined && { user: userName },
       ...cached !== undefined && { revision: cached.state.revision, receivedAt: cached.receivedAt },
       offline: offlineReason !== undefined,
       problems: source.kind === 'invalid' ? [invalidSourceProblem()] : knownProblems(),
       ...session !== undefined && { credentialProtection: session.credentialProtection() },
       ...lastCheckedAt !== undefined && { lastCheckedAt },
       ...source.kind === 'file' && { managedFile: join(source.dir, 'managed.json') },
-      ...isPersonalAllowed() && { personalAllowed: true },
+      ...isPersonalAllowed(cached) && { personalAllowed: true },
       ...joined && { joined: true },
       ...policy !== undefined && { policy },
       ...cached?.state.branding !== undefined && { branding: cached.state.branding },
@@ -2303,6 +2332,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
+    branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),
     stop,
   }
 }

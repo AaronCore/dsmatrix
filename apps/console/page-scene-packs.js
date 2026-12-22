@@ -283,10 +283,10 @@ export async function render(ctx) {
         const neededSkillIds = [...new Set(chosen.flatMap(pack => pack.skillIds))]
         if (neededSkillIds.length > 0) {
           createLabel.textContent = t('正在导入预置 Skill…')
-          const seeded = await api('POST', '/admin/api/preset-skills/seed', { ids: neededSkillIds })
+          const seeded = await api('POST', '/admin/api/preset-skills/seed', { ids: neededSkillIds }, { timeoutMs: 120_000 })
           seededCount = seeded.created?.length ?? 0
         }
-        if (options.seedOffice && missingOffice.length > 0) await api('POST', '/admin/api/office-skills/seed')
+        if (options.seedOffice && missingOffice.length > 0) await api('POST', '/admin/api/office-skills/seed', undefined, { timeoutMs: 120_000 })
         for (const [index, pack] of chosen.entries()) {
           createLabel.textContent = tf('正在创建 {i} / {n}', { i: index + 1, n: chosen.length })
           try {

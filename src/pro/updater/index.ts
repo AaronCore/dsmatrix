@@ -12,11 +12,10 @@ import {
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
@@ -190,6 +189,8 @@ export class ProUpdater {
   private dismissed = false
   private downloadedFile: string | undefined
   private lastVerifiedFeedRevision: number | undefined
+  private checkInFlight: Promise<UpdateState> | undefined
+  private checkManualRequested = false
   private readonly fetchImpl: typeof fetch
   private readonly useElectronNetRequest: boolean
 
@@ -233,6 +234,19 @@ export class ProUpdater {
 
   async checkForUpdates(manual = false): Promise<UpdateState> {
     if (this.phase === 'downloading' || this.phase === 'installing') return this.getState()
+    if (this.checkInFlight !== undefined) {
+      if (manual) this.checkManualRequested = true
+      return this.checkInFlight
+    }
+    this.checkManualRequested = manual
+    const task = this.runCheckForUpdates().finally(() => {
+      this.checkInFlight = undefined
+    })
+    this.checkInFlight = task
+    return task
+  }
+
+  private async runCheckForUpdates(): Promise<UpdateState> {
     const alreadyDownloadedVersion = this.phase === 'downloaded' && this.getDownloadedFile() !== undefined
       ? this.info?.availableVersion
       : undefined
@@ -305,7 +319,7 @@ export class ProUpdater {
         ...(parsed.verifiedByOrgSignature ? { verifiedByOrgSignature: true } : {}),
       }
       const mandatory = isMandatoryUpdate(policy, this.options.currentVersion, parsed.version)
-      this.dismissed = !manual && !mandatory && persisted.dismissedVersion === parsed.version
+      this.dismissed = !this.checkManualRequested && !mandatory && persisted.dismissedVersion === parsed.version
       if (alreadyDownloadedVersion === parsed.version && this.getDownloadedFile() !== undefined) {
         this.setPhase('downloaded')
         return this.getState()
@@ -429,6 +443,14 @@ export class ProUpdater {
         }
 
         let streamSettled = false
+        const pauseIncoming = (): void => {
+          const pausable = incoming as unknown as { pause?: () => void }
+          if (typeof pausable.pause === 'function') pausable.pause()
+        }
+        const resumeIncoming = (): void => {
+          const resumable = incoming as unknown as { resume?: () => void }
+          if (typeof resumable.resume === 'function') resumable.resume()
+        }
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             const failStream = (err: Error): void => {
@@ -442,6 +464,9 @@ export class ProUpdater {
             incoming.on('data', (chunk: Buffer) => {
               if (streamSettled) return
               controller.enqueue(chunk instanceof Uint8Array ? chunk : Buffer.from(chunk))
+              if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+                pauseIncoming()
+              }
             })
             incoming.on('end', () => {
               if (streamSettled) return
@@ -457,6 +482,9 @@ export class ProUpdater {
               failStream(rejectionError ?? new Error('update response aborted'))
             })
           },
+          pull() {
+            if (!streamSettled) resumeIncoming()
+          },
           cancel() {
             if (streamSettled) return
             streamSettled = true
@@ -464,7 +492,7 @@ export class ProUpdater {
             cleanupSignal()
             req.abort()
           },
-        })
+        }, new ByteLengthQueuingStrategy({ highWaterMark: 2 * 1024 * 1024 }))
 
         try {
           const response = new Response(stream, { status, statusText, headers: responseHeaders })
@@ -508,6 +536,7 @@ export class ProUpdater {
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       const response = await this.fetchImpl(currentUrl, { ...init, redirect: 'manual' })
       if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined)
         if (hop === maxRedirects) {
           throw new Error('too many update redirects')
         }
@@ -637,6 +666,8 @@ export class ProUpdater {
           }
         }
       }
+    } else {
+      await res.body?.cancel().catch(() => undefined)
     }
     if (!allowGithubFallback) {
       throw new Error(`update feed HTTP ${String(res.status)}`)
@@ -650,7 +681,10 @@ export class ProUpdater {
         forbidHttpsDowngrade: true,
       },
     )
-    if (!ghRes.ok) throw new Error(`GitHub Releases API HTTP ${String(ghRes.status)}`)
+    if (!ghRes.ok) {
+      await ghRes.body?.cancel().catch(() => undefined)
+      throw new Error(`GitHub Releases API HTTP ${String(ghRes.status)}`)
+    }
     const gh = await ghRes.json() as {
       tag_name?: string
       body?: string
@@ -683,6 +717,8 @@ export class ProUpdater {
         )
         if (sumsRes.ok) {
           sha256 = parseSha256Sums(await sumsRes.text(), assetName)
+        } else {
+          await sumsRes.body?.cancel().catch(() => undefined)
         }
       } catch {
         // Leave sha256 undefined; downloadAndInstall will refuse unsigned/unverified execution.
@@ -775,49 +811,54 @@ export class ProUpdater {
         },
       )
       if (isPlainHttpNonLoopback(finalDownloadUrl) && (trust === undefined || new URL(finalDownloadUrl).origin !== trust.serverOrigin)) {
+        await res.body?.cancel().catch(() => undefined)
         throw new Error(chinese
           ? '内网 HTTP 安装包重定向至非同源地址，已拒绝下载。'
           : 'Intranet HTTP installer redirected to a different origin.')
       }
-      if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${String(res.status)}`)
+      if (!res.ok || !res.body) {
+        await res.body?.cancel().catch(() => undefined)
+        throw new Error(`download failed: HTTP ${String(res.status)}`)
+      }
       const total = Number(res.headers.get('content-length') ?? '0')
       const tempFile = `${destination}.${randomUUID().slice(0, 8)}.part`
       let downloaded = 0
       let lastEmittedPercent = -1
       let lastEmittedAt = 0
-      const out = createWriteStream(tempFile)
-      const reader = Readable.fromWeb(res.body as never)
-      for await (const chunk of reader) {
-        const buf = Buffer.from(chunk as Uint8Array)
-        downloaded += buf.length
-        if (downloaded > MAX_DOWNLOAD_BYTES) {
-          out.destroy()
-          try { unlinkSync(tempFile) } catch { /* noop */ }
-          throw new Error('installer exceeds size limit')
-        }
-        if (!out.write(buf)) {
-          await new Promise<void>((resolveDrain) => out.once('drain', resolveDrain))
-        }
-        const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0
-        this.progress = { total, downloaded, percent }
-        const now = Date.now()
-        const shouldEmit = total > 0
-          ? (percent !== lastEmittedPercent && (percent === 100 || now - lastEmittedAt >= 150))
-          : (now - lastEmittedAt >= 250)
-        if (shouldEmit) {
-          lastEmittedPercent = percent
-          lastEmittedAt = now
-          this.emit()
-        }
-      }
-      await new Promise<void>((resolveEnd, rejectEnd) => {
-        out.once('error', rejectEnd)
-        out.end(resolveEnd)
+      const hasher = createHash('sha256')
+      const meter = new Transform({
+        transform: (chunk: Buffer, _encoding, callback) => {
+          downloaded += chunk.length
+          if (downloaded > MAX_DOWNLOAD_BYTES) {
+            callback(new Error('installer exceeds size limit'))
+            return
+          }
+          hasher.update(chunk)
+          const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0
+          this.progress = { total, downloaded, percent }
+          const now = Date.now()
+          const shouldEmit = total > 0
+            ? (percent !== lastEmittedPercent && (percent === 100 || now - lastEmittedAt >= 150))
+            : (now - lastEmittedAt >= 250)
+          if (shouldEmit) {
+            lastEmittedPercent = percent
+            lastEmittedAt = now
+            this.emit()
+          }
+          callback(null, chunk)
+        },
       })
-
-      const actual = await sha256File(tempFile)
+      const reader = Readable.fromWeb(res.body as never)
+      const out = createWriteStream(tempFile)
+      try {
+        await pipeline(reader, meter, out)
+      } catch (pipeError) {
+        rmSync(tempFile, { force: true })
+        throw pipeError
+      }
+      const actual = hasher.digest('hex')
       if (actual !== expectedSha) {
-        try { unlinkSync(tempFile) } catch { /* noop */ }
+        rmSync(tempFile, { force: true })
         throw new Error('installer SHA-256 verification failed')
       }
       renameSync(tempFile, destination)

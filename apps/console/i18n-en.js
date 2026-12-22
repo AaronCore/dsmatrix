@@ -3833,4 +3833,6 @@ export const EN = {
   '其他范围授权（只读）': 'Other-scope permissions (read-only)',
   '以下由安全保密管理员配置的其他范围授权将保持不变': 'The following permissions configured by a security administrator outside your department scope will be preserved.',
   '（已停用）': ' (disabled)',
+  '请求超时，请检查网络连接后重试': 'Request timed out. Check your network connection and try again.',
+  '上传或请求超时，请检查网络连接后重试': 'Upload or request timed out. Check your network connection and try again.',
 }

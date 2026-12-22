@@ -23,6 +23,10 @@ export function AttachPicker({ sessionId, ctx, store, t }: AttachPickerProps) {
     () => snap.spaces.filter(s => s.syncPolicy === 'auto' || s.subscribed),
     [snap.spaces],
   )
+  const syncedSpacesKey = useMemo(
+    () => syncedSpaces.map(s => s.id).sort().join('\0'),
+    [syncedSpaces],
+  )
 
   useEffect(() => {
     const remote = ctx.remote.knowledge
@@ -36,7 +40,7 @@ export function AttachPicker({ sessionId, ctx, store, t }: AttachPickerProps) {
       if (alive && res.ok) store.setEffectiveCount(sessionId, res.value.effective.length)
     }).catch(() => undefined)
     return () => { alive = false }
-  }, [attachVersion, ctx, sessionId, snap.updatedAt, store])
+  }, [attachVersion, ctx, sessionId, store, syncedSpacesKey])
 
   if (syncedSpaces.length === 0 || effectiveCount === 0) return null
 

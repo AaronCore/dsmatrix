@@ -336,7 +336,7 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
   const showFallback = (msg) => {
     contentHost.replaceChildren(callout('warn', msg))
   }
-  openDialog({
+  void openDialog({
     title,
     wide: true,
     drawer: true,
@@ -358,6 +358,7 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
               if (headRes.status === 401) handleUnauthorized(previewUrl, 'unauthorized')
               throw mapApiError(data, headRes.status)
             }
+            if (controller.signal.aborted) return
             contentHost.replaceChildren(h('iframe', { class: 'kb-pdf-frame', src: previewUrl, title }))
           } catch (error) {
             if (error?.name === 'AbortError') return
@@ -386,6 +387,7 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
               throw mapApiError(data, response.status)
             }
             const text = await response.text()
+            if (controller.signal.aborted) return
             if (ext === '.md' || ext === '.markdown') {
               contentHost.replaceChildren(renderMarkdown(text, { className: 'md-content kb-markdown', headingOffset: 1 }))
             } else if (ext === '.csv' || ext === '.tsv') {
@@ -426,6 +428,8 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
         actions,
       }
     },
+  }).finally(() => {
+    controller.abort()
   })
 }
 
@@ -560,7 +564,7 @@ async function openFolderRenameDialog(space, prefix, onDone) {
           button(t('保存'), { kind: 'primary', onclick: (event) => busy(event.currentTarget, async () => {
             const toPrefix = input.value.trim()
             if (toPrefix === '' || toPrefix === prefix) return
-            await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/folders/rename', { fromPrefix: prefix, toPrefix })
+            await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/folders/rename', { fromPrefix: prefix, toPrefix }, { timeoutMs: 120_000 })
             toast(t('已重命名文件夹'))
             close(true)
             onDone()

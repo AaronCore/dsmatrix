@@ -211,7 +211,7 @@ export async function render(ctx, section = 'approved') {
         actions: [
           button(t('挑选插件'), { kind: 'small ghost', onclick: () => browseDialog(ctx, market, source.id) }),
           writable && button(t('刷新'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
-            const result = await api('POST', '/admin/api/market/sources/' + encodeURIComponent(source.id) + '/refresh')
+            const result = await api('POST', '/admin/api/market/sources/' + encodeURIComponent(source.id) + '/refresh', undefined, { timeoutMs: 120_000 })
             if (result.error) toast(tf('刷新失败：{reason}', { reason: result.error }), 'bad'); else toast(tf('已刷新，共 {n} 个插件', { n: result.pluginCount }))
             ctx.refresh()
           }) }),
@@ -520,7 +520,7 @@ function sourceDialog(ctx) {
           input.focus()
           return
         }
-        const source = await api('POST', '/admin/api/market/sources', { url })
+        const source = await api('POST', '/admin/api/market/sources', { url }, { timeoutMs: 120_000 })
         toast(tf('已添加来源，共 {n} 个插件', { n: source.pluginCount }))
         close(true)
         location.hash = '#/market/sources'

@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises'
 import { KB_SLUG, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
-import type { Db } from './db.ts'
+import type { Db, Param } from './db.ts'
 import { HttpError } from './http.ts'
 import type { Store, User } from './store.ts'
 
@@ -25,7 +25,8 @@ const HOUR_MS = 3_600_000
 const BLOB_GC_GRACE_MS = HOUR_MS
 const TMP_ORPHAN_AGE_MS = BLOB_GC_GRACE_MS
 const MIN_VOLUME_FREE_BYTES = 64 * 1024 * 1024
-const CHUNKED_RESERVE_STEP_BYTES = 256 * 1024
+const CHUNKED_RESERVE_MIN_STEP_BYTES = 256 * 1024
+const CHUNKED_RESERVE_MAX_STEP_BYTES = 16 * 1024 * 1024
 const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
 const SUBMISSION_USER_PENDING_MAX = 10
 const SUBMISSION_USER_PENDING_BYTES_MAX = 500 * 1024 * 1024
@@ -939,6 +940,24 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       }
     }
 
+    const shrinkReservation = (actualBytes: number): void => {
+      if (released || actualBytes >= reservedTotal) return
+      const excess = reservedTotal - Math.max(0, actualBytes)
+      if (excess <= 0) return
+      reservedTotal -= excess
+      inFlightTenantBytes = Math.max(0, inFlightTenantBytes - excess)
+      if (reservedSpaceId !== undefined) {
+        const left = (inFlightSpaceBytes.get(reservedSpaceId) ?? 0) - excess
+        if (left <= 0) inFlightSpaceBytes.delete(reservedSpaceId)
+        else inFlightSpaceBytes.set(reservedSpaceId, left)
+      }
+      if (subUserId !== undefined) {
+        const leftBytes = (inFlightUserSubmissionBytes.get(subUserId) ?? 0) - excess
+        if (leftBytes <= 0) inFlightUserSubmissionBytes.delete(subUserId)
+        else inFlightUserSubmissionBytes.set(subUserId, leftBytes)
+      }
+    }
+
     const release = (): void => {
       if (released) return
       released = true
@@ -979,7 +998,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         }
         const initialBytes = hasDeclaredLength
           ? declared
-          : Math.min(CHUNKED_RESERVE_STEP_BYTES, Math.max(0, tightest.remaining))
+          : Math.min(CHUNKED_RESERVE_MIN_STEP_BYTES, Math.max(0, tightest.remaining))
         if (docKey !== undefined) inFlightDocKeys.add(docKey)
         if (subUserId !== undefined) {
           inFlightSubmissionCount += 1
@@ -992,6 +1011,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       throw error
     }
 
+    let chunkedStepBytes = CHUNKED_RESERVE_MIN_STEP_BYTES
     const growReservation = async (neededBytes: number): Promise<void> => {
       if (hasDeclaredLength) {
         throw new HttpError(hardLimitStatus, hardLimitCode, hardLimitMessage)
@@ -1007,8 +1027,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           }
         }
         const tightest = checks.reduce((best, cur) => (cur.remaining < best.remaining ? cur : best))
-        const desiredStep = Math.max(deltaNeeded, CHUNKED_RESERVE_STEP_BYTES)
-        addReservedBytes(Math.min(desiredStep, tightest.remaining))
+        const desiredStep = Math.max(deltaNeeded, chunkedStepBytes)
+        const cappedStep = Math.max(deltaNeeded, Math.min(desiredStep, Math.floor(tightest.remaining / 2)))
+        addReservedBytes(Math.min(cappedStep, tightest.remaining))
+        chunkedStepBytes = Math.min(CHUNKED_RESERVE_MAX_STEP_BYTES, chunkedStepBytes * 2)
       })
     }
 
@@ -1110,6 +1132,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     try {
       await streamRequestToTemp()
       await finishWriteStream()
+      shrinkReservation(sizeBytes)
       return { tmpPath, sha256: hasher.digest('hex'), sizeBytes, moved: false, releaseReservation: release }
     } catch (error) {
       await closeWriteStreamOnAbort()
@@ -1143,7 +1166,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
   }
 
+  const createdShards = new Set<string>()
+
+  async function ensureShardDir(shard: string): Promise<void> {
+    if (createdShards.has(shard)) return
+    await mkdir(join(tenantRoot, shard), { recursive: true, mode: 0o700 })
+    createdShards.add(shard)
+  }
+
   async function commitStagedBlobInTx(tx: Db, staged: StagedBlob, quotaBytes: number, now: number): Promise<void> {
+    await ensureShardDir(staged.sha256.slice(0, 2))
     await lockQuota(tx, tenantId)
     const existing = await tx.get<{ sha256: string }>(
       'SELECT sha256 FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2',
@@ -1167,7 +1199,6 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const finalPath = blobPath(staged.sha256)
     staged.finalPath = finalPath
     try {
-      await mkdir(join(tenantRoot, staged.sha256.slice(0, 2)), { recursive: true, mode: 0o700 })
       let exists = false
       try {
         await stat(finalPath)
@@ -1181,7 +1212,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         staged.ownsFinalPath = false
       } else {
         if (exists) await rm(finalPath, { force: true }).catch(() => undefined)
-        await rename(staged.tmpPath, finalPath)
+        try {
+          await rename(staged.tmpPath, finalPath)
+        } catch (renameError) {
+          if ((renameError as NodeJS.ErrnoException).code === 'ENOENT') {
+            const shard = staged.sha256.slice(0, 2)
+            createdShards.delete(shard)
+            await ensureShardDir(shard)
+            await rename(staged.tmpPath, finalPath)
+          } else {
+            throw renameError
+          }
+        }
         staged.moved = true
         staged.ownsFinalPath = true
       }
@@ -1206,9 +1248,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
   }
 
-  async function resolveUserSpaces(person: User, suppliedProfileIds?: ReadonlyMap<string, string[]> | ReadonlySet<string>, options?: { includeDocuments?: boolean }): Promise<KnowledgeSpaceSummary[]> {
+  async function resolveUserSpaces(
+    person: User,
+    suppliedProfileIds?: ReadonlyMap<string, string[]> | ReadonlySet<string>,
+    options?: { includeDocuments?: boolean; includeStats?: boolean },
+  ): Promise<KnowledgeSpaceSummary[]> {
     if (person.status !== 'active') return []
     const includeDocuments = options?.includeDocuments !== false
+    const includeStats = options?.includeStats !== false
     const [spaces, perms, subs, chain, _profileRefs] = await Promise.all([
       db.all<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL ORDER BY name ASC, id ASC', [tenantId]),
       db.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1', [tenantId]),
@@ -1250,14 +1297,35 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       accessBySpace.set(space.id, { readPrefixes, maintainPrefixes, fromProfile: profilePrefixes.length > 0 })
     }
     const accessibleSpaceIds = [...accessBySpace.keys()]
-    const docs = includeDocuments && accessibleSpaceIds.length > 0
-      ? await db.all<KbDocumentRow>(
-        `SELECT * FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${accessibleSpaceIds.map((_, index) => '$' + String(index + 2)).join(', ')})`,
-        [tenantId, ...accessibleSpaceIds],
-      )
-      : []
-    const docsBySpace = new Map<string, KbDocumentRow[]>()
-    for (const doc of docs) {
+    const fullSpaceIds: string[] = []
+    const prefixFilteredSpaceIds: string[] = []
+    if (includeDocuments) {
+      for (const spaceId of accessibleSpaceIds) {
+        const access = accessBySpace.get(spaceId)
+        if (access === undefined) continue
+        if (access.readPrefixes.length === 1 && access.readPrefixes[0] === '') fullSpaceIds.push(spaceId)
+        else prefixFilteredSpaceIds.push(spaceId)
+      }
+    }
+    const [fullStatsRows, filteredDocs] = includeDocuments
+      ? await Promise.all([
+          includeStats && fullSpaceIds.length > 0
+            ? db.all<{ space_id: string; file_count: number; total_bytes: number }>(
+                `SELECT space_id, COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${fullSpaceIds.map((_, index) => '$' + String(index + 2)).join(', ')}) GROUP BY space_id`,
+                [tenantId, ...fullSpaceIds],
+              )
+            : Promise.resolve([]),
+          prefixFilteredSpaceIds.length > 0
+            ? db.all<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'rel_path_lower' | 'title' | 'sha256' | 'size_bytes' | 'current_version' | 'tags' | 'summary'>>(
+                `SELECT id, space_id, rel_path, rel_path_lower, title, sha256, size_bytes, current_version, tags, summary FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${prefixFilteredSpaceIds.map((_, index) => '$' + String(index + 2)).join(', ')})`,
+                [tenantId, ...prefixFilteredSpaceIds],
+              )
+            : Promise.resolve([]),
+        ])
+      : [[], []]
+    const fullStatsBySpace = new Map(fullStatsRows.map(row => [row.space_id, { count: Number(row.file_count), bytes: Number(row.total_bytes) }]))
+    const docsBySpace = new Map<string, typeof filteredDocs>()
+    for (const doc of filteredDocs) {
       const list = docsBySpace.get(doc.space_id) ?? []
       list.push(doc)
       docsBySpace.set(doc.space_id, list)
@@ -1268,10 +1336,20 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (access === undefined) continue
       const { readPrefixes, maintainPrefixes, fromProfile } = access
       const effectiveSyncMode: 'auto' | 'optional' = space.sync_policy === 'auto' || fromProfile ? 'auto' : 'optional'
-      const visibleDocs = (docsBySpace.get(space.id) ?? []).filter(doc => readPrefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
-      const filteredHash = readPrefixes.length === 1 && readPrefixes[0] === ''
-        ? space.manifest_hash
-        : computeManifestHash(visibleDocs)
+      const isFullSpace = readPrefixes.length === 1 && readPrefixes[0] === ''
+      let filteredHash = space.manifest_hash
+      let fileCount = 0
+      let totalBytes = 0
+      if (isFullSpace) {
+        const stats = fullStatsBySpace.get(space.id)
+        fileCount = stats?.count ?? 0
+        totalBytes = stats?.bytes ?? 0
+      } else if (includeDocuments) {
+        const visibleDocs = (docsBySpace.get(space.id) ?? []).filter(doc => readPrefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
+        filteredHash = computeManifestHash(visibleDocs)
+        fileCount = visibleDocs.length
+        totalBytes = visibleDocs.reduce((sum, doc) => sum + Number(doc.size_bytes), 0)
+      }
       out.push({
         id: space.id,
         slug: space.slug,
@@ -1284,8 +1362,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         allowContributions: Number(space.allow_contributions) !== 0,
         manifestRevision: Number(space.manifest_revision),
         manifestHash: filteredHash,
-        fileCount: visibleDocs.length,
-        totalBytes: visibleDocs.reduce((sum, doc) => sum + Number(doc.size_bytes), 0),
+        fileCount,
+        totalBytes,
         updatedAt: isIsoDate(Number(space.updated_at)),
         readPrefixes,
         maintainPrefixes,
@@ -1335,24 +1413,43 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function listSpacesAdmin(includeArchived = true, filterSpaceIds?: ReadonlySet<string>): Promise<KbSpaceAdminView[]> {
-    const [spaces, perms, users, departments, profileMap, statsRows] = await Promise.all([
+    const filterIds = filterSpaceIds === undefined ? undefined : [...filterSpaceIds]
+    if (filterIds !== undefined && filterIds.length === 0) return []
+    const spaceFilterSql = filterIds === undefined
+      ? ''
+      : ` AND id IN (${filterIds.map((_, index) => '$' + String(index + 2)).join(', ')})`
+    const childFilterSql = filterIds === undefined
+      ? ''
+      : ` AND space_id IN (${filterIds.map((_, index) => '$' + String(index + 2)).join(', ')})`
+    const childParams: Param[] = filterIds === undefined ? [tenantId] : [tenantId, ...filterIds]
+    const [spaces, perms, users, departments, profileMap, statsRows, profileBindings] = await Promise.all([
       db.all<KbSpaceRow>(
         includeArchived
-          ? 'SELECT * FROM kb_spaces WHERE tenant_id = $1 ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END ASC, updated_at DESC, id ASC'
-          : 'SELECT * FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL ORDER BY updated_at DESC, id ASC',
-        [tenantId],
+          ? `SELECT * FROM kb_spaces WHERE tenant_id = $1${spaceFilterSql} ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END ASC, updated_at DESC, id ASC`
+          : `SELECT * FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL${spaceFilterSql} ORDER BY updated_at DESC, id ASC`,
+        childParams,
       ),
-      db.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1', [tenantId]),
+      db.all<KbPermissionRow>(`SELECT * FROM kb_permissions WHERE tenant_id = $1${childFilterSql}`, childParams),
       store.users(),
       store.departments(),
       activeProfileKnowledgeMap(),
       db.all<{ space_id: string; file_count: number; total_bytes: number }>(
-        'SELECT space_id, COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL GROUP BY space_id',
-        [tenantId],
+        `SELECT space_id, COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL${childFilterSql} GROUP BY space_id`,
+        childParams,
       ),
+      store.bindings(),
     ])
-    const scopedSpaces = filterSpaceIds === undefined ? spaces : spaces.filter(s => filterSpaceIds.has(s.id))
-    const activeUsers = users.filter(u => u.status === 'active')
+    const activeUserIds = new Set<string>()
+    const activeUsersByDept = new Map<string, string[]>()
+    for (const u of users) {
+      if (u.status !== 'active') continue
+      activeUserIds.add(u.id)
+      if (u.department_id !== null) {
+        const list = activeUsersByDept.get(u.department_id) ?? []
+        list.push(u.id)
+        activeUsersByDept.set(u.department_id, list)
+      }
+    }
     const childrenByParent = new Map<string, string[]>()
     for (const dep of departments) {
       if (dep.parent_id !== null) {
@@ -1361,7 +1458,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         childrenByParent.set(dep.parent_id, list)
       }
     }
-    const descendants = (rootId: string): Set<string> => {
+    const descendantsCache = new Map<string, string[]>()
+    const descendants = (rootId: string): string[] => {
+      const cached = descendantsCache.get(rootId)
+      if (cached !== undefined) return cached
       const seen = new Set<string>([rootId])
       const stack = [rootId]
       while (stack.length > 0) {
@@ -1374,9 +1474,23 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           }
         }
       }
-      return seen
+      const list = [...seen]
+      descendantsCache.set(rootId, list)
+      return list
     }
-    const profileBindings = await store.bindings()
+    const addDeptMembers = (deptId: string, reached: Set<string>): void => {
+      for (const id of descendants(deptId)) {
+        const members = activeUsersByDept.get(id)
+        if (members === undefined) continue
+        for (const uid of members) reached.add(uid)
+      }
+    }
+    const bindingsByProfile = new Map<string, typeof profileBindings>()
+    for (const binding of profileBindings) {
+      const list = bindingsByProfile.get(binding.profile_id) ?? []
+      list.push(binding)
+      bindingsByProfile.set(binding.profile_id, list)
+    }
     const statsBySpace = new Map(statsRows.map(r => [r.space_id, { count: Number(r.file_count), bytes: Number(r.total_bytes) }]))
     const permsBySpace = new Map<string, KbPermissionRow[]>()
     for (const perm of perms) {
@@ -1384,7 +1498,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       list.push(perm)
       permsBySpace.set(perm.space_id, list)
     }
-    return scopedSpaces.map((space) => {
+    return spaces.map((space) => {
       const stats = statsBySpace.get(space.id) ?? { count: 0, bytes: 0 }
       const spacePerms = permsBySpace.get(space.id) ?? []
       const profileEntries = profileMap.get(space.id) ?? []
@@ -1393,20 +1507,21 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       let allTenant = false
       for (const perm of spacePerms) {
         if (perm.target_type === 'tenant') { allTenant = true; break }
-        if (perm.target_type === 'user') reached.add(perm.target_id)
-        if (perm.target_type === 'department') {
-          const deps = descendants(perm.target_id)
-          for (const u of activeUsers) if (u.department_id !== null && deps.has(u.department_id)) reached.add(u.id)
+        if (perm.target_type === 'user') {
+          if (activeUserIds.has(perm.target_id)) reached.add(perm.target_id)
+        } else if (perm.target_type === 'department') {
+          addDeptMembers(perm.target_id, reached)
         }
       }
       if (!allTenant && profileIds.length > 0) {
-        for (const binding of profileBindings) {
-          if (!profileIds.includes(binding.profile_id)) continue
-          if (binding.target_type === 'tenant') { allTenant = true; break }
-          if (binding.target_type === 'user') reached.add(binding.target_id)
-          if (binding.target_type === 'department') {
-            const deps = descendants(binding.target_id)
-            for (const u of activeUsers) if (u.department_id !== null && deps.has(u.department_id)) reached.add(u.id)
+        outer: for (const profileId of profileIds) {
+          for (const binding of bindingsByProfile.get(profileId) ?? []) {
+            if (binding.target_type === 'tenant') { allTenant = true; break outer }
+            if (binding.target_type === 'user') {
+              if (activeUserIds.has(binding.target_id)) reached.add(binding.target_id)
+            } else if (binding.target_type === 'department') {
+              addDeptMembers(binding.target_id, reached)
+            }
           }
         }
       }
@@ -1423,7 +1538,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         manifestHash: space.manifest_hash,
         fileCount: stats.count,
         logicalBytes: stats.bytes,
-        reachCount: allTenant ? activeUsers.length : activeUsers.filter(u => reached.has(u.id)).length,
+        reachCount: allTenant ? activeUserIds.size : reached.size,
         profileIds,
         createdBy: space.created_by,
         createdAt: Number(space.created_at),
@@ -1431,6 +1546,40 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         archivedAt: space.archived_at === null ? null : Number(space.archived_at),
       }
     })
+  }
+
+  async function listFoldersBySpace(spaceIds: readonly string[]): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>()
+    if (spaceIds.length === 0) return out
+    const sets = new Map<string, Set<string>>()
+    const BATCH_SIZE = 500
+    for (let offset = 0; offset < spaceIds.length; offset += BATCH_SIZE) {
+      const slice = spaceIds.slice(offset, offset + BATCH_SIZE)
+      const rows = await db.all<{ space_id: string; rel_path: string }>(
+        `SELECT DISTINCT space_id, rel_path FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${slice.map((_, index) => '$' + String(index + 2)).join(', ')})`,
+        [tenantId, ...slice],
+      )
+      for (const row of rows) {
+        const parts = row.rel_path.split('/')
+        if (parts.length <= 1) continue
+        let folderSet = sets.get(row.space_id)
+        if (folderSet === undefined) {
+          folderSet = new Set<string>()
+          sets.set(row.space_id, folderSet)
+        }
+        let acc = ''
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          const seg = parts[i]
+          if (!seg) continue
+          acc = acc === '' ? seg : acc + '/' + seg
+          folderSet.add(acc)
+        }
+      }
+    }
+    for (const [spaceId, folderSet] of sets) {
+      out.set(spaceId, [...folderSet].sort())
+    }
+    return out
   }
 
   async function getSpaceRow(spaceId: string): Promise<KbSpaceRow | undefined> {
@@ -2752,10 +2901,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function canReadBlob(person: User, digest: string): Promise<boolean> {
-    if (!SHA256_RE.test(digest)) return false
-    const spaces = await resolveUserSpaces(person, undefined, { includeDocuments: false })
-    if (spaces.length === 0) return false
-    const accessBySpace = new Map(spaces.map(space => [space.id, space]))
+    if (!SHA256_RE.test(digest) || person.status !== 'active') return false
     const docSpaces = await db.all<{ space_id: string; rel_path_lower: string }>(
       `SELECT DISTINCT d.space_id, d.rel_path_lower
        FROM kb_documents d
@@ -2763,7 +2909,40 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
        WHERE d.tenant_id = $1 AND d.sha256 = $2 AND d.deleted_at IS NULL AND s.archived_at IS NULL`,
       [tenantId, digest],
     )
-    if (docSpaces.some(row => (accessBySpace.get(row.space_id)?.readPrefixes ?? []).some(prefix => matchPathPrefix(row.rel_path_lower, prefix.toLowerCase())))) return true
+    if (docSpaces.length === 0) return false
+    const candidateIds = [...new Set(docSpaces.map(row => row.space_id))]
+    const [perms, chain, profileRefs] = await Promise.all([
+      db.all<KbPermissionRow>(
+        `SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id IN (${candidateIds.map((_, index) => '$' + String(index + 2)).join(', ')})`,
+        [tenantId, ...candidateIds],
+      ),
+      store.departmentChain(person.department_id),
+      profileKnowledgeForUser(person),
+    ])
+    const deptSet = new Set(chain)
+    const prefixesBySpace = new Map<string, string[]>()
+    for (const perm of perms) {
+      const hit = (perm.target_type === 'tenant' && perm.target_id === tenantId)
+        || (perm.target_type === 'department' && deptSet.has(perm.target_id))
+        || (perm.target_type === 'user' && perm.target_id === person.id)
+      if (!hit) continue
+      const list = prefixesBySpace.get(perm.space_id) ?? []
+      list.push(normalizeFolderPrefix(perm.path_prefix ?? ''))
+      prefixesBySpace.set(perm.space_id, list)
+    }
+    for (const spaceId of candidateIds) {
+      const profilePrefixes = profileRefs.get(spaceId)
+      if (profilePrefixes !== undefined && profilePrefixes.length > 0) {
+        const list = prefixesBySpace.get(spaceId) ?? []
+        for (const prefix of profilePrefixes) list.push(normalizeFolderPrefix(prefix))
+        prefixesBySpace.set(spaceId, list)
+      }
+    }
+    for (const row of docSpaces) {
+      const prefixes = prefixesBySpace.get(row.space_id)
+      if (prefixes === undefined || prefixes.length === 0) continue
+      if (prefixes.some(prefix => matchPathPrefix(row.rel_path_lower, prefix.toLowerCase()))) return true
+    }
     return false
   }
 
@@ -3090,6 +3269,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     requireSpaceAccess,
     assertPathPermission,
     listSpacesAdmin,
+    listFoldersBySpace,
     getSpaceRow,
     createSpace,
     updateSpace,

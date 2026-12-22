@@ -180,6 +180,12 @@ export function WorkbenchPage({
           clearTimeout(syncTimeoutRef.current)
           syncTimeoutRef.current = null
         }
+        if (!mountedRef.current) return
+        if (timedOut) {
+          await onRefreshStatus()
+          if (mountedRef.current) setBanner({ text: result.error ?? 'Sync timed out', isError: true })
+          return
+        }
       } else {
         result = await actionPromise
       }

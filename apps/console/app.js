@@ -2,6 +2,7 @@
 import { lang, setLang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL, setUnauthorizedHandler } from './api.js'
 import { sameDirtyScope } from './hash-scope.js'
+import { closeFloatingOverlays } from './org-tree.js'
 import { badge, button, callout, closeAllDialogs, confirmAction, field, h, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
 import * as overview from './page-overview.js'
 import * as members from './page-members.js'
@@ -98,7 +99,11 @@ function clearReturnHash() {
 const REPO_URL = 'https://github.com/bruc3van/dsmatrix'
 const DOCS_ENTERPRISE_URL = () => REPO_URL + '/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
 
+let routeAbortController = null
+let closeActiveShellMenu = null
+
 function shell(crumbs, content) {
+  closeActiveShellMenu?.(false)
   const baseTitle = t('DSMatrix 控制台')
   const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
   document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
@@ -109,6 +114,7 @@ function shell(crumbs, content) {
   let triggerBtn = null
   const dismissMenu = (restoreFocus = false) => {
     if (closeMenu) { closeMenu(); closeMenu = null }
+    if (closeActiveShellMenu === dismissMenu) closeActiveShellMenu = null
     menuHost.replaceChildren()
     triggerBtn?.setAttribute('aria-expanded', 'false')
     if (restoreFocus) triggerBtn?.focus()
@@ -116,6 +122,8 @@ function shell(crumbs, content) {
   const toggleMenu = (event) => {
     event.stopPropagation()
     if (menuHost.firstChild) { dismissMenu(false); return }
+    closeActiveShellMenu?.(false)
+    closeFloatingOverlays()
     const menu = h('div', { class: 'menu', role: 'menu' },
       h('div', { class: 'menu-head' },
         h('div', { class: 'cell-title' }, displayName()),
@@ -140,6 +148,7 @@ function shell(crumbs, content) {
       document.removeEventListener('click', onAway)
       document.removeEventListener('keydown', onKey)
     }
+    closeActiveShellMenu = dismissMenu
     if (event.detail === 0) menu.querySelector('[role="menuitem"]')?.focus()
   }
   triggerBtn = h('button', { class: 'menu-trigger', onclick: toggleMenu, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, h('span', { class: 'avatar' }, initials(displayName())), h('span', {}, displayName()))
@@ -356,6 +365,10 @@ const ctx = {
     dirty = false
     dirtyScope = ''
     routeVersion += 1
+    routeAbortController?.abort()
+    routeAbortController = null
+    closeActiveShellMenu?.(false)
+    closeFloatingOverlays()
     clearReturnHash()
     toast(t('密码已设置，请使用新密码重新登录'))
     void login()
@@ -364,6 +377,11 @@ const ctx = {
 
 async function route() {
   const version = ++routeVersion
+  routeAbortController?.abort()
+  const controller = new AbortController()
+  routeAbortController = controller
+  closeActiveShellMenu?.(false)
+  closeFloatingOverlays()
   const bareHash = location.hash.split('?')[0]
   if (bareHash === '#/gateway') {
     lastHash = '#/models?section=gateway'
@@ -373,13 +391,13 @@ async function route() {
     history.replaceState(null, '', lastHash)
   }
   const [hash, query = ''] = (location.hash || '#/overview').split('?')
-  const currentHash = location.hash
+  let currentHash = location.hash
   const isCurrent = () => version === routeVersion && location.hash === currentHash
   for (const [pattern, handler] of ROUTES) {
     const match = pattern.exec(hash)
     if (match === null) continue
     try {
-      const navigation = await api('GET', '/admin/api/navigation')
+      const navigation = await api('GET', '/admin/api/navigation', undefined, { signal: controller.signal })
       if (!isCurrent()) return
       me = navigation.me
       counts = navigation.counts
@@ -389,18 +407,28 @@ async function route() {
         location.replace('#/knowledge')
         return
       }
-      await handler({
+      const routeCtx = {
         ...ctx,
         ...helpers,
         me: navigation.me,
         counts: navigation.counts,
         query: new URLSearchParams(query),
+        signal: controller.signal,
+        replaceHash: (nextHash) => {
+          if (!isCurrent()) return
+          history.replaceState(null, '', nextHash)
+          currentHash = location.hash
+          lastHash = location.hash
+          const nextQuery = location.hash.split('?')[1] ?? ''
+          routeCtx.query = new URLSearchParams(nextQuery)
+        },
         render: (crumbs, content) => { if (isCurrent()) shell(crumbs, content) },
         setDirty: (value, scope = '') => { if (isCurrent()) { dirty = value; dirtyScope = scope } },
         refresh: () => { if (isCurrent()) return route() },
-      }, ...match.slice(1))
+      }
+      await handler(routeCtx, ...match.slice(1))
     } catch (error) {
-      if (!isCurrent() || error.status === 401) return
+      if (!isCurrent() || error?.name === 'AbortError' || error.status === 401) return
       shell([{ label: t('出错了') }], h('div', { class: 'callout bad' }, icon('alert'), h('div', {}, error.message)))
     }
     return
@@ -413,6 +441,8 @@ window.addEventListener('hashchange', () => {
   const nextHash = location.hash
   const staying = sameDirtyScope(dirtyScope, nextHash)
   const proceed = () => {
+    closeActiveShellMenu?.(false)
+    closeFloatingOverlays()
     closeAllDialogs()
     const samePage = nextHash.split('/').slice(0, 3).join('/') === lastHash.split('/').slice(0, 3).join('/')
     if (!staying) { dirty = false; dirtyScope = '' }
@@ -437,6 +467,8 @@ async function login(prefetchedInfo) {
   dirty = false
   dirtyScope = ''
   document.title = t('DSMatrix 控制台')
+  closeActiveShellMenu?.(false)
+  closeFloatingOverlays()
   closeAllDialogs({ includeLeaveGuard: true })
   rememberReturnHash()
   // Ask the server for first-run setup state and configured sign-in methods
@@ -865,6 +897,10 @@ setUnauthorizedHandler((_, code) => {
   dirty = false
   dirtyScope = ''
   routeVersion += 1
+  routeAbortController?.abort()
+  routeAbortController = null
+  closeActiveShellMenu?.(false)
+  closeFloatingOverlays()
   toast(code === 'session_idle_expired' ? t('长时间未活跃，登录状态已自动退出，请重新登录') : t('登录状态已过期，请重新登录'), 'bad')
   void login()
 })

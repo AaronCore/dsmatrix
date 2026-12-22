@@ -555,6 +555,29 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS skill_device_tokens_user ON skill_device_tokens (tenant_id, user_id)',
     ],
   },
+  {
+    id: 29,
+    statements: [
+      'CREATE INDEX IF NOT EXISTS access_tokens_session ON access_tokens (session_id)',
+      'CREATE INDEX IF NOT EXISTS access_tokens_expires ON access_tokens (expires_at)',
+      'CREATE INDEX IF NOT EXISTS access_tokens_user ON access_tokens (tenant_id, user_id)',
+      'CREATE INDEX IF NOT EXISTS sessions_prev_refresh ON sessions (tenant_id, prev_refresh_hash)',
+      'CREATE INDEX IF NOT EXISTS sessions_user_revoked ON sessions (tenant_id, user_id, revoked)',
+      'CREATE INDEX IF NOT EXISTS sessions_created ON sessions (tenant_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS login_flows_expires ON login_flows (expires_at)',
+      'CREATE INDEX IF NOT EXISTS auth_codes_expires ON auth_codes (tenant_id, expires_at)',
+      'CREATE INDEX IF NOT EXISTS external_identities_user ON external_identities (tenant_id, user_id, provider)',
+      'CREATE INDEX IF NOT EXISTS profile_bindings_by_target ON profile_bindings (tenant_id, target_type, target_id)',
+      'CREATE INDEX IF NOT EXISTS kb_permissions_target ON kb_permissions (tenant_id, target_type, target_id)',
+      'CREATE INDEX IF NOT EXISTS skill_subscriptions_skill ON skill_subscriptions (tenant_id, skill_id)',
+      'CREATE INDEX IF NOT EXISTS mcp_subscriptions_mcp ON mcp_subscriptions (tenant_id, mcp_id)',
+      'CREATE INDEX IF NOT EXISTS audit_events_at ON audit_events (tenant_id, at, seq)',
+      'CREATE INDEX IF NOT EXISTS audit_events_action ON audit_events (tenant_id, action, seq)',
+      'CREATE INDEX IF NOT EXISTS audit_events_received ON audit_events (tenant_id, received_at, seq)',
+      'CREATE INDEX IF NOT EXISTS devices_status ON devices (tenant_id, status)',
+      'CREATE INDEX IF NOT EXISTS devices_last_seen ON devices (tenant_id, last_seen_at)',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {
@@ -563,6 +586,7 @@ export async function migrate(db: Db): Promise<void> {
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.id)) continue
     await db.transaction(async (tx) => {
+      if (tx.engine === 'postgres') await tx.run('SET LOCAL statement_timeout = 0')
       for (const statement of migration.statements) await tx.run(statement)
       const appliedAt = Date.now()
       if (migration.id === 13) await tx.run('UPDATE audit_events SET received_at = $1 WHERE received_at IS NULL', [appliedAt])

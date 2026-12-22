@@ -30,7 +30,7 @@ import { createIdentitySources } from './identity/index.ts'
 import { IdentityError } from './identity/types.ts'
 import { createDirectorySync, type DirectorySync } from './identity/sync.ts'
 import {
-  bearer, cookies, createRouter, HttpError, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
+  bearer, cancelResponseBody, cookies, createRouter, HttpError, readBoundedText, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
 import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LibrarySkill, type LocalizedText, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
@@ -346,6 +346,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   const secureCookies = config.publicUrl.startsWith('https:')
   /** Ends waiting long polls before the database closes. */
   let shuttingDown = false
+  const activeWatchWakers = new Set<() => void>()
   const stopRetention = startRetention(db, store.tenantId, {
     ...config.retention,
     runKnowledgeRetention: (now) => knowledgeStore.runRetention(now).then(() => undefined),
@@ -953,87 +954,133 @@ export async function createApp(options: AppOptions): Promise<App> {
    */
   router.get(API.watch, async (ctx) => {
     const { person, deviceId, sessionId, protocol } = await device(ctx)
+    if (ctx.res.closed || ctx.res.destroyed) return
     const deadline = Date.now() + 50_000
     let closed = false
+    let wakeSleep: (() => void) | undefined
+    const onClose = (): void => {
+      closed = true
+      wakeSleep?.()
+    }
+    const sleepWithWake = (ms: number): Promise<void> => new Promise<void>((resolve) => {
+      if (closed || shuttingDown) { resolve(); return }
+      let done = false
+      const wake = (): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        wakeSleep = undefined
+        activeWatchWakers.delete(wake)
+        resolve()
+      }
+      const timer = setTimeout(wake, ms)
+      wakeSleep = wake
+      activeWatchWakers.add(wake)
+    })
     let previous: { revision: number; kbRevision: number; marketBucket: number; keyCreatedAt: number | null; kbTokenHash: string | null; skillTokenHash: string | null; fingerprint: string | undefined } | undefined
     const trackKb = protocol >= 9
-    ctx.res.on('close', () => { closed = true })
-    for (;;) {
-      if (shuttingDown) { if (!ctx.res.headersSent) sendJson(ctx.res, 503, { error: 'shutting_down' }); return }
-      const row = await db.get<{
-        revision: number
-        kb_revision: number
-        idle_timeout_enabled: number
-        idle_timeout_minutes: number
-        device_status: string | null
-        served_fingerprint: string | null
-        person_status: string | null
-        key_created_at: number | null
-        kb_token_hash: string | null
-        skill_token_hash: string | null
-        session_revoked: number | null
-        session_expires_at: number | null
-        session_created_at: number | null
-        session_last_active_at: number | null
-      }>(
-        `SELECT t.config_revision AS revision, t.kb_revision AS kb_revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
-          d.status AS device_status, d.served_fingerprint,
-          u.status AS person_status, k.created_at AS key_created_at, kt.token_hash AS kb_token_hash, st.token_hash AS skill_token_hash,
-          s.revoked AS session_revoked, s.expires_at AS session_expires_at,
-          s.created_at AS session_created_at, s.last_active_at AS session_last_active_at
-        FROM tenants t
-        LEFT JOIN devices d ON d.id = $2 AND d.tenant_id = t.id
-        LEFT JOIN users u ON u.id = $3 AND u.tenant_id = t.id
-        LEFT JOIN device_keys k ON k.tenant_id = t.id AND k.device_id = d.id AND k.gateway = $4
-        LEFT JOIN kb_device_tokens kt ON kt.tenant_id = t.id AND kt.device_id = d.id
-        LEFT JOIN skill_device_tokens st ON st.tenant_id = t.id AND st.device_id = d.id
-        LEFT JOIN sessions s ON s.id = $5 AND s.tenant_id = t.id
-        WHERE t.id = $1`,
-        [store.tenantId, deviceId, person.id, config.gateway.kind, sessionId])
-      const revision = row?.revision ?? 0
-      const kbRevision = trackKb ? Number(row?.kb_revision ?? 0) : 0
-      const now = Date.now()
-      const idleEnabled = Number(row?.idle_timeout_enabled ?? 0) !== 0
-      const idleTimeoutMs = Math.max(15, Number(row?.idle_timeout_minutes ?? 120) || 120) * 60_000
-      const sessionIdleExpired = idleEnabled
-        && row?.session_created_at !== null && row?.session_created_at !== undefined
-        && now - Number(row.session_last_active_at ?? row.session_created_at) > idleTimeoutMs
-      const sessionValid = row?.session_revoked !== null && row?.session_revoked !== undefined
-        && Number(row.session_revoked) === 0
-        && Number(row.session_expires_at ?? 0) >= now
-        && !sessionIdleExpired
-      if (sessionIdleExpired && Number(row?.session_revoked ?? 1) === 0) {
-        await auth.checkClientSessionIdle(sessionId, now)
-      }
-      let changed = true
-      if (row?.device_status === 'active' && row.person_status === 'active' && sessionValid) {
-        const marketBucket = market.tokenBucket()
-        const keyCreatedAt = row.key_created_at
-        const kbTokenHash = trackKb ? (row.kb_token_hash ?? null) : null
-        const skillTokenHash = row.skill_token_hash ?? null
-        if (
-          previous === undefined
-          || previous.revision !== revision
-          || previous.kbRevision !== kbRevision
-          || previous.marketBucket !== marketBucket
-          || previous.keyCreatedAt !== keyCreatedAt
-          || previous.kbTokenHash !== kbTokenHash
-          || previous.skillTokenHash !== skillTokenHash
-        ) {
-          if (previous !== undefined && (previous.revision !== revision || previous.kbRevision !== kbRevision)) {
-            store.invalidateTenantCache()
-          }
-          const expected = await composer.expected([{ id: deviceId, user_id: person.id, protocol }])
-          previous = { revision, kbRevision, marketBucket, keyCreatedAt, kbTokenHash, skillTokenHash, fingerprint: expected.get(deviceId) }
+    ctx.res.on('close', onClose)
+    try {
+      for (;;) {
+        if (closed) return
+        if (shuttingDown) { if (!ctx.res.headersSent) sendJson(ctx.res, 503, { error: 'shutting_down' }); return }
+        const row = await db.get<{
+          revision: number
+          kb_revision: number
+          idle_timeout_enabled: number
+          idle_timeout_minutes: number
+          device_status: string | null
+          served_fingerprint: string | null
+          person_status: string | null
+          key_created_at: number | null
+          kb_token_hash: string | null
+          kb_token_created_at: number | null
+          skill_token_hash: string | null
+          skill_token_created_at: number | null
+          session_revoked: number | null
+          session_expires_at: number | null
+          session_created_at: number | null
+          session_last_active_at: number | null
+        }>(
+          `SELECT t.config_revision AS revision, t.kb_revision AS kb_revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
+            d.status AS device_status, d.served_fingerprint,
+            u.status AS person_status, k.created_at AS key_created_at,
+            kt.token_hash AS kb_token_hash, kt.created_at AS kb_token_created_at,
+            st.token_hash AS skill_token_hash, st.created_at AS skill_token_created_at,
+            s.revoked AS session_revoked, s.expires_at AS session_expires_at,
+            s.created_at AS session_created_at, s.last_active_at AS session_last_active_at
+          FROM tenants t
+          LEFT JOIN devices d ON d.id = $2 AND d.tenant_id = t.id
+          LEFT JOIN users u ON u.id = $3 AND u.tenant_id = t.id
+          LEFT JOIN device_keys k ON k.tenant_id = t.id AND k.device_id = d.id AND k.gateway = $4
+          LEFT JOIN kb_device_tokens kt ON kt.tenant_id = t.id AND kt.device_id = d.id
+          LEFT JOIN skill_device_tokens st ON st.tenant_id = t.id AND st.device_id = d.id
+          LEFT JOIN sessions s ON s.id = $5 AND s.tenant_id = t.id
+          WHERE t.id = $1`,
+          [store.tenantId, deviceId, person.id, config.gateway.kind, sessionId])
+        if (closed) return
+        const revision = row?.revision ?? 0
+        const kbRevision = trackKb ? Number(row?.kb_revision ?? 0) : 0
+        const now = Date.now()
+        const idleEnabled = Number(row?.idle_timeout_enabled ?? 0) !== 0
+        const idleTimeoutMs = Math.max(15, Number(row?.idle_timeout_minutes ?? 120) || 120) * 60_000
+        const sessionIdleExpired = idleEnabled
+          && row?.session_created_at !== null && row?.session_created_at !== undefined
+          && now - Number(row.session_last_active_at ?? row.session_created_at) > idleTimeoutMs
+        const sessionValid = row?.session_revoked !== null && row?.session_revoked !== undefined
+          && Number(row.session_revoked) === 0
+          && Number(row.session_expires_at ?? 0) >= now
+          && !sessionIdleExpired
+        if (sessionIdleExpired && Number(row?.session_revoked ?? 1) === 0) {
+          await auth.checkClientSessionIdle(sessionId, now)
         }
-        changed = previous.fingerprint !== row.served_fingerprint
+        let changed = true
+        if (row?.device_status === 'active' && row.person_status === 'active' && sessionValid) {
+          const marketBucket = market.tokenBucket()
+          const keyCreatedAt = row.key_created_at
+          const kbTokenHash = trackKb ? (row.kb_token_hash ?? null) : null
+          const skillTokenHash = row.skill_token_hash ?? null
+          if (
+            previous === undefined
+            || previous.revision !== revision
+            || previous.kbRevision !== kbRevision
+            || previous.marketBucket !== marketBucket
+            || previous.keyCreatedAt !== keyCreatedAt
+            || previous.kbTokenHash !== kbTokenHash
+            || previous.skillTokenHash !== skillTokenHash
+          ) {
+            const revisionChanged = previous !== undefined && (previous.revision !== revision || previous.kbRevision !== kbRevision)
+            if (revisionChanged) {
+              store.invalidateTenantCacheIfStale(revision, kbRevision)
+            }
+            const expected = await composer.expected([{
+              id: deviceId,
+              user_id: person.id,
+              protocol,
+              prefetched: {
+                ...(!revisionChanged ? { person } : {}),
+                keyCreatedAt,
+                kbToken: trackKb && kbTokenHash !== null && row.kb_token_created_at !== null
+                  ? { created_at: row.kb_token_created_at, token_hash: kbTokenHash }
+                  : undefined,
+                skillToken: skillTokenHash !== null && row.skill_token_created_at !== null
+                  ? { created_at: row.skill_token_created_at, token_hash: skillTokenHash }
+                  : undefined,
+              },
+            }])
+            previous = { revision, kbRevision, marketBucket, keyCreatedAt, kbTokenHash, skillTokenHash, fingerprint: expected.get(deviceId) }
+          }
+          changed = previous.fingerprint !== row.served_fingerprint
+        }
+        if (changed || closed || Date.now() >= deadline) {
+          if (!closed && !ctx.res.headersSent) sendJson(ctx.res, 200, { revision, changed } satisfies WatchResponse)
+          return
+        }
+        await sleepWithWake(1_500 + Math.floor(Math.random() * 500))
       }
-      if (changed || closed || Date.now() >= deadline) {
-        if (!closed) sendJson(ctx.res, 200, { revision, changed } satisfies WatchResponse)
-        return
-      }
-      await new Promise(resolve => setTimeout(resolve, 2_000))
-      if (shuttingDown) continue
+    } finally {
+      ctx.res.off('close', onClose)
+      wakeSleep?.()
     }
   })
 
@@ -1162,17 +1209,22 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { person, deviceId, body } = await device(ctx)
     const batch = body as Partial<AuditBatch>
     const events = Array.isArray(batch.events) ? batch.events.slice(0, 500) : []
+    const toWrite: Parameters<Store['audit']>[0][] = []
+    let switchedPersonal = false
     for (const event of events) {
       if (typeof event.action !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(event.action)) continue
-      // The person switched this enrolled machine to personal mode (allowed by IT).
-      if (event.action === 'mode.personal') await db.run("UPDATE devices SET mode = 'personal' WHERE tenant_id = $1 AND id = $2", [store.tenantId, deviceId])
+      if (event.action === 'mode.personal') switchedPersonal = true
       const at = Date.parse(String(event.at))
-      await store.audit({
+      toWrite.push({
         actorType: 'user', actorId: person.id, action: 'client.' + event.action, source: 'client', target: typeof event.target === 'string' ? event.target.slice(0, 200) : deviceId,
         ...Number.isFinite(at) && { at },
         ...event.detail !== undefined && typeof event.detail === 'object' && { detail: event.detail },
       })
     }
+    if (switchedPersonal) {
+      await db.run("UPDATE devices SET mode = 'personal' WHERE tenant_id = $1 AND id = $2", [store.tenantId, deviceId])
+    }
+    await store.auditBatch(toWrite)
     sendJson(ctx.res, 200, { accepted: events.length })
   })
 
@@ -2217,111 +2269,141 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     let created = 0
     let updated = 0
+    let needsRevisionBump = false
     const errors: string[] = []
     const credentials: Array<{ name: string; email: string; password: string }> = []
-    for (const [index, row] of rows.slice(1).entries()) {
-      const name = row[column('name')]?.trim() ?? ''
-      const email = row[column('email')]?.trim().toLowerCase() ?? ''
-      const rawRole = column('role') >= 0 ? (row[column('role')]?.trim().toLowerCase() ?? '') : ''
-      const rawDept = column('department') >= 0 ? (row[column('department')]?.trim() ?? '') : ''
-      if (!EMAIL.test(email) || (rawRole !== '' && !ROLES.includes(rawRole as Role))) {
-        errors.push('row ' + String(index + 2) + ': invalid name, email or role')
-        continue
-      }
-      const rawAttrs: Record<string, string> = {}
-      for (const col of attrColumns) {
-        const val = row[col.index]?.trim() ?? ''
-        if (val !== '') rawAttrs[col.key] = val
-      }
-      let rowAttrs: Record<string, string> = {}
-      if (Object.keys(rawAttrs).length > 0) {
-        try {
-          rowAttrs = normalizeUserAttributes(rawAttrs)
-        } catch {
-          errors.push('row ' + String(index + 2) + ': invalid attribute value')
-          continue
-        }
-      }
-      const existing = await store.userByEmail(email)
-      if (existing === undefined) {
-        if (name === '') {
+    const existingUsersByEmail = new Map<string, User>()
+    for (const existingUser of await store.users()) {
+      if (existingUser.email !== null) existingUsersByEmail.set(existingUser.email.toLowerCase(), existingUser)
+    }
+    const departmentCache = new Map<string, string | null>()
+    const resolveDepartmentId = async (path: string): Promise<string | null> => {
+      if (departmentCache.has(path)) return departmentCache.get(path) ?? null
+      const id = await store.departmentByPath(path)
+      departmentCache.set(path, id)
+      return id
+    }
+    try {
+      for (const [index, row] of rows.slice(1).entries()) {
+        const name = row[column('name')]?.trim() ?? ''
+        const email = row[column('email')]?.trim().toLowerCase() ?? ''
+        const rawRole = column('role') >= 0 ? (row[column('role')]?.trim().toLowerCase() ?? '') : ''
+        const rawDept = column('department') >= 0 ? (row[column('department')]?.trim() ?? '') : ''
+        if (!EMAIL.test(email) || (rawRole !== '' && !ROLES.includes(rawRole as Role))) {
           errors.push('row ' + String(index + 2) + ': invalid name, email or role')
           continue
         }
-        const role: Role = rawRole === '' ? 'member' : rawRole as Role
-        if (role !== 'member' && !caps.canManageSecurity) {
-          throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to assign roles.')
+        const rawAttrs: Record<string, string> = {}
+        for (const col of attrColumns) {
+          const val = row[col.index]?.trim() ?? ''
+          if (val !== '') rawAttrs[col.key] = val
         }
-        if (tenant.three_admin_mode !== 0 && role === 'admin') {
-          throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
-        }
-        const departmentId = rawDept !== '' ? await store.departmentByPath(rawDept) : null
-        const createdUser = await store.createUser({ name, email, role, departmentId, ...Object.keys(rowAttrs).length > 0 && { attributes: rowAttrs } })
-        if (generatePasswords) {
-          const plain = generateInitialPassword()
-          await store.setUserPassword(createdUser.id, await hashPassword(plain), true)
-          credentials.push({ name, email, password: plain })
-        }
-        created += 1
-      } else {
-        const patch: Parameters<Store['updateUser']>[1] = {}
-        if (rawRole !== '' && rawRole !== existing.role) {
-          if (!caps.canManageSecurity) {
-            throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles.')
-          }
-          if (tenant.three_admin_mode !== 0 && rawRole === 'admin') {
-            throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
-          }
-          patch.role = rawRole as Role
-        }
-        // The directory owns name and department of the people it manages; the CSV can still set the role and extended attributes.
-        if (existing.source === null) {
-          if (name !== '' && name !== existing.name) patch.name = name
-          if (rawDept !== '') {
-            const departmentId = await store.departmentByPath(rawDept)
-            if (departmentId !== existing.department_id) patch.departmentId = departmentId
-          }
-        }
-        if (Object.keys(rowAttrs).length > 0) {
-          let merged: Record<string, string>
+        let rowAttrs: Record<string, string> = {}
+        if (Object.keys(rawAttrs).length > 0) {
           try {
-            merged = normalizeUserAttributes({ ...existing.attributes, ...rowAttrs })
+            rowAttrs = normalizeUserAttributes(rawAttrs)
           } catch {
-            errors.push('row ' + String(index + 2) + ': invalid or too many attributes')
+            errors.push('row ' + String(index + 2) + ': invalid attribute value')
             continue
           }
-          const changedAttrKeys = Object.entries(rowAttrs)
-            .filter(([k, v]) => existing.attributes[k] !== v)
-            .map(([k]) => k)
-          if (changedAttrKeys.length > 0) {
-            if (!caps.canManageSecurity && (existing.role !== 'member' || (matchAttrKey !== undefined && changedAttrKeys.includes(matchAttrKey)))) {
-              throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify privileged user attributes or identity match attributes.')
-            }
-            patch.attributes = merged
-          }
         }
-        if (Object.keys(patch).length > 0) {
-          if (patch.role !== undefined) {
-            try {
-              await mutateIdentity(async () => {
-                const latest = (await store.user(existing.id)) ?? existing
-                await assertAdminChangeAllowed(me.id, latest, patch.role as Role, latest.status)
-                await store.updateUser(existing.id, patch)
-              })
-              updated += 1
-            } catch (error) {
-              if (error instanceof HttpError && error.status === 409) {
-                errors.push('row ' + String(index + 2) + ': ' + error.message)
-                continue
-              }
-              throw error
+        const existing = existingUsersByEmail.get(email)
+        if (existing === undefined) {
+          if (name === '') {
+            errors.push('row ' + String(index + 2) + ': invalid name, email or role')
+            continue
+          }
+          const role: Role = rawRole === '' ? 'member' : rawRole as Role
+          if (role !== 'member' && !caps.canManageSecurity) {
+            throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to assign roles.')
+          }
+          if (tenant.three_admin_mode !== 0 && role === 'admin') {
+            throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+          }
+          const departmentId = rawDept !== '' ? await resolveDepartmentId(rawDept) : null
+          const plainPassword = generatePasswords ? generateInitialPassword() : undefined
+          const passwordHash = plainPassword !== undefined ? await hashPassword(plainPassword) : undefined
+          const createdUser = await store.createUser({
+            name,
+            email,
+            role,
+            departmentId,
+            bumpRevision: false,
+            ...(Object.keys(rowAttrs).length > 0 ? { attributes: rowAttrs } : {}),
+            ...(passwordHash !== undefined ? { password: { hash: passwordHash, mustChangePassword: true } } : {}),
+          })
+          existingUsersByEmail.set(email, createdUser)
+          if (plainPassword !== undefined) {
+            credentials.push({ name, email, password: plainPassword })
+          }
+          created += 1
+          needsRevisionBump = true
+        } else {
+          const patch: Parameters<Store['updateUser']>[1] = {}
+          if (rawRole !== '' && rawRole !== existing.role) {
+            if (!caps.canManageSecurity) {
+              throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify roles.')
             }
-          } else {
-            await store.updateUser(existing.id, patch)
-            updated += 1
+            if (tenant.three_admin_mode !== 0 && rawRole === 'admin') {
+              throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
+            }
+            patch.role = rawRole as Role
+          }
+          // The directory owns name and department of the people it manages; the CSV can still set the role and extended attributes.
+          if (existing.source === null) {
+            if (name !== '' && name !== existing.name) patch.name = name
+            if (rawDept !== '') {
+              const departmentId = await resolveDepartmentId(rawDept)
+              if (departmentId !== existing.department_id) patch.departmentId = departmentId
+            }
+          }
+          if (Object.keys(rowAttrs).length > 0) {
+            let merged: Record<string, string>
+            try {
+              merged = normalizeUserAttributes({ ...existing.attributes, ...rowAttrs })
+            } catch {
+              errors.push('row ' + String(index + 2) + ': invalid or too many attributes')
+              continue
+            }
+            const changedAttrKeys = Object.entries(rowAttrs)
+              .filter(([k, v]) => existing.attributes[k] !== v)
+              .map(([k]) => k)
+            if (changedAttrKeys.length > 0) {
+              if (!caps.canManageSecurity && (existing.role !== 'member' || (matchAttrKey !== undefined && changedAttrKeys.includes(matchAttrKey)))) {
+                throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to modify privileged user attributes or identity match attributes.')
+              }
+              patch.attributes = merged
+            }
+          }
+          if (Object.keys(patch).length > 0) {
+            if (patch.role !== undefined) {
+              try {
+                const saved = await mutateIdentity(async () => {
+                  const latest = (await store.user(existing.id)) ?? existing
+                  await assertAdminChangeAllowed(me.id, latest, patch.role as Role, latest.status)
+                  return store.updateUser(existing.id, patch, { bumpRevision: false })
+                })
+                existingUsersByEmail.set(email, saved)
+                updated += 1
+                needsRevisionBump = true
+              } catch (error) {
+                if (error instanceof HttpError && error.status === 409) {
+                  errors.push('row ' + String(index + 2) + ': ' + error.message)
+                  continue
+                }
+                throw error
+              }
+            } else {
+              const saved = await store.updateUser(existing.id, patch, { bumpRevision: false })
+              existingUsersByEmail.set(email, saved)
+              updated += 1
+              needsRevisionBump = true
+            }
           }
         }
       }
+    } finally {
+      if (needsRevisionBump) await store.bumpRevision()
     }
     await store.audit({
       actorType: 'admin',
@@ -2452,9 +2534,19 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/devices', async (ctx) => {
     await admin(ctx, false)
-    const rows = await db.all('SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE d.tenant_id = $1 ORDER BY d.last_seen_at DESC', [store.tenantId])
-    const fingerprints = await db.all<{ id: string; user_id: string; protocol: number | null; applied_fingerprint: string | null }>(
-      "SELECT id, user_id, protocol, applied_fingerprint FROM devices WHERE tenant_id = $1 AND status = 'active'", [store.tenantId])
+    const rawRows = await db.all<Record<string, unknown>>(
+      'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE d.tenant_id = $1 ORDER BY d.last_seen_at DESC',
+      [store.tenantId],
+    )
+    const fingerprints = rawRows
+      .filter(row => row['status'] === 'active')
+      .map(row => ({
+        id: String(row['id']),
+        user_id: String(row['user_id']),
+        protocol: row['protocol'] === null || row['protocol'] === undefined ? null : Number(row['protocol']),
+        applied_fingerprint: row['applied_fingerprint'] === null || row['applied_fingerprint'] === undefined ? null : String(row['applied_fingerprint']),
+      }))
+    const rows = rawRows.map(({ applied_fingerprint: _fp, ...rest }) => rest)
     const expected = await composer.expected(fingerprints)
     const inSync = new Map(fingerprints.map(row => [row.id, row.applied_fingerprint !== null && row.applied_fingerprint === expected.get(row.id)]))
     const [users, allBindings, allDepartments, profileSummaries] = await Promise.all([
@@ -3051,7 +3143,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     const started = Date.now()
     try {
       const response = await fetchImpl(target.url + '/models', { headers: target.key === undefined ? {} : { authorization: 'Bearer ' + target.key }, signal: AbortSignal.timeout(10_000) })
-      const body = await response.json().catch(() => null) as { data?: Array<{ id?: unknown }> } | null
+      let body: { data?: Array<{ id?: unknown }> } | null = null
+      try {
+        const raw = await readBoundedText(response, 2 * 1024 * 1024, 'Upstream /models')
+        body = JSON.parse(raw) as { data?: Array<{ id?: unknown }> } | null
+      } catch {
+        await cancelResponseBody(response)
+      }
       const models = (body?.data ?? []).map(item => item.id).filter((id): id is string => typeof id === 'string').slice(0, 200)
       sendJson(ctx.res, 200, { ok: response.ok, status: response.status, ms: Date.now() - started, models })
     } catch (error) {
@@ -4888,10 +4986,21 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/kb/spaces', async (ctx) => {
-    const { caps } = await requireConsoleSession(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
     const includeArchived = ctx.url.searchParams.get('includeArchived') !== '0'
+    const includeFolders = ctx.url.searchParams.get('includeFolders') === '1'
     const filterIds = caps.consoleScope === 'full' ? undefined : new Set(caps.managedSpaceIds)
-    sendJson(ctx.res, 200, await knowledgeStore.listSpacesAdmin(includeArchived, filterIds))
+    const spaces = await knowledgeStore.listSpacesAdmin(includeArchived, filterIds)
+    if (!includeFolders) {
+      sendJson(ctx.res, 200, spaces)
+      return
+    }
+    const readableIds = spaces.filter(s => canReadKbSpaceContent(me, caps, s.id)).map(s => s.id)
+    const foldersBySpace = await knowledgeStore.listFoldersBySpace(readableIds)
+    sendJson(ctx.res, 200, spaces.map(space => ({
+      ...space,
+      folders: foldersBySpace.get(space.id) ?? [],
+    })))
   })
 
   router.post('/admin/api/kb/spaces', async (ctx) => {
@@ -4916,8 +5025,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       isSelfCreator ? { autoGrantManagerUserId: me.id, maxSpacesForCreator: tenant.kb_max_spaces_per_creator } : undefined,
     )
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name, selfCreated: isSelfCreator } })
-    const all = await knowledgeStore.listSpacesAdmin(true)
-    sendJson(ctx.res, 201, all.find(s => s.id === created.id) ?? created)
+    const all = await knowledgeStore.listSpacesAdmin(true, new Set([created.id]))
+    sendJson(ctx.res, 201, all[0] ?? created)
   })
 
   const canReadKbContentGlobal = (me: Admin, caps: AdminCapabilities): boolean => (
@@ -4939,8 +5048,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (caps.consoleScope !== 'full' && !isSpaceManager) {
       throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
     }
-    const all = await knowledgeStore.listSpacesAdmin(true)
-    const space = all.find(s => s.id === spaceId)
+    const all = await knowledgeStore.listSpacesAdmin(true, new Set([spaceId]))
+    const space = all[0]
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
     const [permissions, docs, allDepts] = await Promise.all([
       knowledgeStore.listPermissions(spaceId),
@@ -4997,8 +5106,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...(body['retentionDays'] !== undefined ? { retentionDays: body['retentionDays'] } : {}),
     })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.updated', target: spaceId, detail: { name: updated.name, quotaBytes: updated.quota_bytes, retentionDays: updated.retention_days } })
-    const all = await knowledgeStore.listSpacesAdmin(true)
-    sendJson(ctx.res, 200, all.find(s => s.id === spaceId))
+    const all = await knowledgeStore.listSpacesAdmin(true, new Set([spaceId]))
+    sendJson(ctx.res, 200, all[0])
   })
 
   router.post('/admin/api/kb/spaces/:id/archive', async (ctx) => {
@@ -5022,8 +5131,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const restored = await knowledgeStore.restoreSpace(spaceId)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.restored', target: spaceId, detail: { name: restored.name } })
-    const all = await knowledgeStore.listSpacesAdmin(true)
-    sendJson(ctx.res, 200, all.find(s => s.id === spaceId))
+    const all = await knowledgeStore.listSpacesAdmin(true, new Set([spaceId]))
+    sendJson(ctx.res, 200, all[0])
   })
 
   router.post('/admin/api/kb/spaces/:id/commit', async (ctx) => {
@@ -5398,11 +5507,36 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get('/', ({ res }) => { redirect(res, '/console/') })
   router.get('/healthz', async ({ res }) => { await db.get('SELECT 1 AS ok'); sendJson(res, 200, { ok: true, version: SERVER_VERSION }) })
 
+  let cachedOriginUrl = ''
+  let cachedOrigin = ''
+  const getExpectedOrigin = (): string => {
+    if (cachedOriginUrl !== config.publicUrl) {
+      cachedOriginUrl = config.publicUrl
+      cachedOrigin = new URL(config.publicUrl).origin
+    }
+    return cachedOrigin
+  }
   const server = createServer((req, res) => {
     securityHeaders(res)
-    const url = new URL(req.url ?? '/', config.publicUrl)
+    let url: URL
+    try {
+      const rawUrl = req.url ?? '/'
+      if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.startsWith('/\\')) {
+        sendJson(res, 400, { error: 'bad_request' })
+        return
+      }
+      url = new URL(rawUrl, config.publicUrl)
+      if (url.origin !== getExpectedOrigin()) {
+        sendJson(res, 400, { error: 'bad_request' })
+        return
+      }
+    } catch {
+      sendJson(res, 400, { error: 'bad_request' })
+      return
+    }
     const method = (req.method ?? 'GET').toUpperCase()
     const found = router.match(method, url.pathname)
+    if (found === 'bad_request') { sendJson(res, 400, { error: 'bad_request' }); return }
     if (found === undefined) { sendJson(res, 404, { error: 'not_found' }); return }
     if (found === 'method') { sendJson(res, 405, { error: 'method_not_allowed' }); return }
     if (crossSiteWrite(req, url.pathname) || crossSiteDownload(req, url.pathname)) { sendJson(res, 403, { error: 'cross_site_request' }); return }
@@ -5484,6 +5618,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }),
     close: async () => {
       shuttingDown = true
+      for (const wake of [...activeWatchWakers]) wake()
       clearInterval(usedProofsTimer)
       await stopRetention()
       await directory?.stop()

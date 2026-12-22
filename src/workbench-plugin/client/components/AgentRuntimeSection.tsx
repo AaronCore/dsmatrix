@@ -54,10 +54,26 @@ export function AgentRuntimeSection({
 
   useEffect(() => {
     if (!shouldPoll) return
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void onRefreshStatus()
-    }, 700)
-    return () => { window.clearInterval(timer) }
+    let active = true
+    let timer: number | undefined
+    const schedule = (): void => {
+      if (!active) return
+      timer = window.setTimeout(() => {
+        if (!active) return
+        if (document.hidden) {
+          schedule()
+          return
+        }
+        void onRefreshStatus().finally(() => {
+          schedule()
+        })
+      }, 700)
+    }
+    schedule()
+    return () => {
+      active = false
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
   }, [shouldPoll, onRefreshStatus])
 
   useEffect(() => {

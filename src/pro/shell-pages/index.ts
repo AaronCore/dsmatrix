@@ -335,15 +335,25 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
     <script>
       const input = document.getElementById('server-url');
       const connectBtn = document.getElementById('connect-btn');
+      const personalBtn = document.getElementById('personal-btn');
+      let connecting = false;
       const connect = () => {
+        if (connecting || connectBtn.disabled) return;
+        connecting = true;
         connectBtn.disabled = true;
+        if (input) input.disabled = true;
+        if (personalBtn) personalBtn.disabled = true;
         const val = input ? input.value.trim() : ${JSON.stringify(opts.serverUrl ?? '')};
-        window.dsmatrixShell.invoke('pro-shell:enterprise-connect', val).finally(() => { connectBtn.disabled = false; });
+        window.dsmatrixShell.invoke('pro-shell:enterprise-connect', val).finally(() => {
+          connecting = false;
+          connectBtn.disabled = false;
+          if (input) input.disabled = false;
+          if (personalBtn) personalBtn.disabled = false;
+        });
       };
       connectBtn.addEventListener('click', connect);
-      if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
-      const personalBtn = document.getElementById('personal-btn');
-      if (personalBtn) personalBtn.addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:enterprise-switch-personal'));
+      if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); connect(); } });
+      if (personalBtn) personalBtn.addEventListener('click', () => { if (!connecting) window.dsmatrixShell.invoke('pro-shell:enterprise-switch-personal'); });
     </script>
   </body></html>`
 }

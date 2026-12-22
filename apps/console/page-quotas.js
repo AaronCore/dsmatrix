@@ -27,22 +27,49 @@ export function actionText(quota, modelName) {
     : t('拦截请求')
 }
 
+const quotaTimePartsFormatters = new Map()
+const quotaResetFormatters = new Map()
+
+function getQuotaTimePartsFormatter(timeZone) {
+  let fmt = quotaTimePartsFormatters.get(timeZone)
+  if (fmt === undefined) {
+    fmt = new Intl.DateTimeFormat('en-US', { timeZone, hour: '2-digit', minute: '2-digit', hour12: false })
+    quotaTimePartsFormatters.set(timeZone, fmt)
+  }
+  return fmt
+}
+
+function getQuotaResetFormatter(locale, timeZone, midnight) {
+  const key = locale + '|' + (timeZone || '') + '|' + (midnight ? 'd' : 'dt')
+  let fmt = quotaResetFormatters.get(key)
+  if (fmt === undefined) {
+    const options = midnight
+      ? { month: 'short', day: 'numeric', ...(timeZone ? { timeZone } : {}) }
+      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', ...(timeZone ? { timeZone } : {}) }
+    try {
+      fmt = new Intl.DateTimeFormat(locale, options)
+    } catch {
+      fmt = new Intl.DateTimeFormat(locale, midnight ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    }
+    quotaResetFormatters.set(key, fmt)
+  }
+  return fmt
+}
+
 export function resetText(reset, timeZone) {
   if (!reset) return t('滚动窗口')
   const at = new Date(reset)
   let midnight = at.getHours() === 0 && at.getMinutes() === 0
   if (timeZone) {
     try {
-      const parts = new Intl.DateTimeFormat('en-US', { timeZone, hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(at)
+      const parts = getQuotaTimePartsFormatter(timeZone).formatToParts(at)
       const hh = parts.find(p => p.type === 'hour')?.value
       const mm = parts.find(p => p.type === 'minute')?.value
       midnight = (hh === '00' || hh === '24') && mm === '00'
     } catch {}
   }
-  const options = midnight
-    ? { month: 'short', day: 'numeric', ...(timeZone ? { timeZone } : {}) }
-    : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', ...(timeZone ? { timeZone } : {}) }
-  return tf('{at} 重置', { at: at.toLocaleString(lang === 'en' ? 'en' : 'zh-CN', options) })
+  const locale = lang === 'en' ? 'en' : 'zh-CN'
+  return tf('{at} 重置', { at: getQuotaResetFormatter(locale, timeZone, midnight).format(at) })
 }
 
 export async function render(ctx) {

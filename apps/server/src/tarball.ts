@@ -11,12 +11,10 @@
  */
 
 import { createHash } from 'node:crypto'
-import { promisify } from 'node:util'
-import { gunzip } from 'node:zlib'
+import { Readable } from 'node:stream'
+import { createGunzip } from 'node:zlib'
 import { validateSafeLogoSvg } from '@dsmatrix/protocol'
 import { HttpError } from './http.ts'
-
-const gunzipAsync = promisify(gunzip)
 
 export type LocalizedText = string | Record<string, string>
 
@@ -159,68 +157,175 @@ function shouldKeepFile(relPath: string, size: number): boolean {
   return false
 }
 
-function walkTar(tar: Buffer): ExtractedFiles {
-  if (tar.length === 0 || tar.length % 512 !== 0) {
-    throw new HttpError(422, 'invalid_package', 'invalid tar archive alignment')
-  }
+async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise<ExtractedFiles> {
+  const gunzip = createGunzip()
+  const source = Readable.from([raw])
+  source.pipe(gunzip)
+
   const entries: string[] = []
   const files = new Map<string, Buffer>()
-  let offset = 0
+  let totalBytes = 0
   let nextLongName: string | undefined
   let globalPax: Record<string, string> = {}
   let nextPax: Record<string, string> = {}
+  let doneArchive = false
 
-  while (offset + 512 <= tar.length) {
-    const header = tar.subarray(offset, offset + 512)
-    offset += 512
-    if (header.every(byte => byte === 0)) break
-    if (!verifyTarChecksum(header)) {
-      throw new HttpError(422, 'invalid_package', 'corrupted tar header checksum')
-    }
-    const typeByte = header[156] ?? 0
-    const typeFlag = typeByte === 0 ? '0' : String.fromCharCode(typeByte)
-    if (!ALLOWED_TAR_TYPES.has(typeFlag)) {
-      throw new HttpError(422, 'invalid_package', 'unsupported archive entry type')
-    }
-    const rawName = readTarString(header, 0, 100)
-    const rawPrefix = readTarString(header, 345, 155)
-    const combined = rawPrefix !== '' ? rawPrefix + '/' + rawName : rawName
-    let size = readTarOctal(header, 124, 12)
-    const paxSize = nextPax['size'] ?? globalPax['size']
-    if (paxSize !== undefined && /^\d+$/.test(paxSize)) size = Number(paxSize)
+  type State =
+    | { kind: 'header' }
+    | { kind: 'entry'; typeFlag: string; combined: string; size: number; padding: number; capture: boolean; cleanPath: string; chunks: Buffer[]; remaining: number }
+    | { kind: 'skip'; remaining: number }
+  let state: State = { kind: 'header' }
 
-    const blocks = Math.ceil(size / 512) * 512
-    if (offset + blocks > tar.length) {
-      throw new HttpError(422, 'invalid_package', 'truncated tar entry')
+  const pending: Buffer[] = []
+  let pendingLen = 0
+  const consumeBytes = (count: number): Buffer => {
+    if (count === 0) return Buffer.alloc(0)
+    const first = pending[0]
+    if (first !== undefined && first.length === count) {
+      pending.shift()
+      pendingLen -= count
+      return first
     }
-    const content = tar.subarray(offset, offset + size)
-    offset += blocks
+    if (first !== undefined && first.length > count) {
+      const out = first.subarray(0, count)
+      pending[0] = first.subarray(count)
+      pendingLen -= count
+      return out
+    }
+    const out = Buffer.allocUnsafe(count)
+    let written = 0
+    while (written < count) {
+      const head = pending[0]
+      if (head === undefined) break
+      const take = Math.min(head.length, count - written)
+      head.copy(out, written, 0, take)
+      written += take
+      if (take === head.length) pending.shift()
+      else pending[0] = head.subarray(take)
+    }
+    pendingLen -= count
+    return out
+  }
 
-    if (typeFlag === 'L') {
-      nextLongName = content.toString('utf8').replace(/\0.*$/, '')
-      continue
-    }
-    if (typeFlag === 'x') {
-      nextPax = parsePaxRecords(content)
-      continue
-    }
-    if (typeFlag === 'g') {
-      globalPax = { ...globalPax, ...parsePaxRecords(content) }
-      continue
-    }
+  const processBuffer = (): void => {
+    while (!doneArchive) {
+      if (state.kind === 'header') {
+        if (pendingLen < 512) return
+        const header = consumeBytes(512)
+        if (header.every(byte => byte === 0)) {
+          doneArchive = true
+          return
+        }
+        if (!verifyTarChecksum(header)) {
+          throw new HttpError(422, 'invalid_package', 'corrupted tar header checksum')
+        }
+        const typeByte = header[156] ?? 0
+        const typeFlag = typeByte === 0 ? '0' : String.fromCharCode(typeByte)
+        if (!ALLOWED_TAR_TYPES.has(typeFlag)) {
+          throw new HttpError(422, 'invalid_package', 'unsupported archive entry type')
+        }
+        const rawName = readTarString(header, 0, 100)
+        const rawPrefix = readTarString(header, 345, 155)
+        const combined = rawPrefix !== '' ? rawPrefix + '/' + rawName : rawName
+        let size = readTarOctal(header, 124, 12)
+        const paxSize = nextPax['size'] ?? globalPax['size']
+        if (paxSize !== undefined && /^\d+$/.test(paxSize)) size = Number(paxSize)
+        if (!Number.isSafeInteger(size) || size < 0) {
+          throw new HttpError(422, 'invalid_package', 'invalid tar entry size')
+        }
+        const padding = (512 - (size % 512)) % 512
 
-    const candidatePath = nextLongName ?? nextPax['path'] ?? globalPax['path'] ?? combined
-    nextLongName = undefined
-    nextPax = {}
+        if (typeFlag === 'L' || typeFlag === 'x' || typeFlag === 'g') {
+          if (size > MAX_TEXT_ENTRY_BYTES) {
+            throw new HttpError(422, 'invalid_package', 'metadata tar entry too large')
+          }
+          state = { kind: 'entry', typeFlag, combined, size, padding, capture: true, cleanPath: '', chunks: [], remaining: size }
+          continue
+        }
 
-    if (typeFlag === 'V' || typeFlag === 'D') continue
-    const cleanPath = normalizeArchivePath(candidatePath)
-    if (cleanPath === '') continue
-    entries.push(cleanPath)
+        const candidatePath = nextLongName ?? nextPax['path'] ?? globalPax['path'] ?? combined
+        nextLongName = undefined
+        nextPax = {}
+        if (typeFlag === 'V' || typeFlag === 'D') {
+          state = { kind: 'skip', remaining: size + padding }
+          continue
+        }
+        const cleanPath = normalizeArchivePath(candidatePath)
+        if (cleanPath === '') {
+          state = { kind: 'skip', remaining: size + padding }
+          continue
+        }
+        entries.push(cleanPath)
+        const capture = typeFlag === '0' && shouldKeepFile(cleanPath, size)
+        if (capture) {
+          state = { kind: 'entry', typeFlag, combined, size, padding, capture: true, cleanPath, chunks: [], remaining: size }
+        } else {
+          state = { kind: 'skip', remaining: size + padding }
+        }
+        continue
+      }
 
-    if (typeFlag === '0' && shouldKeepFile(cleanPath, size)) {
-      files.set(cleanPath, Buffer.from(content))
+      if (state.kind === 'skip') {
+        if (state.remaining === 0) {
+          state = { kind: 'header' }
+          continue
+        }
+        if (pendingLen === 0) return
+        const drop = Math.min(pendingLen, state.remaining)
+        consumeBytes(drop)
+        state.remaining -= drop
+        if (state.remaining === 0) state = { kind: 'header' }
+        continue
+      }
+
+      if (state.remaining > 0) {
+        if (pendingLen === 0) return
+        const take = Math.min(pendingLen, state.remaining)
+        const piece = consumeBytes(take)
+        state.chunks.push(Buffer.from(piece))
+        state.remaining -= take
+        if (state.remaining > 0) return
+      }
+
+      const content = state.chunks.length === 0 ? Buffer.alloc(0) : (state.chunks.length === 1 ? (state.chunks[0] as Buffer) : Buffer.concat(state.chunks, state.size))
+      if (state.typeFlag === 'L') {
+        nextLongName = content.toString('utf8').replace(/\0.*$/, '')
+      } else if (state.typeFlag === 'x') {
+        nextPax = parsePaxRecords(content)
+      } else if (state.typeFlag === 'g') {
+        globalPax = { ...globalPax, ...parsePaxRecords(content) }
+      } else if (state.capture && state.cleanPath !== '') {
+        files.set(state.cleanPath, content)
+      }
+      state = { kind: 'skip', remaining: state.padding }
     }
+  }
+
+  try {
+    for await (const chunk of gunzip) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+      totalBytes += buf.length
+      if (totalBytes > maxDecompressedBytes) {
+        throw new HttpError(413, 'package_too_large', 'decompressed package exceeds size limit')
+      }
+      if (!doneArchive && buf.length > 0) {
+        pending.push(buf)
+        pendingLen += buf.length
+        processBuffer()
+      }
+    }
+  } catch (error) {
+    source.destroy()
+    gunzip.destroy()
+    if (error instanceof HttpError) throw error
+    throw new HttpError(422, 'invalid_package', 'not a valid gzip archive')
+  }
+
+  if (totalBytes === 0 || totalBytes % 512 !== 0) {
+    throw new HttpError(422, 'invalid_package', 'invalid tar archive alignment')
+  }
+  if (!doneArchive && (state.kind !== 'header' || pendingLen > 0)) {
+    throw new HttpError(422, 'invalid_package', 'truncated tar entry')
   }
   return { entries, files }
 }
@@ -364,18 +469,7 @@ function isValidSemverRange(range: string): boolean {
 
 export async function parsePluginTarball(raw: Buffer, maxDecompressedBytes = DEFAULT_MAX_DECOMPRESSED_BYTES): Promise<ParsedPluginTarball> {
   if (raw.length === 0) throw new HttpError(400, 'invalid_package', 'empty package')
-  let tar: Buffer
-  try {
-    tar = await gunzipAsync(raw, { maxOutputLength: maxDecompressedBytes })
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
-    if (code === 'ERR_BUFFER_TOO_LARGE') {
-      throw new HttpError(413, 'package_too_large', 'decompressed package exceeds size limit')
-    }
-    throw new HttpError(422, 'invalid_package', 'not a valid gzip archive')
-  }
-
-  const extracted = walkTar(tar)
+  const extracted = await walkTarStream(raw, maxDecompressedBytes)
   const root = findPackageRoot(extracted)
   const pkgBuf = extracted.files.get(root + 'package.json')
   if (pkgBuf === undefined) throw new HttpError(422, 'invalid_package', 'missing package.json')

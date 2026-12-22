@@ -2,7 +2,7 @@
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
 import { contextTokens, price } from './format.js'
-import { effectiveProfilesForUser } from './page-profiles.js'
+import { createProfileResolver } from './page-profiles.js'
 import { parsePastedConfig } from './paste.js'
 import {
   addReasoningLevel, CATALOG_MODEL_ID, findPresetByUrl, guessModelSpec, INPUT_MODALITIES, PRESET_GROUPS, presetText, PROVIDER_PRESETS,
@@ -32,7 +32,8 @@ export async function render(ctx) {
     }
   }
   const activeUsers = users.filter(user => user.status === 'active')
-  const effectiveByUser = new Map(activeUsers.map(user => [user.id, new Set(effectiveProfilesForUser(user, profileList, bindings, departments).map(item => item.profile.id))]))
+  const resolveProfiles = createProfileResolver(profileList, bindings, departments)
+  const effectiveByUser = new Map(activeUsers.map(user => [user.id, new Set(resolveProfiles(user).map(item => item.profile.id))]))
   const affectedCount = (modelId) => {
     const usedProfiles = referencedBy.get(modelId) ?? []
     if (usedProfiles.length === 0) return 0
@@ -51,7 +52,7 @@ export async function render(ctx) {
   const providers = [...catalog.upstreams, ...[...missingUpstreams].map(id => ({ id, name: id, unavailable: true }))]
 
   const test = async (upstream, node) => busy(node, async () => {
-    const result = await api('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(upstream.id) + '/test')
+    const result = await api('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(upstream.id) + '/test', undefined, { timeoutMs: 120_000 })
     if (result.ok) toast(tf('连接正常，用时 {ms} ms，发现 {n} 个模型', { ms: result.ms, n: result.models.length }))
     else toast(tf('连接失败：{reason}', { reason: result.error ?? 'HTTP ' + result.status }), 'bad')
   })
@@ -357,8 +358,8 @@ function upstreamDialog(ctx, { upstream, preset, pasted, catalog } = {}) {
       const modelPicker = upstreamModelPicker(initialModels, registered, selected, async () => {
         const savedConnection = upstream && draft.baseUrl.trim() === upstream.baseUrl && draft.apiKey.trim() === ''
         return savedConnection
-          ? api('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(upstream.id) + '/test')
-          : api('POST', '/admin/api/catalog/upstreams/test', { baseUrl: draft.baseUrl, apiKey: draft.apiKey })
+          ? api('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(upstream.id) + '/test', undefined, { timeoutMs: 120_000 })
+          : api('POST', '/admin/api/catalog/upstreams/test', { baseUrl: draft.baseUrl, apiKey: draft.apiKey }, { timeoutMs: 120_000 })
       })
 
       const save = button(t('保存'), { kind: 'primary', onclick: () => busy(save, async () => {
@@ -677,7 +678,7 @@ function modelDialog(ctx, catalog, model, upstreamId) {
     pickerHelp.data = t('正在获取服务商模型列表…')
     let result
     try {
-      result = await api('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(draft.upstreamId) + '/test')
+      result = await api('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(draft.upstreamId) + '/test', undefined, { timeoutMs: 120_000 })
     } catch (error) {
       if (generation !== offeredGeneration) return
       picker.replaceChildren(pickerButton, h('option', { value: '' }, t('获取失败，可手动填写')))

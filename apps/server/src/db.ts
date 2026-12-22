@@ -75,18 +75,38 @@ async function openSqlite(file: string): Promise<Db> {
   const database = new DatabaseSync(file)
   database.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   const sqliteSql = (sql: string): string => sql.replace(/\$(\d+)/g, '?$1')
+  const MAX_STMT_CACHE = 512
+  const MAX_CACHED_SQL_LEN = 4096
+  type StatementLike = ReturnType<typeof database.prepare>
+  const stmtCache = new Map<string, StatementLike>()
+  const prepare = (sql: string): StatementLike => {
+    if (sql.length > MAX_CACHED_SQL_LEN) return database.prepare(sqliteSql(sql))
+    const cached = stmtCache.get(sql)
+    if (cached !== undefined) {
+      stmtCache.delete(sql)
+      stmtCache.set(sql, cached)
+      return cached
+    }
+    const stmt = database.prepare(sqliteSql(sql))
+    if (stmtCache.size >= MAX_STMT_CACHE) {
+      const oldest = stmtCache.keys().next().value
+      if (oldest !== undefined) stmtCache.delete(oldest)
+    }
+    stmtCache.set(sql, stmt)
+    return stmt
+  }
   // Keep outside statements out of a transaction even when its callback yields.
   let chain: Promise<unknown> = Promise.resolve()
   const inner: Db = {
     engine: 'sqlite',
-    all: <T extends object>(sql: string, params: Param[] = []) => Promise.resolve(database.prepare(sqliteSql(sql)).all(...params).map(row => normalise<T>(row as Row))),
+    all: <T extends object>(sql: string, params: Param[] = []) => Promise.resolve(prepare(sql).all(...params).map(row => normalise<T>(row as Row))),
     get: <T extends object>(sql: string, params: Param[] = []) => {
-      const row = database.prepare(sqliteSql(sql)).get(...params) as Row | undefined
+      const row = prepare(sql).get(...params) as Row | undefined
       return Promise.resolve(row === undefined ? undefined : normalise<T>(row))
     },
-    run: (sql, params = []) => Promise.resolve(Number(database.prepare(sqliteSql(sql)).run(...params).changes)),
+    run: (sql, params = []) => Promise.resolve(Number(prepare(sql).run(...params).changes)),
     transaction: () => Promise.reject(new Error('nested transactions are not supported')),
-    close: () => { database.close(); return Promise.resolve() },
+    close: () => { stmtCache.clear(); database.close(); return Promise.resolve() },
   }
   function enqueue<T>(work: () => Promise<T>): Promise<T> {
     const next = chain.then(work)
@@ -129,7 +149,23 @@ export function describePostgresTarget(url: string): string {
 async function openPostgres(url: string, options?: { poolMax?: number }): Promise<Db> {
   console.log('[db] connecting to database at ' + describePostgresTarget(url))
   const pg = await import('pg')
-  const pool = new pg.default.Pool({ connectionString: url, max: options?.poolMax ?? 25 })
+  const rawStatementTimeout = process.env['DSMATRIX_DB_STATEMENT_TIMEOUT_MS']
+  const parsedStatementTimeout = rawStatementTimeout === undefined || rawStatementTimeout.trim() === ''
+    ? 60_000
+    : Number.parseInt(rawStatementTimeout, 10)
+  const statementTimeout = Number.isSafeInteger(parsedStatementTimeout) && parsedStatementTimeout > 0
+    ? parsedStatementTimeout
+    : undefined
+  const pool = new pg.default.Pool({
+    connectionString: url,
+    max: options?.poolMax ?? 25,
+    connectionTimeoutMillis: 15_000,
+    idleTimeoutMillis: 30_000,
+    ...(statementTimeout !== undefined ? { statement_timeout: statementTimeout } : {}),
+  })
+  pool.on('error', (error: unknown) => {
+    console.error('[db] idle pool client error', error)
+  })
   const wrap = (query: (sql: string, params: Param[]) => Promise<{ rows: Row[]; rowCount: number | null }>): Omit<Db, 'transaction' | 'close' | 'engine'> => ({
     all: async <T extends object>(sql: string, params: Param[] = []) => (await query(sql, params)).rows.map(row => normalise<T>(row)),
     get: async <T extends object>(sql: string, params: Param[] = []) => {

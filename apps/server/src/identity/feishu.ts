@@ -13,7 +13,7 @@
  * @module @dsmatrix/server/identity/feishu
  */
 
-import { cachedToken, callJson, IdentityError, type DirectoryConnector, type DirectorySnapshot, type DirectoryUser, type SignInConnector } from './types.ts'
+import { cachedToken, callJson, IdentityError, mapWithConcurrency, type DirectoryConnector, type DirectorySnapshot, type DirectoryUser, type SignInConnector } from './types.ts'
 
 export interface FeishuConfig {
   appId: string
@@ -115,9 +115,11 @@ export function createFeishu(config: FeishuConfig, fetchImpl: typeof fetch = fet
     const live = departments.filter(dep => typeof dep.open_department_id === 'string' && dep.status?.is_deleted !== true)
     const users = new Map<string, DirectoryUser>()
     // The root (0) holds people outside any department; each department lists its direct members.
-    for (const departmentId of ['0', ...live.map(dep => dep.open_department_id as string)]) {
-      const members = await all<{ union_id?: string; name?: string; email?: string; enterprise_email?: string; department_ids?: string[]; status?: { is_resigned?: boolean; is_frozen?: boolean; is_exited?: boolean } }>(
-        '/open-apis/contact/v3/users/find_by_department', { department_id: departmentId, department_id_type: 'open_department_id', user_id_type: 'union_id' }, 'Feishu department members')
+    const departmentIds = ['0', ...live.map(dep => dep.open_department_id as string)]
+    const memberLists = await mapWithConcurrency(departmentIds, 4, departmentId =>
+      all<{ union_id?: string; name?: string; email?: string; enterprise_email?: string; department_ids?: string[]; status?: { is_resigned?: boolean; is_frozen?: boolean; is_exited?: boolean } }>(
+        '/open-apis/contact/v3/users/find_by_department', { department_id: departmentId, department_id_type: 'open_department_id', user_id_type: 'union_id' }, 'Feishu department members'))
+    for (const members of memberLists) {
       for (const member of members) {
         if (typeof member.union_id !== 'string' || users.has(member.union_id)) continue
         users.set(member.union_id, {

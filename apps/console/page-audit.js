@@ -1,21 +1,22 @@
 import { t, tf } from './i18n.js'
 import { ACTION_GROUPS, actionLabel, actionTone, api } from './api.js'
 import { eventTargetText } from './page-overview.js'
-import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, timeCell } from './ui.js'
+import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, tableRow, timeCell } from './ui.js'
 
 const PAGE = 100
 
 export async function render(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [users, departments, profiles, bindings, catalog, market, skills, mcps, kbSpaces] = await Promise.all([
-    api('GET', '/admin/api/users'),
-    api('GET', '/admin/api/departments').catch(() => []),
-    api('GET', '/admin/api/profiles').catch(() => []),
-    api('GET', '/admin/api/bindings').catch(() => []),
-    api('GET', '/admin/api/catalog').catch(() => ({ upstreams: [], models: [] })),
-    api('GET', '/admin/api/market').catch(() => ({ sources: [] })),
-    api('GET', '/admin/api/skills').catch(() => []),
-    api('GET', '/admin/api/mcps').catch(() => []),
-    api('GET', '/admin/api/kb/spaces').catch(() => []),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/profiles', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/bindings', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/catalog', undefined, reqOpts).catch(() => ({ upstreams: [], models: [] })),
+    api('GET', '/admin/api/market', undefined, reqOpts).catch(() => ({ sources: [] })),
+    api('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/kb/spaces', undefined, reqOpts).catch(() => []),
   ])
   const names = new Map(users.map(user => [user.id, user.name]))
   const lookup = {
@@ -33,7 +34,18 @@ export async function render(ctx) {
   const filters = { action: '', actor: '', source: '', q: '', days: '30', from: '', to: '', preset: 'all' }
   let events = []
   let filterVersion = 0
+  let loadController
+  let moreController
+  let searchTimer
+  let tbody = null
   let hasMore = false
+  if (ctx.signal) {
+    ctx.signal.addEventListener('abort', () => {
+      clearTimeout(searchTimer)
+      loadController?.abort()
+      moreController?.abort()
+    }, { once: true })
+  }
   let since
   let until
   const tableHost = h('div')
@@ -74,56 +86,86 @@ export async function render(ctx) {
   }
   const query = (before) => '/admin/api/audit?' + buildFilterParams({ limit: PAGE, before }).toString()
   const exportUrl = (format) => '/admin/api/audit/export?' + buildFilterParams({ format }, getBounds()).toString()
+  const columns = [
+    { label: t('时间'), cell: event => timeCell(event.at) },
+    { label: t('操作人'), cell: event => event.actorId && names.has(event.actorId) ? h('a', { href: '#/members/' + event.actorId }, actorName(event)) : actorName(event) },
+    { label: t('事件'), cell: event => h('div', { class: 'title-line' }, actionTone(event.action) && h('span', { class: 'badge plain ' + actionTone(event.action) }, actionTone(event.action) === 'bad' ? t('异常') : actionTone(event.action) === 'warn' ? t('警告') : t('成功')), actionLabel(event.action)) },
+    { label: t('对象'), className: 'cell-clip', cell: event => {
+      const text = eventTargetText(event, lookup)
+      return text ? h('span', { title: text }, text) : h('span', { class: 'faint' }, '—')
+    } },
+    { label: t('来源'), cell: event => (event.source === 'client' ? badge(t('客户端'), 'plain') : badge(t('服务端'), 'plain')) },
+    { label: t('序号'), className: 'right', cell: event => h('span', { class: 'num faint' }, '#' + event.seq) },
+    { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
+  ]
+  const onRow = event => detail(event, actorName(event), eventTargetText(event, lookup))
   const draw = () => {
     result.textContent = tf('{n} 条', { n: events.length })
-    tableHost.replaceChildren(table([
-      { label: t('时间'), cell: event => timeCell(event.at) },
-      { label: t('操作人'), cell: event => event.actorId && names.has(event.actorId) ? h('a', { href: '#/members/' + event.actorId }, actorName(event)) : actorName(event) },
-      { label: t('事件'), cell: event => h('div', { class: 'title-line' }, actionTone(event.action) && h('span', { class: 'badge plain ' + actionTone(event.action) }, actionTone(event.action) === 'bad' ? t('异常') : actionTone(event.action) === 'warn' ? t('警告') : t('成功')), actionLabel(event.action)) },
-      { label: t('对象'), className: 'cell-clip', cell: event => {
-        const text = eventTargetText(event, lookup)
-        return text ? h('span', { title: text }, text) : h('span', { class: 'faint' }, '—')
-      } },
-      { label: t('来源'), cell: event => (event.source === 'client' ? badge(t('客户端'), 'plain') : badge(t('服务端'), 'plain')) },
-      { label: t('序号'), className: 'right', cell: event => h('span', { class: 'num faint' }, '#' + event.seq) },
-      { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
-    ], events, {
-      onRow: event => detail(event, actorName(event), eventTargetText(event, lookup)),
+    tableHost.replaceChildren(table(columns, events, {
+      onRow,
       emptyState: empty({ iconName: 'shield', title: t('没有符合条件的记录'), text: t('尝试放宽时间范围或调整筛选条件') }),
     }))
+    tbody = tableHost.querySelector('tbody')
     more.classList.toggle('hidden', !hasMore)
   }
   const load = async () => {
+    if (ctx.signal?.aborted) return
     const version = ++filterVersion
+    loadController?.abort()
+    moreController?.abort()
+    moreController = undefined
+    const controller = new AbortController()
+    loadController = controller
     const bounds = getBounds()
     since = bounds.since
     until = bounds.until
     events = []
+    tbody = null
     hasMore = false
     more.classList.add('hidden')
     result.textContent = ''
     tableHost.replaceChildren(h('p', { class: 'muted' }, t('正在读取…')))
     try {
-      const rows = await api('GET', query())
-      if (version !== filterVersion) return
+      const rows = await api('GET', query(), undefined, { signal: controller.signal })
+      if (version !== filterVersion || controller.signal.aborted || ctx.signal?.aborted) return
       events = rows
       hasMore = rows.length === PAGE
       draw()
     } catch (error) {
+      if (error?.name === 'AbortError' || controller.signal.aborted || ctx.signal?.aborted) return
       if (version === filterVersion && error.status !== 401) tableHost.replaceChildren(callout('bad', error.message))
+    } finally {
+      if (loadController === controller) loadController = undefined
     }
   }
   more.addEventListener('click', () => busy(more, async () => {
-    if (!hasMore) return
+    if (!hasMore || ctx.signal?.aborted) return
     const version = filterVersion
-    const older = await api('GET', query(events.at(-1)?.seq))
-    if (version !== filterVersion) return
-    events = [...events, ...older]
-    hasMore = older.length === PAGE
-    draw()
+    moreController?.abort()
+    const controller = new AbortController()
+    moreController = controller
+    try {
+      const older = await api('GET', query(events.at(-1)?.seq), undefined, { signal: controller.signal })
+      if (version !== filterVersion || controller.signal.aborted || ctx.signal?.aborted) return
+      events.push(...older)
+      hasMore = older.length === PAGE
+      if (tbody && older.length > 0) {
+        const frag = document.createDocumentFragment()
+        for (const event of older) frag.append(tableRow(columns, event, { onRow }))
+        tbody.append(frag)
+        result.textContent = tf('{n} 条', { n: events.length })
+        more.classList.toggle('hidden', !hasMore)
+      } else if (tbody) {
+        more.classList.toggle('hidden', !hasMore)
+      } else {
+        draw()
+      }
+    } finally {
+      if (moreController === controller) moreController = undefined
+    }
   }))
   const verify = button(t('校验日志完整性'), { iconName: 'shield', onclick: () => busy(verify, async () => {
-    const res = await api('GET', '/admin/api/audit/verify')
+    const res = await api('GET', '/admin/api/audit/verify', undefined, { timeoutMs: 120_000 })
     integrity.replaceChildren(res.ok
       ? badge(tf('校验通过：共 {n} 条记录，链路完整', { n: res.events }), 'ok')
       : badge(tf('校验失败：第 {n} 条起哈希链异常', { n: res.brokenAt }), 'bad'))
@@ -141,7 +183,6 @@ export async function render(ctx) {
   const toInput = h('input', { type: 'date', 'aria-label': t('结束日期'), onchange: (e) => { filters.to = e.target.value; void load() } })
   customRangeHost.append(fromInput, h('span', { class: 'muted' }, '—'), toInput)
 
-  let searchTimer
   const actionSelectNode = select(ACTION_GROUPS, '', value => {
     filters.action = value
     if (filters.preset !== 'all') {

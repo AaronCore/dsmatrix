@@ -145,19 +145,20 @@ export function createKnowledgeRemoteService(
     },
 
     async *watch(signal: AbortSignal): AsyncIterable<KnowledgeSnapshot> {
-      const queue: KnowledgeSnapshot[] = [sync.getSnapshot()]
+      let latest: KnowledgeSnapshot | undefined = sync.getSnapshot()
       let wake: (() => void) | undefined
       const unsub = sync.subscribe((snap) => {
-        queue.push(snap)
+        latest = snap
         wake?.()
       })
       const onAbort = () => { wake?.() }
       signal.addEventListener('abort', onAbort, { once: true })
       try {
         while (!signal.aborted) {
-          if (queue.length > 0) {
-            const next = queue.shift()
-            if (next !== undefined) yield next
+          if (latest !== undefined) {
+            const next = latest
+            latest = undefined
+            yield next
             continue
           }
           await new Promise<void>((resolveFn) => { wake = resolveFn })

@@ -9,6 +9,10 @@
 - **脚本型 Skill 投稿令牌与校验加固**：新增数据库迁移 **Migration 28**（`skill_device_tokens` 表，兼容 SQLite 与 PostgreSQL），经现有 `DesiredState.credentials` 下发最小权限设备令牌 `DSMATRIX_SKILL_TOKEN`（仅限访问 `GET /v1/skills`、`GET/POST /v1/skills/submissions`，保持 `PROTOCOL_VERSION = 9`）；投稿接口请求体上限提升至 3 MB（对齐协议 2 MB 文本 / 200 文件上限），并增加敏感文件与硬编码密钥兜底阻断校验。
 - **控制台多文件脚本审稿视图**：员工投稿审稿弹窗升级为多文件树与只读源码预览器，突出标记脚本文件并展示语言与静态风险特征（网络请求、子进程、环境变量读取、文件写入），同名覆盖时显示文件级变更统计，并支持一键下载 `.zip` 压缩包供离线安全审计。
 
+### 性能改进
+
+- **数据库索引与连接池语句超时保护**：新增数据库迁移 **Migration 29**（补充令牌、会话、审计、权限与设备状态 18 项常用查询索引，启动迁移事务内自动关闭单语句超时限制）；PostgreSQL 连接池新增环境变量 `DSMATRIX_DB_STATEMENT_TIMEOUT_MS`（默认 `60000` 毫秒，设为 `0` 关闭）以防止慢查询占满连接池，SQLite 行为不变。
+
 ## [2.0.7] - 2026-12-21
 
 升级兼容性说明：本版本保持协议版本 `PROTOCOL_VERSION = 9` 与既有 `enrollment.json` / `DesiredState` 结构不变，新增增量数据库迁移 **Migration 27**（向 `kb_spaces`、`users`、`tenants` 追加 6 个含安全默认值的列，兼容 SQLite 与 PostgreSQL；升级不改动既有数据卷，启动时自动执行）。既有 `v2.0.0`–`v2.0.5` 客户端可继续正常连接并解析更新清单；内网 HTTP 签名更新、应用内企业 CA 信任与单文件维护权限上传需搭配桌面客户端 `v2.0.6` 及以上版本使用（须先升级服务端，再升级客户端）。若跳过 `console-v2.0.6` 从 `console-v2.0.5` 直接升级，PostgreSQL 容器镜像已将 `DSMATRIX_KNOWLEDGE_DIR` 默认指向 `/data/knowledge-blobs`，原有容器若曾将知识库文件写入相对路径 `./data/knowledge-blobs`，升级前须先迁移目录或显式保持原环境变量。未启用三员分立且未配置知识库空间管理员（`manage`）权限时可直接回滚至 `console-v2.0.6`；若已启用上述能力，回滚前须先在数据库中将 `sysadmin` / `secadmin` 还原为 `admin` 并清理 `kb_permissions` 中的 `manage` 记录。

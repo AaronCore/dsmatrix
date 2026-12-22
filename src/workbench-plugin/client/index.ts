@@ -180,32 +180,76 @@ export function apply(ctx: CordisClientContext): void {
       }
     }
 
-    void (async () => {
-      await refreshKnowledgeSnapshot?.()
-      if (stopped || typeof kbCtx.remote?.$stream !== 'function') return
-      const stream = kbCtx.remote.$stream({
-        name: 'workbench-knowledge-watch',
-        open: (signal) => remoteKnowledge.watch(signal),
-        ended: () => {
-          const err = new Error('knowledge stream ended') as Error & { code: string }
-          err.code = 'gateway/carrier-lost'
-          return err
-        },
-      })
-      streamDispose = () => stream.dispose()
-      try {
-        for await (const item of stream) {
-          if (stopped) break
-          item.accept()
-          applyKnowledgeSnapshot(item.value)
-        }
-      } catch {
-        // Stream terminated during unload or reconnect.
+    const providerKey = Symbol.for('dsmatrix.knowledgeSnapshotProvider')
+    interface SharedSnapshotProvider {
+      getSnapshot(): WorkbenchKnowledgeSnapshot
+      subscribe(listener: () => void): () => void
+    }
+    let unsubShared: (() => void) | undefined
+    const attachSharedProvider = (): boolean => {
+      const candidate = (globalThis as Record<PropertyKey, unknown>)[providerKey] as SharedSnapshotProvider | undefined
+      if (candidate === undefined || typeof candidate.getSnapshot !== 'function' || typeof candidate.subscribe !== 'function') {
+        return false
       }
-    })()
+      if (streamDispose !== undefined) {
+        void streamDispose()
+        streamDispose = undefined
+      }
+      unsubShared?.()
+      applyKnowledgeSnapshot(candidate.getSnapshot())
+      unsubShared = candidate.subscribe(() => {
+        if (!stopped) applyKnowledgeSnapshot(candidate.getSnapshot())
+      })
+      return true
+    }
+
+    const onProviderReady = (): void => {
+      if (!stopped) attachSharedProvider()
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('dsmatrix:knowledge-snapshot-ready', onProviderReady)
+    }
+
+    if (!attachSharedProvider()) {
+      void (async () => {
+        if (stopped) return
+        if (typeof kbCtx.remote?.$stream !== 'function') {
+          await refreshKnowledgeSnapshot?.()
+          return
+        }
+        const stream = kbCtx.remote.$stream({
+          name: 'workbench-knowledge-watch',
+          open: (signal) => remoteKnowledge.watch(signal),
+          ended: () => {
+            const err = new Error('knowledge stream ended') as Error & { code: string }
+            err.code = 'gateway/carrier-lost'
+            return err
+          },
+        })
+        if (stopped || unsubShared !== undefined) {
+          void stream.dispose()
+          return
+        }
+        streamDispose = () => stream.dispose()
+        try {
+          for await (const item of stream) {
+            if (stopped || unsubShared !== undefined) break
+            item.accept()
+            applyKnowledgeSnapshot(item.value)
+          }
+        } catch {
+          // Stream terminated during unload or reconnect.
+        }
+      })()
+    }
 
     return () => {
       stopped = true
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('dsmatrix:knowledge-snapshot-ready', onProviderReady)
+      }
+      unsubShared?.()
+      unsubShared = undefined
       liveKnowledgeActions = undefined
       refreshKnowledgeSnapshot = undefined
       void streamDispose?.()

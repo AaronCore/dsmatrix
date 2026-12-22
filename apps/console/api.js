@@ -18,14 +18,64 @@ export function mapApiError(data, status) {
   return error
 }
 
-export async function api(method, path, body) {
-  const response = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    headers: body === undefined ? {} : { 'content-type': typeof body === 'string' ? 'text/csv' : 'application/json' },
-    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
-  })
-  const text = await response.text()
+const DEFAULT_API_TIMEOUT_MS = 30_000
+
+export function createRequestSignal(externalSignal, timeoutMs) {
+  const hasTimeout = typeof timeoutMs === 'number' && timeoutMs > 0
+  if (!externalSignal && !hasTimeout) return { signal: undefined, cleanup: () => {}, isTimeout: () => false }
+  const controller = new AbortController()
+  let timedOut = false
+  let timer = null
+  const onAbort = () => {
+    controller.abort(externalSignal?.reason)
+  }
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason)
+    } else {
+      externalSignal.addEventListener('abort', onAbort, { once: true })
+    }
+  }
+  if (hasTimeout && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error('timeout'))
+    }, timeoutMs)
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer !== null) clearTimeout(timer)
+      if (externalSignal) externalSignal.removeEventListener('abort', onAbort)
+    },
+    isTimeout: () => timedOut,
+  }
+}
+
+export async function api(method, path, body, options = {}) {
+  const { signal: externalSignal, timeoutMs = DEFAULT_API_TIMEOUT_MS } = options
+  const reqSignal = createRequestSignal(externalSignal, timeoutMs)
+  let response
+  let text
+  try {
+    response = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers: body === undefined ? {} : { 'content-type': typeof body === 'string' ? 'text/csv' : 'application/json' },
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+      signal: reqSignal.signal,
+    })
+    text = await response.text()
+  } catch (error) {
+    if (reqSignal.isTimeout()) {
+      const timeoutErr = new Error(t('请求超时，请检查网络连接后重试'))
+      timeoutErr.code = 'timeout'
+      throw timeoutErr
+    }
+    throw error
+  } finally {
+    reqSignal.cleanup()
+  }
   let data = null
   try { data = text === '' ? null : JSON.parse(text) } catch { data = null }
   if (!response.ok) {
@@ -42,16 +92,32 @@ export async function api(method, path, body) {
   return data
 }
 
-export async function apiBinary(method, path, body, contentType = 'application/gzip', extraHeaders = undefined) {
+export async function apiBinary(method, path, body, contentType = 'application/gzip', extraHeaders = undefined, options = {}) {
   const baseHeaders = typeof FormData !== 'undefined' && body instanceof FormData ? {} : { 'content-type': contentType }
   const headers = extraHeaders ? { ...baseHeaders, ...extraHeaders } : baseHeaders
-  const response = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    headers,
-    body,
-  })
-  const text = await response.text()
+  const { signal: externalSignal, timeoutMs = 0 } = options
+  const reqSignal = createRequestSignal(externalSignal, timeoutMs)
+  let response
+  let text
+  try {
+    response = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers,
+      body,
+      signal: reqSignal.signal,
+    })
+    text = await response.text()
+  } catch (error) {
+    if (reqSignal.isTimeout()) {
+      const timeoutErr = new Error(t('上传或请求超时，请检查网络连接后重试'))
+      timeoutErr.code = 'timeout'
+      throw timeoutErr
+    }
+    throw error
+  } finally {
+    reqSignal.cleanup()
+  }
   let data = null
   try { data = text === '' ? null : JSON.parse(text) } catch { data = null }
   if (!response.ok) {

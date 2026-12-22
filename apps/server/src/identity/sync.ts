@@ -200,15 +200,22 @@ export function createDirectorySync(options: DirectorySyncOptions) {
         await tx.run('UPDATE departments SET name = $1, parent_id = $2 WHERE tenant_id = $3 AND id = $4', [dep.name, parent, tenantId, departmentId.get(dep.externalId) as string])
       }
       const departmentOf = (user: DirectoryUser): string | null => user.departmentExternalId === null ? null : departmentId.get(user.departmentExternalId) ?? null
-      const emailFree = async (email: string | null, self: string | null): Promise<string | null> => {
+      const emailOwner = new Map<string, string>()
+      for (const existing of await tx.all<{ id: string; email: string }>('SELECT id, email FROM users WHERE tenant_id = $1 AND email IS NOT NULL', [tenantId])) {
+        emailOwner.set(existing.email.toLowerCase(), existing.id)
+      }
+      const claimEmail = (email: string | null, ownerId: string): string | null => {
         if (email === null) return null
-        const holder = await tx.get<{ id: string }>('SELECT id FROM users WHERE tenant_id = $1 AND email = $2', [tenantId, email])
-        return holder === undefined || holder.id === self ? email : null
+        const normalized = email.toLowerCase()
+        const holder = emailOwner.get(normalized)
+        if (holder !== undefined && holder !== ownerId) return null
+        emailOwner.set(normalized, ownerId)
+        return email
       }
       for (const person of planned.users.create) {
         const id = newId('usr')
         await tx.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, source, external_id, created_at, updated_at) VALUES ($1, $2, $3, $4, 'member', 'active', $5, $6, $7, $8, $8)",
-          [id, tenantId, person.name, await emailFree(person.email, null), departmentOf(person), source, person.externalId, now])
+          [id, tenantId, person.name, claimEmail(person.email, id), departmentOf(person), source, person.externalId, now])
         await tx.run('INSERT INTO external_identities (tenant_id, provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4, $5)', [tenantId, source, person.externalId, id, now])
       }
       for (const adopted of planned.users.adopt) {
@@ -218,7 +225,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
         await tx.run('INSERT INTO external_identities (tenant_id, provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4, $5)', [tenantId, source, adopted.user.externalId, adopted.id, now])
       }
       for (const updated of planned.users.update) {
-        const email = updated.fields.includes('email') ? await emailFree(updated.user.email, updated.id) : undefined
+        const email = updated.fields.includes('email') ? claimEmail(updated.user.email, updated.id) : undefined
         await tx.run('UPDATE users SET name = $1, department_id = $2, email = COALESCE($3, email), updated_at = $4 WHERE tenant_id = $5 AND id = $6',
           [updated.user.name, departmentOf(updated.user), email ?? null, now, tenantId, updated.id])
       }
@@ -245,11 +252,17 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     }
     for (const id of disabled) await options.onDisabled(id)
     // Who came, went and came back is part of the audit trail; renames are in the run summary.
-    for (const person of planned.users.create) await store.audit({ actorType: 'system', action: 'directory.user.created', target: person.externalId, detail: { source, name: person.name } })
-    for (const adopted of planned.users.adopt) await store.audit({ actorType: 'system', action: 'directory.user.adopted', target: adopted.id, detail: { source, externalId: adopted.user.externalId } })
-    for (const person of planned.users.disable) await store.audit({ actorType: 'system', action: 'directory.user.disabled', target: person.id, detail: { source, reason: person.reason } })
-    for (const person of planned.users.enable) await store.audit({ actorType: 'system', action: 'directory.user.enabled', target: person.id, detail: { source } })
-    for (const dep of planned.departments.remove) await store.audit({ actorType: 'system', action: 'directory.department.removed', target: dep.id, detail: { source, name: dep.name } })
+    const auditEvents = [
+      ...planned.users.create.map(person => ({ actorType: 'system' as const, action: 'directory.user.created', target: person.externalId, detail: { source, name: person.name } })),
+      ...planned.users.adopt.map(adopted => ({ actorType: 'system' as const, action: 'directory.user.adopted', target: adopted.id, detail: { source, externalId: adopted.user.externalId } })),
+      ...planned.users.disable.map(person => ({ actorType: 'system' as const, action: 'directory.user.disabled', target: person.id, detail: { source, reason: person.reason } })),
+      ...planned.users.enable.map(person => ({ actorType: 'system' as const, action: 'directory.user.enabled', target: person.id, detail: { source } })),
+      ...planned.departments.remove.map(dep => ({ actorType: 'system' as const, action: 'directory.department.removed', target: dep.id, detail: { source, name: dep.name } })),
+    ]
+    const AUDIT_BATCH_CHUNK = 500
+    for (let i = 0; i < auditEvents.length; i += AUDIT_BATCH_CHUNK) {
+      await store.auditBatch(auditEvents.slice(i, i + AUDIT_BATCH_CHUNK))
+    }
   }
 
   async function record(run: SyncRun): Promise<void> {

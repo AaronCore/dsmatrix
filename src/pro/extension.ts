@@ -29,10 +29,11 @@ import {
   buildDeviceAgentRuntimeReport,
   cleanupLegacyAgentRuntime,
   currentRuntimePlatformKey,
-  detectLocalPython,
+  detectLocalPythonAsync,
   inspectLegacyAgentRuntime,
   installEnterpriseCustomRuntime,
   probeLocalOfficeCapabilities,
+  probeLocalOfficeCapabilitiesAsync,
   readPathEnv,
   removePathEntries,
   resolveEffectiveAgentRuntime,
@@ -182,6 +183,13 @@ export function createProExtension(): ProExtensionHooks {
   let liveAgentRuntimeSyncChain: Promise<void> = Promise.resolve()
   let lastHostBaseEnv: NodeJS.ProcessEnv | undefined
   let cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities } | undefined
+  let localPythonWarmingKey: string | undefined
+  let localPythonWarmingPromise: Promise<void> | undefined
+  let creatingBootstrapSession = false
+  let shellEnterpriseConnecting = false
+  let lastAutoCheckAttemptAt = 0
+  const initialRaiseAttached = new WeakSet<BrowserWindow>()
+  const mainRaiseAttached = new WeakSet<BrowserWindow>()
   let resolvedSystemProxy: string | undefined
   let bridgeContext: ProBrandingBridgeContext | undefined
   let ipcRegistered = false
@@ -280,6 +288,49 @@ export function createProExtension(): ProExtensionHooks {
     })
   }
 
+  const warmLocalPythonObservation = (state: AgentRuntimeState | undefined): Promise<void> => {
+    if (state?.mode !== 'local-first') return Promise.resolve()
+    const runtimeDir = state.effectivePrimaryRuntime
+    const baseEnv = lastHostBaseEnv ?? process.env
+    const pathKey = readPathEnv(baseEnv)
+    const cacheKey = `${pathKey}\0${runtimeDir}`
+    if (cachedLocalPython?.pathKey === pathKey && cachedLocalPython.runtimeDir === runtimeDir) return Promise.resolve()
+    if (localPythonWarmingKey === cacheKey && localPythonWarmingPromise !== undefined) return localPythonWarmingPromise
+    localPythonWarmingKey = cacheKey
+    const excludeDirs = resolvePythonBinDirs(runtimeDir)
+    const probeEnv = removePathEntries(baseEnv, excludeDirs)
+    const task = (async () => {
+      try {
+        const probe = await detectLocalPythonAsync({ env: baseEnv, excludeDirs })
+        const officeCapabilities = probe.kind === 'found'
+          ? await probeLocalOfficeCapabilitiesAsync(probe.path, probeEnv)
+          : undefined
+        const officeReady = officeCapabilities !== undefined
+          ? officeCapabilities.word && officeCapabilities.excel && officeCapabilities.ppt
+          : undefined
+        if (localPythonWarmingKey !== cacheKey) return
+        cachedLocalPython = {
+          pathKey,
+          runtimeDir,
+          probe,
+          ...(officeReady !== undefined ? { officeReady } : {}),
+          ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
+        }
+        broadcastStatus()
+        enterprise.reportAgentRuntimeChange()
+      } catch {
+        // Keep cached observation absent on transient probe failure.
+      } finally {
+        if (localPythonWarmingKey === cacheKey) {
+          localPythonWarmingKey = undefined
+          localPythonWarmingPromise = undefined
+        }
+      }
+    })()
+    localPythonWarmingPromise = task
+    return task
+  }
+
   const getLocalPythonObservation = (
     state: AgentRuntimeState | undefined,
   ): { readonly probe?: LocalPythonProbe; readonly officeReady?: boolean; readonly officeCapabilities?: LocalOfficeCapabilities } => {
@@ -294,25 +345,8 @@ export function createProExtension(): ProExtensionHooks {
         ...(cachedLocalPython.officeCapabilities !== undefined ? { officeCapabilities: cachedLocalPython.officeCapabilities } : {}),
       }
     }
-    const excludeDirs = resolvePythonBinDirs(runtimeDir)
-    const probe = detectLocalPython({ env: baseEnv, excludeDirs })
-    const probeEnv = removePathEntries(baseEnv, excludeDirs)
-    const officeCapabilities = probe.kind === 'found' ? probeLocalOfficeCapabilities(probe.path, probeEnv) : undefined
-    const officeReady = officeCapabilities !== undefined
-      ? officeCapabilities.word && officeCapabilities.excel && officeCapabilities.ppt
-      : undefined
-    cachedLocalPython = {
-      pathKey,
-      runtimeDir,
-      probe,
-      ...(officeReady !== undefined ? { officeReady } : {}),
-      ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
-    }
-    return {
-      probe,
-      ...(officeReady !== undefined ? { officeReady } : {}),
-      ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
-    }
+    warmLocalPythonObservation(state)
+    return {}
   }
 
   const readDshEnvOverride = (): string | undefined => {
@@ -452,7 +486,13 @@ export function createProExtension(): ProExtensionHooks {
       throw new Error('TLS CA bootstrap requires HTTPS origin')
     }
     const targetHost = normalizeTlsHost(target.hostname)
-    const bootstrapSession = session.fromPartition(`inmemory-tls-ca-bootstrap-${randomBytes(6).toString('hex')}`, { cache: false })
+    let bootstrapSession: Electron.Session
+    creatingBootstrapSession = true
+    try {
+      bootstrapSession = session.fromPartition(`inmemory-tls-ca-bootstrap-${randomBytes(6).toString('hex')}`, { cache: false })
+    } finally {
+      creatingBootstrapSession = false
+    }
     const currentSettings = settingsStore.loadSettings()
     await applySessionProxy(bootstrapSession, currentSettings.networkProxyMode ?? 'system', currentSettings.networkProxyUrl)
     bootstrapSession.setCertificateVerifyProc((req, cb) => {
@@ -716,6 +756,7 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const onSessionCreated = (created: Electron.Session): void => {
+    if (creatingBootstrapSession) return
     managedSessions.add(created)
     applyEnterpriseTlsToSession(created)
     const current = settingsStore.loadSettings()
@@ -874,7 +915,7 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const resolveBrandName = (): string => {
-    const appName = enterprise.active() ? enterprise.status().branding?.appName : undefined
+    const appName = enterprise.active() ? enterprise.branding()?.appName : undefined
     return appName?.trim() || 'DSMatrix'
   }
 
@@ -1076,6 +1117,8 @@ export function createProExtension(): ProExtensionHooks {
       raiseOnce()
       return
     }
+    if (initialRaiseAttached.has(win)) return
+    initialRaiseAttached.add(win)
     win.once('show', raiseOnce)
     win.webContents.once('did-finish-load', finishBoot)
     win.once('closed', finishBoot)
@@ -1108,7 +1151,10 @@ export function createProExtension(): ProExtensionHooks {
         bringWindowToFront(win)
       }
       if (win.isVisible()) raiseMain()
-      else win.once('show', raiseMain)
+      else if (!mainRaiseAttached.has(win)) {
+        mainRaiseAttached.add(win)
+        win.once('show', raiseMain)
+      }
     }
     trayController.watchTaskbarTheme(win)
     if (brandedWindow !== win) {
@@ -1678,10 +1724,37 @@ export function createProExtension(): ProExtensionHooks {
       })
       ipcMain.handle(PRO_IPC.shellEnterpriseConnect, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
         assertModalSender(event)
-        const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
-        if (enterprise.active() && (trimmed === '' || trimmed === activeShellEnterprise.serverUrl)) {
-          const nextReadiness = await enterprise.prepare(true)
-          if (nextReadiness.kind === 'ready') {
+        if (shellEnterpriseConnecting) {
+          return { ok: false }
+        }
+        shellEnterpriseConnecting = true
+        try {
+          const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
+          if (enterprise.active() && (trimmed === '' || trimmed === activeShellEnterprise.serverUrl)) {
+            const nextReadiness = await enterprise.prepare(true)
+            if (nextReadiness.kind === 'ready') {
+              settle('enterprise')
+              if (!win.isDestroyed()) win.close()
+              if (bridgeContext) {
+                relaunchClient()
+              }
+              return { ok: true }
+            }
+            const errMsg = nextReadiness.kind === 'sign-in' || nextReadiness.kind === 'blocked'
+              ? (nextReadiness.reason ?? (isChineseLocale() ? '企业认证未完成' : 'Organisation sign-in did not finish'))
+              : undefined
+            activeShellEnterprise = { ...activeShellEnterprise, error: errMsg }
+            loadCurrentRoute(win)
+            return { ok: false, error: errMsg }
+          }
+          if (!trimmed) {
+            activeShellEnterprise = { ...activeShellEnterprise, error: isChineseLocale() ? '请输入企业服务地址或加入链接' : 'Enter an organisation server URL or join link' }
+            loadCurrentRoute(win)
+            return { ok: false }
+          }
+          const joined = await handleJoinOrganisation(trimmed, { parentWindow: win })
+          if (joined.saved) {
+            settingsStore.patchSettings({ onboardingCompleted: true })
             settle('enterprise')
             if (!win.isDestroyed()) win.close()
             if (bridgeContext) {
@@ -1689,31 +1762,12 @@ export function createProExtension(): ProExtensionHooks {
             }
             return { ok: true }
           }
-          const errMsg = nextReadiness.kind === 'sign-in' || nextReadiness.kind === 'blocked'
-            ? (nextReadiness.reason ?? (isChineseLocale() ? '企业认证未完成' : 'Organisation sign-in did not finish'))
-            : undefined
-          activeShellEnterprise = { ...activeShellEnterprise, error: errMsg }
+          activeShellEnterprise = { ...activeShellEnterprise, serverUrl: trimmed, error: joined.error }
           loadCurrentRoute(win)
-          return { ok: false, error: errMsg }
+          return { ok: false, error: joined.error }
+        } finally {
+          shellEnterpriseConnecting = false
         }
-        if (!trimmed) {
-          activeShellEnterprise = { ...activeShellEnterprise, error: isChineseLocale() ? '请输入企业服务地址或加入链接' : 'Enter an organisation server URL or join link' }
-          loadCurrentRoute(win)
-          return { ok: false }
-        }
-        const joined = await handleJoinOrganisation(trimmed, { parentWindow: win })
-        if (joined.saved) {
-          settingsStore.patchSettings({ onboardingCompleted: true })
-          settle('enterprise')
-          if (!win.isDestroyed()) win.close()
-          if (bridgeContext) {
-            relaunchClient()
-          }
-          return { ok: true }
-        }
-        activeShellEnterprise = { ...activeShellEnterprise, serverUrl: trimmed, error: joined.error }
-        loadCurrentRoute(win)
-        return { ok: false, error: joined.error }
       })
       ipcMain.handle(PRO_IPC.shellEnterpriseSwitchPersonal, async (event: IpcMainInvokeEvent) => {
         assertModalSender(event)
@@ -2290,10 +2344,15 @@ export function createProExtension(): ProExtensionHooks {
         ...(activeTasks ? { activeTasks: true } : {}),
       }
     })
-    ipcMain.handle(PRO_IPC.agentRuntimeRecheck, (event) => {
+    ipcMain.handle(PRO_IPC.agentRuntimeRecheck, async (event) => {
       assertProductSender(event)
       cachedLocalPython = undefined
+      localPythonWarmingKey = undefined
+      localPythonWarmingPromise = undefined
       const state = refreshActiveAgentRuntime(settingsStore.loadSettings())
+      if (state?.mode === 'local-first') {
+        await warmLocalPythonObservation(state)
+      }
       let restartRequired = agentRuntimeRestartPending
       if (state !== undefined && activeHostEffectivePython !== undefined) {
         const obs = getLocalPythonObservation(state)
@@ -3043,9 +3102,17 @@ export function createProExtension(): ProExtensionHooks {
       let launchEnv = env
       let runtimePatchFile: string | undefined
       if (activeAgentRuntime !== undefined) {
+        const pathKeyForLaunch = readPathEnv(env)
+        const effectiveDirForLaunch = activeAgentRuntime.effectivePrimaryRuntime
+        const cachedProbe = cachedLocalPython !== undefined
+          && cachedLocalPython.pathKey === pathKeyForLaunch
+          && cachedLocalPython.runtimeDir === effectiveDirForLaunch
+          ? cachedLocalPython.probe
+          : undefined
         const runtimeEnv = buildAgentRuntimeLaunchEnv({
           state: activeAgentRuntime,
           baseEnv: env,
+          ...(cachedProbe !== undefined ? { localPython: cachedProbe } : {}),
         })
         launchEnv = runtimeEnv.env
         activeHostEffectivePython = runtimeEnv.effectivePython
@@ -3098,9 +3165,20 @@ export function createProExtension(): ProExtensionHooks {
       openPrompt: (manual = false) => openUpdatePrompt(manual),
       automaticCheck: () => {
         const policy = enterprise.managedUpdates()
-        if (policy?.autoCheck === false && policy.force !== true && policy.minVersion === undefined) return
+        const isPolicyManaged = policy?.force === true || policy?.minVersion !== undefined
+        if (policy?.autoCheck === false && !isPolicyManaged) return
+        const state = updater.getState()
+        if (state.phase === 'checking' || state.phase === 'downloading' || state.phase === 'installing') return
+        if (state.phase === 'downloaded') {
+          if (state.mandatory === true) void enforceMandatoryUpdateModal()
+          return
+        }
+        const now = Date.now()
+        const AUTO_CHECK_MIN_COOLDOWN_MS = 5 * 60_000
+        if (now - lastAutoCheckAttemptAt < AUTO_CHECK_MIN_COOLDOWN_MS) return
         const last = settingsStore.loadSettings().updateLastCheckedAt ?? 0
-        if (policy?.force === true || policy?.minVersion !== undefined || Date.now() - last >= 12 * 3600_000) {
+        if (isPolicyManaged || now - last >= 12 * 3600_000) {
+          lastAutoCheckAttemptAt = now
           void checkAndEnforceMandatoryUpdate()
         }
       },

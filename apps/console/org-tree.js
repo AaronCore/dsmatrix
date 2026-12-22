@@ -595,13 +595,28 @@ export function orgTreePicker({
   }
 }
 
+let closeActiveFloatingMenu = null
+const activeOrgPopovers = new Set()
+
+export function closeFloatingOverlays() {
+  if (closeActiveFloatingMenu) {
+    closeActiveFloatingMenu()
+    closeActiveFloatingMenu = null
+  }
+  for (const closePopover of [...activeOrgPopovers]) {
+    closePopover(false)
+  }
+}
+
 /**
  * Open a fixed-position floating context menu anchored to `anchorEl`, preventing .panel overflow clipping.
  * Returns a close() function.
  */
 export function openFloatingMenu(anchorEl, items) {
-  const existing = document.querySelector('.org-floating-menu')
-  if (existing) existing.remove()
+  if (closeActiveFloatingMenu) {
+    closeActiveFloatingMenu()
+    closeActiveFloatingMenu = null
+  }
 
   const menu = h('div', { class: 'org-floating-menu', role: 'menu' }, items.map(item => {
     if (item === 'divider') return h('div', { class: 'org-floating-divider' })
@@ -623,6 +638,7 @@ export function openFloatingMenu(anchorEl, items) {
   menu.style.top = String(top) + 'px'
 
   const close = () => {
+    if (closeActiveFloatingMenu === close) closeActiveFloatingMenu = null
     menu.remove()
     document.removeEventListener('pointerdown', onOutside, true)
     document.removeEventListener('keydown', onKey)
@@ -639,6 +655,7 @@ export function openFloatingMenu(anchorEl, items) {
   document.addEventListener('keydown', onKey)
   window.addEventListener('scroll', close, true)
   window.addEventListener('resize', close)
+  closeActiveFloatingMenu = close
   menu.querySelector('[role="menuitem"]')?.focus()
   return close
 }
@@ -664,6 +681,7 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
   let cleanup = null
 
   const close = (restoreFocus = false) => {
+    activeOrgPopovers.delete(close)
     if (cleanup) { cleanup(); cleanup = null }
     if (popoverEl) { popoverEl.remove(); popoverEl = null }
     trigger.setAttribute('aria-expanded', 'false')
@@ -677,6 +695,7 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
     'aria-expanded': 'false',
     onclick: () => {
       if (popoverEl) { close(false); return }
+      closeFloatingOverlays()
       const picker = orgTreePicker({
         orgName,
         departments,
@@ -695,6 +714,7 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
       popoverEl = h('div', { class: 'org-popover', role: 'dialog', 'aria-label': t('按组织架构筛选') }, picker.element)
       document.body.append(popoverEl)
       trigger.setAttribute('aria-expanded', 'true')
+      activeOrgPopovers.add(close)
 
       const rect = trigger.getBoundingClientRect()
       const popRect = popoverEl.getBoundingClientRect()

@@ -1,9 +1,16 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cp, lstat, mkdir, readdir, readlink, realpath, rename, rm } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { promisify } from 'node:util'
 import { dump } from 'js-yaml'
 import type { AgentRuntimePolicy, AgentRuntimePythonMode, DeviceAgentRuntimeReport } from '@dsmatrix/protocol'
+
+const execFileAsync = promisify(execFile)
+const MAX_CUSTOM_RUNTIME_BYTES = 2 * 1024 * 1024 * 1024
 
 export type LocalPythonProbe =
   | { readonly kind: 'found'; readonly version: string; readonly path: string }
@@ -360,6 +367,131 @@ export function probeLocalOfficeCapabilities(pythonPath: string, env?: NodeJS.Pr
 export function probeLocalOfficeLibraries(pythonPath: string, env?: NodeJS.ProcessEnv): boolean {
   const caps = probeLocalOfficeCapabilities(pythonPath, env)
   return caps.word && caps.excel && caps.ppt
+}
+
+export async function detectLocalPythonAsync(options: {
+  env: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  excludeDirs?: readonly string[]
+}): Promise<LocalPythonProbe> {
+  const platform = options.platform ?? process.platform
+  const pathVar = readPathEnv(options.env, platform)
+  if (pathVar.trim() === '') return { kind: 'none' }
+
+  const sepChar = platform === 'win32' ? ';' : ':'
+  const excluded = new Set((options.excludeDirs ?? []).map((dir) => normalizePathEntry(dir, platform)))
+  const probeEnv = removePathEntries(options.env, options.excludeDirs ?? [], platform)
+  const names = platform === 'win32' ? ['python.exe', 'python3.exe'] : ['python3']
+  const dirs = pathVar.split(sepChar).map((dir) => stripPathQuotes(dir, platform)).filter((dir) => dir !== '')
+  let sawPlaceholder = false
+  let cltChecked: boolean | undefined
+
+  const hasMacClt = async (): Promise<boolean> => {
+    if (cltChecked !== undefined) return cltChecked
+    try {
+      const { stdout } = await execFileAsync('/usr/bin/xcode-select', ['-p'], { encoding: 'utf8', timeout: 2_000, windowsHide: true })
+      cltChecked = stdout.trim() !== ''
+    } catch {
+      cltChecked = false
+    }
+    return cltChecked
+  }
+
+  for (const dir of dirs) {
+    if (excluded.has(normalizePathEntry(dir, platform))) continue
+    if (platform === 'win32' && isWindowsAppsDir(dir)) {
+      for (const name of names) {
+        if (existsSync(join(dir, name))) sawPlaceholder = true
+      }
+      continue
+    }
+
+    for (const name of names) {
+      const candidate = join(dir, name)
+      if (!existsSync(candidate)) continue
+
+      if (platform === 'win32') {
+        const status = isUsableWindowsPython(candidate)
+        if (status === 'placeholder') {
+          sawPlaceholder = true
+          continue
+        }
+        if (status === 'skip') continue
+      } else {
+        let info: Awaited<ReturnType<typeof lstat>>
+        try {
+          info = await lstat(candidate)
+        } catch {
+          continue
+        }
+        if (!info.isFile() && !info.isSymbolicLink()) continue
+        if (platform === 'darwin') {
+          const resolved = candidate === '/usr/bin/python3' ? candidate : resolvePosixSymlinkChain(candidate)
+          if (resolved === '/usr/bin/python3' && !(await hasMacClt())) {
+            sawPlaceholder = true
+            continue
+          }
+        }
+      }
+
+      try {
+        const { stdout } = await execFileAsync(candidate, ['-c', 'import sys;print(*sys.version_info[:3])'], {
+          env: probeEnv,
+          encoding: 'utf8',
+          timeout: 3_000,
+          windowsHide: true,
+        })
+        const parts = stdout.trim().split(/\s+/).map(Number)
+        const major = parts[0] ?? 0
+        const minor = parts[1] ?? 0
+        const patch = parts[2] ?? 0
+        if (!Number.isInteger(major) || !Number.isInteger(minor)) continue
+        if (major > 3 || (major === 3 && minor >= 10)) {
+          return {
+            kind: 'found',
+            version: `${String(major)}.${String(minor)}.${String(Number.isInteger(patch) ? patch : 0)}`,
+            path: candidate,
+          }
+        }
+      } catch {
+        // Ignore non-working candidates on PATH.
+      }
+    }
+  }
+
+  return sawPlaceholder ? { kind: 'placeholder' } : { kind: 'none' }
+}
+
+export async function probeLocalOfficeCapabilitiesAsync(pythonPath: string, env?: NodeJS.ProcessEnv): Promise<LocalOfficeCapabilities> {
+  try {
+    const { stdout } = await execFileAsync(
+      pythonPath,
+      ['-c', "import importlib.util as u; print('DSMATRIX_CAPS:' + ','.join('1' if u.find_spec(m) else '0' for m in ('docx','openpyxl','pptx','pdfplumber','pandas')))"],
+      {
+        ...(env !== undefined ? { env } : {}),
+        encoding: 'utf8',
+        timeout: 3_000,
+        windowsHide: true,
+      },
+    )
+    const lines = stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).reverse()
+    const prefixed = lines.find(line => line.startsWith('DSMATRIX_CAPS:'))
+    const payload = prefixed !== undefined
+      ? prefixed.slice('DSMATRIX_CAPS:'.length)
+      : lines.find(line => /^[01],[01],[01],[01],[01]$/u.test(line))
+    if (payload === undefined) return EMPTY_OFFICE_CAPABILITIES
+    const parts = payload.split(',')
+    if (parts.length !== 5) return EMPTY_OFFICE_CAPABILITIES
+    return {
+      word: parts[0] === '1',
+      excel: parts[1] === '1',
+      ppt: parts[2] === '1',
+      pdf: parts[3] === '1',
+      data: parts[4] === '1',
+    }
+  } catch {
+    return EMPTY_OFFICE_CAPABILITIES
+  }
 }
 
 export function buildAgentRuntimeLaunchEnv(options: {
@@ -723,6 +855,39 @@ export function isZipArchiveUrl(rawUrl: string): boolean {
   }
 }
 
+export async function assertSafeExtractedTreeAsync(rootDir: string): Promise<void> {
+  const canonicalRoot = await realpath(rootDir)
+  const stack: string[] = [canonicalRoot]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current) continue
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const fullPath = join(current, entry.name)
+      const st = await lstat(fullPath)
+      if (st.isSymbolicLink()) {
+        const linkTarget = await readlink(fullPath)
+        const resolvedTarget = isAbsolute(linkTarget)
+          ? resolve(linkTarget)
+          : resolve(dirname(fullPath), linkTarget)
+        let canonicalTarget = resolvedTarget
+        try {
+          canonicalTarget = await realpath(fullPath)
+        } catch {
+          // broken symlink: still validate lexical resolved target
+        }
+        const rel = relative(canonicalRoot, canonicalTarget)
+        if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+          throw new Error(`unsafe symlink in extracted runtime escapes staging directory: ${entry.name} -> ${linkTarget}`)
+        }
+        continue
+      }
+      if (st.isDirectory()) {
+        stack.push(fullPath)
+      }
+    }
+  }
+}
+
 export async function installEnterpriseCustomRuntime(options: {
   clientHome: string
   version: string
@@ -738,59 +903,80 @@ export async function installEnterpriseCustomRuntime(options: {
     return { dir: targetDir, version: options.version }
   }
 
-  const fetcher = options.fetchFn ?? fetch
-  const response = await fetcher(options.url, { signal: AbortSignal.timeout(120_000) })
-  if (!response.ok) {
-    throw new Error(`custom agent runtime download failed: HTTP ${String(response.status)}`)
-  }
-  const archiveBytes = Buffer.from(await response.arrayBuffer())
-  const actualSha = createHash('sha256').update(archiveBytes).digest('hex')
-  if (actualSha !== options.sha256.toLowerCase()) {
-    throw new Error(`custom agent runtime SHA-256 mismatch: expected ${options.sha256}, got ${actualSha}`)
-  }
-
+  const runtimesDir = join(options.clientHome, 'runtimes')
   const stagingDir = `${targetDir}.staging-${String(process.pid)}`
-  const archiveFile = join(options.clientHome, 'runtimes', `custom-${String(process.pid)}.archive`)
-  mkdirSync(join(options.clientHome, 'runtimes'), { recursive: true })
-  rmSync(stagingDir, { recursive: true, force: true })
-  mkdirSync(stagingDir, { recursive: true })
-  writeFileSync(archiveFile, archiveBytes)
+  const archiveFile = join(runtimesDir, `custom-${String(process.pid)}.archive`)
+  await mkdir(runtimesDir, { recursive: true })
+  await rm(stagingDir, { recursive: true, force: true })
+  await mkdir(stagingDir, { recursive: true })
 
   try {
+    const fetcher = options.fetchFn ?? fetch
+    const response = await fetcher(options.url, { signal: AbortSignal.timeout(300_000) })
+    if (!response.ok || response.body === null) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error(`custom agent runtime download failed: HTTP ${String(response.status)}`)
+    }
+    const hasher = createHash('sha256')
+    let totalBytes = 0
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        totalBytes += chunk.length
+        if (totalBytes > MAX_CUSTOM_RUNTIME_BYTES) {
+          callback(new Error('custom agent runtime archive exceeds size limit'))
+          return
+        }
+        hasher.update(chunk)
+        callback(null, chunk)
+      },
+    })
+    await pipeline(Readable.fromWeb(response.body as never), meter, createWriteStream(archiveFile))
+    const actualSha = hasher.digest('hex')
+    if (actualSha !== options.sha256.toLowerCase()) {
+      throw new Error(`custom agent runtime SHA-256 mismatch: expected ${options.sha256}, got ${actualSha}`)
+    }
+
+    const execOpts = { encoding: 'utf8' as const, maxBuffer: 32 * 1024 * 1024, timeout: 300_000, windowsHide: true }
     if (isZipArchiveUrl(options.url)) {
-      const listOut = execFileSync(
+      const { stdout: listOut } = await execFileAsync(
         process.platform === 'win32' ? 'tar.exe' : 'unzip',
         process.platform === 'win32' ? ['-tf', archiveFile] : ['-Z1', archiveFile],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+        execOpts,
       )
       assertSafeArchiveEntries(listOut.split('\n'))
-      execFileSync(process.platform === 'win32' ? 'tar.exe' : 'unzip',
+      await execFileAsync(
+        process.platform === 'win32' ? 'tar.exe' : 'unzip',
         process.platform === 'win32' ? ['-xf', archiveFile, '-C', stagingDir] : ['-q', archiveFile, '-d', stagingDir],
-        { stdio: 'pipe' })
+        execOpts,
+      )
     } else {
-      const listOut = execFileSync('tar', ['-tzf', archiveFile], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      const { stdout: listOut } = await execFileAsync('tar', ['-tzf', archiveFile], execOpts)
       assertSafeArchiveEntries(listOut.split('\n'))
-      execFileSync('tar', process.platform === 'win32' ? ['-xzf', archiveFile, '-C', stagingDir] : ['--no-same-owner', '-xzf', archiveFile, '-C', stagingDir], { stdio: 'pipe' })
+      await execFileAsync(
+        'tar',
+        process.platform === 'win32' ? ['-xzf', archiveFile, '-C', stagingDir] : ['--no-same-owner', '-xzf', archiveFile, '-C', stagingDir],
+        execOpts,
+      )
     }
-    assertSafeExtractedTree(stagingDir)
+    await assertSafeExtractedTreeAsync(stagingDir)
     const nested = join(stagingDir, 'primary-runtime')
     const resolvedRoot = existsSync(join(nested, 'runtime.json')) ? nested : stagingDir
     if (!existsSync(join(resolvedRoot, 'runtime.json'))) {
       throw new Error('custom agent runtime archive lacks runtime.json')
     }
-    rmSync(targetDir, { recursive: true, force: true })
-    mkdirSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true })
+    await rm(targetDir, { recursive: true, force: true })
+    await mkdir(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true })
     try {
-      renameSync(resolvedRoot, targetDir)
+      await rename(resolvedRoot, targetDir)
     } catch {
-      cpSync(resolvedRoot, targetDir, { recursive: true, force: true })
-      rmSync(resolvedRoot, { recursive: true, force: true })
+      await cp(resolvedRoot, targetDir, { recursive: true, force: true })
+      await rm(resolvedRoot, { recursive: true, force: true })
     }
     writeActiveCustomRuntime(options.clientHome, targetDir, options.version, options.sha256)
     return { dir: targetDir, version: options.version }
   } finally {
-    rmSync(archiveFile, { force: true })
-    rmSync(stagingDir, { recursive: true, force: true })
+    await rm(archiveFile, { force: true }).catch(() => undefined)
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 

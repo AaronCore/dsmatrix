@@ -117,27 +117,41 @@ export function createWorkbenchController(bridge: DesktopBridge) {
 
   let disposed = false
   let statusGeneration = 0
+  let statusInFlight: Promise<ConnectionStatus | null> | null = null
   let updateGeneration = 0
   let skillsGeneration = 0
+  let skillsInFlight: Promise<void> | null = null
   let submissionsGeneration = 0
+  let submissionsInFlight: Promise<void> | null = null
   let mcpsGeneration = 0
+  let mcpsInFlight: Promise<void> | null = null
   let pluginsGeneration = 0
+  let pluginsInFlight: Promise<void> | null = null
   let quotasGeneration = 0
   let quotasInFlight: Promise<void> | null = null
   let accountGeneration = 0
+  let accountInFlight: Promise<void> | null = null
 
   const refreshStatus = async (): Promise<ConnectionStatus | null> => {
+    if (statusInFlight !== null) return statusInFlight
     const gen = ++statusGeneration
-    try {
-      const next = await bridge.connection.getStatus()
-      if (disposed || gen !== statusGeneration) return null
-      store.patch({ status: next, statusError: null })
-      return next
-    } catch (error) {
-      if (disposed || gen !== statusGeneration) return null
-      store.patch({ statusError: error instanceof Error ? error.message : String(error) })
-      return null
-    }
+    let task!: Promise<ConnectionStatus | null>
+    task = (async (): Promise<ConnectionStatus | null> => {
+      try {
+        const next = await bridge.connection.getStatus()
+        if (disposed || gen !== statusGeneration) return null
+        store.patch({ status: next, statusError: null })
+        return next
+      } catch (error) {
+        if (disposed || gen !== statusGeneration) return null
+        store.patch({ statusError: error instanceof Error ? error.message : String(error) })
+        return null
+      } finally {
+        if (statusInFlight === task) statusInFlight = null
+      }
+    })()
+    statusInFlight = task
+    return task
   }
 
   const refreshUpdate = async (): Promise<void> => {
@@ -151,49 +165,74 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const loadSkills = async (): Promise<void> => {
+    if (skillsInFlight !== null) return skillsInFlight
     const gen = ++skillsGeneration
     store.patch({ skillsLoading: true, skillsError: null })
-    try {
-      const res = await bridge.connection.enterpriseSkills()
-      if (disposed || gen !== skillsGeneration) return
-      if (!res.ok) throw new Error(res.error ?? 'Failed to load company skills')
-      store.patch({ skills: res.skills ?? [], skillsLoading: false, skillsLoaded: true, skillsError: null })
-    } catch (error) {
-      if (disposed || gen !== skillsGeneration) return
-      store.patch({ skillsLoading: false, skillsError: error instanceof Error ? error.message : String(error) })
-    }
+    let task!: Promise<void>
+    task = (async (): Promise<void> => {
+      try {
+        const res = await bridge.connection.enterpriseSkills()
+        if (disposed || gen !== skillsGeneration) return
+        if (!res.ok) throw new Error(res.error ?? 'Failed to load company skills')
+        store.patch({ skills: res.skills ?? [], skillsLoading: false, skillsLoaded: true, skillsError: null })
+      } catch (error) {
+        if (disposed || gen !== skillsGeneration) return
+        store.patch({ skillsLoading: false, skillsError: error instanceof Error ? error.message : String(error) })
+      } finally {
+        if (skillsInFlight === task) skillsInFlight = null
+      }
+    })()
+    skillsInFlight = task
+    return task
   }
 
   const loadMcps = async (): Promise<void> => {
+    if (mcpsInFlight !== null) return mcpsInFlight
     const gen = ++mcpsGeneration
     store.patch({ mcpsLoading: true, mcpsError: null })
-    try {
-      const res = await bridge.connection.enterpriseMcps()
-      if (disposed || gen !== mcpsGeneration) return
-      if (!res.ok) throw new Error(res.error ?? 'Failed to load company MCP servers')
-      store.patch({ mcps: res.mcps ?? [], mcpsLoading: false, mcpsLoaded: true, mcpsError: null })
-    } catch (error) {
-      if (disposed || gen !== mcpsGeneration) return
-      store.patch({ mcpsLoading: false, mcpsError: error instanceof Error ? error.message : String(error) })
-    }
+    let task!: Promise<void>
+    task = (async (): Promise<void> => {
+      try {
+        const res = await bridge.connection.enterpriseMcps()
+        if (disposed || gen !== mcpsGeneration) return
+        if (!res.ok) throw new Error(res.error ?? 'Failed to load company MCP servers')
+        store.patch({ mcps: res.mcps ?? [], mcpsLoading: false, mcpsLoaded: true, mcpsError: null })
+      } catch (error) {
+        if (disposed || gen !== mcpsGeneration) return
+        store.patch({ mcpsLoading: false, mcpsError: error instanceof Error ? error.message : String(error) })
+      } finally {
+        if (mcpsInFlight === task) mcpsInFlight = null
+      }
+    })()
+    mcpsInFlight = task
+    return task
   }
 
   const loadPlugins = async (): Promise<void> => {
-    if (typeof bridge.connection.enterprisePlugins !== 'function') {
+    const fetchPlugins = bridge.connection.enterprisePlugins
+    if (typeof fetchPlugins !== 'function') {
       store.patch({ plugins: [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
       return
     }
+    if (pluginsInFlight !== null) return pluginsInFlight
     const gen = ++pluginsGeneration
     store.patch({ pluginsLoading: true, pluginsError: null })
-    try {
-      const res = await bridge.connection.enterprisePlugins()
-      if (disposed || gen !== pluginsGeneration) return
-      if (!res.ok) throw new Error(res.error ?? 'Failed to load company plugins')
-      store.patch({ plugins: res.plugins ?? [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
-    } catch (error) {
-      if (disposed || gen !== pluginsGeneration) return
-      store.patch({ pluginsLoading: false, pluginsError: error instanceof Error ? error.message : String(error) })
-    }
+    let task!: Promise<void>
+    task = (async (): Promise<void> => {
+      try {
+        const res = await fetchPlugins()
+        if (disposed || gen !== pluginsGeneration) return
+        if (!res.ok) throw new Error(res.error ?? 'Failed to load company plugins')
+        store.patch({ plugins: res.plugins ?? [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
+      } catch (error) {
+        if (disposed || gen !== pluginsGeneration) return
+        store.patch({ pluginsLoading: false, pluginsError: error instanceof Error ? error.message : String(error) })
+      } finally {
+        if (pluginsInFlight === task) pluginsInFlight = null
+      }
+    })()
+    pluginsInFlight = task
+    return task
   }
 
   const applyPluginsSnapshot = (plugins: CompanyPluginItemView[]): void => {
@@ -232,32 +271,50 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const loadAccount = async (): Promise<void> => {
-    if (typeof bridge.connection.enterpriseAccount !== 'function') return
+    const fetchAccount = bridge.connection.enterpriseAccount
+    if (typeof fetchAccount !== 'function') return
+    if (accountInFlight !== null) return accountInFlight
     const gen = ++accountGeneration
     store.patch({ accountLoading: true, accountError: null })
-    try {
-      const res = await bridge.connection.enterpriseAccount()
-      if (disposed || gen !== accountGeneration) return
-      if (!res.ok) throw new Error(res.error ?? 'Failed to load account info')
-      store.patch({ account: res.account ?? null, accountLoading: false, accountError: null })
-    } catch (error) {
-      if (disposed || gen !== accountGeneration) return
-      store.patch({ accountLoading: false, accountError: error instanceof Error ? error.message : String(error) })
-    }
+    let task!: Promise<void>
+    task = (async (): Promise<void> => {
+      try {
+        const res = await fetchAccount()
+        if (disposed || gen !== accountGeneration) return
+        if (!res.ok) throw new Error(res.error ?? 'Failed to load account info')
+        store.patch({ account: res.account ?? null, accountLoading: false, accountError: null })
+      } catch (error) {
+        if (disposed || gen !== accountGeneration) return
+        store.patch({ accountLoading: false, accountError: error instanceof Error ? error.message : String(error) })
+      } finally {
+        if (accountInFlight === task) accountInFlight = null
+      }
+    })()
+    accountInFlight = task
+    return task
   }
 
   const loadSkillSubmissions = async (): Promise<void> => {
-    if (typeof bridge.connection.enterpriseSkillSubmissions !== 'function') return
+    const fetchSubmissions = bridge.connection.enterpriseSkillSubmissions
+    if (typeof fetchSubmissions !== 'function') return
+    if (submissionsInFlight !== null) return submissionsInFlight
     const gen = ++submissionsGeneration
-    try {
-      const res = await bridge.connection.enterpriseSkillSubmissions()
-      if (disposed || gen !== submissionsGeneration) return
-      if (res.ok) {
-        store.patch({ skillSubmissions: res.submissions ?? [], skillSubmissionsLoaded: true })
+    let task!: Promise<void>
+    task = (async (): Promise<void> => {
+      try {
+        const res = await fetchSubmissions()
+        if (disposed || gen !== submissionsGeneration) return
+        if (res.ok) {
+          store.patch({ skillSubmissions: res.submissions ?? [], skillSubmissionsLoaded: true })
+        }
+      } catch {
+        /* Submissions stay optional when talking to an older server. */
+      } finally {
+        if (submissionsInFlight === task) submissionsInFlight = null
       }
-    } catch {
-      /* Submissions stay optional when talking to an older server. */
-    }
+    })()
+    submissionsInFlight = task
+    return task
   }
 
   const loadEnterpriseResources = async (): Promise<void> => {
@@ -298,12 +355,17 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (nextEnt === undefined || nextEnt.mode === 'personal') {
       if (prevEnt !== undefined && prevEnt.mode !== 'personal') {
         ++skillsGeneration
+        skillsInFlight = null
         ++submissionsGeneration
+        submissionsInFlight = null
         ++mcpsGeneration
+        mcpsInFlight = null
         ++pluginsGeneration
+        pluginsInFlight = null
         ++quotasGeneration
         quotasInFlight = null
         ++accountGeneration
+        accountInFlight = null
         store.patch({
           skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
           mcps: [], mcpsLoading: false, mcpsLoaded: false, mcpsError: null,
@@ -359,8 +421,14 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     setSidebarPinned,
     dispose: (): void => {
       disposed = true
+      statusInFlight = null
+      skillsInFlight = null
+      submissionsInFlight = null
+      mcpsInFlight = null
+      pluginsInFlight = null
       ++quotasGeneration
       quotasInFlight = null
+      accountInFlight = null
       unsubStatus?.()
       unsubUpdate?.()
     },

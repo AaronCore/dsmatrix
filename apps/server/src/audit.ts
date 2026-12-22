@@ -133,6 +133,8 @@ interface AuditQueue {
   waiters: Array<() => void>
 }
 
+const AUDIT_QUEUE_LIMIT = 10_000
+
 const auditQueues = new WeakMap<Db, Map<string, AuditQueue>>()
 
 function getAuditQueue(db: Db, tenantId: string): AuditQueue {
@@ -198,12 +200,36 @@ export function appendAudit(db: Db, tenantId: string, input: AuditInput): Promis
     return Promise.reject(error)
   }
   const queue = getAuditQueue(db, tenantId)
+  if (queue.pending.length >= AUDIT_QUEUE_LIMIT) {
+    return Promise.reject(new Error('audit queue capacity reached (' + String(AUDIT_QUEUE_LIMIT) + ')'))
+  }
   return new Promise<void>((resolve, reject) => {
     queue.pending.push({ input: prepared, resolve, reject })
     if (!queue.flushing) {
       void flushAuditQueue(db, tenantId, queue)
     }
   })
+}
+
+export function appendAuditBatch(db: Db, tenantId: string, inputs: readonly AuditInput[]): Promise<void> {
+  if (inputs.length === 0) return Promise.resolve()
+  let prepared: PreparedAuditInput[]
+  try {
+    prepared = inputs.map(input => prepareAuditInput(input))
+  } catch (error) {
+    return Promise.reject(error)
+  }
+  const queue = getAuditQueue(db, tenantId)
+  if (queue.pending.length + prepared.length > AUDIT_QUEUE_LIMIT) {
+    return Promise.reject(new Error('audit queue capacity reached (' + String(AUDIT_QUEUE_LIMIT) + ')'))
+  }
+  const promises = prepared.map(input => new Promise<void>((resolve, reject) => {
+    queue.pending.push({ input, resolve, reject })
+  }))
+  if (!queue.flushing) {
+    void flushAuditQueue(db, tenantId, queue)
+  }
+  return Promise.all(promises).then(() => undefined)
 }
 
 export function flushAudit(db: Db, tenantId: string): Promise<void> {
@@ -217,20 +243,38 @@ export function flushAudit(db: Db, tenantId: string): Promise<void> {
  * After pruning, the chain starts from the recorded checkpoint instead of the
  * genesis: removing events from the start without one still breaks it.
  */
+const VERIFY_AUDIT_BATCH_SIZE = 1_000
+
 export async function verifyAudit(db: Db, tenantId: string): Promise<{ ok: true; events: number } | { ok: false; brokenAt: number; events: number }> {
-  const rows = await db.all<StoredEvent>(
-    'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq', [tenantId])
   const checkpoint = await db.get<{ seq: number; hash: string }>('SELECT seq, hash FROM audit_checkpoints WHERE tenant_id = $1', [tenantId])
   let previous = checkpoint?.hash ?? GENESIS
   let expectedSeq = (checkpoint?.seq ?? 0) + 1
-  for (const row of rows) {
-    if (row.seq !== expectedSeq || row.prev_hash !== previous || eventHash(tenantId, row) !== row.hash) {
-      return { ok: false, brokenAt: row.seq, events: rows.length }
+  let lastSeq: number | undefined
+  let seen = 0
+  for (;;) {
+    const rows = lastSeq === undefined
+      ? await db.all<StoredEvent>(
+        'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq ASC LIMIT ' + String(VERIFY_AUDIT_BATCH_SIZE),
+        [tenantId],
+      )
+      : await db.all<StoredEvent>(
+        'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT ' + String(VERIFY_AUDIT_BATCH_SIZE),
+        [tenantId, lastSeq],
+      )
+    if (rows.length === 0) break
+    for (const row of rows) {
+      if (row.seq !== expectedSeq || row.prev_hash !== previous || eventHash(tenantId, row) !== row.hash) {
+        const countRow = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = $1', [tenantId])
+        return { ok: false, brokenAt: row.seq, events: Number(countRow?.n ?? seen) }
+      }
+      previous = row.hash
+      expectedSeq += 1
+      lastSeq = row.seq
+      seen += 1
     }
-    previous = row.hash
-    expectedSeq += 1
+    if (rows.length < VERIFY_AUDIT_BATCH_SIZE) break
   }
-  return { ok: true, events: rows.length }
+  return { ok: true, events: seen }
 }
 
 export interface AuditQuery {

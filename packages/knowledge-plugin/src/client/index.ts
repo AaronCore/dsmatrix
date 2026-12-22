@@ -45,6 +45,19 @@ export async function apply(ctx: KnowledgeClientContext): Promise<() => Promise<
     disposers.push(childCtx.locale.register(NS, { zh, en }))
     const t = childCtx.locale.bind(NS)
     const store = new KnowledgeClientStore(childCtx)
+    const providerKey = Symbol.for('dsmatrix.knowledgeSnapshotProvider')
+    const sharedProvider = {
+      getSnapshot: () => store.getSnapshot(),
+      subscribe: (listener: () => void) => store.subscribe(listener),
+    }
+    const registry = globalThis as Record<PropertyKey, unknown>
+    registry[providerKey] = sharedProvider
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+      window.dispatchEvent(new Event('dsmatrix:knowledge-snapshot-ready'))
+    }
+    disposers.push(() => {
+      if (registry[providerKey] === sharedProvider) registry[providerKey] = undefined
+    })
     void store.start()
     disposers.push(() => { void store.dispose() })
 
