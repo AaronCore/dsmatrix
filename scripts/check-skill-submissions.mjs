@@ -435,6 +435,12 @@ try {
   const guideSkills = await registeredSkillProviders[0].list({})
   assert.equal(guideSkills[0].name, 'company-skill')
   assert.equal(guideSkills[0].rank, 600)
+  // Upstream @deepseek-ai/dsh-tool-skill caps catalog descriptions at 500 chars and omits whenToUse.
+  assert.ok(guideSkills[0].description.length <= 500, `company-skill description exceeds 500 chars (${String(guideSkills[0].description.length)})`)
+  assert.match(guideSkills[0].description, /docs-only/)
+  assert.match(guideSkills[0].description, /Not for/)
+  assert.match(registeredTools[0].description, /company-skill/)
+  assert.match(registeredTools[0].description, /inspect_skill_package/)
 
   const tool = registeredTools[0]
   const execCtx = { agent: { session: { id: 's1', header: { cwd: workspaceDir } } }, callId: 'c1' }
