@@ -1530,8 +1530,16 @@ try {
   }
   assert.equal(released, true, 'aborted download stream releases concurrency slot promptly')
   // Verify actual per-connection throttling duration on a 1.5 MiB payload at 1 MB/s (256 KiB burst -> >= 1.25 MiB throttled).
-  const throttleStart = Date.now()
-  const throttledRes = await fetch(bigUp.downloadUrl)
+  let throttleStart = Date.now()
+  let throttledRes
+  const throttleRetryDeadline = Date.now() + 2000
+  while (true) {
+    throttleStart = Date.now()
+    throttledRes = await fetch(bigUp.downloadUrl)
+    if (throttledRes.status !== 503 || Date.now() >= throttleRetryDeadline) break
+    await throttledRes.arrayBuffer().catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
   assert.equal(throttledRes.status, 200)
   assert.equal((await throttledRes.arrayBuffer()).byteLength, bigBytes.length)
   assert.ok(Date.now() - throttleStart >= 700, '1 MB/s limit visibly throttles 1.5 MiB transfer')

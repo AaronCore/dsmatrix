@@ -4390,6 +4390,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           ctx.res.end(JSON.stringify({ error: 'download_concurrency_limit', retryAfterSeconds: 15 }))
           return
         }
+        ctx.res.once('finish', releaseSlot)
       }
       try {
         fh = await open(resolved.filePath, 'r')
@@ -4461,7 +4462,10 @@ export async function createApp(options: AppOptions): Promise<App> {
         console.warn('[server] client installer stream error:', err instanceof Error ? err.message : String(err))
       }
     } finally {
-      releaseSlot?.()
+      if (releaseSlot !== undefined) {
+        ctx.res.off('finish', releaseSlot)
+        releaseSlot()
+      }
       if (fh !== undefined && !closedByStream) await fh.close().catch(() => undefined)
     }
   }
