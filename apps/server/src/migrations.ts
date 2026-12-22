@@ -595,6 +595,16 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS user_attributes_lookup ON user_attributes (tenant_id, attr_key, attr_value)',
     ],
   },
+  {
+    id: 31,
+    statements: [
+      'ALTER TABLE tenants ADD COLUMN client_download_portal_enabled INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE tenants ADD COLUMN client_download_portal_show_join INTEGER NOT NULL DEFAULT 1',
+      'ALTER TABLE tenants ADD COLUMN client_download_max_concurrent INTEGER',
+      'ALTER TABLE tenants ADD COLUMN client_download_rate_limit_mbps INTEGER',
+      'ALTER TABLE tenants ADD COLUMN client_download_total_rate_limit_mbps INTEGER',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {

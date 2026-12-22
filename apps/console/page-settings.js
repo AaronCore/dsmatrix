@@ -112,7 +112,10 @@ export async function renderDistribution(ctx) {
   if (identity.signIn.length === 0) gaps.push(h('a', { href: '#/identity' }, t('登录方式')))
   if (bindings.length === 0) gaps.push(h('a', { href: '#/profiles' }, t('已分配的场景包')))
 
-  const noticeText = tf('大家好：\n\n公司现已启用 DSMatrix 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 在电脑上安装并打开 DSMatrix。\n2. 首次启动在欢迎页直接点击「加入组织」（若已在使用个人模式，请打开左侧「桌面设置 → 企业组织」），粘贴以下加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑（日常可在「企业工作台」查看模型、Skill、MCP 和额度）。\n\n如有疑问，请联系 IT 支持。', { address: joining.address })
+  const portalReady = joining.downloadPortal?.enabled === true && Boolean(joining.downloadPortal?.publishedVersion)
+  const noticeText = portalReady
+    ? tf('大家好：\n\n公司现已启用 DSMatrix 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 访问内网下载门户获取并安装 DSMatrix：{portalUrl}\n2. 首次启动在欢迎页直接点击「加入组织」（若已在使用个人模式，请打开左侧「桌面设置 → 企业组织」），粘贴以下加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑（日常可在「企业工作台」查看模型、Skill、MCP 和额度）。\n\n如有疑问，请联系 IT 支持。', { portalUrl: joining.downloadPortal.url, address: joining.address })
+    : tf('大家好：\n\n公司现已启用 DSMatrix 作为工作 AI 助手，请按以下步骤加入组织：\n\n1. 在电脑上安装并打开 DSMatrix。\n2. 首次启动在欢迎页直接点击「加入组织」（若已在使用个人模式，请打开左侧「桌面设置 → 企业组织」），粘贴以下加入地址：\n   {address}\n3. 使用公司账号登录。登录完成后，公司的模型、插件和 Skill 配置将自动同步到你的电脑（日常可在「企业工作台」查看模型、Skill、MCP 和额度）。\n\n如有疑问，请联系 IT 支持。', { address: joining.address })
 
   const modeSwitch = h('div', { class: 'filters' },
     h('div', { class: 'segmented', role: 'group', 'aria-label': t('接入方式') }, [
@@ -129,6 +132,10 @@ export async function renderDistribution(ctx) {
         gaps.length > 0 && h('div', { class: 'notice warn' }, icon('alert'), h('div', {},
           t('配置尚未就绪，员工加入后暂无法收到配置，缺少：'), gaps.flatMap((link, index) => (index === 0 ? [link] : [lang === 'en' ? ', ' : '、', link])))),
         h('p', { class: 'muted' }, t('地址末尾的校验码用于验证组织身份，请通过邮件或企业 IM 等可信渠道发送给员工')),
+        !joining.downloadPortal?.enabled && h('p', { class: 'muted' },
+          ctx.canWrite() ? t('如需向员工提供内网安装包下载页，可前往 ') : t('如需向员工提供内网安装包下载页，可由系统管理员前往 '),
+          h('a', { href: '#/updates' }, t('客户端更新')),
+          t(' 按需开启下载门户。')),
         ...joining.secure ? [] : [callout('warn', t('当前使用 HTTP 协议，员工必须通过含校验码的完整地址加入。为保障凭据传输安全，建议尽快启用 HTTPS'))],
         ...(joining.secure && joining.hasCustomCa === true) ? [callout('info', t('服务端已配置企业自定义 CA（DSMATRIX_TLS_CA_FILE）。员工粘贴上方含校验码的完整加入地址即可自动建立应用内信任，无需向操作系统导入根证书。'))] : [],
       ],

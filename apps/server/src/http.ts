@@ -351,3 +351,35 @@ export function bearer(req: IncomingMessage): string | undefined {
 export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char)
 }
+
+export type ParsedRange =
+  | { kind: 'full' }
+  | { kind: 'partial'; start: number; end: number }
+  | { kind: 'invalid' }
+
+/** Parse a single-segment HTTP Range header; multi-segment ranges fall back to full 200 OK. */
+export function parseSingleRange(header: string | undefined, totalBytes: number): ParsedRange {
+  if (header === undefined || header.trim() === '') return { kind: 'full' }
+  const trimmed = header.trim()
+  if (!trimmed.toLowerCase().startsWith('bytes=')) return { kind: 'full' }
+  const spec = trimmed.slice(6).trim()
+  if (spec.includes(',')) return { kind: 'full' }
+  const match = /^(\d*)-(\d*)$/.exec(spec)
+  if (match === null) return { kind: 'invalid' }
+  const startRaw = match[1] ?? ''
+  const endRaw = match[2] ?? ''
+  if (startRaw === '' && endRaw === '') return { kind: 'invalid' }
+  if (totalBytes <= 0) return { kind: 'invalid' }
+  if (startRaw === '') {
+    const suffix = Number(endRaw)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'invalid' }
+    const start = Math.max(0, totalBytes - suffix)
+    return { kind: 'partial', start, end: totalBytes - 1 }
+  }
+  const start = Number(startRaw)
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalBytes) return { kind: 'invalid' }
+  if (endRaw === '') return { kind: 'partial', start, end: totalBytes - 1 }
+  const end = Number(endRaw)
+  if (!Number.isSafeInteger(end) || end < start) return { kind: 'invalid' }
+  return { kind: 'partial', start, end: Math.min(end, totalBytes - 1) }
+}

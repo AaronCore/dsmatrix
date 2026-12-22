@@ -111,6 +111,26 @@ export interface ClientUpdatePolicy {
   minVersion?: string
 }
 
+export interface ClientDownloadPortalDefaults {
+  maxConcurrent: number
+  rateLimitMbPerSec: number
+  totalRateLimitMbPerSec: number
+}
+
+export interface ClientDownloadPortalPolicy {
+  enabled: boolean
+  showJoinAddress: boolean
+  maxConcurrent: number
+  rateLimitMbPerSec: number
+  totalRateLimitMbPerSec: number
+  customMaxConcurrent: number | null
+  customRateLimitMbPerSec: number | null
+  customTotalRateLimitMbPerSec: number | null
+}
+
+export const MAX_CLIENT_DOWNLOAD_CONCURRENT = 1000
+export const MAX_CLIENT_DOWNLOAD_RATE_MBPS = 10_000
+
 export interface TenantRecord {
   id: string
   name: string
@@ -125,6 +145,11 @@ export interface TenantRecord {
   client_update_auto_check: number | null
   client_update_force: number
   client_update_min_version: string | null
+  client_download_portal_enabled: number
+  client_download_portal_show_join: number
+  client_download_max_concurrent: number | null
+  client_download_rate_limit_mbps: number | null
+  client_download_total_rate_limit_mbps: number | null
   max_devices_per_user: number
   device_limit_policy: DeviceLimitPolicy
   idle_timeout_enabled: number
@@ -139,7 +164,7 @@ export interface TenantRecord {
   three_admin_mode: number
 }
 
-const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes, kb_space_manager_cross_dept, kb_max_spaces_per_creator, three_admin_mode'
+const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, client_download_portal_enabled, client_download_portal_show_join, client_download_max_concurrent, client_download_rate_limit_mbps, client_download_total_rate_limit_mbps, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes, kb_space_manager_cross_dept, kb_max_spaces_per_creator, three_admin_mode'
 
 export function passwordLoginModeOf(row: Pick<TenantRecord, 'password_login_enabled' | 'admin_password_login_enabled'>): PasswordLoginMode {
   if (Number(row.password_login_enabled ?? 0) !== 0) return 'all'
@@ -162,6 +187,11 @@ function normalizeTenant(row: TenantRecord): TenantRecord {
     client_update_auto_check: row.client_update_auto_check === null || row.client_update_auto_check === undefined ? null : Number(row.client_update_auto_check),
     client_update_force: Number(row.client_update_force ?? 0),
     client_update_min_version: row.client_update_min_version ?? null,
+    client_download_portal_enabled: Number(row.client_download_portal_enabled ?? 0),
+    client_download_portal_show_join: Number(row.client_download_portal_show_join ?? 1),
+    client_download_max_concurrent: row.client_download_max_concurrent === null || row.client_download_max_concurrent === undefined ? null : Number(row.client_download_max_concurrent),
+    client_download_rate_limit_mbps: row.client_download_rate_limit_mbps === null || row.client_download_rate_limit_mbps === undefined ? null : Number(row.client_download_rate_limit_mbps),
+    client_download_total_rate_limit_mbps: row.client_download_total_rate_limit_mbps === null || row.client_download_total_rate_limit_mbps === undefined ? null : Number(row.client_download_total_rate_limit_mbps),
     max_devices_per_user: Math.max(0, Number(row.max_devices_per_user ?? 1)),
     device_limit_policy: policy,
     idle_timeout_enabled: Number(row.idle_timeout_enabled ?? 0),
@@ -197,6 +227,38 @@ export function tenantClientUpdatePolicy(
     ...autoCheck !== undefined && { autoCheck },
     force,
     ...minVersion !== undefined && { minVersion },
+  }
+}
+
+export function tenantClientDownloadPortal(
+  row: Pick<
+    TenantRecord,
+    | 'client_download_portal_enabled'
+    | 'client_download_portal_show_join'
+    | 'client_download_max_concurrent'
+    | 'client_download_rate_limit_mbps'
+    | 'client_download_total_rate_limit_mbps'
+  >,
+  defaults: ClientDownloadPortalDefaults,
+): ClientDownloadPortalPolicy {
+  const customMaxConcurrent = row.client_download_max_concurrent === null || row.client_download_max_concurrent === undefined
+    ? null
+    : Math.max(0, Math.min(MAX_CLIENT_DOWNLOAD_CONCURRENT, Number(row.client_download_max_concurrent)))
+  const customRateLimitMbPerSec = row.client_download_rate_limit_mbps === null || row.client_download_rate_limit_mbps === undefined
+    ? null
+    : Math.max(0, Math.min(MAX_CLIENT_DOWNLOAD_RATE_MBPS, Number(row.client_download_rate_limit_mbps)))
+  const customTotalRateLimitMbPerSec = row.client_download_total_rate_limit_mbps === null || row.client_download_total_rate_limit_mbps === undefined
+    ? null
+    : Math.max(0, Math.min(MAX_CLIENT_DOWNLOAD_RATE_MBPS, Number(row.client_download_total_rate_limit_mbps)))
+  return {
+    enabled: Number(row.client_download_portal_enabled ?? 0) !== 0,
+    showJoinAddress: Number(row.client_download_portal_show_join ?? 1) !== 0,
+    maxConcurrent: customMaxConcurrent ?? defaults.maxConcurrent,
+    rateLimitMbPerSec: customRateLimitMbPerSec ?? defaults.rateLimitMbPerSec,
+    totalRateLimitMbPerSec: customTotalRateLimitMbPerSec ?? defaults.totalRateLimitMbPerSec,
+    customMaxConcurrent,
+    customRateLimitMbPerSec,
+    customTotalRateLimitMbPerSec,
   }
 }
 
@@ -365,6 +427,13 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevision
     pluginRegistry?: unknown
     pluginFallbackRegistries?: unknown
     clientUpdatePolicy?: { mode?: unknown; autoCheck?: unknown; force?: unknown; minVersion?: unknown }
+    clientDownloadPortal?: {
+      enabled?: unknown
+      showJoinAddress?: unknown
+      maxConcurrent?: unknown
+      rateLimitMbPerSec?: unknown
+      totalRateLimitMbPerSec?: unknown
+    }
     maxDevicesPerUser?: unknown
     deviceLimitPolicy?: unknown
     idleTimeoutEnabled?: unknown
@@ -478,6 +547,64 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevision
           throw new HttpError(400, 'invalid_client_update_min_version')
         }
         updates.push('client_update_min_version = $' + String(params.length))
+      }
+    }
+    if (patch.clientDownloadPortal !== undefined) {
+      const portalPatch = patch.clientDownloadPortal
+      if (portalPatch.enabled !== undefined) {
+        if (typeof portalPatch.enabled !== 'boolean') throw new HttpError(400, 'invalid_client_download_portal_enabled')
+        params.push(portalPatch.enabled ? 1 : 0)
+        updates.push('client_download_portal_enabled = $' + String(params.length))
+      }
+      if (portalPatch.showJoinAddress !== undefined) {
+        if (typeof portalPatch.showJoinAddress !== 'boolean') throw new HttpError(400, 'invalid_client_download_portal_show_join')
+        params.push(portalPatch.showJoinAddress ? 1 : 0)
+        updates.push('client_download_portal_show_join = $' + String(params.length))
+      }
+      if (portalPatch.maxConcurrent !== undefined) {
+        if (portalPatch.maxConcurrent === null) {
+          params.push(null)
+        } else if (
+          typeof portalPatch.maxConcurrent === 'number'
+          && Number.isInteger(portalPatch.maxConcurrent)
+          && portalPatch.maxConcurrent >= 0
+          && portalPatch.maxConcurrent <= MAX_CLIENT_DOWNLOAD_CONCURRENT
+        ) {
+          params.push(portalPatch.maxConcurrent)
+        } else {
+          throw new HttpError(400, 'invalid_client_download_max_concurrent')
+        }
+        updates.push('client_download_max_concurrent = $' + String(params.length))
+      }
+      if (portalPatch.rateLimitMbPerSec !== undefined) {
+        if (portalPatch.rateLimitMbPerSec === null) {
+          params.push(null)
+        } else if (
+          typeof portalPatch.rateLimitMbPerSec === 'number'
+          && Number.isInteger(portalPatch.rateLimitMbPerSec)
+          && portalPatch.rateLimitMbPerSec >= 0
+          && portalPatch.rateLimitMbPerSec <= MAX_CLIENT_DOWNLOAD_RATE_MBPS
+        ) {
+          params.push(portalPatch.rateLimitMbPerSec)
+        } else {
+          throw new HttpError(400, 'invalid_client_download_rate_limit')
+        }
+        updates.push('client_download_rate_limit_mbps = $' + String(params.length))
+      }
+      if (portalPatch.totalRateLimitMbPerSec !== undefined) {
+        if (portalPatch.totalRateLimitMbPerSec === null) {
+          params.push(null)
+        } else if (
+          typeof portalPatch.totalRateLimitMbPerSec === 'number'
+          && Number.isInteger(portalPatch.totalRateLimitMbPerSec)
+          && portalPatch.totalRateLimitMbPerSec >= 0
+          && portalPatch.totalRateLimitMbPerSec <= MAX_CLIENT_DOWNLOAD_RATE_MBPS
+        ) {
+          params.push(portalPatch.totalRateLimitMbPerSec)
+        } else {
+          throw new HttpError(400, 'invalid_client_download_total_rate_limit')
+        }
+        updates.push('client_download_total_rate_limit_mbps = $' + String(params.length))
       }
     }
     if (patch.maxDevicesPerUser !== undefined) {

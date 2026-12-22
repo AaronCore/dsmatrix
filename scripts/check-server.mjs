@@ -1085,6 +1085,30 @@ try {
   assert.deepEqual(draftFeed.platforms, {})
   assert.equal(verifyClientUpdateFeed(draftFeed, enrollment.value.keys).ok, true)
 
+  // Download portal defaults to disabled and draft assets cannot be downloaded unauthenticated.
+  assert.equal((await fetch(base + '/download')).status, 404)
+  assert.equal((await fetch(base + '/download/latest/win-x64', { redirect: 'manual' })).status, 404)
+  assert.equal((await fetch(up11.downloadUrl)).status, 404, 'draft asset is blocked from unauthenticated download endpoint')
+  assert.equal((await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets/win-x64/download')).status, 401, 'unauthenticated admin download returns 401')
+  assert.equal((await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets/win-x64/download', {
+    headers: { cookie: adaCookie, 'sec-fetch-site': 'cross-site' },
+  })).status, 403, 'cross-site admin download returns 403')
+  const adminDraftDl = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets/win-x64/download', {
+    headers: { cookie: adaCookie },
+  })
+  assert.equal(adminDraftDl.status, 200, 'admin can download draft asset via authenticated endpoint')
+  assert.deepEqual(Buffer.from(await adminDraftDl.arrayBuffer()), winBytes11)
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { enabled: true }, auditorCookie)).status, 403)
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { enabled: true }, adaCookie)).status, 200)
+  const emptyPortalRes = await fetch(base + '/download', { headers: { 'accept-language': 'zh-CN' } })
+  assert.equal(emptyPortalRes.status, 200)
+  const emptyPortalCsp = emptyPortalRes.headers.get('content-security-policy') ?? ''
+  assert.ok(emptyPortalCsp.includes("script-src 'self'"))
+  assert.ok(emptyPortalCsp.includes("frame-ancestors 'none'"))
+  const emptyPortalHtml = await emptyPortalRes.text()
+  assert.ok(emptyPortalHtml.includes('暂无可下载的安装包'), 'enabled portal with no published release renders empty state')
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { enabled: false }, adaCookie)).status, 200)
+
   // Publish 0.11.0 and verify dsmatrix-latest.json + content-addressed download + ETag/304/HEAD.
   const pub11 = await admin('POST', '/admin/api/client-updates/releases/0.11.0/publish', undefined, adaCookie)
   assert.equal(pub11.status, 200)
@@ -1108,6 +1132,28 @@ try {
   const dlHead = await fetch(up11.downloadUrl, { method: 'HEAD' })
   assert.equal(dlHead.status, 200)
   assert.equal(dlHead.headers.get('content-length'), String(winBytes11.length))
+  assert.equal(dlHead.headers.get('accept-ranges'), 'bytes')
+  const dlRange = await fetch(up11.downloadUrl, { headers: { range: 'bytes=0-9' } })
+  assert.equal(dlRange.status, 206)
+  assert.equal(dlRange.headers.get('content-range'), `bytes 0-9/${winBytes11.length}`)
+  assert.deepEqual(Buffer.from(await dlRange.arrayBuffer()), winBytes11.subarray(0, 10))
+  const dlRangeSuffix = await fetch(up11.downloadUrl, { headers: { range: 'bytes=-10' } })
+  assert.equal(dlRangeSuffix.status, 206)
+  assert.deepEqual(Buffer.from(await dlRangeSuffix.arrayBuffer()), winBytes11.subarray(winBytes11.length - 10))
+  const dlRangeOpen = await fetch(up11.downloadUrl, { headers: { range: 'bytes=10-' } })
+  assert.equal(dlRangeOpen.status, 206)
+  assert.deepEqual(Buffer.from(await dlRangeOpen.arrayBuffer()), winBytes11.subarray(10))
+  const dlRangeMulti = await fetch(up11.downloadUrl, { headers: { range: 'bytes=0-1, 4-5' } })
+  assert.equal(dlRangeMulti.status, 200, 'multi-range falls back to full 200 response')
+  assert.deepEqual(Buffer.from(await dlRangeMulti.arrayBuffer()), winBytes11)
+  const dlHeadRange = await fetch(up11.downloadUrl, { method: 'HEAD', headers: { range: 'bytes=0-5' } })
+  assert.equal(dlHeadRange.status, 206)
+  assert.equal(dlHeadRange.headers.get('content-length'), '6')
+  assert.equal((await dlHeadRange.arrayBuffer()).byteLength, 0)
+  const dlRangeBad = await fetch(up11.downloadUrl, { headers: { range: 'bytes=99999-100000' } })
+  assert.equal(dlRangeBad.status, 416)
+  assert.equal(dlRangeBad.headers.get('cache-control'), 'no-store')
+  assert.equal(dlRangeBad.headers.get('etag'), null, '416 response must not carry immutable ETag')
   // Published release cannot be deleted directly.
   const delPub = await admin('DELETE', '/admin/api/client-updates/releases/0.11.0', undefined, adaCookie)
   assert.deepEqual([delPub.status, delPub.body.error], [409, 'client_release_is_published'])
@@ -1382,6 +1428,125 @@ try {
     method: 'POST', headers: { cookie: adaCookie, 'content-type': 'application/octet-stream' }, body: macBytes11,
   })
   assert.equal(up11MacRes.status, 200)
+  // Verify download portal dynamic rendering, UA detection, /download/portal.js, stable alias redirects, and join-address toggle.
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { enabled: true, showJoinAddress: true }, adaCookie)).status, 200)
+  const portalJsRes = await fetch(base + '/download/portal.js')
+  assert.equal(portalJsRes.status, 200)
+  assert.ok((portalJsRes.headers.get('content-type') ?? '').includes('javascript'))
+  const joinWithPortal = await admin('GET', '/admin/api/join-address', undefined, adaCookie)
+  assert.equal(joinWithPortal.body.downloadPortal?.enabled, true)
+  assert.equal(joinWithPortal.body.downloadPortal?.publishedVersion, '0.11.0')
+  assert.equal(joinWithPortal.body.downloadPortal?.url, base + '/download')
+  const portalWinHtml = await (await fetch(base + '/download', {
+    headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'accept-language': 'zh-CN' },
+  })).text()
+  assert.ok(portalWinHtml.includes('login-stage') && portalWinHtml.includes('login-panel') && portalWinHtml.includes('lang-switch'), 'portal matches split login page layout')
+  assert.ok(portalWinHtml.includes('rel="icon"'), 'portal sets a favicon')
+  assert.ok(portalWinHtml.includes('下载 Windows x64'))
+  assert.ok(portalWinHtml.includes('macOS Apple Silicon'))
+  assert.ok(portalWinHtml.includes('data-os-logo="windows"') && portalWinHtml.includes('data-os-logo="macos"'), 'each platform renders an OS logo')
+  assert.ok(!portalWinHtml.includes('更新说明'), 'release notes are omitted from download portal')
+  assert.ok(!portalWinHtml.includes('Enterprise sync entry'), 'release notes text is omitted from download portal')
+  assert.ok(!portalWinHtml.includes('Linux Debian/Ubuntu'), 'un-uploaded platforms are omitted from portal')
+  assert.ok(portalWinHtml.includes('/#key='), 'join address shown when enabled')
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(portalWinHtml), 'portal page uses no inline scripts')
+  const portalMacHtml = await (await fetch(base + '/download', {
+    headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'accept-language': 'zh-CN' },
+  })).text()
+  assert.ok(portalMacHtml.includes('下载 macOS Apple Silicon'))
+  const portalLinuxHtml = await (await fetch(base + '/download', {
+    headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64)', 'accept-language': 'zh-CN' },
+  })).text()
+  assert.ok(portalLinuxHtml.includes('暂未提供当前系统的安装包'))
+  for (const iosUa of [
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
+    'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
+  ]) {
+    const portalIosHtml = await (await fetch(base + '/download', {
+      headers: { 'user-agent': iosUa, 'accept-language': 'zh-CN' },
+    })).text()
+    assert.ok(!portalIosHtml.includes('下载 macOS Apple Silicon'), 'iOS/iPadOS UA must not be recommended macOS installer')
+  }
+  const portalEnRes = await fetch(base + '/download?lang=en', {
+    headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+  })
+  assert.equal(portalEnRes.status, 200)
+  assert.ok((portalEnRes.headers.get('content-security-policy') ?? '').includes("frame-ancestors 'none'"))
+  const portalEnHtml = await portalEnRes.text()
+  assert.ok(portalEnHtml.includes('Download Windows x64') && portalEnHtml.includes('All available platforms'))
+  // Draft release sharing the exact same sha256 as published 0.11.0 must never leak the draft filename.
+  const dedupDraftRes = await fetch(base + '/admin/api/client-updates/releases/0.11.9-draft/assets?platform=win-x64&filename=secret-draft-0.11.9.exe', {
+    method: 'POST', headers: { cookie: adaCookie, 'content-type': 'application/octet-stream' }, body: winBytes11,
+  })
+  assert.equal(dedupDraftRes.status, 200)
+  const dedupPubDl = await fetch(base + '/v1/client-updates/files/' + up11.sha256 + '/secret-draft-0.11.9.exe')
+  assert.equal(dedupPubDl.status, 200)
+  assert.ok((dedupPubDl.headers.get('content-disposition') ?? '').includes('dsmatrix-0.11.0-win-x64.exe'))
+  assert.equal((await admin('DELETE', '/admin/api/client-updates/releases/0.11.9-draft', undefined, adaCookie)).status, 200)
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { showJoinAddress: false }, adaCookie)).status, 200)
+  const portalNoJoinHtml = await (await fetch(base + '/download', { headers: { 'accept-language': 'zh-CN' } })).text()
+  assert.ok(!portalNoJoinHtml.includes('/#key='), 'join address hidden when disabled')
+  const aliasWin = await fetch(base + '/download/latest/win-x64', { redirect: 'manual' })
+  assert.equal(aliasWin.status, 302)
+  assert.equal(aliasWin.headers.get('location'), up11.downloadUrl)
+  assert.equal((await fetch(base + '/download/latest/linux-x64', { redirect: 'manual' })).status, 404)
+  assert.equal((await fetch(base + '/download/latest/invalid-os', { redirect: 'manual' })).status, 400)
+  // Empty PATCH writes no duplicate audit event; real update records client-download-portal.updated.
+  const portalAuditBefore = (await admin('GET', '/admin/api/audit?action=client-download-portal.updated&limit=100', undefined, adaCookie)).body.length
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', {}, adaCookie)).status, 200)
+  assert.equal((await admin('GET', '/admin/api/audit?action=client-download-portal.updated&limit=100', undefined, adaCookie)).body.length, portalAuditBefore, 'no-op portal PATCH skips audit entry')
+  // Verify concurrency limit, 503 cache headers, live rate throttling, and slot release polling.
+  const bigBytes = Buffer.alloc(1536 * 1024, 0x42)
+  const bigUpRes = await fetch(base + '/admin/api/client-updates/releases/0.11.0/assets?platform=linux-x64&filename=dsmatrix-0.11.0-linux-x86_64.AppImage', {
+    method: 'POST', headers: { cookie: adaCookie, 'content-type': 'application/octet-stream' }, body: bigBytes,
+  })
+  assert.equal(bigUpRes.status, 200)
+  const bigUp = await bigUpRes.json()
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { maxConcurrent: 1, rateLimitMbPerSec: 1, totalRateLimitMbPerSec: 0 }, adaCookie)).status, 200)
+  assert.ok((await admin('GET', '/admin/api/audit?action=client-download-portal.updated&limit=100', undefined, adaCookie)).body.length > portalAuditBefore)
+  const ac = new AbortController()
+  const slowRes = await fetch(bigUp.downloadUrl, { signal: ac.signal })
+  assert.equal(slowRes.status, 200)
+  const slowReader = slowRes.body.getReader()
+  await slowReader.read()
+  const rejectedConcurrent = await fetch(up11.downloadUrl)
+  assert.equal(rejectedConcurrent.status, 503)
+  assert.equal(rejectedConcurrent.headers.get('retry-after'), '15')
+  assert.equal(rejectedConcurrent.headers.get('cache-control'), 'no-store')
+  assert.equal(rejectedConcurrent.headers.get('etag'), null, '503 response must not carry immutable ETag')
+  ac.abort()
+  await slowReader.cancel().catch(() => undefined)
+  let released = false
+  const releaseDeadline = Date.now() + 3000
+  while (Date.now() < releaseDeadline) {
+    const probe = await fetch(up11.downloadUrl)
+    if (probe.status === 200) {
+      await probe.arrayBuffer()
+      released = true
+      break
+    }
+    await probe.arrayBuffer().catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  assert.equal(released, true, 'aborted download stream releases concurrency slot promptly')
+  // Verify actual per-connection throttling duration on a 1.5 MiB payload at 1 MB/s (256 KiB burst -> >= 1.25 MiB throttled).
+  const throttleStart = Date.now()
+  const throttledRes = await fetch(bigUp.downloadUrl)
+  assert.equal(throttledRes.status, 200)
+  assert.equal((await throttledRes.arrayBuffer()).byteLength, bigBytes.length)
+  assert.ok(Date.now() - throttleStart >= 700, '1 MB/s limit visibly throttles 1.5 MiB transfer')
+  // Verify shared total bandwidth cap across 2 concurrent downloads + dynamic updateLimits.
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { maxConcurrent: 4, rateLimitMbPerSec: 0, totalRateLimitMbPerSec: 1 }, adaCookie)).status, 200)
+  const totalStart = Date.now()
+  const [t1, t2] = await Promise.all([fetch(bigUp.downloadUrl), fetch(bigUp.downloadUrl)])
+  assert.equal(t1.status, 200)
+  assert.equal(t2.status, 200)
+  const [b1, b2] = await Promise.all([t1.arrayBuffer(), t2.arrayBuffer()])
+  assert.equal(b1.byteLength, bigBytes.length)
+  assert.equal(b2.byteLength, bigBytes.length)
+  assert.ok(Date.now() - totalStart >= 1800, 'shared 1 MB/s total cap throttles 3 MiB aggregate transfer')
+  assert.equal((await admin('PATCH', '/admin/api/client-updates/portal', { enabled: false, showJoinAddress: true, maxConcurrent: null, rateLimitMbPerSec: null, totalRateLimitMbPerSec: null }, adaCookie)).status, 200)
+  assert.equal((await admin('DELETE', '/admin/api/client-updates/releases/0.11.0/assets/linux-x64', undefined, adaCookie)).status, 200)
   const delMac11 = await admin('DELETE', '/admin/api/client-updates/releases/0.11.0/assets/mac-arm64', undefined, adaCookie)
   assert.equal(delMac11.status, 200)
   const delLastPublishedAsset = await admin('DELETE', '/admin/api/client-updates/releases/0.11.0/assets/win-x64', undefined, adaCookie)

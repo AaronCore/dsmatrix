@@ -17,7 +17,7 @@ import {
 import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
-import { changePasswordPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
+import { changePasswordPage, detectVisitorPlatform, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
 import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
@@ -30,7 +30,7 @@ import { createIdentitySources } from './identity/index.ts'
 import { IdentityError } from './identity/types.ts'
 import { createDirectorySync, type DirectorySync } from './identity/sync.ts'
 import {
-  bearer, cancelResponseBody, cookies, createRouter, HttpError, readBoundedText, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
+  bearer, cancelResponseBody, cookies, createRouter, HttpError, parseSingleRange, readBoundedText, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
 import { createMarket, isValidPackageName, SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LocalizedText, type Market, type SkillDistribution, type SkillMeta, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
@@ -41,7 +41,8 @@ import {
   PRESET_SKILLS, PRESET_SKILLS_BY_ID, PRESET_SKILLS_CATALOG_VERSION, PRESET_SKILLS_SOURCES, presetCatalogEntries,
 } from './preset-skills-catalog.ts'
 import { startRetention } from './retention.ts'
-import { createClientReleaseStore, type ClientReleaseStore } from './client-releases.ts'
+import { createClientReleaseStore, isClientUpdatePlatform, type ClientReleaseStore } from './client-releases.ts'
+import { createDownloadLimiter } from './download-throttle.ts'
 import {
   classifyPreview, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_DEVICE_TOKEN_RENEW_BEFORE_MS, KB_TOKEN_PREFIX,
   matchesIfNoneMatch, normalizeFolderPrefix, normalizeRelPath, type KbPermissionInput,
@@ -49,7 +50,7 @@ import {
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
 import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.ts'
-import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
+import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientDownloadPortal, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
   return { ...item, config: redactMcpConfig(item.config) } as T
@@ -326,6 +327,20 @@ export async function createApp(options: AppOptions): Promise<App> {
   const market = createMarket(db, store.tenantId, config, fetchImpl, sealer)
   const runtimePacks = createRuntimePackStore(db, store.tenantId, config)
   const clientReleases = createClientReleaseStore(db, store.tenantId, config, () => store.invalidateCache())
+  const downloadLimiter = createDownloadLimiter()
+  const downloadPortalDefaults = {
+    maxConcurrent: config.clientDownloadMaxConcurrent,
+    rateLimitMbPerSec: config.clientDownloadRateLimitMbPerSec,
+    totalRateLimitMbPerSec: config.clientDownloadTotalRateLimitMbPerSec,
+  }
+  function sendDownloadPortalHtml(res: import('node:http').ServerResponse, status: number, html: string): void {
+    res.writeHead(status, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'accept-ch': 'Sec-CH-UA-Platform, Sec-CH-UA-Arch',
+    })
+    res.end(html)
+  }
   const knowledgeStore = createKnowledgeStore(store, config, sealer)
   await market.sealMcpConfigsAtRest()
   const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments())
@@ -442,7 +457,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     const method = (req.method ?? 'GET').toUpperCase()
     if (method !== 'GET' && method !== 'HEAD') return false
     const isKbDownload = /^\/admin\/api\/kb\/(?:documents\/[^/]+\/(?:download|preview)|submissions\/[^/]+\/(?:download|preview))$/.test(pathname)
-    if (!isKbDownload && pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
+    const isAdminClientDownload = /^\/admin\/api\/client-updates\/releases\/[^/]+\/assets\/[^/]+\/download$/.test(pathname)
+    if (!isKbDownload && !isAdminClientDownload && pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
     const site = req.headers['sec-fetch-site']
     return typeof site === 'string' && site === 'cross-site'
   }
@@ -3342,14 +3358,25 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/join-address', async (ctx) => {
     await admin(ctx, false)
-    const fingerprint = keyFingerprint(await store.publicKeys())
+    const [tenant, publicKeys, publishedVer] = await Promise.all([
+      store.tenant(),
+      store.publicKeys(),
+      clientReleases.publishedVersion(),
+    ])
+    const fingerprint = keyFingerprint(publicKeys)
     const server = new URL(config.publicUrl).origin
+    const portal = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
     sendJson(ctx.res, 200, {
       server,
       fingerprint,
       address: server + '/#key=' + fingerprint,
       secure: server.startsWith('https:'),
       hasCustomCa: config.tlsCaPem !== undefined,
+      downloadPortal: {
+        enabled: portal.enabled,
+        url: server + '/download',
+        publishedVersion: publishedVer ?? null,
+      },
     })
   })
 
@@ -4340,49 +4367,202 @@ export async function createApp(options: AppOptions): Promise<App> {
     }, key.privateKey, key.record.keyId))
   })
 
-  router.get('/v1/client-updates/files/:sha256/:filename', async (ctx) => {
-    const resolved = await clientReleases.resolveDownload(ctx.params['sha256'] ?? '')
-    if (resolved === undefined) throw new HttpError(404, 'client_asset_not_found')
-    let fh: Awaited<ReturnType<typeof open>>
-    try {
-      fh = await open(resolved.filePath, 'r')
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        throw new HttpError(404, 'client_asset_not_found')
-      }
-      throw err
-    }
+  async function streamClientAsset(
+    ctx: Context,
+    resolved: { sha256: string; filename: string; sizeBytes: number; filePath: string; contentType: string },
+    options: { applyLimits: boolean; cacheControl: string },
+  ): Promise<void> {
+    let portalPolicy: ReturnType<typeof tenantClientDownloadPortal> | undefined
+    let releaseSlot: (() => void) | undefined
+    let fh: Awaited<ReturnType<typeof open>> | undefined
     let closedByStream = false
     try {
+      if (options.applyLimits && ctx.method !== 'HEAD') {
+        const tenant = await store.tenant()
+        portalPolicy = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
+        releaseSlot = downloadLimiter.tryAcquire(portalPolicy.maxConcurrent)
+        if (releaseSlot === undefined) {
+          ctx.res.writeHead(503, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'retry-after': '15',
+          })
+          ctx.res.end(JSON.stringify({ error: 'download_concurrency_limit', retryAfterSeconds: 15 }))
+          return
+        }
+      }
+      try {
+        fh = await open(resolved.filePath, 'r')
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new HttpError(404, 'client_asset_not_found')
+        }
+        throw err
+      }
       const fileStat = await fh.stat()
       const etag = '"' + resolved.sha256 + '"'
-      ctx.res.setHeader('etag', etag)
-      ctx.res.setHeader('cache-control', 'public, max-age=31536000, immutable')
       if (ctx.req.headers['if-none-match'] === etag) {
-        ctx.res.writeHead(304)
+        ctx.res.writeHead(304, {
+          etag,
+          'cache-control': options.cacheControl,
+          'accept-ranges': 'bytes',
+        })
+        ctx.res.end()
+        return
+      }
+      const parsedRange = parseSingleRange(ctx.req.headers['range'], fileStat.size)
+      if (parsedRange.kind === 'invalid') {
+        ctx.res.writeHead(416, {
+          'cache-control': 'no-store',
+          'content-range': `bytes */${String(fileStat.size)}`,
+        })
         ctx.res.end()
         return
       }
       const safeHeaderFilename = resolved.filename.replace(/["\\\r\n]/g, '_')
-      ctx.res.writeHead(200, {
+      const baseHeaders: Record<string, string> = {
+        etag,
+        'cache-control': options.cacheControl,
+        'accept-ranges': 'bytes',
         'content-type': resolved.contentType,
-        'content-length': String(fileStat.size),
         'content-disposition': `attachment; filename="${safeHeaderFilename}"`,
-      })
+      }
+      if (parsedRange.kind === 'partial') {
+        baseHeaders['content-range'] = `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(fileStat.size)}`
+        baseHeaders['content-length'] = String(parsedRange.end - parsedRange.start + 1)
+      } else {
+        baseHeaders['content-length'] = String(fileStat.size)
+      }
       if (ctx.method === 'HEAD') {
+        ctx.res.writeHead(parsedRange.kind === 'partial' ? 206 : 200, baseHeaders)
         ctx.res.end()
         return
       }
+      const throttle = portalPolicy !== undefined
+        ? downloadLimiter.createThrottleStream({
+          perConnectionMbPerSec: portalPolicy.rateLimitMbPerSec,
+          totalMbPerSec: portalPolicy.totalRateLimitMbPerSec,
+        })
+        : undefined
+      ctx.res.writeHead(parsedRange.kind === 'partial' ? 206 : 200, baseHeaders)
+      const readStream = parsedRange.kind === 'partial'
+        ? fh.createReadStream({ start: parsedRange.start, end: parsedRange.end })
+        : fh.createReadStream()
       closedByStream = true
-      await pipeline(fh.createReadStream(), ctx.res)
+      if (throttle !== undefined) {
+        await pipeline(readStream, throttle, ctx.res)
+      } else {
+        await pipeline(readStream, ctx.res)
+      }
     } catch (err) {
+      if (err instanceof HttpError) throw err
       const code = (err as NodeJS.ErrnoException).code
       if (code !== 'ERR_STREAM_PREMATURE_CLOSE' && code !== 'ECONNRESET' && code !== 'EPIPE') {
         console.warn('[server] client installer stream error:', err instanceof Error ? err.message : String(err))
       }
     } finally {
-      if (!closedByStream) await fh.close().catch(() => undefined)
+      releaseSlot?.()
+      if (fh !== undefined && !closedByStream) await fh.close().catch(() => undefined)
     }
+  }
+
+  router.get('/download/', ({ res }) => {
+    redirect(res, '/download')
+  })
+
+  router.get('/download/portal.js', ({ res }) => {
+    res.writeHead(200, {
+      'content-type': 'text/javascript; charset=utf-8',
+      'cache-control': 'no-cache',
+    })
+    res.end(DOWNLOAD_PORTAL_SCRIPT)
+  })
+
+  router.get('/download', async (ctx) => {
+    const lang = requestLang(ctx.req, ctx.url)
+    const zh = lang === 'zh'
+    const serverOrigin = new URL(config.publicUrl).origin
+    const host = new URL(config.publicUrl).host
+    const tenant = await store.tenant()
+    const portal = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
+    if (!portal.enabled) {
+      sendHtml(
+        ctx.res,
+        404,
+        messagePage(
+          lang,
+          zh ? '下载门户未开启' : 'Download portal disabled',
+          zh ? '当前组织未开启客户端下载门户，请联系 IT 管理员。' : 'The client download portal is currently disabled. Contact your IT administrator.',
+          host,
+        ),
+      )
+      return
+    }
+    const [release, publicKeys] = await Promise.all([
+      clientReleases.publishedRelease(),
+      portal.showJoinAddress ? store.publicKeys() : Promise.resolve(undefined),
+    ])
+    const branding = tenantBranding(tenant)
+    const joinAddress = portal.showJoinAddress && publicKeys !== undefined
+      ? serverOrigin + '/#key=' + keyFingerprint(publicKeys)
+      : undefined
+    const html = downloadPortalPage({
+      organization: tenant.name,
+      ...branding !== undefined && { branding },
+      lang,
+      host,
+      serverOrigin,
+      ...release !== undefined && {
+        release: {
+          version: release.version,
+          publishedAt: release.publishedAt,
+          assets: release.assets.map(asset => ({
+            platform: asset.platform,
+            filename: asset.filename,
+            sha256: asset.sha256,
+            sizeBytes: asset.sizeBytes,
+            downloadUrl: asset.downloadUrl,
+          })),
+        },
+      },
+      visitor: detectVisitorPlatform(ctx.req.headers),
+      showJoinAddress: portal.showJoinAddress,
+      ...joinAddress !== undefined && { joinAddress },
+    })
+    ctx.res.setHeader('cache-control', 'no-cache')
+    sendDownloadPortalHtml(ctx.res, 200, html)
+  })
+
+  router.get('/download/latest/:platform', async (ctx) => {
+    const tenant = await store.tenant()
+    const portal = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
+    if (!portal.enabled) throw new HttpError(404, 'download_portal_disabled')
+    const rawPlatform = ctx.params['platform'] ?? ''
+    if (!isClientUpdatePlatform(rawPlatform)) throw new HttpError(400, 'invalid_client_platform')
+    const release = await clientReleases.publishedRelease()
+    const asset = release?.assets.find(item => item.platform === rawPlatform && item.filePresent)
+    if (asset === undefined) throw new HttpError(404, 'client_asset_not_found')
+    ctx.res.setHeader('cache-control', 'no-store')
+    redirect(ctx.res, asset.downloadUrl)
+  })
+
+  router.get('/v1/client-updates/files/:sha256/:filename', async (ctx) => {
+    const resolved = await clientReleases.resolveDownload(ctx.params['sha256'] ?? '', { publishedOnly: true })
+    if (resolved === undefined) throw new HttpError(404, 'client_asset_not_found')
+    await streamClientAsset(ctx, resolved, {
+      applyLimits: true,
+      cacheControl: 'public, max-age=31536000, immutable',
+    })
+  })
+
+  router.get('/admin/api/client-updates/releases/:version/assets/:platform/download', async (ctx) => {
+    await admin(ctx, false)
+    const resolved = await clientReleases.resolveAssetByVersionPlatform(ctx.params['version'] ?? '', ctx.params['platform'] ?? '')
+    if (resolved === undefined) throw new HttpError(404, 'client_asset_not_found')
+    await streamClientAsset(ctx, resolved, {
+      applyLimits: false,
+      cacheControl: 'no-store',
+    })
   })
 
   router.get('/admin/api/client-updates', async (ctx) => {
@@ -4411,8 +4591,14 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const base = config.publicUrl.replace(/\/$/, '')
     const baseUrl = new URL(base)
+    const portal = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
     sendJson(ctx.res, 200, {
       policy: tenantClientUpdatePolicy(tenant),
+      portal: {
+        ...portal,
+        url: base + '/download',
+        defaults: downloadPortalDefaults,
+      },
       hostedFeedUrl: base + '/v1/client-updates/dsmatrix-latest.json',
       hostedFeedSecure: baseUrl.protocol === 'https:',
       hostedFeedLoopback: isLoopbackHost(baseUrl.hostname),
@@ -4453,6 +4639,56 @@ export async function createApp(options: AppOptions): Promise<App> {
       },
     })
     sendJson(ctx.res, 200, { policy, revision: updated.config_revision })
+  })
+
+  router.patch('/admin/api/client-updates/portal', async (ctx) => {
+    const me = await admin(ctx)
+    const body = await readJsonObject(ctx.req) as {
+      enabled?: unknown
+      showJoinAddress?: unknown
+      maxConcurrent?: unknown
+      rateLimitMbPerSec?: unknown
+      totalRateLimitMbPerSec?: unknown
+    }
+    const before = tenantClientDownloadPortal(await store.tenant(), downloadPortalDefaults)
+    const updated = await store.updateTenant({ clientDownloadPortal: body })
+    const portal = tenantClientDownloadPortal(updated, downloadPortalDefaults)
+    downloadLimiter.updateLimits({
+      perConnectionMbPerSec: portal.rateLimitMbPerSec,
+      totalMbPerSec: portal.totalRateLimitMbPerSec,
+    })
+    const changed = before.enabled !== portal.enabled
+      || before.showJoinAddress !== portal.showJoinAddress
+      || before.customMaxConcurrent !== portal.customMaxConcurrent
+      || before.customRateLimitMbPerSec !== portal.customRateLimitMbPerSec
+      || before.customTotalRateLimitMbPerSec !== portal.customTotalRateLimitMbPerSec
+      || before.maxConcurrent !== portal.maxConcurrent
+      || before.rateLimitMbPerSec !== portal.rateLimitMbPerSec
+      || before.totalRateLimitMbPerSec !== portal.totalRateLimitMbPerSec
+    if (changed) {
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'client-download-portal.updated',
+        target: updated.id,
+        detail: {
+          enabled: portal.enabled,
+          showJoinAddress: portal.showJoinAddress,
+          maxConcurrent: portal.maxConcurrent,
+          rateLimitMbPerSec: portal.rateLimitMbPerSec,
+          totalRateLimitMbPerSec: portal.totalRateLimitMbPerSec,
+        },
+      })
+    }
+    const base = config.publicUrl.replace(/\/$/, '')
+    sendJson(ctx.res, 200, {
+      portal: {
+        ...portal,
+        url: base + '/download',
+        defaults: downloadPortalDefaults,
+      },
+      revision: updated.config_revision,
+    })
   })
 
   router.post('/admin/api/client-updates/releases', async (ctx) => {

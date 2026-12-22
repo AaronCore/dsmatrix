@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### 新功能
+
+- **客户端下载门户与下载流控**：新增数据库迁移 **Migration 31**（向 `tenants` 表追加下载门户开关、接入指引开关及并发/限速覆写字段，兼容 SQLite 与 PostgreSQL，不改动客户端协议版本）；控制台「设备与接入 → 客户端更新」新增默认关闭的「客户端下载门户」配置面板，开启后员工可免登录访问 `/download`（双栏分屏样式、按系统识别推荐、展示各平台矢量 Logo 与可折叠 SHA-256 校验值、一键复制加入地址与中英切换）及稳定平台别名 `/download/latest/:platform`；「员工接入」通知模板在门户已开启且存在发布版本时自动填入内网门户地址。
+- **安装包断点续传、隔离与动态限速**：`/v1/client-updates/files/:sha256/:filename` 新增 HTTP `Range` 断点续传（`206` / `416`）、并发上限保护（`503` + `Retry-After`）与单连接/总带宽令牌桶限速，限流策略支持控制台实时热调整并同步作用于下载门户与应用内自动更新（默认环境变量 `DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT=16`、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS=0`、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS=0`）；免登录下载仅开放当前 `published` 版本资产，草稿与历史归档包改为通过管理员鉴权端点 `/admin/api/client-updates/releases/:version/assets/:platform/download` 下载。
+
 ## [2.0.8] - 2026-12-22
 
 升级兼容性说明：本版本保持协议版本 `PROTOCOL_VERSION = 9`，新增增量数据库迁移 **Migration 28**（`skill_device_tokens` 表）与 **Migration 29**（18 项常用查询索引，迁移事务内自动关闭单语句超时限制；兼容 SQLite 与 PostgreSQL，升级不改动既有数据卷，启动时自动执行）。既有 `v2.0.0`–`v2.0.6` 桌面客户端可继续正常连接；启用脚本型 Skill 多文件投稿（2 MB / 200 文件）与 `/company-skill` 对话内投稿时，须先升级管理服务端至 `console-v2.0.8`，再升级桌面客户端至 `v2.0.8` 及以上版本。PostgreSQL 连接池新增环境变量 `DSMATRIX_DB_STATEMENT_TIMEOUT_MS`（默认 `60000` 毫秒，设为 `0` 关闭），无需修改既有 `docker-compose.yml` 即可按默认值生效。

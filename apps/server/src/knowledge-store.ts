@@ -14,7 +14,9 @@ import { KB_SLUG, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type K
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
 import type { Db, Param } from './db.ts'
-import { HttpError } from './http.ts'
+import { HttpError, parseSingleRange, type ParsedRange } from './http.ts'
+
+export { parseSingleRange, type ParsedRange }
 import type { Store, User } from './store.ts'
 
 export const KB_TOKEN_PREFIX = 'kb-dsmatrix-'
@@ -500,38 +502,6 @@ export function formatRfc5987Attachment(fileName: string): string {
   const encoded = encodeURIComponent(base)
     .replace(/['()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`
-}
-
-export type ParsedRange =
-  | { kind: 'full' }
-  | { kind: 'partial'; start: number; end: number }
-  | { kind: 'invalid' }
-
-/** Parse a single-segment HTTP Range header; multi-segment ranges fall back to full 200 OK. */
-export function parseSingleRange(header: string | undefined, totalBytes: number): ParsedRange {
-  if (header === undefined || header.trim() === '') return { kind: 'full' }
-  const trimmed = header.trim()
-  if (!trimmed.toLowerCase().startsWith('bytes=')) return { kind: 'full' }
-  const spec = trimmed.slice(6).trim()
-  if (spec.includes(',')) return { kind: 'full' }
-  const match = /^(\d*)-(\d*)$/.exec(spec)
-  if (match === null) return { kind: 'invalid' }
-  const startRaw = match[1] ?? ''
-  const endRaw = match[2] ?? ''
-  if (startRaw === '' && endRaw === '') return { kind: 'invalid' }
-  if (totalBytes <= 0) return { kind: 'invalid' }
-  if (startRaw === '') {
-    const suffix = Number(endRaw)
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'invalid' }
-    const start = Math.max(0, totalBytes - suffix)
-    return { kind: 'partial', start, end: totalBytes - 1 }
-  }
-  const start = Number(startRaw)
-  if (!Number.isSafeInteger(start) || start < 0 || start >= totalBytes) return { kind: 'invalid' }
-  if (endRaw === '') return { kind: 'partial', start, end: totalBytes - 1 }
-  const end = Number(endRaw)
-  if (!Number.isSafeInteger(end) || end < start) return { kind: 'invalid' }
-  return { kind: 'partial', start, end: Math.min(end, totalBytes - 1) }
 }
 
 export function decodeKbHeader(raw: string | string[] | undefined): string | undefined {

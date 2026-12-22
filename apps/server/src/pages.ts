@@ -7,6 +7,7 @@
  * @module @dsmatrix/server/pages
  */
 
+import { isLoopbackHost, logoToSafeImageUrl, type ClientUpdatePlatform, type EnterpriseBranding } from '@dsmatrix/protocol'
 import { escapeHtml } from './http.ts'
 
 export type PageLanguage = 'zh' | 'en'
@@ -78,11 +79,120 @@ const STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,Bli
   + '.alt-methods[open] summary{margin-bottom:12px}'
   + 'footer{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:16px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);text-align:center}footer svg{width:13px;height:13px;flex:none}'
 
-function page(lang: PageLanguage, title: string, body: string, host: string): string {
+const PILLAR_LAYERS = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
+const PILLAR_FOLDER = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
+const PILLAR_SHIELD = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>'
+
+const OS_LOGO_MACOS = '<svg class="os-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/></svg>'
+const OS_LOGO_WINDOWS = '<svg class="os-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 4.2 10.6 3.15v8.15H3V4.2zm8.8-1.23L21 1.75v9.55h-9.2V2.97zM3 12.65h7.6v8.18L3 19.78v-7.13zm8.8 0H21v9.6l-9.2-1.27v-8.33z"/></svg>'
+const OS_LOGO_LINUX = '<svg class="os-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.01 2c-2.2 0-3.48 1.74-3.48 4.16 0 1.25.25 2.04.06 2.62-.26.82-1.56 2.62-2.2 4.3-.62 1.62-.77 3.04-.35 4.11-.52.27-1.15.6-1.45 1.07-.36.57-.26 1.33.3 1.72.64.45 1.98.66 2.87.64.72-.02 1.32-.22 1.69-.5.66.44 1.56.69 2.56.69.99 0 1.88-.25 2.54-.68.37.27.97.47 1.68.49.89.02 2.23-.19 2.87-.64.56-.39.66-1.15.3-1.72-.3-.47-.93-.8-1.45-1.07.42-1.07.27-2.49-.35-4.11-.64-1.68-1.94-3.48-2.2-4.3-.19-.58.06-1.37.06-2.62C15.49 3.74 14.21 2 12.01 2zm-1.15 3.6c.42 0 .76.43.76.96s-.34.96-.76.96-.76-.43-.76-.96.34-.96.76-.96zm2.3 0c.42 0 .76.43.76.96s-.34.96-.76.96-.76-.43-.76-.96.34-.96.76-.96zM12 7.95c.95 0 1.72.42 1.72.88 0 .35-.47.55-.84.74-.28.14-.55.34-.88.34s-.6-.2-.88-.34c-.37-.19-.84-.39-.84-.74 0-.46.77-.88 1.72-.88zm0 3.05c1.73 0 3.35 1.98 3.65 4.45.2 1.62-.25 3.16-1.04 3.89-.67.62-1.6.96-2.61.96s-1.94-.34-2.61-.96c-.79-.73-1.24-2.27-1.04-3.89.3-2.47 1.92-4.45 3.65-4.45z"/></svg>'
+
+function osLogoSvg(os: 'macos' | 'windows' | 'linux'): string {
+  if (os === 'macos') return OS_LOGO_MACOS
+  if (os === 'windows') return OS_LOGO_WINDOWS
+  return OS_LOGO_LINUX
+}
+
+const PORTAL_STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;'
+  + '--ds-font-family-code:"SF Mono","JetBrains Mono","Fira Code",Consolas,"Liberation Mono",Menlo,Courier,"PingFang SC","Microsoft YaHei";'
+  + '--ds-ease-in-out:cubic-bezier(0.4,0,0.2,1);--ds-transition-duration-fast:0.1s;'
+  + '--dsw-radius-sm:8px;--dsw-radius-md:12px;--dsw-radius-lg:16px;--dsw-radius-xl:20px;'
+  + '--dsw-alias-label-primary:rgb(15,17,21);--dsw-alias-label-secondary:rgb(97,102,107);--dsw-alias-label-tertiary:rgb(129,133,140);--dsw-alias-label-caption:rgb(173,178,184);'
+  + '--dsw-alias-label-primary-foreground:#fff;--dsw-alias-bg-base:#fff;--dsw-alias-bg-layer-1:#fff;--dsw-alias-bg-layer-2:#fff;'
+  + '--dsw-alias-bg-module-platform:rgb(245,246,247);--dsw-alias-markdown-code-block:rgb(249,250,251);'
+  + '--dsw-alias-border-l2:rgba(0,0,0,.1);--dsw-alias-border-l3:rgba(0,0,0,.12);--dsw-alias-border-l4:rgba(0,0,0,.16);'
+  + '--dsw-alias-interactive-bg-hover:rgba(38,49,72,.06);--dsw-alias-interactive-bg-active:rgba(38,49,72,.1);'
+  + '--dsw-alias-brand-primary:rgb(15,17,21);--dsw-alias-button-primary-fill:var(--dsw-alias-brand-primary);--dsw-alias-button-primary-hover:rgb(67,69,74);--dsw-alias-button-elevated-fill:#fff;'
+  + '--dsw-alias-state-business-primary:rgb(65,118,230);--dsw-alias-state-warn-label:rgb(221,134,41);'
+  + '--console-canvas:var(--dsw-alias-markdown-code-block);--console-surface:var(--dsw-alias-bg-layer-1);'
+  + '--console-ink-secondary:color-mix(in srgb,var(--dsw-alias-label-secondary) 72%,var(--dsw-alias-label-primary));--console-ink-muted:var(--dsw-alias-label-secondary)}'
+  + '@media(prefers-color-scheme:dark){:root{--dsw-alias-label-primary:rgb(249,250,251);--dsw-alias-label-secondary:rgb(207,211,214);--dsw-alias-label-tertiary:rgb(173,178,184);--dsw-alias-label-caption:rgb(129,133,140);'
+  + '--dsw-alias-label-primary-foreground:rgb(15,17,21);--dsw-alias-bg-base:rgb(21,21,23);--dsw-alias-bg-layer-1:rgb(35,35,36);--dsw-alias-bg-layer-2:rgb(44,44,46);'
+  + '--dsw-alias-bg-module-platform:rgb(53,54,56);--dsw-alias-markdown-code-block:rgb(27,27,28);'
+  + '--dsw-alias-border-l2:rgba(255,255,255,.12);--dsw-alias-border-l3:rgba(255,255,255,.16);--dsw-alias-border-l4:rgba(255,255,255,.2);'
+  + '--dsw-alias-interactive-bg-hover:rgba(255,255,255,.08);--dsw-alias-interactive-bg-active:rgba(255,255,255,.14);'
+  + '--dsw-alias-brand-primary:rgb(249,250,251);--dsw-alias-button-primary-hover:rgb(235,238,242);--dsw-alias-button-elevated-fill:rgb(67,69,74);'
+  + '--dsw-alias-state-business-primary:rgb(122,170,255)}}'
+  + '@supports (corner-shape:superellipse(1.5)){*,*::before,*::after{corner-shape:superellipse(1.5)}}'
+  + '*{box-sizing:border-box}'
+  + 'html,body{margin:0}'
+  + 'body{font-family:var(--dsw-font-family);font-size:14px;line-height:22px;background:var(--console-surface);color:var(--dsw-alias-label-primary);-webkit-font-smoothing:antialiased}'
+  + 'svg.icon{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}'
+  + 'svg.os-logo{width:18px;height:18px;flex:none;display:block}'
+  + '.login{min-height:100vh;display:grid;grid-template-columns:minmax(380px,44%) minmax(0,1fr);background:var(--console-surface)}'
+  + '.login-stage{display:flex;flex-direction:column;justify-content:space-between;min-height:100vh;padding:32px clamp(32px,4.5vw,64px);background-color:var(--console-canvas);background-image:radial-gradient(circle,color-mix(in srgb,var(--dsw-alias-label-primary) 11%,transparent) 1px,transparent 1px);background-size:22px 22px;border-right:.5px solid var(--dsw-alias-border-l2)}'
+  + '.login-brand{display:flex;align-items:center;gap:10px}'
+  + '.brand-tile{width:32px;height:32px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary-foreground);display:grid;place-items:center;flex:none;overflow:hidden}'
+  + '.brand-tile svg{width:20px;height:20px}.brand-tile img{width:100%;height:100%;object-fit:cover;display:block}'
+  + '.login-brand-name{font-size:16px;line-height:24px;font-weight:500;color:var(--dsw-alias-label-primary);letter-spacing:-0.01em}'
+  + '.login-brand-pill{font-size:11px;line-height:16px;font-weight:500;padding:1px 8px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-module-platform);color:var(--console-ink-secondary);border:.5px solid var(--dsw-alias-border-l2)}'
+  + '.login-stage-body{margin:auto 0;max-width:440px;padding:32px 0}'
+  + '.login-stage-title{font-size:28px;line-height:36px;font-weight:500;letter-spacing:-0.02em;color:var(--dsw-alias-label-primary);margin:0 0 10px;overflow-wrap:anywhere}'
+  + '.login-stage-desc{font-size:14px;line-height:22px;color:var(--console-ink-secondary);margin:0 0 32px}'
+  + '.login-pillars{list-style:none;margin:0;padding:0;display:grid;gap:18px}'
+  + '.login-pillar{display:flex;align-items:flex-start;gap:12px}'
+  + '.login-pillar-icon{width:32px;height:32px;flex:none;border-radius:var(--dsw-radius-sm);background:var(--console-surface);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);display:grid;place-items:center}'
+  + '.login-pillar-text{min-width:0}'
+  + '.login-pillar-title{font-size:14px;line-height:22px;font-weight:500;color:var(--dsw-alias-label-primary)}'
+  + '.login-pillar-desc{font-size:13px;line-height:20px;color:var(--console-ink-secondary);margin-top:1px}'
+  + '.login-stage-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;line-height:20px;color:var(--console-ink-muted);padding-top:16px;border-top:.5px solid var(--dsw-alias-border-l2)}'
+  + '.login-stage-foot-host{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.login-stage-foot-host svg{width:13px;height:13px;flex:none}'
+  + '.login-main{display:flex;flex-direction:column;min-height:100vh;padding:24px clamp(20px,4vw,48px);background:var(--console-surface)}'
+  + '.login-topbar{display:flex;align-items:center;justify-content:flex-end;gap:12px;min-height:36px}'
+  + '.login-mobile-brand{display:none;align-items:center;gap:10px;min-width:0;margin-right:auto}'
+  + '.login-mobile-brand-name{font-size:15px;line-height:22px;font-weight:500;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+  + '.lang-switch{display:inline-flex;gap:2px;padding:4px;background:var(--dsw-alias-bg-module-platform);border-radius:var(--dsw-radius-md)}'
+  + '.lang-switch a{text-decoration:none;color:var(--console-ink-secondary);font-size:13px;line-height:20px;padding:2px 10px;border-radius:var(--dsw-radius-sm);transition:background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out),color var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
+  + '.lang-switch a.active{background:var(--dsw-alias-button-elevated-fill);color:var(--dsw-alias-label-primary);font-weight:500;box-shadow:0 0 0 .5px var(--dsw-alias-border-l2)}'
+  + '@media(hover:hover){.lang-switch a:hover:not(.active){color:var(--dsw-alias-label-primary)}}'
+  + '.login-panel{width:min(440px,100%);margin:auto;padding:16px 0 32px}'
+  + '.login-header{margin-bottom:24px}'
+  + '.login-status-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;line-height:18px;color:var(--console-ink-muted)}'
+  + '.portal-pill{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-module-platform);border:.5px solid var(--dsw-alias-border-l2);color:var(--console-ink-secondary);font-size:12px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums}'
+  + '.login-panel h1{font-size:24px;line-height:32px;font-weight:500;letter-spacing:-0.015em;margin:0 0 6px;color:var(--dsw-alias-label-primary)}'
+  + '.login-sub{margin:0;font-size:14px;line-height:22px;color:var(--console-ink-secondary)}'
+  + '.login-note{padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--console-ink-secondary)}'
+  + '.portal-rec{display:grid;gap:10px}'
+  + '.portal-rec-note{font-size:12px;line-height:18px;color:var(--console-ink-muted);margin:0}'
+  + '.button,button{display:inline-flex;align-items:center;justify-content:center;gap:8px;width:100%;height:42px;padding:0 16px;border-radius:var(--dsw-radius-md);border:0;font:inherit;font-size:14px;line-height:22px;font-weight:500;text-decoration:none;cursor:pointer;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);transition:background var(--ds-transition-duration-fast) var(--ds-ease-in-out),opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
+  + '@media(hover:hover){.button:hover,button:hover{background:var(--dsw-alias-button-primary-hover)}}'
+  + '.button:active,button:active{opacity:.9}'
+  + '.button:focus-visible,button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}'
+  + '.button.secondary,button.secondary{background:transparent;color:var(--dsw-alias-label-primary);font-weight:400;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3)}'
+  + '@media(hover:hover){.button.secondary:hover,button.secondary:hover{background:var(--dsw-alias-interactive-bg-hover)}}'
+  + '.button.secondary:active,button.secondary:active{background:var(--dsw-alias-interactive-bg-active);opacity:1}'
+  + '.button-label{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+  + '.button-sub{font-size:12px;line-height:18px;font-weight:400;opacity:.76;font-variant-numeric:tabular-nums;flex:none}'
+  + '.button.compact,button.compact{width:auto;height:30px;padding:0 12px;font-size:12px;line-height:18px;border-radius:var(--dsw-radius-sm);flex:none;white-space:nowrap}'
+  + '.portal-section{margin-top:22px;padding-top:18px;border-top:.5px solid var(--dsw-alias-border-l2)}'
+  + '.portal-section-title{font-size:12px;line-height:18px;font-weight:500;color:var(--console-ink-muted);margin:0 0 10px}'
+  + '.portal-list{display:grid;gap:8px}'
+  + '.portal-item{border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);background:var(--console-surface);padding:10px 12px}'
+  + '.portal-item-row{display:flex;align-items:center;gap:12px}'
+  + '.portal-os-tile{width:34px;height:34px;flex:none;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-module-platform);border:.5px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);display:grid;place-items:center}'
+  + '.portal-os-tile svg.os-logo{width:18px;height:18px}'
+  + '.portal-item-info{flex:1;min-width:0;display:grid;gap:1px}'
+  + '.portal-item-name{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}'
+  + '.portal-item-meta{font-size:12px;line-height:18px;color:var(--console-ink-muted);font-variant-numeric:tabular-nums}'
+  + '.portal-details{margin-top:8px;padding-top:8px;border-top:.5px solid var(--dsw-alias-border-l2)}'
+  + '.portal-details summary{cursor:pointer;font-size:12px;line-height:18px;color:var(--console-ink-muted);list-style:none;user-select:none}'
+  + '.portal-details summary::-webkit-details-marker{display:none}'
+  + '.portal-details[open] summary{margin-bottom:6px;color:var(--console-ink-secondary)}'
+  + '.portal-kv{display:grid;gap:4px;font-size:12px;line-height:18px;color:var(--console-ink-secondary)}'
+  + '.portal-code-row{display:flex;align-items:center;gap:8px;min-width:0}'
+  + '.portal-code{flex:1;min-width:0;padding:6px 8px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-module-platform);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;user-select:all}'
+  + '.portal-steps{margin:0 0 10px 18px;padding:0;display:grid;gap:4px;font-size:12px;line-height:18px;color:var(--console-ink-secondary)}'
+  + '.portal-warn{margin:8px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-warn-label)}'
+  + '@media(max-width:920px){.login{grid-template-columns:minmax(0,1fr)}.login-stage{display:none}.login-mobile-brand{display:flex}.login-panel{padding-top:24px}}'
+
+function page(lang: PageLanguage, title: string, body: string, host: string, options?: { mainClass?: string; scriptSrc?: string }): string {
+  const mainAttr = options?.mainClass ? ' class="' + escapeHtml(options.mainClass) + '"' : ''
+  const scriptTag = options?.scriptSrc ? '<script src="' + escapeHtml(options.scriptSrc) + '" defer></script>' : ''
   return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title><style>' + STYLE + '</style></head><body>'
-    + '<main>' + body + '</main>'
+    + '<main' + mainAttr + '>' + body + '</main>'
     + '<footer>' + LOCK + '<span>' + escapeHtml(host !== '' ? host : 'DSMatrix') + '</span></footer>'
+    + scriptTag
     + '</body></html>'
 }
 
@@ -201,4 +311,335 @@ export function messagePage(lang: PageLanguage, title: string, message: string, 
     '<div class="identity"><span class="tile tile-alert">' + ALERT + '</span></div>'
     + '<h1>' + escapeHtml(title) + '</h1><p class="lead">' + escapeHtml(message) + '</p>' + buttons,
     host)
+}
+
+export const DOWNLOAD_PORTAL_SCRIPT = `(function () {
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-9999px';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    document.body.removeChild(area);
+    return ok;
+  }
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return fallbackCopy(text); });
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+  document.addEventListener('click', function (event) {
+    var target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    var btn = target.closest('[data-copy]');
+    if (!btn) return;
+    var text = btn.getAttribute('data-copy') || '';
+    if (!text) return;
+    copyText(text).then(function (ok) {
+      if (!ok) return;
+      var original = btn.getAttribute('data-original-label') || btn.textContent || '';
+      if (!btn.getAttribute('data-original-label')) btn.setAttribute('data-original-label', original);
+      btn.textContent = btn.getAttribute('data-copied-label') || 'Copied';
+      var prev = Number(btn.getAttribute('data-reset-timer') || '0');
+      if (prev) window.clearTimeout(prev);
+      var timer = window.setTimeout(function () {
+        btn.textContent = original;
+        btn.removeAttribute('data-reset-timer');
+      }, 2000);
+      btn.setAttribute('data-reset-timer', String(timer));
+    });
+  });
+})();
+`
+
+export interface VisitorPlatform {
+  os: 'windows' | 'macos' | 'linux' | 'unknown'
+  arch?: 'arm64' | 'x64'
+}
+
+function headerText(value: string | string[] | undefined): string {
+  const first = Array.isArray(value) ? value[0] : value
+  return (first ?? '').trim().replace(/^"|"$/g, '').toLowerCase()
+}
+
+export function detectVisitorPlatform(headers: Record<string, string | string[] | undefined>): VisitorPlatform {
+  const chPlatform = headerText(headers['sec-ch-ua-platform'])
+  const chArch = headerText(headers['sec-ch-ua-arch'])
+  const ua = headerText(headers['user-agent'])
+  const isIosMobile = chPlatform === 'ios' || /\b(?:iphone|ipad|ipod)\b/.test(ua)
+  let os: VisitorPlatform['os'] = 'unknown'
+  if (isIosMobile) os = 'unknown'
+  else if (chPlatform.includes('windows') || ua.includes('windows')) os = 'windows'
+  else if (chPlatform.includes('macos') || ua.includes('macintosh') || ua.includes('mac os x')) os = 'macos'
+  else if (chPlatform.includes('linux') && !ua.includes('android')) os = 'linux'
+  else if (ua.includes('linux') && !ua.includes('android')) os = 'linux'
+
+  let arch: VisitorPlatform['arch']
+  if (chArch.includes('arm') || ua.includes('arm64') || ua.includes('aarch64') || ua.includes('win64; arm')) {
+    arch = 'arm64'
+  } else if (chArch.includes('x86') || chArch.includes('amd64') || ua.includes('x86_64') || ua.includes('win64') || ua.includes('x64') || ua.includes('amd64')) {
+    arch = 'x64'
+  }
+  return arch !== undefined ? { os, arch } : { os }
+}
+
+const PORTAL_PLATFORM_META: Record<ClientUpdatePlatform, { zh: string; en: string; format: string; os: 'windows' | 'macos' | 'linux' }> = {
+  'mac-arm64': { zh: 'macOS Apple Silicon', en: 'macOS Apple Silicon', format: '.dmg', os: 'macos' },
+  'mac-x64': { zh: 'macOS Intel', en: 'macOS Intel', format: '.dmg', os: 'macos' },
+  'win-x64': { zh: 'Windows x64', en: 'Windows x64', format: '.exe', os: 'windows' },
+  'win-arm64': { zh: 'Windows ARM64', en: 'Windows ARM64', format: '.exe', os: 'windows' },
+  'linux-deb-x64': { zh: 'Linux Debian/Ubuntu x64', en: 'Linux Debian/Ubuntu x64', format: '.deb', os: 'linux' },
+  'linux-deb-arm64': { zh: 'Linux Debian/Ubuntu ARM64', en: 'Linux Debian/Ubuntu ARM64', format: '.deb', os: 'linux' },
+  'linux-x64': { zh: 'Linux x64', en: 'Linux x64', format: '.AppImage', os: 'linux' },
+  'linux-arm64': { zh: 'Linux ARM64', en: 'Linux ARM64', format: '.AppImage', os: 'linux' },
+}
+
+export interface DownloadPortalAsset {
+  platform: ClientUpdatePlatform
+  filename: string
+  sha256: string
+  sizeBytes: number
+  downloadUrl: string
+}
+
+export interface DownloadPortalRelease {
+  version: string
+  publishedAt: number | null
+  assets: DownloadPortalAsset[]
+}
+
+export interface DownloadPortalPageOptions {
+  organization: string
+  branding?: EnterpriseBranding
+  lang: PageLanguage
+  host: string
+  serverOrigin: string
+  release?: DownloadPortalRelease
+  visitor: VisitorPlatform
+  showJoinAddress: boolean
+  joinAddress?: string
+}
+
+function formatPortalMb(bytes: number): string {
+  return (Math.max(0, bytes) / 1024 / 1024).toFixed(1) + ' MB'
+}
+
+function pickRecommendedAssets(assets: readonly DownloadPortalAsset[], visitor: VisitorPlatform): DownloadPortalAsset[] {
+  if (visitor.os === 'unknown') return []
+  const byPlatform = new Map(assets.map(item => [item.platform, item]))
+  const pick = (keys: readonly ClientUpdatePlatform[]): DownloadPortalAsset[] =>
+    keys.map(key => byPlatform.get(key)).filter((item): item is DownloadPortalAsset => item !== undefined)
+  if (visitor.os === 'windows') {
+    if (visitor.arch === 'arm64') {
+      const arm = pick(['win-arm64'])
+      if (arm.length > 0) return arm
+    }
+    const x64 = pick(['win-x64'])
+    return x64.length > 0 ? x64 : pick(['win-arm64'])
+  }
+  if (visitor.os === 'macos') {
+    return pick(['mac-arm64', 'mac-x64'])
+  }
+  if (visitor.arch === 'arm64') {
+    const arm = pick(['linux-deb-arm64', 'linux-arm64'])
+    if (arm.length > 0) return arm
+  }
+  const x64 = pick(['linux-deb-x64', 'linux-x64'])
+  return x64.length > 0 ? x64 : pick(['linux-deb-arm64', 'linux-arm64'])
+}
+
+function renderStageBrandMark(branding?: EnterpriseBranding): string {
+  const safeLogo = branding?.logoSvg ? logoToSafeImageUrl(branding.logoSvg) : null
+  if (safeLogo !== null) {
+    return '<span class="brand-tile" aria-hidden="true"><img src="' + escapeHtml(safeLogo) + '" alt=""></span>'
+  }
+  return '<span class="brand-tile" aria-hidden="true"><svg viewBox="0 0 50 50"><path fill="currentColor" d="' + BRAND_MARK_PATH + '"/></svg></span>'
+}
+
+function isPlainIntranetHttp(origin: string): boolean {
+  try {
+    const parsed = new URL(origin)
+    return parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+export function downloadPortalPage(options: DownloadPortalPageOptions): string {
+  const zh = options.lang === 'zh'
+  const t = (chinese: string, english: string): string => zh ? chinese : english
+  const appName = options.branding?.appName?.trim() || 'DSMatrix'
+  const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
+  const heading = t('下载 ' + appName, 'Download ' + appName)
+  const release = options.release
+  const assets = release?.assets ?? []
+  const hostLabel = options.host !== '' ? options.host : 'DSMatrix'
+
+  const pubDateText = release?.publishedAt
+    ? new Date(release.publishedAt).toISOString().slice(0, 10)
+    : undefined
+
+  const brandMark = renderStageBrandMark(options.branding)
+  const pillars = [
+    [PILLAR_LAYERS, t('场景包与能力分发', 'Profiles & distribution'), t('统一管控模型路由、插件市场、Skill 与 MCP 接入', 'Centralized models, plugins, skills, and MCP access')],
+    [PILLAR_FOLDER, t('企业知识库协同', 'Enterprise knowledge'), t('目录级权限管理、安全预览与客户端自动同步', 'Folder-level permissions, safe preview, and auto-sync')],
+    [PILLAR_SHIELD, t('安全管控与审计', 'Security & audit'), t('服务端密钥托管、工具策略围栏与防篡改日志', 'Server-side keys, tool guardrails, and tamper-evident audit')],
+  ].map(([iconSvg, title, desc]) =>
+    '<li class="login-pillar">'
+    + '<span class="login-pillar-icon">' + iconSvg + '</span>'
+    + '<div class="login-pillar-text">'
+    + '<div class="login-pillar-title">' + escapeHtml(title ?? '') + '</div>'
+    + '<div class="login-pillar-desc">' + escapeHtml(desc ?? '') + '</div>'
+    + '</div></li>').join('')
+
+  const stage = '<aside class="login-stage">'
+    + '<div class="login-brand">'
+    + brandMark
+    + '<span class="login-brand-name">' + escapeHtml(appName) + '</span>'
+    + '<span class="login-brand-pill">' + escapeHtml(t('客户端下载', 'Download')) + '</span>'
+    + '</div>'
+    + '<div class="login-stage-body">'
+    + '<div class="login-stage-title">' + escapeHtml(orgName) + '</div>'
+    + '<p class="login-stage-desc">' + escapeHtml(t('企业级 AI 智能体与私有化管理平台', 'Enterprise AI agent workspace & self-hosted platform')) + '</p>'
+    + '<ul class="login-pillars">' + pillars + '</ul>'
+    + '</div>'
+    + '<div class="login-stage-foot">'
+    + '<span class="login-stage-foot-host">' + LOCK + '<span>' + escapeHtml(hostLabel) + '</span></span>'
+    + '<span>Apache-2.0</span>'
+    + '</div>'
+    + '</aside>'
+
+  const langSwitch = '<nav class="lang-switch" aria-label="' + escapeHtml(t('语言', 'Language')) + '">'
+    + '<a href="/download?lang=zh"' + (zh ? ' class="active" aria-current="true"' : '') + '>中文</a>'
+    + '<a href="/download?lang=en"' + (!zh ? ' class="active" aria-current="true"' : '') + '>EN</a>'
+    + '</nav>'
+
+  const statusRow = release && assets.length > 0
+    ? '<div class="login-status-row">'
+      + '<span class="portal-pill">v' + escapeHtml(release.version) + '</span>'
+      + (pubDateText ? '<span>' + escapeHtml(t('发布于 ' + pubDateText, 'Released ' + pubDateText)) + '</span>' : '')
+      + '</div>'
+    : ''
+
+  let panelBody: string
+  if (!release || assets.length === 0) {
+    panelBody = '<div class="login-note">'
+      + escapeHtml(t('暂无可下载的安装包，请联系 IT 管理员', 'No installers are currently published. Contact your IT administrator.'))
+      + '</div>'
+  } else {
+    const recommended = pickRecommendedAssets(assets, options.visitor)
+    let recSection = ''
+    if (recommended.length > 0) {
+      const bothMac = options.visitor.os === 'macos' && recommended.length > 1
+      const recButtons = recommended.map((asset, index) => {
+        const meta = PORTAL_PLATFORM_META[asset.platform]
+        const baseLabel = zh ? meta.zh : meta.en
+        const tag = bothMac && asset.platform === 'mac-arm64'
+          ? t('（M 系列，推荐）', ' (M-series, Recommended)')
+          : ''
+        const secondary = bothMac && index > 0 ? ' secondary' : ''
+        return '<a class="button' + secondary + '" data-os-logo="' + meta.os + '" href="' + escapeHtml(asset.downloadUrl) + '">'
+          + osLogoSvg(meta.os)
+          + '<span class="button-label">' + escapeHtml(t('下载 ' + baseLabel + tag, 'Download ' + baseLabel + tag)) + '</span>'
+          + '<span class="button-sub">' + escapeHtml(formatPortalMb(asset.sizeBytes)) + '</span>'
+          + '</a>'
+      }).join('')
+      const recNote = bothMac
+        ? '<p class="portal-rec-note">' + escapeHtml(t('检测到 macOS，请按芯片类型选择（Apple 菜单 → 关于本机 查看）', 'macOS detected. Choose the build matching your Mac chip (Apple menu → About This Mac).')) + '</p>'
+        : ''
+      recSection = '<div class="portal-rec">' + recNote + recButtons + '</div>'
+    } else if (options.visitor.os !== 'unknown') {
+      recSection = '<div class="login-note">'
+        + escapeHtml(t('暂未提供当前系统的安装包，请从下方选择其他版本或联系 IT 管理员', 'No installer is available for your detected OS. Choose another platform below or contact your IT administrator.'))
+        + '</div>'
+    }
+
+    const listItems = assets.map((asset) => {
+      const meta = PORTAL_PLATFORM_META[asset.platform]
+      const label = zh ? meta.zh : meta.en
+      return '<div class="portal-item">'
+        + '<div class="portal-item-row">'
+        + '<span class="portal-os-tile" data-os-logo="' + meta.os + '">' + osLogoSvg(meta.os) + '</span>'
+        + '<div class="portal-item-info">'
+        + '<div class="portal-item-name">' + escapeHtml(label) + '</div>'
+        + '<div class="portal-item-meta">' + escapeHtml(meta.format + ' · ' + formatPortalMb(asset.sizeBytes)) + '</div>'
+        + '</div>'
+        + '<a class="button secondary compact" href="' + escapeHtml(asset.downloadUrl) + '">' + escapeHtml(t('下载', 'Download')) + '</a>'
+        + '</div>'
+        + '<details class="portal-details">'
+        + '<summary>' + escapeHtml(t('文件名与 SHA-256 校验值', 'Filename & SHA-256 checksum')) + '</summary>'
+        + '<div class="portal-kv">'
+        + '<div>' + escapeHtml(asset.filename) + '</div>'
+        + '<div class="portal-code-row">'
+        + '<code class="portal-code">' + escapeHtml(asset.sha256) + '</code>'
+        + '<button type="button" class="secondary compact" data-copy="' + escapeHtml(asset.sha256) + '" data-copied-label="' + escapeHtml(t('已复制', 'Copied')) + '">' + escapeHtml(t('复制', 'Copy')) + '</button>'
+        + '</div>'
+        + '</div>'
+        + '</details>'
+        + '</div>'
+    }).join('')
+
+    const allSection = '<section class="portal-section">'
+      + '<div class="portal-section-title">' + escapeHtml(t('全部可用平台', 'All available platforms')) + '</div>'
+      + '<div class="portal-list">' + listItems + '</div>'
+      + '</section>'
+
+    const httpHint = isPlainIntranetHttp(options.serverOrigin)
+      ? '<p class="portal-warn">' + escapeHtml(t('当前通过内网 HTTP 访问，建议通过企业 IM 或邮件核对校验码', 'Loaded over intranet HTTP. Verify the check code via company IM or email if needed.')) + '</p>'
+      : ''
+
+    const joinSection = options.showJoinAddress && options.joinAddress
+      ? '<section class="portal-section">'
+        + '<div class="portal-section-title">' + escapeHtml(t('首次安装后接入组织（覆盖升级无需重新加入）', 'Connect after first install (upgrades keep existing sign-in)')) + '</div>'
+        + '<ol class="portal-steps">'
+        + '<li>' + escapeHtml(t('安装并打开 ' + appName, 'Install and open ' + appName)) + '</li>'
+        + '<li>' + escapeHtml(t('在欢迎页点击「加入组织」，粘贴下方加入地址并使用公司账号登录', 'Click Join Organisation on the welcome screen, paste the address below, and sign in')) + '</li>'
+        + '</ol>'
+        + '<div class="portal-code-row">'
+        + '<code class="portal-code">' + escapeHtml(options.joinAddress) + '</code>'
+        + '<button type="button" class="secondary compact" data-copy="' + escapeHtml(options.joinAddress) + '" data-copied-label="' + escapeHtml(t('已复制', 'Copied')) + '">' + escapeHtml(t('复制', 'Copy')) + '</button>'
+        + '</div>'
+        + httpHint
+        + '</section>'
+      : ''
+
+    panelBody = recSection + allSection + joinSection
+  }
+
+  const subline = release && assets.length > 0
+    ? t('无需登录，直接下载当前组织发布的客户端安装包', 'Download the organisation’s published desktop installer directly')
+    : orgName
+
+  const customFavicon = options.branding?.logoSvg ? logoToSafeImageUrl(options.branding.logoSvg) : null
+  const faviconLink = customFavicon !== null
+    ? '<link rel="icon" href="' + escapeHtml(customFavicon) + '">'
+    : '<link rel="icon" href="/console/logo.svg" type="image/svg+xml">'
+
+  return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>' + faviconLink + '<style>' + PORTAL_STYLE + '</style></head><body>'
+    + '<main class="login">'
+    + stage
+    + '<section class="login-main">'
+    + '<div class="login-topbar">'
+    + '<div class="login-mobile-brand">' + brandMark + '<span class="login-mobile-brand-name">' + escapeHtml(orgName) + '</span></div>'
+    + langSwitch
+    + '</div>'
+    + '<div class="login-panel">'
+    + '<div class="login-header">'
+    + statusRow
+    + '<h1>' + escapeHtml(heading) + '</h1>'
+    + '<p class="login-sub">' + escapeHtml(subline) + '</p>'
+    + '</div>'
+    + panelBody
+    + '</div>'
+    + '</section>'
+    + '</main>'
+    + '<script src="/download/portal.js" defer></script>'
+    + '</body></html>'
 }

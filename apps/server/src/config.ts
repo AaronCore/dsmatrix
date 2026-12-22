@@ -126,6 +126,12 @@ export interface ServerConfig {
   clientReleasesDir: string
   /** Maximum uploaded desktop client installer size in bytes. */
   clientReleaseMaxBytes: number
+  /** Default maximum concurrent installer downloads across portal and auto-update (0 = unlimited). */
+  clientDownloadMaxConcurrent: number
+  /** Default per-connection installer download rate limit in MB/s (0 = unlimited). */
+  clientDownloadRateLimitMbPerSec: number
+  /** Default aggregate installer download rate limit in MB/s (0 = unlimited). */
+  clientDownloadTotalRateLimitMbPerSec: number
   /** Directory holding content-addressed enterprise knowledge base blobs. */
   knowledgeDir: string
   /** Maximum single knowledge base file size in bytes. */
@@ -328,6 +334,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     runtimePackMaxBytes: Math.min(1024, Math.max(10, days(env['DSMATRIX_RUNTIME_PACK_MAX_MB'], 512) || 512)) * 1024 * 1024,
     clientReleasesDir: env['DSMATRIX_CLIENT_RELEASES_DIR']?.trim() || defaultClientReleasesDir,
     clientReleaseMaxBytes: Math.min(2048, Math.max(10, days(env['DSMATRIX_CLIENT_RELEASE_MAX_MB'], 512) || 512)) * 1024 * 1024,
+    clientDownloadMaxConcurrent: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT'], 16, 0, 1000, 'DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT'),
+    clientDownloadRateLimitMbPerSec: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS'], 0, 0, 10_000, 'DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS'),
+    clientDownloadTotalRateLimitMbPerSec: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS'], 0, 0, 10_000, 'DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS'),
     knowledgeDir: env['DSMATRIX_KNOWLEDGE_DIR']?.trim() || defaultKnowledgeDir,
     knowledgeMaxFileBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_FILE_MB'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_FILE_MB') * 1024 * 1024,
     knowledgeDefaultQuotaBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB'], 10, 1, 10_000, 'DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB') * 1024 * 1024 * 1024,

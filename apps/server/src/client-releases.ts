@@ -593,7 +593,62 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
     }
   }
 
-  async function resolveDownload(rawSha256: string): Promise<{
+  async function publishedRelease(): Promise<HostedClientRelease | undefined> {
+    const release = await db.get<{
+      version: string
+      notes: string
+      status: 'draft' | 'published' | 'archived'
+      published_at: number | null
+      created_by: string | null
+      created_at: number
+      updated_at: number
+    }>(
+      "SELECT version, notes, status, published_at, created_by, created_at, updated_at FROM client_releases WHERE tenant_id = $1 AND status = 'published'",
+      [tenantId],
+    )
+    if (release === undefined) return undefined
+    const rows = await db.all<{
+      version: string
+      platform: ClientUpdatePlatform
+      filename: string
+      sha256: string
+      size_bytes: number
+      uploaded_by: string | null
+      uploaded_at: number
+    }>(
+      'SELECT version, platform, filename, sha256, size_bytes, uploaded_by, uploaded_at FROM client_release_assets WHERE tenant_id = $1 AND version = $2 ORDER BY platform',
+      [tenantId, release.version],
+    )
+    const assets: HostedClientAsset[] = []
+    for (const row of rows) {
+      const filePresent = await access(diskPathFor(row.sha256)).then(() => true, () => false)
+      if (!filePresent) continue
+      assets.push({
+        version: row.version,
+        platform: row.platform,
+        filename: row.filename,
+        sha256: row.sha256,
+        sizeBytes: Number(row.size_bytes),
+        uploadedBy: row.uploaded_by,
+        uploadedAt: Number(row.uploaded_at),
+        downloadUrl: downloadUrlFor(row.sha256, row.filename),
+        filePresent: true,
+      })
+    }
+    if (assets.length === 0) return undefined
+    return {
+      version: release.version,
+      notes: release.notes ?? '',
+      status: release.status,
+      publishedAt: release.published_at === null ? null : Number(release.published_at),
+      createdBy: release.created_by,
+      createdAt: Number(release.created_at),
+      updatedAt: Number(release.updated_at),
+      assets,
+    }
+  }
+
+  async function resolveDownload(rawSha256: string, options?: { publishedOnly?: boolean }): Promise<{
     sha256: string
     filename: string
     sizeBytes: number
@@ -602,10 +657,19 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
   } | undefined> {
     if (!/^[0-9a-f]{64}$/i.test(rawSha256)) return undefined
     const sha256 = rawSha256.toLowerCase()
-    const row = await db.get<{ platform: ClientUpdatePlatform; filename: string; size_bytes: number }>(
-      'SELECT platform, filename, size_bytes FROM client_release_assets WHERE tenant_id = $1 AND sha256 = $2 LIMIT 1',
-      [tenantId, sha256],
-    )
+    const row = options?.publishedOnly === true
+      ? await db.get<{ platform: ClientUpdatePlatform; filename: string; size_bytes: number }>(
+        `SELECT a.platform, a.filename, a.size_bytes
+         FROM client_release_assets a
+         JOIN client_releases r ON r.tenant_id = a.tenant_id AND r.version = a.version
+         WHERE a.tenant_id = $1 AND a.sha256 = $2 AND r.status = 'published'
+         LIMIT 1`,
+        [tenantId, sha256],
+      )
+      : await db.get<{ platform: ClientUpdatePlatform; filename: string; size_bytes: number }>(
+        'SELECT platform, filename, size_bytes FROM client_release_assets WHERE tenant_id = $1 AND sha256 = $2 LIMIT 1',
+        [tenantId, sha256],
+      )
     if (row === undefined) return undefined
     const meta = CLIENT_PLATFORM_META[row.platform]
     return {
@@ -613,6 +677,30 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
       filename: row.filename,
       sizeBytes: Number(row.size_bytes),
       filePath: diskPathFor(sha256),
+      contentType: meta?.contentType ?? 'application/octet-stream',
+    }
+  }
+
+  async function resolveAssetByVersionPlatform(rawVersion: unknown, rawPlatform: unknown): Promise<{
+    sha256: string
+    filename: string
+    sizeBytes: number
+    filePath: string
+    contentType: string
+  } | undefined> {
+    const version = normalizeClientVersion(rawVersion)
+    if (!isClientUpdatePlatform(rawPlatform)) throw new HttpError(400, 'invalid_client_platform')
+    const row = await db.get<{ platform: ClientUpdatePlatform; filename: string; sha256: string; size_bytes: number }>(
+      'SELECT platform, filename, sha256, size_bytes FROM client_release_assets WHERE tenant_id = $1 AND version = $2 AND platform = $3 LIMIT 1',
+      [tenantId, version, rawPlatform],
+    )
+    if (row === undefined) return undefined
+    const meta = CLIENT_PLATFORM_META[row.platform]
+    return {
+      sha256: row.sha256,
+      filename: row.filename,
+      sizeBytes: Number(row.size_bytes),
+      filePath: diskPathFor(row.sha256),
       contentType: meta?.contentType ?? 'application/octet-stream',
     }
   }
@@ -626,8 +714,10 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
     deleteAsset,
     deleteRelease,
     publishedVersion,
+    publishedRelease,
     publishedFeed,
     resolveDownload,
+    resolveAssetByVersionPlatform,
   }
 }
 

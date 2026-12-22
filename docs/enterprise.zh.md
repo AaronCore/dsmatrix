@@ -251,6 +251,29 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 - **插件市场、Skill 库**：见下面「插件市场与 Skill 库」。
 - **知识库**：管理知识空间与文档、目录及单文件授权、空间配额与自动过期留存期、员工共享审核，以及 `DSMATRIX_KNOWLEDGE_DIR` 挂载卷余量监控。
 - **设备与接入 → 员工接入**：获取自助加入地址、配置个人模式策略并下载 `enrollment.json`（仅含服务地址和组织公钥，不含密钥，可以放心分发）。
+- **设备与接入 → 客户端更新 → 客户端下载门户**：默认关闭；用于首次冷安装分发或处理无法自动更新的手动覆盖升级。开启后员工可免登录访问 `<DSMATRIX_PUBLIC_URL>/download`（或固定平台别名 `/download/latest/<platform>`），页面仅展示当前已发布版本且磁盘存在的文件，并支持按系统识别推荐下载、一键复制 SHA-256 与加入地址、HTTP `Range` 断点续传。未发布的草稿包和历史归档包仅允许控制台管理员鉴权下载。
+
+下载并发与限速配置（同时作用于下载门户与应用内自动更新）：
+- 控制台实时热调整：在「客户端下载门户 → 下载并发与限速」中修改最大并发下载数、单连接限速（MB/s）与总带宽上限（MB/s），无需重启服务；设为 `0` 表示不限制，留空跟随环境变量默认值。
+- 环境变量默认值：`DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT`（默认 `16`）、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS`（默认 `0`）、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS`（默认 `0`）。
+- 反向代理缓存分流（中大规模内网推荐）：安装包下载响应已带 `Cache-Control: public, max-age=31536000, immutable` 与 `ETag`，前置 Nginx 可开启磁盘缓存与内核态限速，避免大文件流量穿透服务端进程：
+
+```nginx
+proxy_cache_path /var/cache/nginx/dsmatrix_installers levels=1:2 keys_zone=dsmatrix_dl:10m max_size=10g inactive=30d use_temp_path=off;
+
+location /v1/client-updates/files/ {
+  proxy_pass http://127.0.0.1:8080;
+  proxy_http_version 1.1;
+  slice 1m;
+  proxy_cache dsmatrix_dl;
+  proxy_cache_key "$uri$is_args$args$slice_range";
+  proxy_set_header Range $slice_range;
+  proxy_cache_valid 200 206 30d;
+  limit_rate 10m;
+}
+```
+
+若 Nginx 未编译 `ngx_http_slice_module`，则须仅缓存 `200` 响应并让 `Range` 请求绕过缓存（`proxy_cache_valid 200 30d;`、`proxy_cache_key "$uri";`、`proxy_no_cache $http_range;`、`proxy_cache_bypass $http_range;`），避免局部 `206` 片段污染整包缓存键。
 
 角色：默认单管理员模式下，**管理员**（`admin`）可修改所有配置，**审计员**（`auditor`）只读；开启可选的**三员分立**治理模式后，按**系统管理员**（`sysadmin`）、**安全保密管理员**（`secadmin`）与**安全审计员**（`auditor`）职责分离，审计日志仅对安全审计员开放；此外支持仅访问知识库模块的受限**空间管理员**（见下文「知识库外挂盘 / NAS 部署与三员分立治理」）。
 
