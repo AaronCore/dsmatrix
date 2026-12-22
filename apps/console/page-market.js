@@ -3,7 +3,7 @@ import { lang, t, tf } from './i18n.js'
 import { api, apiBinary } from './api.js'
 import { loc } from './localized.js'
 import { full } from './format.js'
-import { badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, select, setFieldError, tabs, timeCell, toast } from './ui.js'
+import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, select, setFieldError, switchControl, tabs, timeCell, toast } from './ui.js'
 
 /** The community index this client offers to personal users. */
 const COMMUNITY_INDEX = 'https://dsh-market-pro.com/index.json'
@@ -61,10 +61,13 @@ export async function render(ctx, section = 'approved') {
     }
   }
 
-  const feature = (plugin, node) => busy(node, async () => {
-    await api('PATCH', '/admin/api/market/plugins/' + encodeURIComponent(plugin.name), { featured: !plugin.featured })
-    toast(plugin.featured ? t('已取消推荐') : t('已设为推荐'))
-    ctx.refresh()
+  const feature = (plugin, node, setChecked) => busy(node, async () => {
+    const next = !plugin.featured
+    await api('PATCH', '/admin/api/market/plugins/' + encodeURIComponent(plugin.name), { featured: next })
+    plugin.featured = next
+    setChecked?.(next)
+    toast(next ? t('已设为推荐') : t('已取消推荐'))
+    await ctx.refresh()
   })
   const confirmCascadeRemove = (label, isHosted, referencing) => {
     const names = referencing.map(profile => profile.name).join('、')
@@ -166,8 +169,14 @@ export async function render(ctx, section = 'approved') {
             ...externalDeps.length > 0 ? [{ label: t('外部依赖'), value: h('span', { class: 'mono' }, externalDeps.join(', ')), wide: true }] : [],
           ],
           actions: writable ? [
-            h('span', { title: plugin.featured ? t('取消后恢复默认排序，员工仍可自行安装') : t('置顶显示在员工发现页的「公司精选插件」中') },
-              button(plugin.featured ? t('取消推荐') : t('推荐'), { kind: 'small ghost', onclick: (event) => feature(plugin, event.currentTarget) })),
+            h('div', { class: 'switch-inline' },
+              h('span', { class: 'switch-state' }, t('推荐')),
+              switchControl({
+                checked: plugin.featured,
+                label: tf('推荐插件 {name}', { name: loc(plugin.title) || plugin.name }),
+                tooltip: plugin.featured ? t('取消后恢复默认排序，员工仍可自行安装') : t('置顶显示在员工发现页的「公司精选插件」中'),
+                onchange: (_next, event, setChecked) => feature(plugin, event.currentTarget, setChecked),
+              })),
             button(isHosted ? t('更新版本') : t('编辑版本'), { kind: 'small ghost', onclick: () => changeVersion(plugin) }),
             button(t('下架'), { kind: 'small ghost', onclick: (event) => remove(plugin, event.currentTarget) }),
           ].filter(Boolean) : [],
@@ -375,13 +384,14 @@ function renderSettingsPanel(ctx, market, writable) {
             } })),
           h('div', { class: 'field' },
             h('div', { class: 'label' }, t('备用镜像源（按顺序回退）')),
-            h('label', { class: 'check' },
+            h('label', { class: 'check' + (draft.restrictFallback ? ' on' : '') },
               h('input', {
                 type: 'checkbox',
                 checked: draft.restrictFallback,
                 disabled: !writable,
                 onchange: (event) => {
                   draft.restrictFallback = event.target.checked
+                  event.target.closest('.check')?.classList.toggle('on', draft.restrictFallback)
                   if (!draft.restrictFallback) draft.fallbackRegistries = []
                   syncDirty()
                   draw()
@@ -394,7 +404,8 @@ function renderSettingsPanel(ctx, market, writable) {
                     ? h('p', { class: 'faint' }, t('当前未配置备用源（纯内网推荐保持为空，避免客户端回退访问公网镜像）'))
                     : draft.fallbackRegistries.map(url => h('span', { class: 'chip' }, url, writable && h('button', {
                         type: 'button',
-                        title: tf('移除 {name}', { name: url }),
+                        'aria-label': tf('移除 {name}', { name: url }),
+                        'data-tooltip': tf('移除 {name}', { name: url }),
                         onclick: () => {
                           draft.fallbackRegistries = draft.fallbackRegistries.filter(item => item !== url)
                           syncDirty()
@@ -499,7 +510,7 @@ function uploadPackageDialog(ctx, market, existingPlugin) {
             field(t('显示名称（可选）'), titleInput),
             field(t('审核备注（可选）'), noteInput)),
           field(t('介绍（可选）'), descInput),
-          h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.featured, onchange: (event) => { draft.featured = event.target.checked } }), t('设为推荐插件，置顶显示在发现页')),
+          checkboxCard({ checked: draft.featured, title: t('设为推荐插件，置顶显示在发现页'), onchange: (checked) => { draft.featured = checked } }),
         ],
         actions: [button(t('取消'), { onclick: () => close() }), save],
       }
@@ -626,7 +637,7 @@ function approveDialog(ctx, { sourceId, entry, version }) {
             h('dt', {}, t('安装来源')), h('dd', {}, picked?.source.type === 'git' ? h('span', { class: 'mono' }, picked.source.url + ' @ ' + picked.source.commit.slice(0, 12)) : sourceText(picked)),
             picked?.engines.dsh && [h('dt', {}, t('最低 DSH 版本')), h('dd', { class: 'num' }, picked.engines.dsh)]),
           field(t('审核备注'), h('textarea', { rows: '3', placeholder: t('例如：已审核源码，不访问外网，仅限内部使用'), oninput: (event) => { draft.note = event.target.value } }), t('仅记入审计日志，员工不可见')),
-          h('label', { class: 'check' }, h('input', { type: 'checkbox', onchange: (event) => { draft.featured = event.target.checked } }), t('设为推荐插件，置顶显示在发现页')),
+          checkboxCard({ checked: false, title: t('设为推荐插件，置顶显示在发现页'), onchange: (checked) => { draft.featured = checked } }),
         ],
         actions: [button(t('取消'), { onclick: () => close() }), save],
       }
@@ -697,7 +708,7 @@ function manualDialog(ctx, plugin) {
         h('div', { class: 'field-row' },
           field(t('介绍'), h('textarea', { rows: '2', value: draft.description, oninput: (event) => { draft.description = event.target.value } })),
           field(t('审核备注'), h('textarea', { rows: '2', value: draft.note, oninput: (event) => { draft.note = event.target.value } }))),
-        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.featured, onchange: (event) => { draft.featured = event.target.checked } }), t('设为推荐插件，置顶显示在发现页')),
+        checkboxCard({ checked: draft.featured, title: t('设为推荐插件，置顶显示在发现页'), onchange: (checked) => { draft.featured = checked } }),
       ].filter(Boolean))
       draw()
       return { body: host, actions: [button(t('取消'), { onclick: () => close() }), save] }

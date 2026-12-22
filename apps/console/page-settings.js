@@ -1,6 +1,6 @@
 import { lang, t, tf } from './i18n.js'
 import { api } from './api.js'
-import { badge, busy, button, callout, confirmAction, copyButton, h, icon, openDialog, pageHead, panel, select, setFieldError, tabs, toast } from './ui.js'
+import { badge, busy, button, callout, confirmAction, copyButton, h, icon, openDialog, pageHead, panel, select, setFieldError, settingRow, switchControl, tabs, toast } from './ui.js'
 
 const PLATFORMS = {
   macos: {
@@ -59,15 +59,16 @@ export async function renderDistribution(ctx) {
     if (query.get('mode') === 'self') query.delete('mode')
     return '#/distribution' + (query.toString() ? '?' + query.toString() : '')
   }
-  const setOrgPersonal = (allowPersonal, node) => busy(node, async () => {
+  const setOrgPersonal = (allowPersonal, node, setChecked) => busy(node, async () => {
     const updated = await api('PATCH', '/admin/api/organization', { allowPersonal })
     ctx.me.organization.allowPersonal = updated.allowPersonal
     ctx.me.organization.revision = updated.revision
+    setChecked?.(updated.allowPersonal !== false)
     toast(allowPersonal ? t('已允许员工切换至个人模式') : t('已禁止切换个人模式，在线设备将自动同步'))
-    ctx.refresh()
+    await ctx.refresh()
   })
   let savingSecurity = false
-  const updateOrgSecurity = async (patch, node, message) => {
+  const updateOrgSecurity = async (patch, node, message, onCommitted) => {
     if (savingSecurity) return
     savingSecurity = true
     try {
@@ -77,9 +78,11 @@ export async function renderDistribution(ctx) {
         ctx.me.organization.deviceLimitPolicy = updated.deviceLimitPolicy
         ctx.me.organization.idleTimeoutEnabled = updated.idleTimeoutEnabled
         ctx.me.organization.idleTimeoutMinutes = updated.idleTimeoutMinutes
+        ctx.me.organization.kbSpaceManagerCrossDept = updated.kbSpaceManagerCrossDept
         ctx.me.organization.revision = updated.revision
+        onCommitted?.(updated)
         toast(message)
-        ctx.refresh()
+        await ctx.refresh()
       })
     } finally {
       savingSecurity = false
@@ -144,14 +147,17 @@ export async function renderDistribution(ctx) {
       title: t('个人模式策略'),
       description: t('决定已接入设备是否允许员工切换回个人模式。个人模式下将使用个人密钥，不受企业策略与额度管控'),
       body: [
-        h('div', { class: 'filters' },
-          h('div', { class: 'segmented small', role: 'group', 'aria-label': t('个人模式权限') },
-            writable
-              ? [
-                  button(t('允许切换个人模式'), { kind: orgAllowPersonal ? 'active' : '', onclick: (event) => !orgAllowPersonal && setOrgPersonal(true, event.currentTarget) }),
-                  button(t('禁止切换个人模式'), { kind: !orgAllowPersonal ? 'active' : '', onclick: (event) => orgAllowPersonal && setOrgPersonal(false, event.currentTarget) }),
-                ]
-              : [h('span', { class: 'muted' }, orgAllowPersonal ? t('允许切换个人模式') : t('禁止切换个人模式'))])),
+        settingRow({
+          title: t('允许员工切换回个人模式'),
+          description: t('关闭后在线设备将自动同步并锁定为企业模式'),
+          controlText: orgAllowPersonal ? t('已允许') : t('已禁止'),
+          control: switchControl({
+            checked: orgAllowPersonal,
+            disabled: !writable,
+            label: t('允许员工切换回个人模式'),
+            onchange: (next, event, setChecked) => setOrgPersonal(next, event.currentTarget, setChecked),
+          }),
+        }),
         callout(orgAllowPersonal ? 'info' : 'warn', orgAllowPersonal
           ? t('当前允许切换个人模式。如需公司设备全程受企业策略管控，请设为禁止，或通过 MDM 部署锁定配置。自助加入的员工仍可在客户端主动退出组织')
           : t('已禁止切换个人模式，在线设备将自动同步生效')),
@@ -264,13 +270,17 @@ export async function renderDistribution(ctx) {
       title: t('静默超时退出'),
       description: t('成员持续无操作、锁屏且无模型或 MCP 调用达到设定时长后，自动失效登录会话并要求重新登录'),
       body: [
-        writable
-          ? h('div', { class: 'filters' },
-            h('div', { class: 'segmented small', role: 'group', 'aria-label': t('静默超时开关') }, [
-              button(t('关闭（保持在线）'), { kind: !idleEnabled ? 'active' : '', pressed: !idleEnabled, onclick: (event) => idleEnabled && updateOrgSecurity({ idleTimeoutEnabled: false }, event.currentTarget, t('已关闭静默超时退出')) }),
-              button(t('开启静默超时'), { kind: idleEnabled ? 'active' : '', pressed: idleEnabled, onclick: (event) => !idleEnabled && updateOrgSecurity({ idleTimeoutEnabled: true }, event.currentTarget, t('已开启静默超时退出')) }),
-            ]))
-          : h('p', { class: 'muted' }, idleEnabled ? t('已开启静默超时') : t('关闭（保持在线）')),
+        settingRow({
+          title: t('开启静默超时退出'),
+          description: t('达到设定静默时长后自动失效会话，后台轮询不会续期'),
+          controlText: idleEnabled ? t('已开启') : t('已关闭'),
+          control: switchControl({
+            checked: idleEnabled,
+            disabled: !writable,
+            label: t('开启静默超时退出'),
+            onchange: (next, event, setChecked) => updateOrgSecurity({ idleTimeoutEnabled: next }, event.currentTarget, next ? t('已开启静默超时退出') : t('已关闭静默超时退出'), (updated) => setChecked(updated.idleTimeoutEnabled === true)),
+          }),
+        }),
         idleEnabled && h('div', { class: 'field' },
           h('div', { class: 'label' }, t('静默超时时长（分钟）')),
           writable
@@ -345,22 +355,17 @@ export async function renderDistribution(ctx) {
         title: t('知识库委派治理策略'),
         description: t('控制获委派的知识库空间管理员权限边界，以及获授权成员可自助创建的空间数量上限'),
         body: [
-          h('div', { class: 'field' },
-            h('div', { class: 'label' }, t('空间管理员跨部门授权')),
-            writable
-              ? h('div', { class: 'segmented small', role: 'group', 'aria-label': t('空间管理员跨部门授权') }, [
-                button(t('仅限本部门及子部门'), {
-                  kind: !crossDeptAllowed ? 'active' : '',
-                  pressed: !crossDeptAllowed,
-                  onclick: (event) => crossDeptAllowed && updateOrgSecurity({ kbSpaceManagerCrossDept: false }, event.currentTarget, t('已限制空间管理员仅可授权本部门及子部门')),
-                }),
-                button(t('允许跨部门授权'), {
-                  kind: crossDeptAllowed ? 'active' : '',
-                  pressed: crossDeptAllowed,
-                  onclick: (event) => !crossDeptAllowed && updateOrgSecurity({ kbSpaceManagerCrossDept: true }, event.currentTarget, t('已允许空间管理员跨部门授权')),
-                }),
-              ])
-              : h('p', { class: 'muted' }, crossDeptAllowed ? t('允许跨部门授权') : t('仅限本部门及子部门'))),
+          settingRow({
+            title: t('允许空间管理员跨部门授权'),
+            description: t('关闭时委派的知识库空间管理员仅可授权本部门及子部门'),
+            controlText: crossDeptAllowed ? t('已允许') : t('仅限本部门'),
+            control: switchControl({
+              checked: crossDeptAllowed,
+              disabled: !writable,
+              label: t('允许空间管理员跨部门授权'),
+              onchange: (next, event, setChecked) => updateOrgSecurity({ kbSpaceManagerCrossDept: next }, event.currentTarget, next ? t('已允许空间管理员跨部门授权') : t('已限制空间管理员仅可授权本部门及子部门'), (updated) => setChecked(updated.kbSpaceManagerCrossDept === true)),
+            }),
+          }),
           h('div', { class: 'field' },
             h('div', { class: 'label' }, t('单人自助创建知识空间上限')),
             h('div', { class: 'title-line' },

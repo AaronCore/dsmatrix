@@ -2,9 +2,9 @@
 import { lang, t, tf } from './i18n.js'
 import { api } from './api.js'
 import { loc } from './localized.js'
-import { parseMcpJson } from './mcp-json.js'
+import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.js'
 import { full } from './format.js'
-import { badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, searchBox, select, setFieldError, timeCell, toast } from './ui.js'
+import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, pill, resourceCard, searchBox, select, setFieldError, timeCell, toast } from './ui.js'
 
 const MCP_ID = /^[A-Za-z0-9_-]{1,32}$/
 
@@ -171,12 +171,21 @@ function mcpPickerDialog(ctx, existingIds, attributeKeys = []) {
     build: (close) => {
       const search = searchBox(t('搜索预设，或直接粘贴 mcpServers JSON'), (value) => { query = value; draw() })
       search.querySelector('input').addEventListener('paste', (event) => {
-        const parsed = parseMcpJson(event.clipboardData?.getData('text') ?? '')
-        if (!parsed) return
+        const result = parseMcpJsonDetailed(event.clipboardData?.getData('text') ?? '')
+        if (!result.ok) {
+          if (result.code === 'unsupported-transport') {
+            event.preventDefault()
+            toast(mcpJsonErrorText(result), 'warn')
+          }
+          return
+        }
         event.preventDefault()
         close()
-        if (parsed.length === 1) void mcpDialog(ctx, { pasted: parsed[0], existingIds }, attributeKeys)
-        else void batchPasteSaveDialog(ctx, parsed, existingIds)
+        if (result.entries.length === 1) {
+          void mcpDialog(ctx, { pasted: result.entries[0], pastedUnsupported: result.unsupported.length > 0, existingIds }, attributeKeys)
+        } else {
+          void batchPasteSaveDialog(ctx, result.entries, existingIds)
+        }
       })
       const draw = () => {
         const q = query.trim().toLowerCase()
@@ -205,8 +214,9 @@ function mcpPickerDialog(ctx, existingIds, attributeKeys = []) {
 
 function pasteImportDialog(ctx, existingIds, attributeKeys = []) {
   const input = h('textarea', {
-    class: 'paste-area',
+    class: 'paste-area mono',
     rows: 8,
+    spellcheck: false,
     placeholder: '{\n  "mcpServers": {\n    "context7": { "url": "https://mcp.context7.com/mcp" }\n  }\n}',
   })
   const feedback = h('div')
@@ -219,21 +229,30 @@ function pasteImportDialog(ctx, existingIds, attributeKeys = []) {
       const next = button(t('识别并导入'), { kind: 'primary', disabled: true, onclick: () => {
         if (!parsed) return
         close()
-        if (parsed.length === 1) void mcpDialog(ctx, { pasted: parsed[0], existingIds }, attributeKeys)
-        else void batchPasteSaveDialog(ctx, parsed, existingIds)
+        if (parsed.entries.length === 1) {
+          void mcpDialog(ctx, { pasted: parsed.entries[0], pastedUnsupported: parsed.unsupported.length > 0, existingIds }, attributeKeys)
+        } else {
+          void batchPasteSaveDialog(ctx, parsed.entries, existingIds)
+        }
       } })
       input.addEventListener('input', () => {
-        parsed = parseMcpJson(input.value)
-        next.disabled = !parsed
-        if (input.value.trim() === '') { feedback.replaceChildren(); return }
-        if (!parsed) {
-          feedback.replaceChildren(callout('warn', t('未识别出有效的 mcpServers JSON，请检查格式')))
+        if (input.value.trim() === '') { parsed = null; next.disabled = true; feedback.replaceChildren(); return }
+        const result = parseMcpJsonDetailed(input.value)
+        if (!result.ok) {
+          parsed = null
+          next.disabled = true
+          feedback.replaceChildren(callout('warn', mcpJsonErrorText(result)))
           return
         }
-        feedback.replaceChildren(callout('ok', tf('已识别 {n} 个 MCP 服务：{names}', { n: parsed.length, names: parsed.map(x => x.name).join('、') })))
+        parsed = result
+        next.disabled = false
+        feedback.replaceChildren(...[
+          callout('ok', tf('已识别 {n} 个 MCP 服务：{names}', { n: result.entries.length, names: result.entries.map(x => x.name).join('、') })),
+          result.unsupported.length > 0 && callout('warn', t('已跳过不支持的传输方式（例如旧版 SSE）')),
+        ].filter(Boolean))
       })
       return {
-        body: [field(t('MCP 配置 JSON'), input, t('兼容 Claude Desktop、Cursor、Windsurf 与 DSH 标准 mcpServers 格式，支持一次粘贴多个')), feedback],
+        body: [field(t('MCP 配置 JSON'), input, t('兼容 Claude Desktop、Cursor、Windsurf 与 DSH 标准 mcpServers 格式，支持一次粘贴多个'), null), feedback],
         actions: [button(t('取消'), { onclick: () => close() }), next],
       }
     },
@@ -311,9 +330,10 @@ function batchPasteSaveDialog(ctx, entries, existingIds) {
   })
 }
 
-function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKeys = []) {
+function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, existingIds } = {}, attributeKeys = []) {
   const srcConfig = item?.config ?? pasted?.config ?? preset?.config ?? { transport: 'streamable-http', url: '' }
   const creating = item === undefined
+  const showInlineJsonImport = creating && !preset && !pasted
   const draft = {
     id: item?.id ?? pasted?.name ?? preset?.id ?? '',
     title: item?.title ?? pasted?.title ?? preset?.title ?? '',
@@ -335,13 +355,21 @@ function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKey
     })),
   }
   const pristine = JSON.stringify(draft)
+  let jsonText = ''
+  let jsonError = ''
+  let jsonNotice = ''
+  let jsonUnsupported = Boolean(pastedUnsupported)
+  let jsonIgnored = Array.isArray(pasted?.ignored) ? [...pasted.ignored] : []
+  let jsonEntries = []
+  let activeJsonIndex = 0
 
   return openDialog({
     title: creating ? (preset ? tf('添加 {name}', { name: preset.title }) : t('添加 MCP 服务')) : tf('编辑 MCP：{name}', { name: item.title }),
     wide: true,
-    isDirty: () => JSON.stringify(draft) !== pristine,
+    isDirty: () => JSON.stringify(draft) !== pristine || jsonText.trim() !== '',
     build: (close) => {
       const host = h('div')
+      const jsonFeedbackHost = h('div')
       const idError = h('div', { class: 'error', role: 'alert' })
       const urlError = h('div', { class: 'error', role: 'alert' })
       const cmdError = h('div', { class: 'error', role: 'alert' })
@@ -350,8 +378,68 @@ function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKey
       let urlInput = null
       let cmdInput = null
       let lastTemplateInput = null
+      let jsonInputEl = null
+      let jsonApplyBtn = null
       const attrVars = (attributeKeys.length > 0 ? attributeKeys : ['employee_id']).map(key => '{{user.attr.' + key + '}}')
       const templateVars = [...attrVars, '{{user.email}}', '{{user.id}}', '{{user.name}}', '{{user.department}}']
+      const applyJsonEntry = (entry, index) => {
+        const cfg = entry.config
+        draft.id = entry.name
+        draft.title = entry.title || entry.rawName || entry.name
+        draft.description = entry.description || ''
+        draft.transport = cfg.transport
+        draft.url = cfg.transport === 'streamable-http' ? (cfg.url ?? '') : ''
+        draft.headersText = cfg.transport === 'streamable-http' ? kvToText(cfg.headers) : ''
+        draft.command = cfg.transport === 'stdio' ? (cfg.command ?? '') : ''
+        draft.argsText = cfg.transport === 'stdio' ? (cfg.args ?? []).join('\n') : ''
+        draft.envText = cfg.transport === 'stdio' ? kvToText(cfg.env) : ''
+        draft.cwd = cfg.transport === 'stdio' ? (cfg.cwd ?? '') : ''
+        draft.enabled = cfg.enabled !== false
+        if (cfg.transport === 'stdio') draft.proxy = false
+        activeJsonIndex = index
+        jsonIgnored = entry.ignored ?? []
+        jsonNotice = tf('已从 JSON 填入「{name}」，请检查下方字段', { name: entry.rawName || entry.name })
+        jsonError = ''
+        setFieldError(idInput, idError, '')
+        setFieldError(urlInput, urlError, '')
+        setFieldError(cmdInput, cmdError, '')
+        draw()
+      }
+      const drawJsonFeedback = () => {
+        jsonFeedbackHost.replaceChildren(...[
+          jsonError !== '' && h('div', { class: 'error', role: 'alert' }, jsonError),
+          jsonNotice !== '' && h('div', { class: 'help' }, jsonNotice),
+          jsonUnsupported && callout('warn', t('已跳过不支持的传输方式（例如旧版 SSE）')),
+          jsonIgnored.length > 0 && callout('info', tf('以下字段未完整导入：{fields}', { fields: jsonIgnored.join(', ') })),
+          jsonEntries.length > 1 && h('div', { class: 'mcp-json-pick' },
+            h('div', { class: 'mcp-json-pick-head' },
+              h('span', { class: 'help' }, tf('检测到 {count} 台服务器，点击名称切换填入：', { count: jsonEntries.length })),
+              button(tf('批量导入全部 ({count})', { count: jsonEntries.length }), {
+                kind: 'small',
+                onclick: () => { close(); void batchPasteSaveDialog(ctx, jsonEntries, existingIds) },
+              })),
+            h('div', { class: 'mcp-json-pills' }, jsonEntries.map((entry, index) => pill(entry.rawName || entry.name, {
+              active: index === activeJsonIndex,
+              onclick: () => applyJsonEntry(entry, index),
+            })))),
+        ].filter(Boolean))
+      }
+      const applyJsonImport = () => {
+        const result = parseMcpJsonDetailed(jsonText)
+        if (!result.ok) {
+          jsonError = mcpJsonErrorText(result)
+          jsonNotice = ''
+          jsonUnsupported = result.unsupported.length > 0 && result.code !== 'unsupported-transport'
+          jsonIgnored = []
+          jsonEntries = []
+          drawJsonFeedback()
+          return
+        }
+        jsonUnsupported = result.unsupported.length > 0
+        jsonEntries = result.entries
+        jsonText = ''
+        applyJsonEntry(result.entries[0], 0)
+      }
       const save = button(creating ? t('添加') : t('保存'), { kind: 'primary', onclick: () => busy(save, async () => {
         const id = draft.id.trim()
         let firstInvalid = null
@@ -439,7 +527,39 @@ function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKey
           draft.identityHeaders[idx].value = currentVal === '' ? token : currentVal + token
           draw()
         }
+        if (showInlineJsonImport && !jsonInputEl) {
+          jsonInputEl = h('textarea', {
+            class: 'mono paste-area',
+            rows: 4,
+            spellcheck: false,
+            value: jsonText,
+            placeholder: '{"mcpServers":{"my-server":{"type":"streamableHttp","url":"https://...","headers":{"Authorization":"Bearer ..."}}}}',
+            oninput: (e) => {
+              jsonText = e.target.value
+              if (jsonApplyBtn) jsonApplyBtn.disabled = jsonText.trim() === ''
+              if (jsonError !== '') { jsonError = ''; drawJsonFeedback() }
+            },
+          })
+          jsonApplyBtn = button(t('解析并填入'), {
+            kind: 'small',
+            disabled: jsonText.trim() === '',
+            onclick: applyJsonImport,
+          })
+        } else if (showInlineJsonImport && jsonInputEl) {
+          jsonInputEl.value = jsonText
+          if (jsonApplyBtn) jsonApplyBtn.disabled = jsonText.trim() === ''
+        }
+        drawJsonFeedback()
+        const showTopFeedback = !showInlineJsonImport && (jsonUnsupported || jsonIgnored.length > 0)
         host.replaceChildren(...[
+          showInlineJsonImport && h('div', { class: 'mcp-json-import' },
+            h('div', { class: 'mcp-json-head' },
+              h('div', { class: 'label' }, t('从 JSON 配置粘贴导入')),
+              h('div', { class: 'help' }, t('支持粘贴 Claude / Cursor 风格的 mcpServers JSON（可含代码块围栏），自动识别名称、传输方式、地址与请求头'))),
+            jsonInputEl,
+            h('div', { class: 'mcp-json-actions' }, jsonApplyBtn),
+            jsonFeedbackHost),
+          showTopFeedback && jsonFeedbackHost,
           h('div', { class: 'field-row' },
             field(t('名称'), h('input', { value: draft.title, placeholder: 'Context7', oninput: (e) => { draft.title = e.target.value } })),
             field('MCP ID', idInput, creating ? t('字母、数字、下划线或连字符，创建后不可修改') : null, idError)),
@@ -482,7 +602,7 @@ function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKey
                 ...templateVars.map(token => h('button', {
                   type: 'button',
                   class: 'chip mono mcp-var-chip',
-                  title: t('点击插入变量'),
+                  'data-tooltip': t('点击插入变量'),
                   onclick: () => insertVar(token),
                 }, token)))),
             t('每次请求时由服务端根据当前登录成员实时渲染并覆盖上游请求头；开启「必填」时若成员缺少对应属性将拒绝转发'),
@@ -495,7 +615,12 @@ function mcpDialog(ctx, { item, preset, pasted, existingIds } = {}, attributeKey
             field(t('启动参数（每行一个）'), h('textarea', { rows: 3, class: 'mono', value: draft.argsText, placeholder: '-y\n@playwright/mcp@0.0.86', oninput: (e) => { draft.argsText = e.target.value } })),
             field(t('环境变量（可选）'), h('textarea', { rows: 2, class: 'mono', value: draft.envText, placeholder: 'API_KEY=…', oninput: (e) => { draft.envText = e.target.value } }), t('每行一条，格式为 KEY=VALUE。已保存的密钥以掩码显示，保持不变则沿用原值')),
           ],
-          field(t('运行状态'), select([['true', t('启用')], ['false', t('停用（保留配置）')]], String(draft.enabled), (v) => { draft.enabled = v === 'true' }, t('运行状态')), t('停用后暂不下发给员工，但保留当前配置')),
+          field(t('运行状态'), checkboxCard({
+            checked: draft.enabled,
+            title: t('启用该 MCP 服务'),
+            description: t('停用后暂不下发给员工，但保留当前配置'),
+            onchange: (checked) => { draft.enabled = checked },
+          })),
           field(t('下发方式'), h('div', { class: 'checks three' }, Object.entries(DISTRIBUTION).map(([value, info]) => h('label', { class: 'check' + (draft.distribution === value ? ' on' : '') },
             h('input', { type: 'radio', name: 'mcp-dist', checked: draft.distribution === value, onchange: () => { draft.distribution = value; draw() } }),
             h('div', {}, h('div', { class: 'check-title' }, info.label), h('div', { class: 'check-desc' }, info.help)))))),

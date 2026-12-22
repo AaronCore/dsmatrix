@@ -25,7 +25,10 @@ const DARK_TOKENS =
   + '--dsw-alias-state-warn-tertiary:rgb(39,36,31);--dsw-alias-state-error-primary:rgb(242,90,90);'
   + '--dsw-alias-scrollbar-bg-l1:rgb(60,60,61);--dsw-alias-scrollbar-hover-l1:rgb(84,85,87);'
   + '--dsw-alias-scrollbar-bg-l2:rgb(84,85,87);--dsw-alias-scrollbar-hover-l2:rgb(101,103,107);'
-  + '--dsw-alias-switch-track-off:rgba(255,255,255,.16);--dsw-alias-switch-thumb:rgb(173,178,184)'
+  + '--dsw-alias-switch-track-off:rgba(255,255,255,.16);--dsw-alias-switch-thumb:rgb(173,178,184);'
+  + '--dsw-alias-button-ghost-active-fill:rgb(67,69,74);'
+  + '--dsw-alias-toast-bg:rgb(67,69,74);--dsw-alias-tooltip-bg:rgb(67,69,74);'
+  + '--dsw-menu-surface-fill:rgba(48,49,54,.64)'
 
 export function hostTokensCss(): string {
   return ':root{color-scheme:light dark;'
@@ -55,6 +58,10 @@ export function hostTokensCss(): string {
     + '--dsw-alias-scrollbar-bg-l1:rgb(229,229,229);--dsw-alias-scrollbar-hover-l1:rgb(212,212,212);'
     + '--dsw-alias-scrollbar-bg-l2:rgb(229,229,229);--dsw-alias-scrollbar-hover-l2:rgb(212,212,212);'
     + '--dsw-alias-switch-track-off:rgba(0,0,0,.12);--dsw-alias-switch-thumb:#fff;'
+    + '--dsw-alias-button-ghost-active-fill:rgb(235,238,242);'
+    + '--dsw-alias-toast-bg:rgb(53,54,56);--dsw-alias-toast-label:#fff;--dsw-alias-toast-action:rgb(122,170,255);--dsw-alias-toast-error:rgb(242,90,90);'
+    + '--dsw-alias-tooltip-bg:rgb(44,44,46);--dsw-alias-tooltip-label:#fff;'
+    + '--dsw-menu-surface-fill:rgba(252,253,254,.7);--dsw-menu-backdrop-filter:blur(40px) saturate(150%);'
     + '--dsw-elevation-stroke-color:var(--dsw-alias-border-l4);'
     + '--dsw-shadow-lv3:0 0 1px 0 rgba(0,0,0,.2),0 0 4px 0 rgba(0,0,0,.02),0 12px 32px 0 rgba(0,0,0,.08)}'
     + `:root[data-theme="dark"]{color-scheme:dark;${DARK_TOKENS}}`

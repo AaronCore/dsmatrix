@@ -220,7 +220,7 @@ function trendChart(summary, measure) {
     const row = byDay.get(day)
     const bar = h('span', { class: 'chart-bar' })
     bar.style.height = (value(row) / max * 100) + '%'
-    return h('div', { class: 'chart-col', title: day + '\n' + t('请求') + ' ' + full(row?.requests ?? 0) + '\nToken ' + full(row?.tokens ?? 0) + '\n' + t('费用') + ' ' + yuan(row?.costMicros ?? 0) }, bar)
+    return h('div', { class: 'chart-col', 'data-tooltip': day + '\n' + t('请求') + ' ' + full(row?.requests ?? 0) + '\nToken ' + full(row?.tokens ?? 0) + '\n' + t('费用') + ' ' + yuan(row?.costMicros ?? 0) }, bar)
   })
   const ticks = days.length <= 1 ? days : [days[0], days[Math.floor((days.length - 1) / 2)], days[days.length - 1]]
   return h('div', { class: 'chart', role: 'img', 'aria-label': t('每日用量趋势') },
@@ -497,7 +497,7 @@ function mcpTrendChart(summary) {
     const row = byDay.get(day)
     const bar = h('span', { class: 'chart-bar' })
     bar.style.height = ((row?.calls ?? 0) / max * 100) + '%'
-    return h('div', { class: 'chart-col', title: day + '\n' + t('调用次数') + ' ' + full(row?.calls ?? 0) + '\n' + t('成功') + ' ' + full(row?.ok ?? 0) }, bar)
+    return h('div', { class: 'chart-col', 'data-tooltip': day + '\n' + t('调用次数') + ' ' + full(row?.calls ?? 0) + '\n' + t('成功') + ' ' + full(row?.ok ?? 0) }, bar)
   })
   const ticks = days.length <= 1 ? days : [days[0], days[Math.floor((days.length - 1) / 2)], days[days.length - 1]]
   return h('div', { class: 'chart', role: 'img', 'aria-label': t('每日 MCP 调用趋势') },

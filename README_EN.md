@@ -3,7 +3,7 @@
 [中文](README.md) | English
 
 **Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (`dsh`).**  
-Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, scene-pack distribution (skills, plugins, and tool policies), an offline Python runtime, intranet update hosting, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
+Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, an enterprise knowledge base, scene-pack distribution (skills, plugins, and tool policies), an offline Python runtime, optional three-admin separation, intranet update hosting with a download portal, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
 
 [Target Organisations](#target-organisations--use-cases) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
 
@@ -33,12 +33,12 @@ DSMatrix consists of two independently versioned components that work together:
 
 ```mermaid
 flowchart LR
-  C["DSMatrix Client<br/>Enterprise Workbench · Offline Python · Isolated Data"] -->|"Auth · Desired-State Sync · Hosted Updates"| S["Management Server apps/server<br/>Scene Packs · Package Hosting · Device & Idle Policies"]
+  C["DSMatrix Client<br/>Enterprise Workbench · Knowledge Base · Offline Python"] -->|"Auth · Desired-State Sync · Hosted Updates"| S["Management Server apps/server<br/>Scene Packs · KB · Download Portal · Hosting"]
   C -->|"Per-Device Gateway Key"| LLM["Model Proxy /llm/v1/*"]
   C -->|"Per-Device Gateway Key"| MCP["Remote MCP Proxy /mcp/:id"]
   LLM -->|"AuthZ · Quotas/Fallback · Inject Upstream Key"| UP1["OpenAI-Compatible Upstreams / LiteLLM"]
   MCP -->|"AuthZ · tools/call Metering · Identity Headers"| UP2["Remote Streamable HTTP MCP"]
-  IT["IT Admin / Auditor"] -->|"Web Console /console/"| S
+  IT["Admin / Auditor / Space Manager"] -->|"Web Console /console/"| S
   IDP["Feishu / DingTalk / WeCom / OIDC"] <-->|"Directory Sync & SSO"| S
   S --> DB[("PostgreSQL / SQLite")]
 ```
@@ -50,9 +50,10 @@ flowchart LR
 | **UI & Branding** | Native sidebar **Enterprise Workbench** with custom org name, app title, nav label, and live-synced logo | Default **Desktop Settings** panel on top of the official Web UI |
 | **Auth & Onboarding** | Feishu (Lark) / DingTalk / WeCom / OIDC SSO / three-state password policy, or signed offline `managed.json` | Enter your own API key, or attach to a local / custom server URL |
 | **Models & MCP** | Central Model Library and remote Streamable HTTP MCP proxy; real upstream keys stay on the server; devices hold single-device keys | Personal API keys and local or custom MCP servers |
-| **Skills & Plugins** | 19 department & office IM templates, 70 curated open-source preset skills, 4 bundled office document skills, batch folder import, employee submissions; 4-tier plugin policies and internal `.tgz` hosting | Preset curated plugin index subscription and bundled [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) |
-| **Python Runtime & Updates** | Signed offline `Python 3.12.16` and office libraries on Windows x64 / macOS arm64 with policy sync and intranet delivery; server-hosted client installers and mandatory upgrades | Same offline Python and office libraries on Windows x64 / macOS arm64, with local-first / bundled switching |
-| **Quotas, Security & Audit** | Unified 4-tier periodic quotas for models and MCPs, limit blocking or downgrade, CSV export; device concurrency caps, idle timeout, chained audit logs | No server quotas or centralized audit |
+| **Skills & Plugins** | 19 department & office IM templates, 70 curated open-source preset skills, 4 bundled office document skills, batch folder import, multi-file script skill submissions, and in-chat `/company-skill` review; 4-tier plugin policies and internal `.tgz` hosting | Preset curated plugin index subscription and bundled [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) |
+| **Knowledge Base** | Spaces and nested folders, content-addressed deduplication, per-space quotas and auto-retention, folder/file ACLs, delegated space managers, client sync, and `@` attachment mentions | Local workspace files |
+| **Python Runtime & Updates** | Signed offline `Python 3.12.16` and office libraries on Windows x64 / macOS arm64 with policy sync and intranet delivery; server-hosted installers, unauthenticated download portal (Range resume and rate limits), Ed25519-signed intranet HTTP updates, and mandatory upgrades | Same offline Python and office libraries on Windows x64 / macOS arm64, with local-first / bundled switching |
+| **Quotas, Security & Audit** | Unified 4-tier periodic quotas for models and MCPs, limit blocking or downgrade, CSV export; optional three-admin separation, device concurrency caps, idle timeout, in-app private CA trust, and chained audit logs | No server quotas or centralized audit |
 | **Data Directory** | Dedicated organisation directory `~/.dsmatrix/enterprise/dsh`, governed by org Personal Mode Policy | Dedicated personal directory `~/.dsmatrix/dsh` |
 
 ---
@@ -73,7 +74,7 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 
 - **Profile Composition & Distribution**: Group models, MCP servers, plugin policies, skills, tool policies, and Agent Python runtime policies into Scene Packs assigned to everyone, departments (inheriting sub-departments), or individuals. Supports version rollback, soft archiving, and optimistic locking. Online devices converge quickly over long-polling and continue operating within a grace window when offline.
 - **19 Preset Department & IM Templates**: Covers All-Staff Baseline (1), Office IM CLI Suites (Feishu / DingTalk / WeCom official open-source CLIs, 3), Function Departments (Admin / HR / Finance / Legal / Procurement, 5), Business Departments (Sales / Marketing / Customer Service / Operations, 4), and Product & Tech (Product / Design / Engineering / QA / IT Ops / Data, 6). Templates match department trees by keyword and select default models from real catalog capability fields.
-- **Air-Gapped Open-Source Skill Library**: The server image bundles 4 official Anthropic Office skills (Word / Excel / PPT / PDF) and 70 curated open-source skills (MIT / Apache-2.0, pinned upstream commits with SHA-256 manifests) for zero-internet activation. Supports batch folder uploads and employee submission review queues.
+- **Air-Gapped Open-Source Skill Library & Script Submissions**: The server image bundles 4 official Anthropic Office skills (Word / Excel / PPT / PDF) and 70 curated open-source skills (MIT / Apache-2.0, pinned upstream commits with SHA-256 manifests) for zero-internet activation. Supports batch folder uploads and employee submission review queues with `.zip`, local folder, and inline edit modes (up to 200 files, 512 KB per file, 2 MB total text), automatic filtering of build/secret files, and hardcoded-secret blocking; in server mode, `/company-skill` and `dsmatrix_company_skill` enable in-chat validation and approval-gated submission, while the console review modal renders multi-file previews, static risk indicators, and `.zip` offline audit downloads.
 - **Three-Tier Tool Policies**:
   - `standard`: Keeps shell, terminal, and code execution enabled (for technical roles and IM CLI workflows).
   - `office`: Disables `bash`, `pwsh`, and terminal tools while keeping code execution enabled.
@@ -82,7 +83,7 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 ### 3. Model Library, Remote MCP Proxy, Plugin Hosting & Unified Quotas
 
 - **Model Proxy Gateway**: Connects to any OpenAI-compatible upstream or LiteLLM with centralized context window, max output tokens, input modalities (`text` / `image`), reasoning efforts, and pricing metadata. Rejects unlisted models and protects active models referenced by profiles or fallbacks from deletion.
-- **Remote Streamable HTTP MCP Proxy**: Batch-imports `mcpServers` JSON and scopes MCP access per profile. When proxied through the server, upstream URLs and headers remain encrypted on the server while devices call `/mcp/<mcpId>` using per-device keys, preserving JSON/SSE streaming, `Mcp-Session-Id`, and tamper-proof identity HTTP headers rendered from member attributes and OIDC claims.
+- **Remote Streamable HTTP MCP Proxy**: The add-MCP modal includes an inline JSON snippet importer supporting Claude Desktop / Cursor `mcpServers` JSON (including Markdown code fences), multi-server switcher pills, one-click batch import, and warnings for unsupported transports (such as legacy SSE), with per-profile scoping. When proxied through the server, upstream URLs and headers remain encrypted on the server while devices call `/mcp/<mcpId>` using per-device keys, preserving JSON/SSE streaming, `Mcp-Session-Id`, and tamper-proof identity HTTP headers rendered from member attributes and OIDC claims.
 - **Internal Plugin Market & 4-Tier Policies**: Hosts uploaded `.tgz` packages on a built-in read-only npm registry alongside custom org/profile internal mirrors. Profiles support `exact` (pinned required), `min` (minimum required), `seed` (pre-installed once), and `manual` (opt-in from Workbench) policies. Index URLs use 24-hour rotating signed tokens, and disabling a risky plugin uninstalls it across online devices.
 - **Unified Quotas & Reconciliation**: One quota engine governs model calls (cost / tokens / requests, with hard block or automatic downgrade to a fallback model) and proxied MCP calls (counting `tools/call` only; `initialize` and `tools/list` are exempt) across 4 scopes (org, department tree, member default, member override) and 5 windows (per-minute, rolling 5-hour, daily, weekly, monthly). Both model and MCP usage support status filters and UTF-8 CSV export.
 
@@ -90,11 +91,19 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 
 - **Offline Python & Office Libraries**: Windows x64 and macOS arm64 installers bundle a signed `Python 3.12.16` pack with office and data libraries (`pandas`, `openpyxl`, `python-docx`, `python-pptx`, `pypdf`, `pdfplumber`, `reportlab`, `Pillow`, `matplotlib`, plus Node `docx`, `pptxgenjs`, `exceljs`, `pdf-lib`), verified on startup with support for read-only admin-hardened deployments.
 - **Runtime Policy & Intranet Hosting**: Profiles choose between `local-first` (default, prefers local Python 3.10+) and `bundled` (forces bundled runtime). The server exposes `/admin/api/runtime-packs` uploads and authenticated `/v1/runtime-packs` streaming downloads, and reports endpoint runtime status in the console.
-- **Hosted Client Releases & Mandatory Upgrades**: Upload installers per platform (default limit `512 MiB`, configurable up to `2048 MiB`), deduplicate by SHA-256, track platform coverage, and publish or roll back versions. Organisations can switch between **Server-hosted (air-gapped intranet)** and **Official GitHub Releases**, with mandatory upgrade and minimum version enforcement.
+- **Hosted Client Releases, Download Portal & Mandatory Upgrades**: Upload installers per platform (default limit `512 MiB`, configurable up to `2048 MiB`), deduplicate by SHA-256, track platform coverage, and publish or roll back versions. Optionally enable the unauthenticated download portal (`/download` and `/download/latest/:platform`) with HTTP `Range` resume (`206` / `416`), concurrency caps, and live-tunable per-connection/total bandwidth rate limits; draft and archived installers require admin authentication. Organisations switch between **Server-hosted (air-gapped intranet)** and **Official GitHub Releases**, with Ed25519-signed manifests enabling verified same-origin intranet HTTP updates and mandatory upgrades for `v2.0.6+`, plus two-stage background download and non-modal optional update windows.
+- **In-App Enterprise Private CA Trust**: When `DSMATRIX_TLS_CA_FILE` is configured on the server, clients joining via `#key=` enrollment links fetch and verify `/v1/tls-ca`, trusting the root CA strictly within the client session and Host/plugin subprocesses without modifying the OS trust store.
 
-### 5. Identity Auth, Session Controls & Audit
+### 5. Enterprise Knowledge Base
+
+- **Spaces, Folder Trees & Safe Preview**: Create multiple spaces, manage nested folders (create, rename, move with automatic ACL and profile reference updates), drag-and-drop file/folder uploads, preview Markdown / CSV / PDF / image files safely, and review employee contribution queues. Content is deduplicated on disk (`knowledge-blobs/<tenant>/<sha256>`).
+- **Quotas, Auto-Retention & Volume Monitoring**: Configure per-space storage quotas and document expiration (`1–3650` days with scheduled soft deletion and audit events). The server checks free capacity on the `DSMATRIX_KNOWLEDGE_DIR` mount via `statfs` and raises warnings below 10% or 1 GB.
+- **Folder/File ACLs & Delegated Managers**: Access rules use `path_prefix` to grant `read`, `maintain`, or `manage` permissions across everyone, department trees, users, or profiles down to individual files. Optional self-service space creation, per-creator limits, and cross-department authorization switches allow delegated managers to use a scoped Knowledge Base console. Desktop clients sync authorized spaces with isolated `kb-dsmatrix-*` tokens and reference documents via `@` mentions.
+
+### 6. Identity Auth, Session Controls & Audit
 
 - **Flexible Sign-In & Anti-Lockout**: Supports Feishu / DingTalk / WeCom directory sync & SSO, any OIDC provider, CSV user import (with optional random initial passwords and distribution sheets), and a three-state password policy (**Off / Admins only / Everyone**). Removing the final password fallback requires at least one active admin to have completed a real sign-in against the current SSO config.
+- **Optional Three-Admin Separation**: Enabling `three_admin_mode` splits administrative duties into mutually exclusive System Admin (`sysadmin`), Security Admin (`secadmin`), and Security Auditor (`auditor`) roles. Privileged accounts cannot be auto-claimed across external identity providers, and `admins_only` mode blocks auditors and delegated space managers from local password sign-in.
 - **Device Concurrency & Idle Timeout**: Cap simultaneous signed-in devices per user (default `1`, configurable `1–100` or unlimited) by evicting the oldest device or rejecting new sign-ins. Configure org-wide idle timeouts (`15–1440` minutes); only real user activity and LLM/MCP requests renew sessions while background polling does not.
 - **Credential Hardening & Chained Audit**: Every enrolled device uses a unique gateway key. macOS probes keychain access silently and halts sign-in on denial; non-macOS platforms fail closed by default; plugin policy caches are integrity-signed. Admin actions and endpoint tool denials are recorded in a tamper-evident hash-chained audit log with read-only auditor views, filtering, and CSV / hash-chained JSON exports.
 
@@ -112,7 +121,9 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 | MCP Usage & Latency | ![MCP usage analytics and breakdown](docs/images/console-mcp-usage.png) |
 | Unified Quotas | ![Unified model and MCP quota management](docs/images/console-quotas.png) |
 | Devices & Agent Runtime | ![Enrolled devices and endpoint Agent runtime status](docs/images/console-devices.png) |
+| Enterprise Knowledge Base | ![Enterprise knowledge base folder tree, quotas, and ACLs](docs/images/console-knowledge.png) |
 | Hosted Client Updates | ![Hosted client installers and mandatory upgrade policy](docs/images/console-updates.png) |
+| Client Download Portal | ![Unauthenticated intranet client download portal](docs/images/console-download-portal.png) |
 | Members & Org Tree | ![Members and organisation directory tree](docs/images/console-members.png) |
 | Identity & Password Auth | ![Identity providers and standalone password authentication](docs/images/console-identity.png) |
 | Device Caps & Idle Timeout | ![Per-user device concurrency limit and idle session timeout controls](docs/images/console-security.png) |

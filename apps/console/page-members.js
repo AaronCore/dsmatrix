@@ -5,7 +5,7 @@ import { t, tf } from './i18n.js'
 import { actionLabel, actionTone, api, DEVICE_STATE, deviceState, ROLE_LABEL } from './api.js'
 import {
   absolute, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, icon, initials, openDialog, orgDisplayName, pageHead, panel, relative, searchBox, select, setFieldError,
-  table, tabs, timeCell, toast,
+  skeletonList, table, tabs, timeCell, toast,
 } from './ui.js'
 import { buildOrgTree, openFloatingMenu, orgTreePicker } from './org-tree.js'
 import { compact, full, meter, percent, PERIOD_LABEL, quotaAmount, shareBar, shiftDay, yuan } from './format.js'
@@ -287,7 +287,7 @@ export async function renderList(ctx) {
       makeIndent(depth),
       makeToggle(dep.id, hasChildren, isExpanded),
       icon('folder'),
-      h('span', { class: 'org-nav-label', title: dep.name }, dep.name),
+      h('span', { class: 'org-nav-label', 'data-tooltip': dep.name }, dep.name),
       h('span', { class: 'org-nav-end' },
         h('span', { class: 'org-nav-count' }, activeTree.totalUserCount(dep.id)),
         writable && button('', {
@@ -393,11 +393,11 @@ export async function renderList(ctx) {
       h('div', { class: 'org-context-info' },
         h('span', { class: 'org-context-title' }, icon('folder'), tree.deptPath(dep.id)),
         directProfiles.map(p => h('a', { class: 'badge plain', href: '#/profiles/' + p.id }, p.name)),
-        inheritedProfiles.map(({ profile, from }) => h('a', { class: 'badge plain', href: '#/profiles/' + profile.id, title: tf('继承自：{src}', { src: from }) }, profile.name)),
+        inheritedProfiles.map(({ profile, from }) => h('a', { class: 'badge plain', href: '#/profiles/' + profile.id, 'data-tooltip': tf('继承自：{src}', { src: from }) }, profile.name)),
         depLimits.map(q => h('button', {
           type: 'button',
           class: 'badge-btn',
-          title: t('编辑部门额度'),
+          'data-tooltip': t('编辑部门额度'),
           onclick: () => writable && quotaDialog(ctx, { users, departments, catalog, mcps }, q, { scopeType: 'department', scopeId: dep.id }),
         }, badge((q.targetType === 'mcp' ? quotaTargetLabel(q, mcpName) + ' · ' : '') + PERIOD_LABEL[q.period] + ' ' + quotaAmount(q.metric, q.amount), 'plain')))),
       writable && h('div', { class: 'org-context-actions' },
@@ -425,17 +425,17 @@ export async function renderList(ctx) {
     result.textContent = tf('{n} 人', { n: rows.length })
     tableHost.replaceChildren(table([
       { label: t('成员'), className: 'cell-member', cell: user => h('div', { class: 'title-line' }, h('span', { class: 'avatar' }, initials(user.name)),
-        h('div', {}, h('div', { class: 'cell-title', title: user.name }, user.name, user.source && [' ', badge(SOURCE_LABEL[user.source] ?? user.source, 'plain')]), h('div', { class: 'cell-sub', title: user.email ?? '' }, user.email ?? '—'))) },
+        h('div', {}, h('div', { class: 'cell-title', 'data-tooltip': user.name }, user.name, user.source && [' ', badge(SOURCE_LABEL[user.source] ?? user.source, 'plain')]), h('div', { class: 'cell-sub', 'data-tooltip': user.email || null }, user.email ?? '—'))) },
       { label: t('部门'), className: 'cell-clip', cell: user => {
         const deptFull = path(user.department_id)
-        return deptFull ? h('span', { title: deptFull }, deptFull) : h('span', { class: 'faint' }, '—')
+        return deptFull ? h('span', { 'data-tooltip': deptFull }, deptFull) : h('span', { class: 'faint' }, '—')
       } },
       { label: t('场景包'), cell: user => {
         const applied = effectiveByUser.get(user.id) ?? []
         if (applied.length === 0) return user.status === 'active' ? badge(t('未分配'), 'warn') : h('span', { class: 'faint' }, '—')
         const shown = applied.slice(0, 2).map(item => badge(item.profile.name, 'plain'))
         if (applied.length > 2) shown.push(badge('+' + (applied.length - 2), 'plain'))
-        return h('div', { class: 'title-line', title: applied.map(item => item.profile.name + '（' + item.sourceName + '）').join('、') }, shown)
+        return h('div', { class: 'title-line', 'data-tooltip': applied.map(item => item.profile.name + '（' + item.sourceName + '）').join('、') }, shown)
       } },
       { label: t('角色'), cell: user => h('div', { class: 'title-line' }, roleBadge(user.role), user.can_create_kb_space === true && badge(t('可建空间'), 'accent plain')) },
       { label: t('状态'), cell: user => statusBadge(user.status) },
@@ -472,7 +472,7 @@ export async function renderList(ctx) {
   const sidebar = h('aside', { class: 'org-sidebar' },
     h('div', { class: 'org-sidebar-head' },
       icon('building'),
-      h('span', { class: 'org-sidebar-title', title: orgDisplayName(ctx.me.organization.name) }, orgDisplayName(ctx.me.organization.name)),
+      h('span', { class: 'org-sidebar-title', 'data-tooltip': orgDisplayName(ctx.me.organization.name) }, orgDisplayName(ctx.me.organization.name)),
       writable && h('div', { class: 'org-sidebar-actions' },
         button('', { kind: 'ghost icon-only small', iconName: 'edit', title: t('前往品牌与个性化修改组织名称'), onclick: () => ctx.editOrganization() }))),
     departments.length > 6 && h('div', { class: 'org-sidebar-search' },
@@ -533,12 +533,12 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
   const emailError = h('div', { class: 'error', role: 'alert' })
   const name = h('input', { value: person?.name ?? '', autocomplete: 'off', disabled: managed !== null || (!canSys && !canSec), oninput: () => setFieldError(name, nameError, '') })
   const emailLocked = managed !== null || (person !== undefined ? !canSec : (!canSys && !canSec))
+  const emailLockedBySec = person !== undefined && managed === null && !canSec
   const email = h('input', {
     type: 'email',
     value: person?.email ?? '',
     autocomplete: 'off',
     disabled: emailLocked,
-    ...person !== undefined && managed === null && !canSec && { title: t('仅安全保密管理员可修改已有成员邮箱') },
     oninput: () => setFieldError(email, emailError, ''),
   })
   const initialDept = person?.department_id ?? initialDepartmentId ?? ''
@@ -577,17 +577,16 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
   const role = select(roleOptions, person?.role ?? 'member', () => {}, t('角色'))
   if (roleLocked) {
     role.disabled = true
-    role.title = roleLockReason
   }
   const initialCanCreateKb = person?.can_create_kb_space === true
-  const canCreateKbCheck = h('input', { type: 'checkbox', checked: initialCanCreateKb, disabled: !canSec })
+  const canCreateKbCheck = h('input', { type: 'checkbox', checked: initialCanCreateKb, disabled: !canSec, onchange: (event) => { event.target.closest('.check')?.classList.toggle('on', event.target.checked) } })
   const initialAttrsText = attrsToText(person?.attributes)
   const attrsError = h('div', { class: 'error', role: 'alert' })
   const attrsLocked = (!canSys && !canSec) || (person !== undefined && person.role !== 'member' && !canSec)
+  const attrsLockedBySec = person !== undefined && person.role !== 'member' && !canSec
   const attrsInput = h('textarea', {
     rows: 2, class: 'mono', value: initialAttrsText,
     disabled: attrsLocked,
-    ...person !== undefined && person.role !== 'member' && !canSec && { title: t('仅安全保密管理员可修改特权成员属性') },
     placeholder: 'employee_id=E10086',
     oninput: () => setFieldError(attrsInput, attrsError, ''),
   })
@@ -640,12 +639,12 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
         body: [
           managed !== null && callout('info', tf('姓名、邮箱与部门由{source}通讯录同步，此处仅可调整角色与扩展属性', { source: managed })),
           field(t('姓名'), name, null, nameError),
-          field(t('邮箱'), email, managed !== null ? null : person ? t('修改邮箱后，该成员需使用新邮箱重新登录客户端与控制台') : t('需与企业登录邮箱一致'), emailError),
+          field(t('邮箱'), email, emailLockedBySec ? t('仅安全保密管理员可修改已有成员邮箱') : managed !== null ? null : person ? t('修改邮箱后，该成员需使用新邮箱重新登录客户端与控制台') : t('需与企业登录邮箱一致'), emailError),
           field(t('部门'), departmentControl, t('决定适用的部门场景包')),
           field(t('角色'), role, roleLocked ? roleLockReason : t('系统管理员管理配置，安全保密管理员管理策略与权限，安全审计员只读查审计')),
-          h('label', { class: 'check-inline' }, canCreateKbCheck, t('允许自助创建知识空间（受数量上限约束，创建后自动成为该空间管理员）')),
+          h('label', { class: 'check' + (initialCanCreateKb ? ' on' : '') }, canCreateKbCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许自助创建知识空间')), h('div', { class: 'check-desc' }, t('受数量上限约束，创建后自动成为该空间管理员')))),
           passwordInput && field(t('初始密码（可选）'), passwordInput, t('设置后成员可使用账号密码登录，且首次登录须修改密码'), passwordError),
-          field(t('扩展属性（可选）'), attrsInput, t('每行一条，格式为 属性名=属性值（如 employee_id=E10086），可用于 OIDC 同步展示或 MCP 代理透传'), attrsError),
+          field(t('扩展属性（可选）'), attrsInput, attrsLockedBySec ? t('仅安全保密管理员可修改特权成员属性') : t('每行一条，格式为 属性名=属性值（如 employee_id=E10086），可用于 OIDC 同步展示或 MCP 代理透传'), attrsError),
         ].filter(Boolean),
         actions: [button(t('取消'), { onclick: () => close() }), save],
       }
@@ -760,8 +759,7 @@ function generatedCredentialsDialog(credentials) {
 }
 
 function importDialog(ctx, users = [], deptPath = () => '') {
-  const text = h('textarea', { class: 'code', rows: 8, placeholder: t('name,email,department,role\n张三,zhangsan@example.com,财务部/应付组,member') })
-  text.style.minHeight = '140px'
+  const text = h('textarea', { class: 'code csv-paste-area', rows: 8, placeholder: t('name,email,department,role\n张三,zhangsan@example.com,财务部/应付组,member') })
   const preview = h('div')
   const file = h('input', { type: 'file', accept: '.csv,text/csv', class: 'hidden' })
   const canSec = ctx.canManageSecurity()
@@ -1177,8 +1175,8 @@ export async function renderDetail(ctx, id, tab = 'config') {
   let currentTab = validTabs.includes(tab) ? tab : 'config'
   const scope = '#/members/' + encodeURIComponent(id)
 
-  const preview = h('div', {}, h('p', { class: 'muted' }, t('正在计算…')))
-  const usageHost = h('div', {}, h('p', { class: 'muted' }, t('正在读取…')))
+  const preview = h('div', {}, skeletonList(3))
+  const usageHost = h('div', {}, skeletonList(3))
   const usageStatValue = h('span', {}, '…')
   const usageStatSub = h('span', {}, t('正在读取…'))
   const assignPersonal = () => assignTargetProfilesDialog(ctx, { targetType: 'user', targetId: person.id, targetName: person.name })
@@ -1222,7 +1220,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
           h('span', { class: 'member-hero-meta-item' },
             icon('user'),
             person.email ? person.email : h('span', { class: 'faint' }, t('未设置邮箱'))),
-          ...Object.entries(person.attributes ?? {}).map(([k, v]) => h('span', { class: 'member-hero-meta-item mono', title: k + '=' + v }, k + ': ' + v)))),
+          ...Object.entries(person.attributes ?? {}).map(([k, v]) => h('span', { class: 'member-hero-meta-item mono', 'data-tooltip': k + '=' + v }, k + ': ' + v)))),
       (writable || secWritable) && h('div', { class: 'member-hero-actions' },
         button(t('编辑'), { iconName: 'edit', onclick: () => memberDialog(ctx, departments, path, person, '', { isLastActiveAdmin, roleLocked, roleLockReason }) }),
         person.email && (isSelf && person.has_password
@@ -1237,7 +1235,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
         }),
         secWritable && (person.status === 'active'
           ? disableBlocked
-            ? button(t('停用'), { kind: 'danger-outline', iconName: 'ban', disabled: true, title: disableReason })
+            ? h('span', { class: 'tooltip-wrap', 'data-tooltip': disableReason }, button(t('停用'), { kind: 'danger-outline', iconName: 'ban', disabled: true }))
             : button(t('停用'), { kind: 'danger-outline', iconName: 'ban', onclick: (event) => toggleStatus(event.currentTarget) })
           : button(t('恢复'), { iconName: 'refresh', onclick: (event) => toggleStatus(event.currentTarget) })))),
     h('div', { class: 'member-hero-stats' },
@@ -1314,7 +1312,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
     body: table([
       { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, platformLabel(device))) },
       { label: t('同步状态'), cell: device => { const state = DEVICE_STATE[deviceState(device)]; return badge(state.label, state.tone) } },
-      { label: t('配置版本'), cell: device => h('span', { class: 'num', title: device.applied_revision === null ? '' : 'r' + device.applied_revision }, device.applied_revision === null ? '—' : 'r' + device.applied_revision) },
+      { label: t('配置版本'), cell: device => h('span', { class: 'num', 'data-tooltip': device.applied_revision === null ? null : 'r' + device.applied_revision }, device.applied_revision === null ? '—' : 'r' + device.applied_revision) },
       { label: t('最后在线'), cell: device => timeCell(device.last_seen_at) },
       { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
     ], mine, { onRow: device => deviceDrawer(ctx, device, ctx.me.organization.revision), emptyState: empty({ iconName: 'device', title: t('暂无设备') }) }),
@@ -1543,7 +1541,7 @@ export function summarizeState(state, memberId = '') {
             : badge(tf('禁用 {n} 项', { n: deniedTools.length }), 'warn')),
         deniedTools.length === 0
           ? h('p', { class: 'muted' }, t('未限制工具调用'))
-          : h('div', { class: 'state-chips' }, deniedTools.map(name => h('span', { class: 'state-chip warn', title: name }, toolLabel(name))))),
+          : h('div', { class: 'state-chips' }, deniedTools.map(name => h('span', { class: 'state-chip warn', 'data-tooltip': name }, toolLabel(name))))),
       h('section', { class: 'state-card wide' },
         h('div', { class: 'state-card-head' },
           icon('plug'),

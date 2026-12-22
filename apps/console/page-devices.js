@@ -112,8 +112,8 @@ export async function render(ctx) {
       { label: t('配置版本'), cell: device => {
         const profileText = formatProfiles(device)
         return h('div', {},
-          h('span', { class: 'num', title: device.applied_revision === null ? '' : 'r' + device.applied_revision }, device.applied_revision === null ? '—' : 'r' + device.applied_revision),
-          profileText !== '' && h('div', { class: 'cell-sub cell-profiles', title: profileText }, profileText))
+          h('span', { class: 'num', 'data-tooltip': device.applied_revision === null ? null : 'r' + device.applied_revision }, device.applied_revision === null ? '—' : 'r' + device.applied_revision),
+          profileText !== '' && h('div', { class: 'cell-sub cell-profiles', 'data-tooltip': profileText }, profileText))
       } },
       { label: t('客户端'), cell: device => h('span', { class: 'num' }, device.client_version || '—') },
       { label: t('Agent 运行时'), cell: device => runtimeSummaryBadge(device.agent_runtime) },

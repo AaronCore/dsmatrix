@@ -168,7 +168,7 @@ function miniTrendChart(summary, today) {
     bar.style.height = (pick(row) / max * 100) + '%'
     return h('div', {
       class: 'chart-col',
-      title: day + '\n' + t('请求') + ' ' + full(row?.requests ?? 0) + '\nToken ' + full(row?.tokens ?? 0) + '\n' + t('费用') + ' ' + yuan(row?.costMicros ?? 0),
+      'data-tooltip': day + '\n' + t('请求') + ' ' + full(row?.requests ?? 0) + '\nToken ' + full(row?.tokens ?? 0) + '\n' + t('费用') + ' ' + yuan(row?.costMicros ?? 0),
     }, bar)
   })
   const ticks = [days[0], days[Math.floor((days.length - 1) / 2)], days[days.length - 1]]

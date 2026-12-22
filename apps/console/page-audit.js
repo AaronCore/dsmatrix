@@ -93,7 +93,7 @@ export async function render(ctx) {
     { label: t('事件'), cell: event => h('div', { class: 'title-line' }, actionTone(event.action) && h('span', { class: 'badge plain ' + actionTone(event.action) }, actionTone(event.action) === 'bad' ? t('异常') : actionTone(event.action) === 'warn' ? t('警告') : t('成功')), actionLabel(event.action)) },
     { label: t('对象'), className: 'cell-clip', cell: event => {
       const text = eventTargetText(event, lookup)
-      return text ? h('span', { title: text }, text) : h('span', { class: 'faint' }, '—')
+      return text ? h('span', { 'data-tooltip': text }, text) : h('span', { class: 'faint' }, '—')
     } },
     { label: t('来源'), cell: event => (event.source === 'client' ? badge(t('客户端'), 'plain') : badge(t('服务端'), 'plain')) },
     { label: t('序号'), className: 'right', cell: event => h('span', { class: 'num faint' }, '#' + event.seq) },
@@ -267,7 +267,7 @@ function detail(event, actor, targetText = '') {
         h('dl', { class: 'props' },
           h('dt', {}, t('时间')), h('dd', {}, absolute(event.at)),
           h('dt', {}, t('操作人')), h('dd', {}, actor),
-          h('dt', {}, t('对象')), h('dd', { title: event.target ?? '' }, targetText || event.target || '—'),
+          h('dt', {}, t('对象')), h('dd', { 'data-tooltip': event.target || null }, targetText || event.target || '—'),
           h('dt', {}, t('来源')), h('dd', {}, event.source === 'client' ? t('客户端上报') : t('服务端记录')),
           h('dt', {}, t('序号')), h('dd', { class: 'num' }, '#' + event.seq)),
         h('details', { class: 'details-box' },

@@ -8,7 +8,7 @@ import {
   addReasoningLevel, CATALOG_MODEL_ID, findPresetByUrl, guessModelSpec, INPUT_MODALITIES, PRESET_GROUPS, presetText, PROVIDER_PRESETS,
   REASONING_LEVELS, removeReasoningLevel, renameReasoningLevel, setReasoningWire,
 } from './presets.js'
-import { badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, searchBox, select, setFieldError, table, toast } from './ui.js'
+import { badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, searchBox, select, setFieldError, switchControl, table, toast } from './ui.js'
 
 const INPUT_MODALITY_LABELS = { text: t('文本'), image: t('图片') }
 const INITIAL_REASONING_EFFORTS = { off: null, low: 'low', medium: 'medium', high: 'high' }
@@ -77,7 +77,7 @@ export async function render(ctx) {
     if (!await confirmAction({ title: tf('删除模型「{name}」？', { name: model.name }), text: t('删除后将从模型库移除，员工无法再调用该模型'), confirmLabel: t('删除') })) return
     await busy(null, async () => { await api('DELETE', '/admin/api/catalog/models/' + encodeURIComponent(model.id)); toast(t('已删除模型')); ctx.refresh() })
   }
-  const toggle = async (model, node) => {
+  const toggle = async (model, node, setChecked) => {
     if (model.enabled) {
       const used = referencedBy.get(model.id) ?? []
       const affected = affectedCount(model.id)
@@ -90,9 +90,12 @@ export async function render(ctx) {
       if (!await confirmAction({ title: tf('停用模型「{name}」？', { name: model.name }), text, confirmLabel: t('停用') })) return
     }
     await busy(node, async () => {
-      await api('PUT', '/admin/api/catalog/models/' + encodeURIComponent(model.id), { enabled: !model.enabled })
-      toast(model.enabled ? tf('已停用 {name}', { name: model.name }) : tf('已启用 {name}', { name: model.name }))
-      ctx.refresh()
+      const next = !model.enabled
+      await api('PUT', '/admin/api/catalog/models/' + encodeURIComponent(model.id), { enabled: next })
+      model.enabled = next
+      setChecked?.(next)
+      toast(next ? tf('已启用 {name}', { name: model.name }) : tf('已停用 {name}', { name: model.name }))
+      await ctx.refresh()
     })
   }
 
@@ -142,10 +145,18 @@ export async function render(ctx) {
         { label: t('上下文'), className: 'num', cell: model => h('div', {},
           model.contextWindow ? contextTokens(model.contextWindow) : '—',
           model.maxTokens ? h('div', { class: 'cell-sub' }, tf('输出 {n}', { n: contextTokens(model.maxTokens) })) : null) },
-        { label: t('状态'), cell: model => badge(model.enabled ? t('已启用') : t('已停用'), model.enabled ? 'ok' : '') },
+        { label: t('状态'), cell: model => writable
+          ? h('div', { class: 'switch-inline' },
+            switchControl({
+              checked: model.enabled,
+              label: tf('启用模型 {name}', { name: model.name }),
+              tooltip: model.enabled ? t('停用模型') : t('启用模型'),
+              onchange: (_next, event, setChecked) => toggle(model, event.currentTarget, setChecked),
+            }),
+            h('span', { class: model.enabled ? 'switch-state' : 'switch-state off' }, model.enabled ? t('已启用') : t('已停用')))
+          : badge(model.enabled ? t('已启用') : t('已停用'), model.enabled ? 'ok' : '') },
         { label: '', className: 'right', cell: model => writable && h('div', { class: 'row-actions' },
           button(t('编辑'), { kind: 'small ghost', onclick: () => modelDialog(ctx, catalog, model) }),
-          button(model.enabled ? t('停用') : t('启用'), { kind: 'small ghost', onclick: (event) => toggle(model, event.currentTarget) }),
           button(t('删除'), { kind: 'small ghost', onclick: () => removeModel(model) })) },
       ], catalog.models.filter(model => model.upstreamId === upstream.id),
       { emptyState: h('div', { class: 'panel-body muted' }, t('尚未添加模型，点击上方「配置与模型」即可快速勾选')) }),
@@ -466,12 +477,19 @@ function upstreamModelPicker(initialModels, registered, selected, load) {
     }
   }) })
   draw()
+  const onlySelectedPill = pill(t('仅看已选'), {
+    active: onlySelected,
+    onclick: () => {
+      onlySelected = !onlySelected
+      onlySelectedPill.classList.toggle('active', onlySelected)
+      onlySelectedPill.setAttribute('aria-pressed', onlySelected ? 'true' : 'false')
+      draw()
+    },
+  })
   return h('section', { class: 'provider-model-picker' },
     h('div', { class: 'section-title' }, t('模型')),
     h('p', { class: 'help' }, t('勾选需要启用的模型，保存后即可在场景包中选用；右侧为参考单价（输入 / 输出，元 / 百万 Token）')),
-    h('div', { class: 'filters' }, search, fetchModels,
-      h('label', { class: 'title-line' }, h('input', { type: 'checkbox', onchange: event => { onlySelected = event.target.checked; draw() } }), t('仅看已选')),
-      count),
+    h('div', { class: 'filters' }, search, fetchModels, onlySelectedPill, count),
     status, list,
     h('div', { class: 'inline-add' }, manual, button(t('添加模型'), { onclick: addManual })))
 }
@@ -524,6 +542,7 @@ function modelDialog(ctx, catalog, model, upstreamId) {
     for (const cb of inputCheckboxes) {
       cb.checked = draft.input.includes(cb.value)
       cb.disabled = draft.input.length === 1 && cb.checked
+      cb.closest('.check')?.classList.toggle('on', cb.checked)
     }
   }
   syncInputCheckboxes()
@@ -533,6 +552,7 @@ function modelDialog(ctx, catalog, model, upstreamId) {
     checked: draft.reasoningEfforts !== null,
     onchange: (event) => {
       draft.reasoningEfforts = event.target.checked ? { ...INITIAL_REASONING_EFFORTS } : null
+      event.target.closest('.check')?.classList.toggle('on', event.target.checked)
       reasoningError.textContent = ''
       drawReasoning()
     },
@@ -540,6 +560,7 @@ function modelDialog(ctx, catalog, model, upstreamId) {
   const reasoningRowsHost = h('div', { class: 'reasoning-editor' })
   const drawReasoning = () => {
     reasoningToggle.checked = draft.reasoningEfforts !== null
+    reasoningToggle.closest('.check')?.classList.toggle('on', reasoningToggle.checked)
     if (draft.reasoningEfforts === null) {
       reasoningRowsHost.replaceChildren()
       return
@@ -698,7 +719,7 @@ function modelDialog(ctx, catalog, model, upstreamId) {
   }
   if (draft.upstreamId) void loadOffered()
 
-  const recCheckbox = h('input', { type: 'checkbox', checked: draft.recommended, onchange: (event) => { draft.recommended = event.target.checked } })
+  const recCheckbox = h('input', { type: 'checkbox', checked: draft.recommended, onchange: (event) => { draft.recommended = event.target.checked; event.target.closest('.check')?.classList.toggle('on', draft.recommended) } })
   const pristine = JSON.stringify(draft)
 
   return openDialog({
@@ -784,15 +805,15 @@ function modelDialog(ctx, catalog, model, upstreamId) {
           h('div', { class: 'field-row' },
             field(t('上下文窗口（Token）'), ctxInput, null, ctxError),
             field(t('最大输出 Token 数'), maxTokensInput, null, maxTokensError)),
-          field(t('输入类型'), h('div', { class: 'checks inline' }, INPUT_MODALITIES.map((value, idx) => h('label', { class: 'check' }, inputCheckboxes[idx], INPUT_MODALITY_LABELS[value] ?? value)))),
+          field(t('输入类型'), h('div', { class: 'checks inline' }, INPUT_MODALITIES.map((value, idx) => h('label', { class: 'check' + (draft.input.includes(value) ? ' on' : '') }, inputCheckboxes[idx], INPUT_MODALITY_LABELS[value] ?? value)))),
           field(t('推理等级'), [
             h('div', { class: 'checks inline' },
-              h('label', { class: 'check' }, reasoningToggle, t('支持推理（向客户端下发推理等级选项）'))),
+              h('label', { class: 'check' + (draft.reasoningEfforts !== null ? ' on' : '') }, reasoningToggle, t('支持推理（向客户端下发推理等级选项）'))),
             reasoningRowsHost,
           ], null, reasoningError),
           h('div', { class: 'checks inline' },
-            h('label', { class: 'check' }, recCheckbox, t('推荐给员工')),
-            h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.enabled, onchange: (event) => { draft.enabled = event.target.checked } }), t('启用'))),
+            h('label', { class: 'check' + (draft.recommended ? ' on' : '') }, recCheckbox, t('推荐给员工')),
+            h('label', { class: 'check' + (draft.enabled ? ' on' : '') }, h('input', { type: 'checkbox', checked: draft.enabled, onchange: (event) => { draft.enabled = event.target.checked; event.target.closest('.check')?.classList.toggle('on', draft.enabled) } }), t('启用'))),
         ],
         actions: [button(t('取消'), { onclick: () => close() }), save],
       }

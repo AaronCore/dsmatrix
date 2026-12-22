@@ -6,7 +6,7 @@ import { renderMarkdown } from './markdown.js'
 import { orgTreePicker, openFloatingMenu } from './org-tree.js'
 import {
   badge, busy, button, callout, confirmAction, empty, field, h, icon, openDialog, orgDisplayName, pageHead, panel,
-  searchBox, select, setFieldError, table, tabs, timeCell, toast,
+  searchBox, select, setFieldError, skeletonList, table, tabs, timeCell, toast,
 } from './ui.js'
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
@@ -343,7 +343,7 @@ function renderCodeWithLines(text) {
 
 function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, downloadUrl }) {
   const ext = fileExt(relPath)
-  const contentHost = h('div', { class: 'kb-preview-body' }, h('p', { class: 'muted' }, t('正在加载预览…')))
+  const contentHost = h('div', { class: 'kb-preview-body' }, skeletonList(3))
   const controller = new AbortController()
   const showFallback = (msg) => {
     contentHost.replaceChildren(callout('warn', msg))
@@ -482,7 +482,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
         ['auto', t('自动同步（获授权成员自动下载到本地）')],
         ['optional', t('员工自选（员工按需开启本地同步）')],
       ], 'auto', () => {}, t('同步策略'))
-      const contribCheck = h('input', { type: 'checkbox', checked: true })
+      const contribCheck = h('input', { type: 'checkbox', checked: true, onchange: (event) => { event.target.closest('.check')?.classList.toggle('on', event.target.checked) } })
       const quotaMbInput = h('input', { type: 'number', min: 1, max: 1000000, placeholder: t('留空表示不限制（受租户总配额约束）') })
       const retentionDaysInput = h('input', { type: 'number', min: 1, max: 3650, placeholder: t('留空表示永久保留（例如 90 天）') })
       return {
@@ -493,7 +493,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
           field(t('默认同步策略'), syncSel),
           field(t('空间容量上限（MB，选填）'), quotaMbInput, t('限制本空间活跃文档逻辑总大小，留空不限')),
           field(t('文档自动过期天数（选填）'), retentionDaysInput, t('超过指定天数未更新的文档将自动软删除清理')),
-          h('label', { class: 'check-inline' }, contribCheck, t('允许获授权成员提交文档共享审核')),
+          h('label', { class: 'check on' }, contribCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许获授权成员提交文档共享审核')))),
         ],
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -776,7 +776,7 @@ export async function renderList(ctx) {
       h('div', { class: 'kb-quota-metric' },
         h('span', { class: 'kb-quota-metric-label' }, t('单文件上限')),
         h('span', { class: 'kb-quota-metric-value num' }, bytes(quota.maxFileBytes))),
-      volume && h('div', { class: 'kb-quota-metric', title: volume.path },
+      volume && h('div', { class: 'kb-quota-metric', 'data-tooltip': volume.path },
         h('span', { class: 'kb-quota-metric-label' }, t('挂载卷余量')),
         h('span', { class: 'kb-quota-metric-value num' }, `${bytes(volume.freeBytes)} / ${bytes(volume.totalBytes)}`))),
     canEditQuota && h('div', { class: 'kb-quota-strip-action' },
@@ -1462,8 +1462,8 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         makeGuides(node.depth),
         makeToggle(node.path, hasChildren, isExpanded),
         icon(hasChildren && isExpanded ? 'folderOpen' : 'folder'),
-        h('span', { class: 'kb-tree-label', title: node.path || label }, label),
-        node.hasCustomPermission && h('span', { class: 'kb-tree-perm-icon', title: t('已配置目录专项权限') }, icon('shield')),
+        h('span', { class: 'kb-tree-label', 'data-tooltip': node.path || label }, label),
+        node.hasCustomPermission && h('span', { class: 'kb-tree-perm-icon', 'aria-label': t('已配置目录专项权限'), 'data-tooltip': t('已配置目录专项权限') }, icon('shield')),
         h('span', { class: 'kb-tree-end' },
           h('span', { class: 'kb-tree-count num' }, String(node.totalDocCount)),
           canMenu && button('', {
@@ -1485,7 +1485,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
               role: 'treeitem',
               'data-doc-id': doc.id,
               tabindex: '0',
-              title: doc.relPath,
+              'data-tooltip': doc.relPath,
               onclick: () => {
                 if (selectedFolder !== node.path) {
                   selectedFolder = node.path
@@ -1630,7 +1630,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
               h('div', { class: 'kb-entry-meta' },
                 h('div', { class: 'cell-title kb-entry-title' },
                   folderNode.name,
-                  folderNode.hasCustomPermission && h('span', { class: 'kb-tree-perm-icon', title: t('已配置目录专项权限') }, icon('shield')),
+                  folderNode.hasCustomPermission && h('span', { class: 'kb-tree-perm-icon', 'aria-label': t('已配置目录专项权限'), 'data-tooltip': t('已配置目录专项权限') }, icon('shield')),
                   folderNode.isVirtual && [' ', badge(t('空目录'), 'plain')]),
                 h('div', { class: 'cell-sub mono' }, folderNode.path)))
           }
@@ -1643,7 +1643,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
             h('div', { class: 'kb-entry-meta' },
               h('div', { class: 'cell-title kb-entry-title' },
                 doc.title,
-                customPermLowerSet.has(doc.relPath.toLowerCase()) && h('span', { class: 'kb-tree-perm-icon', title: t('已配置单文件专项权限') }, icon('shield'))),
+                customPermLowerSet.has(doc.relPath.toLowerCase()) && h('span', { class: 'kb-tree-perm-icon', 'aria-label': t('已配置单文件专项权限'), 'data-tooltip': t('已配置单文件专项权限') }, icon('shield'))),
               (showSubPath || tags.length > 0) && h('div', { class: 'cell-sub kb-entry-sub' },
                 showSubPath && h('span', { class: 'mono' }, q !== '' || listScope === 'all' ? doc.relPath : fileName),
                 tags.slice(0, 3).map(tag => badge(tag, 'plain')))))
@@ -2013,7 +2013,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
       ['optional', t('员工自选')],
     ], space.syncPolicy, () => {}, t('默认同步策略'))
     if (!writable) syncSel.disabled = true
-    const contribCheck = h('input', { type: 'checkbox', checked: space.allowContributions, disabled: !writable })
+    const contribCheck = h('input', { type: 'checkbox', checked: space.allowContributions, disabled: !writable, onchange: (event) => { event.target.closest('.check')?.classList.toggle('on', event.target.checked) } })
     const quotaMbInput = h('input', {
       type: 'number', min: 1, max: 1000000, disabled: !writable,
       value: space.quotaBytes ? String(Math.max(1, Math.round(space.quotaBytes / (1024 ** 2)))) : '',
@@ -2058,7 +2058,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           field(t('默认同步策略'), syncSel, t('切换为自动同步将清理该空间的员工自选订阅记录')),
           field(t('空间容量上限（MB，选填）'), quotaMbInput, tf('当前活跃文档逻辑大小：{used}', { used: bytes(space.logicalBytes ?? 0) })),
           field(t('文档自动过期天数（选填）'), retentionDaysInput, t('超过指定天数未更新的文档将自动进入软删除保留期')),
-          h('label', { class: 'check-inline' }, contribCheck, t('允许获授权成员提交文档共享审核')),
+          h('label', { class: 'check' + (space.allowContributions ? ' on' : '') }, contribCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许获授权成员提交文档共享审核')))),
         ],
       }),
       canArchiveRestore && panel({

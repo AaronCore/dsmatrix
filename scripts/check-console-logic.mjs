@@ -9,7 +9,7 @@ Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
 Object.defineProperty(globalThis, 'document', { value: { documentElement: {}, cookie: '' } })
 
 const { parsePastedConfig } = await import('../apps/console/paste.js')
-const { parseMcpJson } = await import('../apps/console/mcp-json.js')
+const { mcpJsonErrorText, parseMcpJson, parseMcpJsonDetailed } = await import('../apps/console/mcp-json.js')
 const { loc } = await import('../apps/console/localized.js')
 const { buildOrgTree } = await import('../apps/console/org-tree.js')
 const { sameDirtyScope } = await import('../apps/console/hash-scope.js')
@@ -69,7 +69,30 @@ const literalArgs = ['literal,]', 'quoted ",}', 'escaped \\,]']
 const literalMcp = JSON.stringify({ mcpServers: { example: { command: 'demo', args: literalArgs } } })
 assert.deepEqual(parseMcpJson(literalMcp)[0].config.args, literalArgs)
 assert.deepEqual(parseMcpJson(literalMcp.slice(0, -1) + ',}')[0].config.args, literalArgs, 'trailing-comma repair preserves quoted data')
-console.log('✓ MCP JSON import handles streamable HTTP, stdio, environment maps and trailing commas')
+const fencedMcp = parseMcpJsonDetailed('```json\n{"mcpServers":{"docs":{"type":"streamableHttp","url":"https://docs.example.com/mcp","headers":{"Authorization":"Bearer tok","X-Bad":{"nested":true}},"timeout":30},"legacy":{"type":"sse","url":"https://sse.example.com/sse"},"cli":{"command":"npx","args":["-y","pkg",123],"url":"https://docs.example.com/readme"}}}\n```')
+assert.equal(fencedMcp.ok, true)
+assert.equal(fencedMcp.entries.length, 2)
+assert.deepEqual(fencedMcp.unsupported, ['legacy'])
+const docsEntry = fencedMcp.entries.find(item => item.name === 'docs')
+assert.equal(docsEntry.config.transport, 'streamable-http')
+assert.deepEqual(docsEntry.config.headers, { Authorization: 'Bearer tok' })
+assert.deepEqual(docsEntry.ignored.sort(), ['headers', 'timeout'])
+const cliEntry = fencedMcp.entries.find(item => item.name === 'cli')
+assert.equal(cliEntry.config.transport, 'stdio', 'command wins over companion docs URL when type is omitted')
+assert.deepEqual(cliEntry.config.args, ['-y', 'pkg'])
+assert.ok(cliEntry.ignored.includes('args'))
+assert.ok(cliEntry.ignored.includes('url'))
+assert.equal(parseMcpJsonDetailed('').code, 'empty')
+assert.equal(parseMcpJsonDetailed('{bad').code, 'invalid-json')
+assert.equal(parseMcpJsonDetailed('{"mcpServers":{"old":{"type":"sse","url":"https://a.example/sse"}}}').code, 'unsupported-transport')
+assert.equal(parseMcpJsonDetailed('{"foo":"bar"}').code, 'no-server')
+const snakeHttp = parseMcpJsonDetailed('{"mcpServers":{"api":{"type":"streamable_http","url":"https://api.example.com/mcp"}}}')
+assert.equal(snakeHttp.ok, true)
+assert.equal(snakeHttp.entries[0].config.transport, 'streamable-http')
+for (const code of ['empty', 'too-large', 'invalid-json', 'unsupported-transport', 'no-server']) {
+  assert.ok(mcpJsonErrorText({ code }).length > 0, `mcpJsonErrorText must return non-empty message for ${code}`)
+}
+console.log('✓ MCP JSON import handles streamable HTTP, stdio, environment maps, trailing commas, fences, unsupported transports and ignored fields')
 
 // Organization-tree descendants remain finite and correct even when imported directory data contains a cycle.
 const tree = buildOrgTree([
@@ -1002,6 +1025,146 @@ console.log('✓ usage detail status filters include success and are validated b
   assert.ok(resetText(futureMs, 'Asia/Shanghai').length > 0)
   assert.ok(resetText(futureMs, 'Invalid/Zone').length > 0)
   console.log('✓ timeout EN copy, absolute() year format, createRequestSignal and resetText timezone fallback verified')
+}
+
+// Console design-guide static compliance guard (tokens, 0.5px borders, radius, weight, hover, theme selectors, raw select, EN keys).
+{
+  const { readFileSync, readdirSync } = await import('node:fs')
+  const consoleDir = new URL('../apps/console/', import.meta.url)
+  const rawCss = readFileSync(new URL('style.css', consoleDir), 'utf8')
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\r\n]/g, ' '))
+  const lines = css.split(/\r?\n/)
+  const colorViolations = []
+  const staticTokenViolations = []
+  const themeSelectorViolations = []
+  const weightViolations = []
+  const radiusViolations = []
+  const cornerViolations = []
+  const borderViolations = []
+  const hoverViolations = []
+
+  const blockStack = []
+  let pendingPrelude = ''
+  let pendingLine = 1
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx]
+    const stripped = line.replace(/url\([^)]*\)/g, 'url(...)')
+    if (/(#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\()/i.test(stripped) || /:\s*(?:white|black)\b/i.test(stripped)) {
+      colorViolations.push(`L${idx + 1}: ${line.trim()}`)
+    }
+    if (/--dsw-static-/.test(stripped)) {
+      staticTokenViolations.push(`L${idx + 1}: ${line.trim()}`)
+    }
+    if (/\[data-(?:theme|ds-dark-theme)\b|prefers-color-scheme/.test(stripped)) {
+      themeSelectorViolations.push(`L${idx + 1}: ${line.trim()}`)
+    }
+    for (const m of stripped.matchAll(/font-weight:\s*(\d+|bold|bolder)/gi)) {
+      const val = m[1].toLowerCase()
+      if (val === 'bold' || val === 'bolder' || Number(val) > 500) weightViolations.push(`L${idx + 1}: ${line.trim()}`)
+    }
+    for (const m of stripped.matchAll(/border-radius:\s*([^;}]+)/gi)) {
+      const val = m[1].trim()
+      if (val === '0' || val === 'inherit') continue
+      if (!val.includes('var(--dsw-radius-') && !/(?:50%|100%|999px|9999px)/.test(val)) {
+        radiusViolations.push(`L${idx + 1}: ${line.trim()}`)
+      }
+    }
+    if (/1px solid var\(--dsw-alias-(?:border-|settings-card-stroke)/.test(stripped) || /inset 0 0 0 1px var\(--dsw-alias-(?:border-|settings-card-stroke)/.test(stripped)) {
+      borderViolations.push(`L${idx + 1}: ${line.trim()}`)
+    }
+    for (let c = 0; c < stripped.length; c += 1) {
+      const ch = stripped[c]
+      if (ch === '{') {
+        const prelude = pendingPrelude.trim()
+        const isAtRule = prelude.startsWith('@')
+        const isHoverMedia = isAtRule && /@media\b/.test(prelude) && /hover\s*:\s*hover/.test(prelude)
+        if (!isAtRule && prelude.includes(':hover') && !blockStack.some(frame => frame.isHoverMedia)) {
+          hoverViolations.push(`L${pendingLine}: ${prelude}`)
+        }
+        blockStack.push({ isAtRule, isHoverMedia, startLine: pendingLine, body: '' })
+        pendingPrelude = ''
+      } else if (ch === '}') {
+        const frame = blockStack.pop()
+        if (frame && !frame.isAtRule) {
+          const fullBody = frame.body + pendingPrelude
+          if (/border-radius:\s*[^;}]*(?:50%|100%|999px|9999px)/.test(fullBody) && !/corner-shape:\s*round/.test(fullBody)) {
+            cornerViolations.push(`L${frame.startLine}: missing corner-shape: round`)
+          }
+        }
+        pendingPrelude = ''
+      } else if (ch === ';') {
+        if (blockStack.length > 0 && !blockStack[blockStack.length - 1].isAtRule) {
+          blockStack[blockStack.length - 1].body += pendingPrelude + ';'
+        }
+        pendingPrelude = ''
+      } else {
+        if (pendingPrelude === '' && !/\s/.test(ch)) pendingLine = idx + 1
+        pendingPrelude += ch
+      }
+    }
+    if (pendingPrelude !== '') pendingPrelude += '\n'
+  }
+
+  assert.deepEqual(colorViolations, [], 'style.css must not hardcode literal colors:\n' + colorViolations.join('\n'))
+  assert.deepEqual(staticTokenViolations, [], 'style.css must not reference --dsw-static-* tokens:\n' + staticTokenViolations.join('\n'))
+  assert.deepEqual(themeSelectorViolations, [], 'style.css must not contain theme selectors or prefers-color-scheme:\n' + themeSelectorViolations.join('\n'))
+  assert.deepEqual(weightViolations, [], 'style.css must keep font-weight <= 500:\n' + weightViolations.join('\n'))
+  assert.deepEqual(radiusViolations, [], 'style.css must use --dsw-radius-* tokens:\n' + radiusViolations.join('\n'))
+  assert.deepEqual(cornerViolations, [], 'style.css circular/pill radii must pair with corner-shape: round:\n' + cornerViolations.join('\n'))
+  assert.deepEqual(borderViolations, [], 'style.css neutral borders must use 0.5px:\n' + borderViolations.join('\n'))
+  assert.deepEqual(hoverViolations, [], 'style.css :hover rules must be wrapped in @media (hover: hover):\n' + hoverViolations.join('\n'))
+
+  const rawSelects = []
+  for (const name of readdirSync(consoleDir)) {
+    if (!name.endsWith('.js') || name === 'ui.js') continue
+    const src = readFileSync(new URL(name, consoleDir), 'utf8')
+    src.split(/\r?\n/).forEach((line, idx) => {
+      if (/h\(['"]select['"]/.test(line) && !/selectedcontent/.test(line)) {
+        rawSelects.push(`${name}:L${idx + 1}`)
+      }
+    })
+  }
+  assert.equal(rawSelects.length, 1, 'only page-models.js dynamic picker may call h("select") directly: ' + rawSelects.join(', '))
+  assert.ok(rawSelects[0].startsWith('page-models.js:'), 'unexpected raw h("select"): ' + rawSelects[0])
+
+  const unescapeJsLiteral = (raw) => raw
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\'/g, "'")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+
+  const missingEnKeys = []
+  for (const name of readdirSync(consoleDir)) {
+    if (!name.endsWith('.js') || name === 'i18n.js' || name === 'i18n-en.js') continue
+    const src = readFileSync(new URL(name, consoleDir), 'utf8')
+    for (const m of src.matchAll(/(?<![.\w])tf?\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1/g)) {
+      const key = unescapeJsLiteral(m[2])
+      if (/[\u4e00-\u9fff]/.test(key) && !Object.hasOwn(EN, key)) missingEnKeys.push(`${name}: ${key}`)
+    }
+  }
+  const nativeTitleViolations = []
+  for (const name of readdirSync(consoleDir)) {
+    if (!name.endsWith('.js') || name === 'i18n.js' || name === 'i18n-en.js') continue
+    const src = readFileSync(new URL(name, consoleDir), 'utf8')
+    src.split(/\r?\n/).forEach((line, idx) => {
+      if (/\bh\(\s*['"][^'"]+['"]\s*,\s*\{[^}]*\btitle\s*:/.test(line)) {
+        nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
+      }
+      if (/(?<!document|draft|entry|item|preset|pack|skill|plugin|space|node|meta|row|model|rule|option)\.title\s*=(?!=)/.test(line)) {
+        nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
+      }
+    })
+  }
+  assert.deepEqual(nativeTitleViolations, [], 'console DOM nodes must use data-tooltip instead of native title:\n' + nativeTitleViolations.join('\n'))
+
+  const uiSrc = readFileSync(new URL('ui.js', consoleDir), 'utf8')
+  const copyFnMatch = uiSrc.match(/export function copyButton[\s\S]*?return button\(/)
+  assert.ok(copyFnMatch && /\btitle:\s*t\('复制'\)/.test(copyFnMatch[0]), 'copyButton iconOnly mode must pass title to button() for aria-label and data-tooltip')
+
+  assert.deepEqual(missingEnKeys, [], 'console Chinese UI keys must have EN translations:\n' + missingEnKeys.join('\n'))
+  console.log('✓ console design-guide static guard verified (colors, static tokens, theme selectors, weights, radii, corner-shape, 0.5px borders, hover guard, select, native title, copyButton, EN keys)')
 }
 
 console.log('console-logic: PASS')

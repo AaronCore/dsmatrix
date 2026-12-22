@@ -255,6 +255,31 @@ app.whenReady().then(() => {
   await page.locator('.tabs a[href="#/distribution"]').click()
   await page.locator('section.panel .panel-head h2', { hasText: /三员分立治理模式|Three-admin separation mode/ }).waitFor()
   await page.locator('section.panel .panel-head h2', { hasText: /知识库委派治理策略|Knowledge delegation policy/ }).waitFor()
+  const switches = page.locator('button[role="switch"]')
+  assert.equal(await switches.count(), 3, 'distribution page must render 3 standard Switch controls (personal mode, idle timeout, cross-department)')
+  const personalSwitch = page.getByRole('switch', { name: /允许员工切换回个人模式|Allow switching to personal mode/ })
+  const beforePersonal = await personalSwitch.getAttribute('aria-checked')
+  await personalSwitch.click()
+  const toastNode = page.locator('.toasts .toast').last()
+  await toastNode.waitFor()
+  const expectedAfter = beforePersonal === 'true' ? 'false' : 'true'
+  await page.waitForFunction(
+    (expected) => {
+      const buttons = [...document.querySelectorAll('button[role="switch"]')]
+      const target = buttons.find(el => /允许员工切换回个人模式|Allow switching to personal mode/.test(el.getAttribute('aria-label') ?? ''))
+      return target !== undefined && target.getAttribute('aria-checked') === expected
+    },
+    expectedAfter,
+  )
+  await personalSwitch.click()
+  await page.waitForFunction(
+    (expected) => {
+      const buttons = [...document.querySelectorAll('button[role="switch"]')]
+      const target = buttons.find(el => /允许员工切换回个人模式|Allow switching to personal mode/.test(el.getAttribute('aria-label') ?? ''))
+      return target !== undefined && target.getAttribute('aria-checked') === expected
+    },
+    beforePersonal,
+  )
   await page.locator('nav a[href="#/overview"]').click()
   await page.locator('main.content').getByRole('heading', { level: 1, name: /概览|Overview/ }).waitFor()
   await page.locator('nav a[href="#/audit"]').click()

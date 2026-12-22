@@ -3,7 +3,7 @@ import { api, apiBinary } from './api.js'
 import { full, percent, shareBar } from './format.js'
 import { renderMarkdown } from './markdown.js'
 import {
-  absolute, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, icon, openDialog, pageHead, panel, select, setFieldError, table, tabs, timeCell, toast,
+  absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, icon, openDialog, pageHead, panel, select, setFieldError, settingRow, switchControl, table, tabs, timeCell, toast,
 } from './ui.js'
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/
@@ -222,12 +222,17 @@ export async function render(ctx) {
       h('div', { class: 'field-row' },
         field(
           t('强制升级'),
-          select([['off', t('关闭（允许员工稍后或忽略）')], ['on', t('开启（低于目标版本必须升级）')]], draft.force ? 'on' : 'off', (value) => {
-            draft.force = value === 'on'
-            setFieldError(null, minVerError, '')
-            drawPolicy()
-          }, t('强制升级')),
-          t('开启后，版本不满足要求的在线设备将立即收到不可忽略的强制更新弹窗'),
+          checkboxCard({
+            checked: draft.force,
+            disabled: !writable,
+            title: t('开启强制升级'),
+            description: t('低于目标版本的在线设备将立即收到不可忽略的强制更新弹窗'),
+            onchange: (checked) => {
+              draft.force = checked
+              setFieldError(null, minVerError, '')
+              drawPolicy()
+            },
+          }),
         ),
         draft.force && field(
           t('最低要求版本（可选）'),
@@ -284,11 +289,12 @@ export async function render(ctx) {
   const portalErrPerConn = h('div', { class: 'error', role: 'alert' })
   const portalErrTotal = h('div', { class: 'error', role: 'alert' })
 
-  const savePortal = async (patch, btn, message) => busy(btn, async () => {
+  const savePortal = async (patch, btn, message, onCommitted) => busy(btn, async () => {
     const res = await api('PATCH', '/admin/api/client-updates/portal', patch)
     ctx.me.organization.revision = res.revision
+    onCommitted?.()
     toast(message)
-    ctx.refresh()
+    await ctx.refresh()
   })
 
   const parseOptionalBoundedInt = (raw, min, max, label) => {
@@ -304,20 +310,23 @@ export async function render(ctx) {
 
   const drawPortal = () => {
     portalBadgeHost.replaceChildren(badge(portalDraft.enabled ? t('已开启') : t('已关闭'), portalDraft.enabled ? 'ok' : 'plain'))
-    const toggleBtn = writable
-      ? button(portalDraft.enabled ? t('关闭门户') : t('开启门户'), {
-          kind: portalDraft.enabled ? 'small' : 'primary small',
-          onclick: () => savePortal(
-            { enabled: !portalDraft.enabled },
-            toggleBtn,
-            !portalDraft.enabled ? t('已开启客户端下载门户') : t('已关闭客户端下载门户'),
+    const toggleSwitch = writable
+      ? switchControl({
+          checked: portalDraft.enabled,
+          label: t('开启客户端下载门户'),
+          tooltip: portalDraft.enabled ? t('关闭下载门户') : t('开启下载门户'),
+          onchange: (next, event, setChecked) => savePortal(
+            { enabled: next },
+            event.currentTarget,
+            next ? t('已开启客户端下载门户') : t('已关闭客户端下载门户'),
+            () => { portalDraft.enabled = next; setChecked(next) },
           ),
         })
       : null
     portalActionHost.replaceChildren(...[
       portalBadgeHost,
       portalDraft.enabled && h('a', { class: 'btn small', href: portalState.url, target: '_blank', rel: 'noreferrer' }, icon('externalLink'), t('打开门户')),
-      toggleBtn,
+      toggleSwitch,
     ].filter(Boolean))
 
     const maxConnInput = h('input', {
@@ -391,23 +400,23 @@ export async function render(ctx) {
     portalHost.replaceChildren(...[
       portalDraft.enabled && h('dl', { class: 'props' },
         h('dt', {}, t('门户访问地址')),
-        h('dd', {}, h('div', { class: 'title-line' }, h('code', { class: 'mono' }, portalState.url), copyButton(portalState.url))),
-        h('dt', {}, t('首次接入指引')),
-        h('dd', {}, writable
-          ? h('div', { class: 'segmented small', role: 'group', 'aria-label': t('首次接入指引') }, [
-              button(t('展示加入地址'), {
-                kind: portalDraft.showJoinAddress ? 'active' : '',
-                pressed: portalDraft.showJoinAddress,
-                onclick: (event) => !portalDraft.showJoinAddress && savePortal({ showJoinAddress: true }, event.currentTarget, t('已在下载门户展示首次接入指引')),
-              }),
-              button(t('仅展示下载'), {
-                kind: !portalDraft.showJoinAddress ? 'active' : '',
-                pressed: !portalDraft.showJoinAddress,
-                onclick: (event) => portalDraft.showJoinAddress && savePortal({ showJoinAddress: false }, event.currentTarget, t('已隐藏下载门户内的加入地址')),
-              }),
-            ])
-          : h('span', { class: 'muted' }, portalDraft.showJoinAddress ? t('展示加入地址') : t('仅展示下载'))),
-      ),
+        h('dd', {}, h('div', { class: 'title-line' }, h('code', { class: 'mono' }, portalState.url), copyButton(portalState.url)))),
+      portalDraft.enabled && settingRow({
+        title: t('在下载门户展示加入地址'),
+        description: t('关闭后门户仅提供安装包下载，不包含组织加入地址'),
+        controlText: portalDraft.showJoinAddress ? t('已展示') : t('已隐藏'),
+        control: switchControl({
+          checked: portalDraft.showJoinAddress,
+          disabled: !writable,
+          label: t('在下载门户展示加入地址'),
+          onchange: (next, event, setChecked) => savePortal(
+            { showJoinAddress: next },
+            event.currentTarget,
+            next ? t('已在下载门户展示首次接入指引') : t('已隐藏下载门户内的加入地址'),
+            () => { portalDraft.showJoinAddress = next; setChecked(next) },
+          ),
+        }),
+      }),
       portalDraft.enabled && portalDraft.showJoinAddress && isIntranetHttpFeed && callout('warn', t('当前下载门户通过内网 HTTP 访问。如对页面篡改有安全要求，请关闭「展示加入地址」，并通过企业 IM 或邮件单独发送带校验码的加入地址。')),
       portalDraft.enabled && !published && callout('info', t('当前尚未发布任何客户端版本，门户将显示空态提示。发布版本后门户会自动展示对应平台下载链接。')),
       !portalDraft.enabled && h('p', { class: 'muted' }, t('默认关闭。需要进行首次冷安装分发或处理手动覆盖升级时按需开启，用完可随时关闭，不影响已安装设备的应用内自动更新。')),
@@ -687,7 +696,7 @@ export async function render(ctx) {
                 h('div', { class: 'cell-title mono' }, asset.filename),
                 !asset.filePresent && h('div', { class: 'cell-sub' }, badge(t('文件缺失'), 'bad'))) },
               { label: t('大小'), className: 'num', cell: asset => formatMb(asset.sizeBytes) },
-              { label: 'SHA-256', cell: asset => h('div', { class: 'title-line' }, h('code', { class: 'mono', title: asset.sha256 }, asset.sha256.slice(0, 16) + '…'), copyButton(asset.sha256)) },
+              { label: 'SHA-256', cell: asset => h('div', { class: 'title-line' }, h('code', { class: 'mono', 'data-tooltip': asset.sha256 }, asset.sha256.slice(0, 12) + '…'), copyButton(asset.sha256, { iconOnly: true })) },
               { label: t('上传时间'), cell: asset => timeCell(asset.uploadedAt) },
               { label: '', className: 'right', cell: asset => h('div', { class: 'row-actions' },
                 asset.filePresent && h('a', {

@@ -3,7 +3,7 @@ import { lang, setLang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL, setUnauthorizedHandler } from './api.js'
 import { sameDirtyScope } from './hash-scope.js'
 import { closeFloatingOverlays } from './org-tree.js'
-import { badge, button, callout, closeAllDialogs, confirmAction, field, h, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
+import { badge, button, callout, closeAllDialogs, confirmAction, field, h, hideTooltip, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
 import * as overview from './page-overview.js'
 import * as members from './page-members.js'
 import * as profiles from './page-profiles.js'
@@ -103,6 +103,7 @@ let routeAbortController = null
 let closeActiveShellMenu = null
 
 function shell(crumbs, content) {
+  hideTooltip()
   closeActiveShellMenu?.(false)
   const baseTitle = t('DSMatrix 控制台')
   const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
@@ -140,7 +141,23 @@ function shell(crumbs, content) {
       if (!menu.contains(click.target) && !triggerBtn?.contains(click.target)) dismissMenu(false)
     }
     const onKey = (keyEvent) => {
-      if (keyEvent.key === 'Escape') { keyEvent.preventDefault(); dismissMenu(true) }
+      if (keyEvent.key === 'Escape') { keyEvent.preventDefault(); dismissMenu(true); return }
+      const items = [...menu.querySelectorAll('[role="menuitem"]')]
+      if (items.length === 0) return
+      const index = items.indexOf(document.activeElement)
+      if (keyEvent.key === 'ArrowDown') {
+        keyEvent.preventDefault()
+        items[(index + 1) % items.length].focus()
+      } else if (keyEvent.key === 'ArrowUp') {
+        keyEvent.preventDefault()
+        items[(index <= 0 ? items.length : index) - 1].focus()
+      } else if (keyEvent.key === 'Home') {
+        keyEvent.preventDefault()
+        items[0].focus()
+      } else if (keyEvent.key === 'End') {
+        keyEvent.preventDefault()
+        items[items.length - 1].focus()
+      }
     }
     document.addEventListener('click', onAway)
     document.addEventListener('keydown', onKey)
@@ -162,7 +179,7 @@ function shell(crumbs, content) {
     : null
   root.replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'sidebar' },
-      h('a', { class: 'workspace-head', href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview', title: shownOrg },
+      h('a', { class: 'workspace-head', href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview', 'aria-label': shownOrg, 'data-tooltip': shownOrg },
         h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
         h('div', { class: 'workspace-meta' },
           h('div', { class: 'workspace-name' }, shownOrg))),
@@ -380,6 +397,7 @@ async function route() {
   routeAbortController?.abort()
   const controller = new AbortController()
   routeAbortController = controller
+  hideTooltip()
   closeActiveShellMenu?.(false)
   closeFloatingOverlays()
   const bareHash = location.hash.split('?')[0]
@@ -441,6 +459,7 @@ window.addEventListener('hashchange', () => {
   const nextHash = location.hash
   const staying = sameDirtyScope(dirtyScope, nextHash)
   const proceed = () => {
+    hideTooltip()
     closeActiveShellMenu?.(false)
     closeFloatingOverlays()
     closeAllDialogs()
@@ -467,6 +486,7 @@ async function login(prefetchedInfo) {
   dirty = false
   dirtyScope = ''
   document.title = t('DSMatrix 控制台')
+  hideTooltip()
   closeActiveShellMenu?.(false)
   closeFloatingOverlays()
   closeAllDialogs({ includeLeaveGuard: true })

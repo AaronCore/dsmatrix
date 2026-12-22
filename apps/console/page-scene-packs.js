@@ -232,7 +232,7 @@ export async function render(ctx) {
               badge(tf('{n} 个 Skill', { n: pack.skillIds.length }), 'plain')),
             h('div', { class: 'check-desc' }, t(pack.description)))),
         h('div', { class: 'scene-card-foot' },
-          h('div', { class: 'scene-card-targets', title: list.map(targetText).join('、') }, icon(pack.target === 'tenant' ? 'overview' : 'tree'),
+          h('div', { class: 'scene-card-targets', 'data-tooltip': list.map(targetText).join('、') }, icon(pack.target === 'tenant' ? 'overview' : 'tree'),
             done
               ? h('span', { class: 'faint' }, t('同名场景包已存在'))
               : list.length === 0

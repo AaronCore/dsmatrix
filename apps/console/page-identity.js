@@ -2,7 +2,7 @@
 import { lang, t, tf } from './i18n.js'
 import { api } from './api.js'
 import { duration, full } from './format.js'
-import { absolute, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, setFieldError, table, tabs, timeCell, toast } from './ui.js'
+import { badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, setFieldError, skeletonList, table, tabs, timeCell, toast } from './ui.js'
 
 export const SOURCE_LABEL = { feishu: t('飞书'), dingtalk: t('钉钉'), wecom: t('企业微信'), oidc: 'OIDC' }
 
@@ -200,7 +200,7 @@ async function syncNow(ctx, force) {
 }
 
 function previewDialog(ctx, source) {
-  const host = h('div', {}, h('p', { class: 'muted' }, t('正在读取通讯录…')))
+  const host = h('div', {}, skeletonList(3))
   let plan
   return openDialog({
     title: tf('预览{source}同步', { source: SOURCE_LABEL[source] ?? source }),
@@ -629,7 +629,7 @@ export async function render(ctx) {
     title: t('同步记录'),
     flush: true,
     body: table([
-      { label: t('时间'), cell: run => h('span', { title: absolute(run.startedAt) }, timeCell(run.startedAt)) },
+      { label: t('时间'), cell: run => timeCell(run.startedAt) },
       { label: t('触发'), cell: run => TRIGGER[run.trigger] ?? run.trigger },
       { label: t('结果'), cell: run => { const state = RUN_STATE[run.status] ?? RUN_STATE.failed; return badge(state.label, state.tone) } },
       { label: t('变化'), className: 'wrap', cell: run => runSummary(run) },

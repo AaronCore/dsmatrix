@@ -1,6 +1,6 @@
 // Expandable organization & member directory tree helpers and pickers.
 import { t, tf } from './i18n.js'
-import { badge, button, h, icon, initials, orgDisplayName, searchBox } from './ui.js'
+import { badge, button, h, hideTooltip, icon, initials, orgDisplayName, searchBox } from './ui.js'
 
 const ROOT_KEY = '__root__'
 const UNASSIGNED_KEY = '__unassigned__'
@@ -625,6 +625,7 @@ let closeActiveFloatingMenu = null
 const activeOrgPopovers = new Set()
 
 export function closeFloatingOverlays() {
+  hideTooltip()
   if (closeActiveFloatingMenu) {
     closeActiveFloatingMenu()
     closeActiveFloatingMenu = null
@@ -675,7 +676,23 @@ export function openFloatingMenu(anchorEl, items) {
     if (!menu.contains(event.target) && !anchorEl.contains(event.target)) close()
   }
   const onKey = (event) => {
-    if (event.key === 'Escape') { close(); anchorEl.focus() }
+    if (event.key === 'Escape') { close(); anchorEl.focus(); return }
+    const menuItems = [...menu.querySelectorAll('[role="menuitem"]')]
+    if (menuItems.length === 0) return
+    const index = menuItems.indexOf(document.activeElement)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      menuItems[(index + 1) % menuItems.length].focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      menuItems[(index <= 0 ? menuItems.length : index) - 1].focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      menuItems[0].focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      menuItems[menuItems.length - 1].focus()
+    }
   }
   document.addEventListener('pointerdown', onOutside, true)
   document.addEventListener('keydown', onKey)

@@ -8,7 +8,7 @@ import {
   MAX_SKILL_FILE_BYTES, SKILL_ID_RE, analyzeSkillFiles, chunkSkillBatch, createStoredZip, diffSkillFiles, discoverSkillFolders, isIgnoredSkillPath, isScriptPath, isValidSkillRelativePath, parseSkillFrontmatter,
 } from './skill-import.js'
 import {
-  badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, setFieldError, timeCell, toast,
+  badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, select, setFieldError, timeCell, toast,
 } from './ui.js'
 
 export const DISTRIBUTION = {
@@ -564,12 +564,11 @@ function downloadSubmissionZip(skillId, filesMap) {
 function reviewSubmissionDialog(ctx, item, writable, existingSkill) {
   let distribution = 'optional'
   const noteInput = h('input', { type: 'text', placeholder: t('可选：填写给投稿员工的审核说明'), value: item.reviewNote ?? '' })
-  const distSelect = h('select', {
-    onchange: (event) => { distribution = event.target.value },
-  },
-  h('option', { value: 'optional', selected: true }, DISTRIBUTION.optional.label),
-  h('option', { value: 'everyone' }, DISTRIBUTION.everyone.label),
-  h('option', { value: 'profile' }, DISTRIBUTION.profile.label))
+  const distSelect = select([
+    ['optional', DISTRIBUTION.optional.label],
+    ['everyone', DISTRIBUTION.everyone.label],
+    ['profile', DISTRIBUTION.profile.label],
+  ], distribution, (value) => { distribution = value }, t('下发方式'))
   const filesMap = item.files && typeof item.files === 'object' ? item.files : {}
   const analysis = analyzeSkillFiles(filesMap)
   const hasFullExistingFiles = Boolean(existingSkill?.files && typeof existingSkill.files === 'object' && !Array.isArray(existingSkill.files))
@@ -869,10 +868,10 @@ function presetCatalogDialog(ctx, presetCatalog) {
                   title,
                   item.status === 'installed' && badge(t('已入库'), 'ok'),
                   item.status === 'customized' && badge(t('同名自定义'), 'warn')),
-                h('div', { class: 'preset-card-desc', title: desc }, desc))),
+                h('div', { class: 'preset-card-desc', 'data-tooltip': desc }, desc))),
             h('div', { class: 'preset-card-foot' },
               h('div', { class: 'preset-card-meta' },
-                h('span', { class: 'mono preset-card-id', title: item.id }, item.id),
+                h('span', { class: 'mono preset-card-id', 'data-tooltip': item.id }, item.id),
                 badge(presetSourceLabel(item), 'plain'),
                 h('span', {}, tf('{n} 个文件', { n: full(item.fileCount) }))),
               button(t('预览'), { kind: 'small ghost', onclick: () => void previewPresetSkillDialog(item) })))
@@ -1134,7 +1133,7 @@ export async function renderDetail(ctx, rawId) {
         title: tf('已安装的员工（{n}）', { n: skill.subscriberIds.length }),
         body: skill.subscriberIds.length === 0
           ? h('p', { class: 'muted' }, t('暂无人安装。员工可在客户端「设置 → 公司 Skill」中按需安装'))
-          : h('div', { class: 'chips' }, skill.subscriberIds.map(userId => h('a', { class: 'chip', href: '#/members/' + encodeURIComponent(userId) }, people.get(userId) ?? userId))),
+          : h('div', { class: 'state-chips' }, skill.subscriberIds.map(userId => h('a', { class: 'chip', href: '#/members/' + encodeURIComponent(userId) }, people.get(userId) ?? userId))),
       }),
       h('div', { class: 'form-actions' }, writable && skill && button(t('删除 Skill'), { kind: 'danger ghost', onclick: remove }), h('span', { class: 'spacer' }),
         skill && h('span', { class: 'faint' }, tf('v{n} 更新于 ', { n: skill.version }), timeCell(skill.updatedAt)), save),

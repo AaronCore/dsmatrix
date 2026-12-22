@@ -92,6 +92,7 @@ export function icon(name) {
   for (const d of PATHS[name] ?? []) {
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
     path.setAttribute('d', d)
+    path.setAttribute('vector-effect', 'non-scaling-stroke')
     svg.append(path)
   }
   return svg
@@ -104,16 +105,96 @@ export function orgDisplayName(name) {
 export const badge = (text, tone = '') => h('span', { class: 'badge ' + tone }, text)
 export const initials = (name) => (name ?? '?').trim().slice(0, 1).toUpperCase()
 
-export function button(label, { kind = '', iconName, onclick, disabled, title, type = 'button', pressed } = {}) {
+export function button(label, { kind = '', iconName, onclick, disabled, title, type = 'button', pressed, autofocus = false } = {}) {
   return h('button', {
     class: 'btn ' + kind,
     type,
     onclick,
     disabled,
-    title,
-    'aria-label': title,
+    ...(autofocus && { 'data-modal-autofocus': true }),
+    ...(title && { 'aria-label': label || title, 'data-tooltip': title }),
     ...(pressed !== undefined && { 'aria-pressed': pressed ? 'true' : 'false' }),
   }, iconName && icon(iconName), label)
+}
+
+export function switchControl({ checked = false, label, disabled = false, tooltip, onchange } = {}) {
+  let state = Boolean(checked)
+  const node = h('button', {
+    type: 'button',
+    role: 'switch',
+    class: 'switch',
+    'aria-checked': state ? 'true' : 'false',
+    'aria-label': label,
+    disabled,
+    ...(tooltip && { 'data-tooltip': tooltip }),
+    onclick: (event) => {
+      if (node.disabled || typeof onchange !== 'function') return
+      onchange(!state, event, (next) => {
+        state = Boolean(next)
+        node.setAttribute('aria-checked', state ? 'true' : 'false')
+      })
+    },
+  })
+  return node
+}
+
+export function settingRow({ title, description, control, controlText } = {}) {
+  return h('div', { class: 'setting-row' },
+    h('div', { class: 'setting-row-main' },
+      h('div', { class: 'setting-row-title' }, title),
+      description && h('div', { class: 'setting-row-desc' }, description)),
+    (control || controlText) && h('div', { class: 'setting-row-control' },
+      controlText && h('span', { class: 'setting-row-state' }, controlText),
+      control))
+}
+
+export function checkboxCard({ checked = false, title, description, disabled = false, onchange, name, value, type = 'checkbox' } = {}) {
+  const input = h('input', {
+    type,
+    name,
+    value,
+    checked,
+    disabled,
+    onchange: (event) => {
+      const card = event.target.closest('.check')
+      if (type === 'radio' && name) {
+        const scope = card?.closest('form, dialog, .checks, .panel, body') ?? document
+        for (const el of scope.querySelectorAll(`input[type="radio"][name="${name}"]`)) {
+          el.closest('.check')?.classList.toggle('on', el.checked)
+        }
+      } else {
+        card?.classList.toggle('on', event.target.checked)
+      }
+      if (typeof onchange === 'function') onchange(event.target.checked, event)
+    },
+  })
+  return h('label', { class: 'check' + (checked ? ' on' : '') },
+    input,
+    h('div', {},
+      h('div', { class: 'check-title' }, title),
+      description && h('div', { class: 'check-desc' }, description)))
+}
+
+export function pill(label, { active = false, disabled = false, onclick, title } = {}) {
+  return h('button', {
+    type: 'button',
+    class: 'pill' + (active ? ' active' : ''),
+    'aria-pressed': active ? 'true' : 'false',
+    disabled,
+    ...(title && { 'data-tooltip': title }),
+    onclick,
+  }, label)
+}
+
+export function skeletonList(rows = 3) {
+  return h('div', { class: 'skeleton-list', role: 'status', 'aria-label': t('正在加载') },
+    Array.from({ length: rows }, () => h('div', { class: 'skeleton-row' },
+      h('div', { class: 'skeleton-bar title' }),
+      h('div', { class: 'skeleton-bar desc' }))))
+}
+
+export function spinner(label) {
+  return h('span', { class: 'spinner', role: 'status', 'aria-label': label || t('正在加载') })
 }
 
 export function pageHead({ title, actions = [], badges = [] }) {
@@ -162,7 +243,7 @@ export function setFieldError(control, errorNode, message) {
 export function tabs(items, active) {
   return h('nav', { class: 'tabs', 'aria-label': t('分栏导航') },
     items.map(item => h('a', { href: item.href, class: item.id === active ? 'active' : null, 'aria-current': item.id === active ? 'page' : null },
-      item.label, item.count !== undefined && h('span', { class: 'count' }, item.count), item.dirty && h('span', { class: 'dot', title: t('有未保存的修改') }))))
+      item.label, item.count !== undefined && h('span', { class: 'count' }, item.count), item.dirty && h('span', { class: 'dot', 'data-tooltip': t('有未保存的修改') }))))
 }
 
 export function tableRow(columns, row, { onRow } = {}) {
@@ -310,14 +391,14 @@ export function timestamp(ms, timeZone) {
   const byType = Object.fromEntries(parts.map(part => [part.type, part.value]))
   return `${byType.year}-${byType.month}-${byType.day} ${byType.hour}:${byType.minute}:${byType.second}`
 }
-export const timeCell = (ms) => h('span', { title: absolute(ms) }, relative(ms))
+export const timeCell = (ms) => h('span', { 'data-tooltip': absolute(ms) }, relative(ms))
 export function timestampCell(ms, timeZone) {
   if (!ms || !Number.isFinite(Number(ms))) return h('span', { class: 'faint' }, '—')
   const date = new Date(Number(ms))
   if (Number.isNaN(date.getTime())) return h('span', { class: 'faint' }, '—')
   const exact = timestamp(ms, timeZone)
   const tip = date.toISOString() + (timeZone ? ' (' + timeZone + ')' : '')
-  return h('div', { title: tip },
+  return h('div', { 'data-tooltip': tip },
     h('div', { class: 'cell-title num' }, exact),
     h('div', { class: 'cell-sub' }, relative(ms)))
 }
@@ -389,7 +470,7 @@ export function closeAllDialogs({ includeLeaveGuard = false } = {}) {
   }
 }
 
-export function openDialog({ title, compact = false, wide = false, drawer = false, keepOnRoute = false, isDirty, build }) {
+export function openDialog({ title, compact = false, wide = false, drawer = false, tone, keepOnRoute = false, isDirty, build }) {
   if (typeof build !== 'function') throw new TypeError('openDialog requires a build(close) function')
   return new Promise((resolve) => {
     const classes = [compact ? 'compact' : '', wide ? 'wide' : '', drawer ? 'drawer' : ''].filter(Boolean).join(' ')
@@ -400,6 +481,7 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
       if (settled) return
       settled = true
       openDialogs.delete(entry)
+      hideTooltip()
       dialog.close()
       dialog.remove()
       resolve(value)
@@ -418,8 +500,11 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
       }).then((confirmed) => { if (confirmed) close(undefined) })
     }
     const { body, actions = [] } = build(close)
+    const headTitle = tone === 'warning'
+      ? h('h2', { class: 'dialog-title-warn' }, h('span', { class: 'dialog-warn-icon', 'aria-hidden': 'true' }, icon('alert')), h('span', {}, title))
+      : h('h2', {}, title)
     append(dialog, [
-      h('header', { class: 'dialog-head' }, h('h2', {}, title), button('', { kind: 'ghost icon-only', iconName: 'x', title: t('关闭'), onclick: dismiss })),
+      h('header', { class: 'dialog-head' }, headTitle, button('', { kind: 'ghost icon-only', iconName: 'x', title: t('关闭'), onclick: dismiss })),
       h('div', { class: 'dialog-body' }, body),
       actions.length > 0 && h('footer', { class: 'dialog-foot' }, actions),
     ])
@@ -427,8 +512,8 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
     dialog.addEventListener('click', (event) => { if (event.target === dialog) dismiss() })
     document.body.append(dialog)
     dialog.showModal()
-    // Start in the first field, not on the close button; keep toasts above this dialog.
-    dialog.querySelector('.dialog-body input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .dialog-body textarea')?.focus()
+    // Honour explicit [data-modal-autofocus] first, otherwise start in the first input field.
+    ;(dialog.querySelector('[data-modal-autofocus]') ?? dialog.querySelector('.dialog-body input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .dialog-body textarea'))?.focus()
     raiseToasts()
   })
 }
@@ -438,25 +523,94 @@ export function confirmAction({ title, text, confirmLabel, typeToConfirm, danger
   return openDialog({
     title,
     compact: true,
+    tone: danger ? 'warning' : undefined,
     keepOnRoute,
     build: (close) => {
       const confirmButton = button(confirmLabel, { kind: danger ? 'danger-outline' : 'primary', disabled: typeToConfirm !== undefined, onclick: () => close(true) })
       const input = typeToConfirm === undefined ? null : h('input', {
-        autocomplete: 'off', 'aria-label': tf('输入 {text} 确认', { text: typeToConfirm }),
+        autocomplete: 'off',
+        'data-modal-autofocus': true,
+        'aria-label': tf('输入 {text} 确认', { text: typeToConfirm }),
         oninput: (event) => { confirmButton.disabled = event.target.value.trim() !== typeToConfirm },
         onkeydown: (event) => { if (event.key === 'Enter' && !confirmButton.disabled) { event.preventDefault(); close(true) } },
       })
       return {
         body: [h('p', { class: 'muted' }, text), input && field(tf('输入「{text}」确认', { text: typeToConfirm }), input)],
-        actions: [button(t('取消'), { onclick: () => close(false) }), confirmButton],
+        actions: [button(t('取消'), { autofocus: input === null, onclick: () => close(false) }), confirmButton],
       }
     },
   }).then(Boolean)
 }
 
+// ---------- global tooltip ----------
+let tooltipEl
+let tooltipAnchor = null
+let tooltipBound = false
+
+export function hideTooltip() {
+  tooltipAnchor = null
+  if (!tooltipEl) return
+  if (tooltipEl.matches?.(':popover-open')) tooltipEl.hidePopover()
+  tooltipEl.classList.remove('open')
+}
+
+function showTooltip(anchor) {
+  if (!anchor?.isConnected) { hideTooltip(); return }
+  const text = anchor?.getAttribute?.('data-tooltip')
+  if (!text) { hideTooltip(); return }
+  if (anchor === tooltipAnchor && tooltipEl?.classList.contains('open')) return
+  tooltipEl ??= document.body.appendChild(h('div', { class: 'tooltip', role: 'tooltip', popover: 'manual' }))
+  tooltipAnchor = anchor
+  tooltipEl.textContent = text
+  tooltipEl.style.left = '0px'
+  tooltipEl.style.top = '0px'
+  if (typeof tooltipEl.showPopover === 'function') {
+    if (tooltipEl.matches(':popover-open')) tooltipEl.hidePopover()
+    tooltipEl.showPopover()
+  }
+  tooltipEl.classList.add('open')
+  const rect = anchor.getBoundingClientRect()
+  const tipRect = tooltipEl.getBoundingClientRect()
+  const margin = 12
+  const left = Math.min(Math.max(margin, rect.left + (rect.width - tipRect.width) / 2), window.innerWidth - tipRect.width - margin)
+  const above = rect.top - tipRect.height - 6
+  const top = above >= margin ? above : Math.min(window.innerHeight - tipRect.height - margin, rect.bottom + 6)
+  tooltipEl.style.left = String(Math.round(left)) + 'px'
+  tooltipEl.style.top = String(Math.round(Math.max(margin, top))) + 'px'
+}
+
+function initTooltips() {
+  if (tooltipBound || typeof document === 'undefined' || typeof window === 'undefined') return
+  tooltipBound = true
+  const canHover = () => window.matchMedia?.('(hover: hover)').matches ?? false
+  document.addEventListener('pointerover', (event) => {
+    if (!canHover() || event.pointerType === 'touch') return
+    const target = event.target?.closest?.('[data-tooltip]')
+    if (target) showTooltip(target)
+  })
+  document.addEventListener('pointerout', (event) => {
+    if (!tooltipAnchor) return
+    const target = event.target?.closest?.('[data-tooltip]')
+    if (target && target === tooltipAnchor && !target.contains(event.relatedTarget)) hideTooltip()
+  })
+  document.addEventListener('focusin', (event) => {
+    const target = event.target?.closest?.('[data-tooltip]')
+    if (target && target.matches?.(':focus-visible')) showTooltip(target)
+  })
+  document.addEventListener('focusout', () => hideTooltip())
+  document.addEventListener('pointerdown', () => hideTooltip(), true)
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' || event.key === 'Enter' || event.key === ' ') hideTooltip()
+  })
+  window.addEventListener('scroll', () => hideTooltip(), true)
+  window.addEventListener('resize', () => hideTooltip())
+}
+
+initTooltips()
+
 /** Run an async action with its button busy (spinner via the `busy` class), reporting failures as a toast. */
 export async function busy(buttonNode, run) {
-  if (buttonNode) { buttonNode.disabled = true; buttonNode.classList.add('busy') }
+  if (buttonNode) { hideTooltip(); buttonNode.disabled = true; buttonNode.classList.add('busy') }
   try {
     return await run()
   } catch (error) {
@@ -468,8 +622,12 @@ export async function busy(buttonNode, run) {
   }
 }
 
-export function copyButton(text) {
-  return button(t('复制'), { kind: 'small', iconName: 'copy', onclick: async () => {
+export function copyButton(text, opts = {}) {
+  const iconOnly = opts.iconOnly === true
+  const config = iconOnly
+    ? { kind: 'small ghost icon-only', iconName: 'copy', title: t('复制') }
+    : { kind: 'small', iconName: 'copy' }
+  return button(iconOnly ? '' : t('复制'), { ...config, onclick: async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
       await navigator.clipboard.writeText(text)

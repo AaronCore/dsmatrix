@@ -2,10 +2,10 @@ import { t, tf } from './i18n.js'
 import { api, apiBinary } from './api.js'
 import { contextTokens } from './format.js'
 import { loc } from './localized.js'
-import { parseMcpJson } from './mcp-json.js'
+import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.js'
 import { rolloutPanel } from './rollout.js'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, icon, lineDiff, openDialog, orgDisplayName, searchBox, setFieldError, stableJson, pageHead, panel, select, table,
+  badge, busy, button, callout, confirmAction, empty, field, h, icon, lineDiff, openDialog, orgDisplayName, searchBox, setFieldError, skeletonList, stableJson, pageHead, panel, select, table,
   tabs, timeCell, toast,
 } from './ui.js'
 import { orgTreePicker, targetKey } from './org-tree.js'
@@ -720,7 +720,7 @@ function renameDialog(draft, onUpdate) {
 // ---------- models and tool permissions ----------
 
 function chips(values, onRemove, writable) {
-  return h('div', {}, values.map(value => h('span', { class: 'chip' }, value, writable && h('button', { type: 'button', title: tf('移除 {name}', { name: value }), onclick: () => onRemove(value) }, icon('x')))))
+  return h('div', {}, values.map(value => h('span', { class: 'chip' }, value, writable && h('button', { type: 'button', 'aria-label': tf('移除 {name}', { name: value }), 'data-tooltip': tf('移除 {name}', { name: value }), onclick: () => onRemove(value) }, icon('x')))))
 }
 
 function addRow(placeholder, onAdd, writable, validate) {
@@ -1049,7 +1049,7 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
         } }),
         h('div', { class: 'section-title' }, t('备用镜像源')),
         h('p', { class: 'section-desc' }, t('主 npm 源不可用时按顺序尝试；如需继承组织设置请保持未覆盖')),
-        h('label', { class: 'check' },
+        h('label', { class: 'check' + (Array.isArray(spec.plugins?.fallbackRegistries) ? ' on' : '') },
           h('input', {
             type: 'checkbox',
             checked: Array.isArray(spec.plugins?.fallbackRegistries),
@@ -1375,14 +1375,19 @@ function pasteMcpToProfile(spec, redraw) {
     isDirty: () => input.value.trim() !== '',
     build: (close) => {
       const apply = button(t('添加到场景包'), { kind: 'primary', onclick: () => {
-        const parsed = parseMcpJson(input.value)
-        if (!parsed) { error.textContent = t('未识别出有效的 mcpServers JSON，请检查格式'); return }
+        const result = parseMcpJsonDetailed(input.value)
+        if (!result.ok) {
+          error.textContent = mcpJsonErrorText(result)
+          return
+        }
         const byName = new Map((spec.mcp ?? []).map(item => [item.name, item]))
-        for (const entry of parsed) byName.set(entry.name, entry.config)
+        for (const entry of result.entries) byName.set(entry.name, entry.config)
         spec.mcp = [...byName.values()]
         close(true)
         redraw()
-        toast(tf('已添加 {n} 个 MCP 服务，保存场景包后生效', { n: parsed.length }))
+        toast(result.unsupported.length > 0
+          ? tf('已添加 {n} 个 MCP 服务，并跳过不支持的传输方式，保存场景包后生效', { n: result.entries.length })
+          : tf('已添加 {n} 个 MCP 服务，保存场景包后生效', { n: result.entries.length }))
       } })
       return { body: [field(t('MCP 配置 JSON'), input, t('兼容标准 mcpServers 格式'), error)], actions: [button(t('取消'), { onclick: () => close() }), apply] }
     },
@@ -1473,7 +1478,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
       )
     }
 
-    const hostedHost = h('div', { class: 'stack' }, h('div', { class: 'caption' }, t('正在加载服务端托管包…')))
+    const hostedHost = h('div', {}, skeletonList(2))
     const formatMb = (bytes) => (Number(bytes) / (1024 * 1024)).toFixed(1) + ' MB'
     let hostedMaxBytes = null
     const refreshHosted = async () => {
@@ -1482,7 +1487,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
         if (typeof res?.maxBytes === 'number' && res.maxBytes > 0) hostedMaxBytes = res.maxBytes
         const list = res?.packages ?? []
         if (list.length === 0) {
-          hostedHost.replaceChildren(h('div', { class: 'caption' }, t('暂无已上传的运行时包；可直接上传官方或企业构建的运行时 zip，一键填入上方下载地址')))
+          hostedHost.replaceChildren(h('div', { class: 'help' }, t('暂无已上传的运行时包；可直接上传官方或企业构建的运行时 zip，一键填入上方下载地址')))
           return
         }
         hostedHost.replaceChildren(table([
@@ -1493,7 +1498,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
             badge(p.signed ? t('官方签名') : t('企业自建（需固定哈希）'), p.signed ? 'ok' : 'plain'),
             !p.filePresent && ' ',
             !p.filePresent && badge(t('文件缺失'), 'bad'),
-            h('div', { class: 'cell-sub mono', title: p.sha256 }, p.sha256.slice(0, 12) + '…')) },
+            h('div', { class: 'cell-sub mono', 'data-tooltip': p.sha256 }, p.sha256.slice(0, 12) + '…')) },
           { label: '', className: 'right', cell: p => {
             const fillBtn = writable ? button(t('填入当前策略'), {
               kind: 'small',
@@ -1536,7 +1541,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
           } },
         ], list))
       } catch (err) {
-        hostedHost.replaceChildren(h('div', { class: 'caption' }, err.message))
+        hostedHost.replaceChildren(h('div', { class: 'error', role: 'alert' }, err.message))
       }
     }
     void refreshHosted()

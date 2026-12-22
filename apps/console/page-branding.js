@@ -191,7 +191,8 @@ export async function render(ctx) {
     type: 'button',
     class: 'brand-logo-tile',
     disabled: !writable,
-    title: t('点击或拖拽方形图标文件到此处'),
+    'aria-label': t('点击或拖拽方形图标文件到此处'),
+    'data-tooltip': t('点击或拖拽方形图标文件到此处'),
     onclick: () => { if (writable) fileInput.click() },
     ondragover: (event) => {
       if (!writable) return

@@ -22,7 +22,7 @@ export function rolloutPanel(devicesOrCounts, revision, { compact = false, capti
     ORDER.filter(state => counts[state] > 0).map(state => h('span', {
       class: DEVICE_STATE[state].segment,
       'data-grow': String(counts[state]),
-      title: tf('{label} {n} 台', { label: DEVICE_STATE[state].label, n: counts[state] }),
+      'data-tooltip': tf('{label} {n} 台', { label: DEVICE_STATE[state].label, n: counts[state] }),
     })))
   // Widths through flex-grow set from script: inline style attributes are blocked by the CSP.
   for (const span of bar.children) span.style.flexGrow = span.dataset.grow
@@ -44,7 +44,7 @@ export function rolloutPanel(devicesOrCounts, revision, { compact = false, capti
     !compact && h('div', { class: 'rollout-top' },
       h('div', { class: 'rollout-figure' }, percent, h('small', {}, '%')),
       h('div', { class: 'rollout-caption' }, caption ?? tf('{n} / {total} 台设备已同步最新配置', { n: counts.current, total })),
-      h('div', { class: 'rollout-revision', title: 'r' + revision }, h('span', {}, t('配置版本')), h('b', {}, 'r' + revision))),
+      h('div', { class: 'rollout-revision', 'data-tooltip': 'r' + revision }, h('span', {}, t('配置版本')), h('b', {}, 'r' + revision))),
     compact && h('div', { class: 'muted' }, caption ?? tf('已同步 {n} / {total} 台', { n: counts.current, total })),
     bar, legend)
 }
