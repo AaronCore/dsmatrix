@@ -1150,21 +1150,34 @@ try {
   const protoSession = client('jo@acme.example', enrollment.value, 'jo-proto-gate')
   await protoSession.signIn()
   const protoSessionFile = JSON.parse(readFileSync(join(work, 'jo-proto-gate', 'session.json'), 'utf8'))
-  const protoTokRes = await fetch(base + API.token, {
-    method: 'POST',
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: protoSessionFile.sealed, client_id: 'dsmatrix' }),
-  })
-  assert.equal(protoTokRes.status, 200)
-  const { access_token: protoAccess } = await protoTokRes.json()
+  let protoRefresh = protoSessionFile.sealed
+  let protoAccess = ''
+  let protoAccessExpiresAt = 0
+  // DSMATRIX_ACCESS_TOKEN_SECONDS is 1s in this check; refresh before expiry so slower PostgreSQL runs never fail with 401.
+  const freshProtoAccess = async () => {
+    if (protoAccess !== '' && Date.now() < protoAccessExpiresAt - 300) return protoAccess
+    const res = await fetch(base + API.token, {
+      method: 'POST',
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: protoRefresh, client_id: 'dsmatrix' }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    protoAccess = body.access_token
+    protoRefresh = body.refresh_token
+    protoAccessExpiresAt = Date.now() + Number(body.expires_in ?? 1) * 1000
+    return protoAccess
+  }
+  await freshProtoAccess()
   const { createDeviceProof } = await import('@dsmatrix/protocol')
   const { createPrivateKey } = await import('node:crypto')
   const protoDeviceFile = JSON.parse(readFileSync(join(work, 'jo-proto-gate', 'device.json'), 'utf8'))
   const protoKey = createPrivateKey(protoDeviceFile.privateKey)
   const fetchDesiredWithProto = async (protoHeader) => {
+    const token = await freshProtoAccess()
     const proof = createDeviceProof(protoKey, 'GET', API.desiredState, Date.now(), '')
     const res = await fetch(base + API.desiredState, {
       headers: {
-        authorization: 'Bearer ' + protoAccess,
+        authorization: 'Bearer ' + token,
         'x-dsmatrix-device-id': protoSession.deviceId(),
         'x-dsmatrix-device-proof': proof,
         'x-dsmatrix-protocol': String(protoHeader),
@@ -1222,7 +1235,7 @@ try {
   const pluginsProof = createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), '')
   const pluginsListRes = await fetch(base + API.plugins, {
     headers: {
-      authorization: 'Bearer ' + protoAccess,
+      authorization: 'Bearer ' + (await freshProtoAccess()),
       'x-dsmatrix-device-id': protoSession.deviceId(),
       'x-dsmatrix-device-proof': pluginsProof,
       'x-dsmatrix-protocol': '8',
@@ -1284,7 +1297,7 @@ try {
     assert.equal((await admin('PUT', '/admin/api/profiles/' + orgDefaultProfile.id, { spec: specWithHosted }, adaCookie)).status, 200)
     const res = await fetch(base + API.plugins, {
       headers: {
-        authorization: 'Bearer ' + protoAccess,
+        authorization: 'Bearer ' + (await freshProtoAccess()),
         'x-dsmatrix-device-id': protoSession.deviceId(),
         'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), ''),
         'x-dsmatrix-protocol': '8',
@@ -1305,7 +1318,7 @@ try {
   assert.equal((await admin('PATCH', '/admin/api/market/plugins/dsh-optional-helper', { featured: false }, adaCookie)).status, 200)
   const afterPatchPluginsRes = await fetch(base + API.plugins, {
     headers: {
-      authorization: 'Bearer ' + protoAccess,
+      authorization: 'Bearer ' + (await freshProtoAccess()),
       'x-dsmatrix-device-id': protoSession.deviceId(),
       'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), ''),
       'x-dsmatrix-protocol': '8',
@@ -1348,7 +1361,7 @@ try {
   const blockedCheckProof = createDeviceProof(protoKey, 'GET', API.plugins, Date.now(), '')
   const blockedCheckRes = await fetch(base + API.plugins, {
     headers: {
-      authorization: 'Bearer ' + protoAccess,
+      authorization: 'Bearer ' + (await freshProtoAccess()),
       'x-dsmatrix-device-id': protoSession.deviceId(),
       'x-dsmatrix-device-proof': blockedCheckProof,
       'x-dsmatrix-protocol': '8',
@@ -1474,10 +1487,11 @@ try {
   const currentAuthzRes = await fetch(legacyAuthzUrl, { redirect: 'manual' })
   assert.ok(currentAuthzRes.status === 200 || currentAuthzRes.status === 302, 'same /v1/auth/authorize request with client_id=dsmatrix succeeds')
 
+  const headerCheckAccess = await freshProtoAccess()
   const validProof = createDeviceProof(protoKey, 'GET', API.desiredState, Date.now(), '')
   const legacyDeviceRes = await fetch(base + API.desiredState, {
     headers: {
-      authorization: 'Bearer ' + protoAccess,
+      authorization: 'Bearer ' + headerCheckAccess,
       'x-dsh-device-id': protoSession.deviceId(),
       'x-dsh-device-proof': validProof,
       'x-dsh-protocol': '7',
@@ -1486,7 +1500,7 @@ try {
   assert.equal(legacyDeviceRes.status, 401, 'valid token + valid proof with legacy x-dsh-* headers is rejected with 401')
   const currentDeviceRes = await fetch(base + API.desiredState, {
     headers: {
-      authorization: 'Bearer ' + protoAccess,
+      authorization: 'Bearer ' + headerCheckAccess,
       'x-dsmatrix-device-id': protoSession.deviceId(),
       'x-dsmatrix-device-proof': validProof,
       'x-dsmatrix-protocol': '7',
@@ -1497,10 +1511,11 @@ try {
   // Same-millisecond concurrent first-time desired-state pulls share one singleflight gateway.issue() call and store one key.
   await app.store.db.run('DELETE FROM device_keys WHERE tenant_id = $1 AND device_id = $2', [app.store.tenantId, protoSession.deviceId()])
   const issuedBefore = litellm.issued.length
+  const concurrentAccess = await freshProtoAccess()
   const sameMs = Date.now()
   const concurrentPulls = await Promise.all(Array.from({ length: 8 }, () => fetch(base + API.desiredState, {
     headers: {
-      authorization: 'Bearer ' + protoAccess,
+      authorization: 'Bearer ' + concurrentAccess,
       'x-dsmatrix-device-id': protoSession.deviceId(),
       'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'GET', API.desiredState, sameMs, ''),
       'x-dsmatrix-protocol': '8',
