@@ -1,0 +1,40 @@
+name: dsmatrix-offline
+services:
+  server:
+    image: dsmatrix-offline/server:__VERSION__-amd64
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      DSMATRIX_PUBLIC_URL: ${DSMATRIX_PUBLIC_URL:?set DSMATRIX_PUBLIC_URL}
+      DSMATRIX_SERVER_SECRET: ${DSMATRIX_SERVER_SECRET:?set DSMATRIX_SERVER_SECRET}
+      DSMATRIX_BOOTSTRAP_TOKEN: ${DSMATRIX_BOOTSTRAP_TOKEN:-}
+      DSMATRIX_DEV_LOGIN: '0'
+      DSMATRIX_AUTO_PROVISION: '0'
+      DATABASE_URL: postgres://dsmatrix:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/dsmatrix
+    ports:
+      - '127.0.0.1:${DSMATRIX_LOCAL_PORT:-8080}:8080'
+    volumes:
+      - server-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+  postgres:
+    image: dsmatrix-offline/postgres:16-amd64
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: dsmatrix
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: dsmatrix
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U dsmatrix -d dsmatrix']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+volumes:
+  postgres-data:
+  server-data:

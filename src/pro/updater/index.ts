@@ -92,6 +92,7 @@ export interface HostUpdateControl {
   inspectQuit?: () => Promise<{ activeTasks: boolean; scheduledTasks: boolean }>
 }
 
+const MIRROR_FEED_URL = 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json'
 const DEFAULT_FEED_URL = 'https://github.com/bruc3van/dsmatrix/releases/latest/download/dsmatrix-latest.json'
 const DEFAULT_GITHUB_API_URL = 'https://api.github.com/repos/bruc3van/dsmatrix/releases/latest'
 const RELEASES_PAGE_URL = 'https://github.com/bruc3van/dsmatrix/releases/latest'
@@ -265,7 +266,10 @@ export class ProUpdater {
         ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
         ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
       })
-      const parsed = await this.fetchFeed(validatedFeedUrl, !isManagedFeed, isManagedFeed ? trust : undefined)
+      const parsed = isManagedFeed
+        ? await this.fetchFeed(validatedFeedUrl, 'managed', trust)
+        : await this.fetchFeed(MIRROR_FEED_URL, 'mirror')
+          .catch(() => this.fetchFeed(validatedFeedUrl, 'github'))
       const persisted = this.options.loadPersistence()
       this.options.savePersistence({ ...persisted, lastCheckedAt: Date.now() })
 
@@ -551,7 +555,7 @@ export class ProUpdater {
 
   private async fetchFeed(
     feedUrl: string,
-    allowGithubFallback: boolean,
+    source: 'managed' | 'mirror' | 'github',
     trust?: ManagedUpdateTrust,
   ): Promise<{
     version: string
@@ -564,7 +568,7 @@ export class ProUpdater {
       'user-agent': `dsmatrix/${this.options.currentVersion}`,
       accept: 'application/json',
     }
-    const isManaged = !allowGithubFallback
+    const isManaged = source === 'managed'
     const policyUsesIntranetHttp = isPlainHttpNonLoopback(feedUrl)
     if (policyUsesIntranetHttp && (trust === undefined || new URL(feedUrl).origin !== trust.serverOrigin)) {
       const chinese = this.options.chinese()
@@ -670,7 +674,7 @@ export class ProUpdater {
     } else {
       await res.body?.cancel().catch(() => undefined)
     }
-    if (!allowGithubFallback) {
+    if (source !== 'github') {
       throw new Error(`update feed HTTP ${String(res.status)}`)
     }
     const { response: ghRes } = await this.fetchWithValidatedRedirects(

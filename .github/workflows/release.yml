@@ -443,3 +443,16 @@ jobs:
             FLAGS+=(--latest)
           fi
           gh release edit "$RELEASE_TAG" "${FLAGS[@]}"
+
+  mirror-downloads:
+    needs: [validate, publish]
+    if: needs.validate.outputs.prerelease != 'true'
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/mirror-downloads.yml
+    with:
+      tag: ${{ needs.validate.outputs.tag }}
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

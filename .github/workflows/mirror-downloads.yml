@@ -1,0 +1,66 @@
+name: 同步官网下载 / Mirror downloads
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Stable release tag (vX.Y.Z or console-vX.Y.Z)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: mirror-downloads-${{ startsWith(inputs.tag, 'console-v') && 'server' || 'desktop' }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^(v|console-v)[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease | jq -e '(.isDraft or .isPrerelease) | not'
+          case "$RELEASE_TAG" in
+            console-v*) kind=server ;;
+            v*) kind=desktop ;;
+          esac
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+      - if: steps.release.outputs.kind == 'desktop'
+        run: |
+          gh release download "$RELEASE_TAG" --dir assets --pattern '*.dmg' --pattern '*.exe' --pattern '*.deb' \
+            --pattern '*.AppImage' --pattern 'SHA256SUMS.txt' --pattern 'dsmatrix-latest.json'
+      - if: steps.release.outputs.kind == 'server'
+        run: bash scripts/package-offline-server.sh "${RELEASE_TAG#console-v}" assets
+      - name: 上传并验证镜像 / Upload and verify mirror
+        env:
+          RELEASE_KIND: ${{ steps.release.outputs.kind }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_BUCKET: ${{ vars.R2_DOWNLOADS_BUCKET }}
+          R2_ENDPOINT: ${{ vars.R2_DOWNLOADS_ENDPOINT }}
+        run: python3 scripts/publish-r2-release.py "$RELEASE_KIND" "$RELEASE_TAG" assets

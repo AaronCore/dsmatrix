@@ -38,6 +38,7 @@ export interface DesktopUpdatePresentation {
 }
 
 export const DEFAULT_ALLOWED_UPDATE_HOSTS: ReadonlySet<string> = new Set([
+  'downloads.dsmatrix.app',
   'github.com',
   'api.github.com',
   'objects.githubusercontent.com',
