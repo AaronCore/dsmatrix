@@ -168,10 +168,25 @@ jobs:
           if [[ "$IS_PRERELEASE" != "true" ]]; then
             ARGS+=(-t "$IMAGE:latest")
           fi
+          push_with_retry() {
+            local ref="$1"
+            local attempt delay=3
+            for attempt in 1 2 3 4 5; do
+              if docker push "$ref"; then
+                return 0
+              fi
+              if [[ "$attempt" -eq 5 ]]; then
+                return 1
+              fi
+              echo "docker push $ref failed (attempt $attempt/5), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
           docker build "${ARGS[@]}" .
-          docker push "$IMAGE:$RELEASE_VERSION"
+          push_with_retry "$IMAGE:$RELEASE_VERSION"
           if [[ "$IS_PRERELEASE" != "true" ]]; then
-            docker push "$IMAGE:latest"
+            push_with_retry "$IMAGE:latest"
           fi
 
   publish:
