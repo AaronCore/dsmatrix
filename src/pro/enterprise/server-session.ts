@@ -940,6 +940,8 @@ export class ServerSession {
       const map: Record<string, [string, string]> = {
         invalid_skill: ['Skill 标识或内容格式有误：标识须以小写字母或数字开头，仅含小写字母、数字和 . _ -，并包含有效的 SKILL.md。', 'Invalid skill ID or content: ID must start with a lowercase letter/digit (only a-z, 0-9, ., _, -) and include a valid SKILL.md.'],
         invalid_title: ['请填写有效的 Skill 名称（1–120 个字符）。', 'Please enter a valid skill title (1–120 characters).'],
+        body_too_large: ['Skill 投稿体积超过服务端限制（最多 2 MB 文本，200 个文件）。', 'Skill submission exceeds server size limit (max 2 MB text, 200 files).'],
+        sensitive_skill_file: ['检测到敏感文件或疑似硬编码密钥，已阻止提交，请移除后重试。', 'Sensitive file or potential hardcoded credential detected; submission blocked.'],
         too_many_pending_submissions: ['待审核的 Skill 投稿过多，请等待管理员处理后再提交。', 'Too many pending skill submissions; please wait for administrator review.'],
       }
       const mapped = err.error !== undefined ? map[err.error] : undefined

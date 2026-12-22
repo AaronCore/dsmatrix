@@ -10,7 +10,7 @@ import { extname, join, normalize, sep } from 'node:path'
 import { createPublicKey, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
-  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA,
   validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
@@ -33,7 +33,7 @@ import {
   bearer, cookies, createRouter, HttpError, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
-import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, type LibrarySkill, type LocalizedText, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
+import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LibrarySkill, type LocalizedText, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
 import { MCP_SECRET_MASK, redactMcpConfig, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { createMetering, localDay, type Metering } from './metering.ts'
 import { OFFICE_SKILLS_CATALOG_VERSION, OFFICE_SKILLS_SOURCE, OFFICE_STARTER_SKILLS, officeCatalogEntries } from './office-catalog.ts'
@@ -593,6 +593,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const loggedOut = await auth.logout((await readForm(req)).get('refresh_token') ?? '')
     if (loggedOut?.deviceId !== undefined && loggedOut.deviceId !== null && loggedOut.deviceId !== '') {
       await knowledgeStore.revokeDeviceToken(loggedOut.deviceId)
+      await market.revokeSkillDeviceToken(loggedOut.deviceId)
     }
     sendJson(res, 200, { ok: true })
   })
@@ -645,9 +646,9 @@ export async function createApp(options: AppOptions): Promise<App> {
    * Bearer token plus a proof from the device key the server enrolled. The
    * proof signs the body too, so the body is read here and handed back parsed.
    */
-  async function device(ctx: Context, options: { touchActivity?: boolean } = {}): Promise<{ person: User; deviceId: string; sessionId: string; body: unknown; protocol: number }> {
+  async function device(ctx: Context, options: { touchActivity?: boolean; maxBodyBytes?: number } = {}): Promise<{ person: User; deviceId: string; sessionId: string; body: unknown; protocol: number }> {
     const { person, sessionId, deviceId: sessionDeviceId, lastActiveAt } = await signedIn(ctx)
-    const raw = ctx.method === 'GET' || ctx.method === 'HEAD' ? '' : await readText(ctx.req, 1_000_000)
+    const raw = ctx.method === 'GET' || ctx.method === 'HEAD' ? '' : await readText(ctx.req, options.maxBodyBytes ?? 1_000_000)
     const deviceId = String(ctx.req.headers[DEVICE_ID_HEADER] ?? '')
     const protocol = requestedProtocol(ctx.req.headers[PROTOCOL_HEADER])
     const row = await db.get<{ user_id: string; public_key: string; status: string }>(
@@ -836,6 +837,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       for (const victimId of outcome.evictedIds) {
         await composer.revokeDeviceKey(victimId)
         await knowledgeStore.revokeDeviceToken(victimId)
+        await market.revokeSkillDeviceToken(victimId)
         await store.audit({
           actorType: 'system',
           actorId: person.id,
@@ -856,6 +858,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       [Date.now(), store.tenantId, deviceId])
     await composer.revokeDeviceKey(deviceId)
     await knowledgeStore.revokeDeviceToken(deviceId)
+    await market.revokeSkillDeviceToken(deviceId)
     await store.audit({ actorType: 'device', actorId: person.id, action: 'device.left', target: deviceId })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -918,6 +921,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await auth.revokeDeviceSessions(targetId, 'device_revoked')
     await composer.revokeDeviceKey(targetId)
     await knowledgeStore.revokeDeviceToken(targetId)
+    await market.revokeSkillDeviceToken(targetId)
     await store.audit({ actorType: 'user', actorId: person.id, action: 'device.self_revoked', target: targetId, detail: { fromDevice: deviceId } })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -951,7 +955,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { person, deviceId, sessionId, protocol } = await device(ctx)
     const deadline = Date.now() + 50_000
     let closed = false
-    let previous: { revision: number; kbRevision: number; marketBucket: number; keyCreatedAt: number | null; kbTokenHash: string | null; fingerprint: string | undefined } | undefined
+    let previous: { revision: number; kbRevision: number; marketBucket: number; keyCreatedAt: number | null; kbTokenHash: string | null; skillTokenHash: string | null; fingerprint: string | undefined } | undefined
     const trackKb = protocol >= 9
     ctx.res.on('close', () => { closed = true })
     for (;;) {
@@ -966,6 +970,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         person_status: string | null
         key_created_at: number | null
         kb_token_hash: string | null
+        skill_token_hash: string | null
         session_revoked: number | null
         session_expires_at: number | null
         session_created_at: number | null
@@ -973,7 +978,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       }>(
         `SELECT t.config_revision AS revision, t.kb_revision AS kb_revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
           d.status AS device_status, d.served_fingerprint,
-          u.status AS person_status, k.created_at AS key_created_at, kt.token_hash AS kb_token_hash,
+          u.status AS person_status, k.created_at AS key_created_at, kt.token_hash AS kb_token_hash, st.token_hash AS skill_token_hash,
           s.revoked AS session_revoked, s.expires_at AS session_expires_at,
           s.created_at AS session_created_at, s.last_active_at AS session_last_active_at
         FROM tenants t
@@ -981,6 +986,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         LEFT JOIN users u ON u.id = $3 AND u.tenant_id = t.id
         LEFT JOIN device_keys k ON k.tenant_id = t.id AND k.device_id = d.id AND k.gateway = $4
         LEFT JOIN kb_device_tokens kt ON kt.tenant_id = t.id AND kt.device_id = d.id
+        LEFT JOIN skill_device_tokens st ON st.tenant_id = t.id AND st.device_id = d.id
         LEFT JOIN sessions s ON s.id = $5 AND s.tenant_id = t.id
         WHERE t.id = $1`,
         [store.tenantId, deviceId, person.id, config.gateway.kind, sessionId])
@@ -1004,6 +1010,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         const marketBucket = market.tokenBucket()
         const keyCreatedAt = row.key_created_at
         const kbTokenHash = trackKb ? (row.kb_token_hash ?? null) : null
+        const skillTokenHash = row.skill_token_hash ?? null
         if (
           previous === undefined
           || previous.revision !== revision
@@ -1011,12 +1018,13 @@ export async function createApp(options: AppOptions): Promise<App> {
           || previous.marketBucket !== marketBucket
           || previous.keyCreatedAt !== keyCreatedAt
           || previous.kbTokenHash !== kbTokenHash
+          || previous.skillTokenHash !== skillTokenHash
         ) {
           if (previous !== undefined && (previous.revision !== revision || previous.kbRevision !== kbRevision)) {
             store.invalidateTenantCache()
           }
           const expected = await composer.expected([{ id: deviceId, user_id: person.id, protocol }])
-          previous = { revision, kbRevision, marketBucket, keyCreatedAt, kbTokenHash, fingerprint: expected.get(deviceId) }
+          previous = { revision, kbRevision, marketBucket, keyCreatedAt, kbTokenHash, skillTokenHash, fingerprint: expected.get(deviceId) }
         }
         changed = previous.fingerprint !== row.served_fingerprint
       }
@@ -1049,8 +1057,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     for (const revokedDeviceId of revokedDevices) {
       await composer.revokeDeviceKey(revokedDeviceId)
       await knowledgeStore.revokeDeviceToken(revokedDeviceId)
+      await market.revokeSkillDeviceToken(revokedDeviceId)
     }
     await knowledgeStore.revokeOtherUserTokens(person.id, deviceId)
+    await market.revokeOtherUserSkillTokens(person.id, deviceId)
     sendJson(ctx.res, 200, { ok: true })
   })
 
@@ -1884,6 +1894,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       await composer.revokeDeviceKey(revokedDeviceId)
     }
     await knowledgeStore.revokeUserTokens(me.id)
+    await market.revokeUserSkillTokens(me.id)
     sendJson(ctx.res, 200, { ok: true })
   })
 
@@ -1950,6 +1961,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await auth.revokeUserSessions(id)
     await composer.revokeGatewayKey(id)
     await knowledgeStore.revokeUserTokens(id)
+    await market.revokeUserSkillTokens(id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'user.password_reset', target: id, detail: { mustChangePassword: mustChange } })
     sendJson(ctx.res, 200, (await store.user(id)) ?? person)
   })
@@ -2035,6 +2047,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (emailChanged) {
       await auth.revokeUserSessions(person.id)
       await knowledgeStore.revokeUserTokens(person.id)
+      await market.revokeUserSkillTokens(person.id)
     }
     if (patch.departmentId !== undefined && patch.departmentId !== before.department_id) {
       await knowledgeStore.pruneUnauthorizedSubscriptions(undefined, { userId: person.id })
@@ -2061,6 +2074,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await auth.revokeUserSessions(userId)
     await composer.revokeGatewayKey(userId)
     await knowledgeStore.revokeUserTokens(userId)
+    await market.revokeUserSkillTokens(userId)
     await db.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
     await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'", [store.tenantId, userId])
   }
@@ -2517,6 +2531,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     // The device's gateway key stops working now, wherever a copy of it went.
     await composer.revokeDeviceKey(id)
     await knowledgeStore.revokeDeviceToken(id)
+    await market.revokeSkillDeviceToken(id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'device.revoked', target: id })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -3369,12 +3384,15 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   function clientSkillSubmission(item: SkillSubmissionRecord): ClientSkillSubmission {
+    const fileKeys = Object.keys(item.files)
     return {
       id: item.id,
       skillId: item.skillId,
       title: item.title,
       ...item.description !== null && { description: item.description },
       ...item.note !== null && { note: item.note },
+      fileCount: fileKeys.length,
+      scriptCount: fileKeys.filter(isScriptPath).length,
       status: item.status,
       ...item.reviewNote !== null && { reviewNote: item.reviewNote },
       createdAt: new Date(item.createdAt).toISOString(),
@@ -3382,8 +3400,39 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
+  async function authenticateSkillAccess(
+    ctx: Context,
+    options: { parseBody?: boolean; maxBodyBytes?: number } = {},
+  ): Promise<{ person: User; deviceId: string; body: unknown; channel: 'agent-tool' | 'workbench' }> {
+    const rawBearer = bearer(ctx.req)
+    if (rawBearer !== undefined && rawBearer.startsWith(SKILL_TOKEN_PREFIX)) {
+      const authResult = await market.authenticateSkillToken(rawBearer)
+      if (authResult === undefined) {
+        throw new HttpError(401, 'unauthorized', 'skill token invalid or revoked')
+      }
+      const status = await auth.verifyAndTouchDeviceSession(authResult.deviceId, authResult.userId)
+      if (status !== 'ok') {
+        throw new HttpError(401, status === 'idle_expired' ? 'session_idle_expired' : 'unauthorized')
+      }
+      const person = await store.user(authResult.userId)
+      if (person?.status !== 'active') {
+        throw new HttpError(401, 'unauthorized', 'user is not active')
+      }
+      let body: unknown = {}
+      if (options.parseBody === true) {
+        const rawText = await readText(ctx.req, options.maxBodyBytes ?? 3_000_000)
+        if (rawText !== '') {
+          try { body = JSON.parse(rawText) as unknown } catch { throw new HttpError(400, 'invalid_json') }
+        }
+      }
+      return { person, deviceId: authResult.deviceId, body, channel: 'agent-tool' }
+    }
+    const dev = await device(ctx, { touchActivity: true, maxBodyBytes: options.maxBodyBytes })
+    return { person: dev.person, deviceId: dev.deviceId, body: dev.body, channel: 'workbench' }
+  }
+
   router.get(API.skills, async (ctx) => {
-    const { person } = await device(ctx, { touchActivity: true })
+    const { person } = await authenticateSkillAccess(ctx)
     sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id, await profileSkillsForPerson(person)) } satisfies SkillListResponse)
   })
   router.put(API.skills + '/:id/subscription', async (ctx) => {
@@ -3398,20 +3447,22 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id, await profileSkillsForPerson(person)) } satisfies SkillListResponse)
   })
   router.get(API.skillSubmissions, async (ctx) => {
-    const { person } = await device(ctx, { touchActivity: true })
+    const { person } = await authenticateSkillAccess(ctx)
     const list = await market.mySkillSubmissions(person.id)
     sendJson(ctx.res, 200, { submissions: list.map(clientSkillSubmission) } satisfies SkillSubmissionListResponse)
   })
   router.post(API.skillSubmissions, async (ctx) => {
-    const { person, deviceId, body: payload } = await device(ctx, { touchActivity: true })
+    const { person, deviceId, body: payload, channel } = await authenticateSkillAccess(ctx, { parseBody: true, maxBodyBytes: 3_000_000 })
     if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw new HttpError(400, 'invalid_skill')
     const created = await market.submitSkill(person.id, payload as Record<string, unknown>)
+    const fileKeys = Object.keys(created.files)
+    const scriptCount = fileKeys.filter(isScriptPath).length
     await store.audit({
       actorType: 'user',
       actorId: person.id,
       action: 'skill.submission.created',
       target: created.skillId,
-      detail: { submissionId: created.id, title: created.title, device: deviceId },
+      detail: { submissionId: created.id, title: created.title, device: deviceId, fileCount: fileKeys.length, scriptCount, channel },
     })
     sendJson(ctx.res, 201, { submission: clientSkillSubmission(created) })
   })

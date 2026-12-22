@@ -186,6 +186,8 @@ export interface ClientSkillSubmission {
   title: string
   description?: string
   note?: string
+  fileCount?: number
+  scriptCount?: number
   status: 'pending' | 'approved' | 'rejected'
   reviewNote?: string
   createdAt: string

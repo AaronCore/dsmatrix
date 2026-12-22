@@ -900,6 +900,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       home: dshHome(),
       statePath,
       lockedOverlayPath: lockedOverlayFile,
+      ...source.kind === 'server' && { serverUrl: source.enrollment.server },
       ...policyPluginAvailable && { policyPluginAvailable: true },
     }
     return JSON.stringify(request)
@@ -955,6 +956,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       dshHome: dshHome(),
       lockedOverlayPath: lockedOverlayFile,
       policyPluginAvailable: options.policyPluginAvailable(),
+      ...source.kind === 'server' && { serverUrl: source.enrollment.server },
       chinese: options.chinese,
     })
   }

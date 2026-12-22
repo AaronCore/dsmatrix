@@ -18,14 +18,18 @@
  */
 
 import { createHmac } from 'node:crypto'
-import { validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
+import { detectSecretFindings, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
 import { parseStoredIdentityHeaders, validateIdentityHeaders, type McpIdentityHeader } from './attributes.ts'
 import type { ServerConfig } from './config.ts'
-import { newId, safeEqual, type Sealer } from './crypto.ts'
+import { newId, randomToken, safeEqual, sha256, type Sealer } from './crypto.ts'
 import { retryTransaction, type Db } from './db.ts'
 import { HttpError } from './http.ts'
 import type { User } from './store.ts'
 import { parsePluginTarball } from './tarball.ts'
+
+export const SKILL_TOKEN_CREDENTIAL_REF = 'DSMATRIX_SKILL_TOKEN'
+export const SKILL_TOKEN_PREFIX = 'sk-dsmatrix-skill-'
+export const SKILL_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 export const SKILL_DISTRIBUTIONS = ['everyone', 'optional', 'profile'] as const
 export type SkillDistribution = typeof SKILL_DISTRIBUTIONS[number]
@@ -1074,12 +1078,97 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   const MAX_PENDING_SUBMISSIONS_PER_USER = 10
   const MAX_PENDING_SUBMISSIONS_PER_TENANT = 100
 
+  const inflightSkillTokens = new Map<string, Promise<{ token: string; tokenHash: string; createdAt: number }>>()
+
+  async function ensureSkillDeviceToken(deviceId: string, userId: string): Promise<{ token: string; tokenHash: string; createdAt: number }> {
+    const inflightKey = deviceId + '\0' + userId
+    const pending = inflightSkillTokens.get(inflightKey)
+    if (pending !== undefined) return pending
+    const task = (async () => {
+      const existing = await db.get<{ token_sealed: string; token_hash: string; created_at: number; user_id: string; expires_at: number | null }>(
+        'SELECT token_sealed, token_hash, created_at, user_id, expires_at FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2',
+        [tenantId, deviceId],
+      )
+      const now = Date.now()
+      if (existing !== undefined && existing.user_id === userId && existing.expires_at !== null && Number(existing.expires_at) > now) {
+        return { token: sealer.open(existing.token_sealed), tokenHash: existing.token_hash, createdAt: Number(existing.created_at) }
+      }
+      const token = SKILL_TOKEN_PREFIX + randomToken(32)
+      const tokenHash = sha256(token)
+      await db.run(
+        `INSERT INTO skill_device_tokens (tenant_id, device_id, user_id, token_hash, token_sealed, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (tenant_id, device_id) DO UPDATE SET
+           user_id = EXCLUDED.user_id,
+           token_hash = EXCLUDED.token_hash,
+           token_sealed = EXCLUDED.token_sealed,
+           created_at = EXCLUDED.created_at,
+           expires_at = EXCLUDED.expires_at`,
+        [tenantId, deviceId, userId, tokenHash, sealer.seal(token), now, now + SKILL_DEVICE_TOKEN_TTL_MS],
+      )
+      const winner = await db.get<{ token_sealed: string; token_hash: string; created_at: number }>(
+        'SELECT token_sealed, token_hash, created_at FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2',
+        [tenantId, deviceId],
+      )
+      if (winner === undefined) return { token, tokenHash, createdAt: now }
+      return { token: sealer.open(winner.token_sealed), tokenHash: winner.token_hash, createdAt: Number(winner.created_at) }
+    })()
+    inflightSkillTokens.set(inflightKey, task)
+    try {
+      return await task
+    } finally {
+      inflightSkillTokens.delete(inflightKey)
+    }
+  }
+
+  async function authenticateSkillToken(rawToken: string | undefined): Promise<{ deviceId: string; userId: string } | undefined> {
+    if (rawToken === undefined || !rawToken.startsWith(SKILL_TOKEN_PREFIX)) return undefined
+    const row = await db.get<{ device_id: string; user_id: string; expires_at: number | null; device_status: string | null; user_status: string | null }>(
+      `SELECT t.device_id, t.user_id, t.expires_at, d.status AS device_status, u.status AS user_status
+       FROM skill_device_tokens t
+       LEFT JOIN devices d ON d.tenant_id = t.tenant_id AND d.id = t.device_id
+       LEFT JOIN users u ON u.tenant_id = t.tenant_id AND u.id = t.user_id
+       WHERE t.tenant_id = $1 AND t.token_hash = $2`,
+      [tenantId, sha256(rawToken)],
+    )
+    if (row === undefined || row.device_status !== 'active' || row.user_status !== 'active') return undefined
+    if (row.expires_at !== null && Number(row.expires_at) < Date.now()) return undefined
+    return { deviceId: row.device_id, userId: row.user_id }
+  }
+
+  async function revokeSkillDeviceToken(deviceId: string): Promise<void> {
+    await db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2', [tenantId, deviceId])
+  }
+
+  async function revokeUserSkillTokens(userId: string): Promise<void> {
+    await db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND user_id = $2', [tenantId, userId])
+  }
+
+  async function revokeOtherUserSkillTokens(userId: string, keepDeviceId: string): Promise<void> {
+    await db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND user_id = $2 AND device_id <> $3', [tenantId, userId, keepDeviceId])
+  }
+
   async function submitSkill(userId: string, input: Record<string, unknown>): Promise<SkillSubmissionRecord> {
     const rawId = typeof input['skillId'] === 'string' ? input['skillId'].trim() : ''
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(rawId)) {
       throw new HttpError(400, 'invalid_skill', 'skillId must be lowercase letters, digits, ., _ or -')
     }
     const values = skillValues(rawId, { ...input, distribution: 'optional' })
+    if (Object.keys(values.files).length > MAX_SKILL_FILES) {
+      throw new HttpError(400, 'invalid_skill', `skill must contain at most ${String(MAX_SKILL_FILES)} files`)
+    }
+    for (const [filePath, fileContent] of Object.entries(values.files)) {
+      if (Buffer.byteLength(fileContent, 'utf8') > MAX_SKILL_FILE_BYTES) {
+        throw new HttpError(400, 'invalid_skill', `skill file ${filePath} exceeds ${String(MAX_SKILL_FILE_BYTES)} bytes`)
+      }
+    }
+    const secretFindings = detectSecretFindings(values.files)
+    if (secretFindings.length > 0) {
+      const flagged = secretFindings.slice(0, 5).map(item => `${item.path} (${item.reason})`).join(', ')
+      throw new HttpError(400, 'sensitive_skill_file', `Skill submission rejected due to sensitive files or hardcoded credentials: ${flagged}`, {
+        findings: secretFindings,
+      })
+    }
     const note = optionalText(input['note'], 'note', 500)
     const id = newId('sub')
     const now = Date.now()
@@ -1458,6 +1547,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     tokenBucket, tokenUser, indexUrl, registryUrl, index,
     skills, skill, createSkill, saveSkill, validateSkillBatch, importSkillBatchInTx, deleteSkill, skillsForClient, subscribe, subscribers,
     submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, approveSkillSubmission, rejectSkillSubmission,
+    ensureSkillDeviceToken, authenticateSkillToken, revokeSkillDeviceToken, revokeUserSkillTokens, revokeOtherUserSkillTokens,
     mcps, mcp, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
     forPerson,
   }

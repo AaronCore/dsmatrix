@@ -5,7 +5,7 @@ import { bytes as formatBytes, full } from './format.js'
 import { presetDescription, presetSourceLabel, presetTitle } from './page-scene-packs.js'
 import { SCENE_CATEGORIES } from './scene-packs.js'
 import {
-  MAX_SKILL_FILE_BYTES, SKILL_ID_RE, chunkSkillBatch, discoverSkillFolders, isIgnoredSkillPath, isValidSkillRelativePath, parseSkillFrontmatter,
+  MAX_SKILL_FILE_BYTES, SKILL_ID_RE, analyzeSkillFiles, chunkSkillBatch, createStoredZip, diffSkillFiles, discoverSkillFolders, isIgnoredSkillPath, isScriptPath, isValidSkillRelativePath, parseSkillFrontmatter,
 } from './skill-import.js'
 import {
   badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, setFieldError, timeCell, toast,
@@ -109,28 +109,39 @@ export async function renderList(ctx) {
     rejected: [t('已驳回'), 'bad'],
   }
 
+  const existingSkillsById = new Map(skills.map(skill => [skill.id, skill]))
   const submissionsPanel = panel({
     title: t('员工 Skill 投稿'),
-    description: t('员工可在客户端「企业工作台 → 公司 Skill」将打磨好的工作流提交审核，通过后即可发布到公司 Skill 库'),
+    description: t('员工可在客户端「企业工作台 → 公司 Skill」或对话（/company-skill）中提交脚本型 Skill，审核通过后发布到公司 Skill 库'),
     body: (submissions ?? []).length === 0
       ? empty({
           iconName: 'book',
           title: t('暂无员工投稿'),
-          text: t('员工提交 Skill 分享申请后将显示在此处，供管理员预览 SKILL.md 并审核上架或驳回'),
+          text: t('员工提交 Skill 分享申请后将显示在此处，供管理员审查文件清单与脚本源码并审核上架或驳回'),
         })
-      : cardGrid(submissions, item => resourceCard({
-          leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
-          title: item.title,
-          titleExtras: [badge(submissionStatus[item.status]?.[0] ?? item.status, submissionStatus[item.status]?.[1] ?? 'plain')],
-          subtitle: h('span', { class: 'mono' }, item.skillId),
-          description: item.description || item.note || '',
-          meta: [
-            { label: t('投稿人'), value: item.userName || item.userId },
-            { label: t('提交时间'), value: timeCell(item.createdAt) },
-            item.reviewNote && { label: t('审核备注'), value: item.reviewNote },
-          ].filter(Boolean),
-          onclick: () => reviewSubmissionDialog(ctx, item, writable),
-        })),
+      : cardGrid(submissions, (item) => {
+          const analysis = analyzeSkillFiles(item.files)
+          const fileSummary = analysis.scriptFiles.length > 0
+            ? tf('{n} 个文件（含 {scripts} 个脚本）', { n: analysis.fileCount, scripts: analysis.scriptFiles.length })
+            : tf('{n} 个文件', { n: analysis.fileCount })
+          return resourceCard({
+            leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
+            title: item.title,
+            titleExtras: [
+              badge(submissionStatus[item.status]?.[0] ?? item.status, submissionStatus[item.status]?.[1] ?? 'plain'),
+              analysis.scriptFiles.length > 0 && badge(tf('{n} 脚本', { n: analysis.scriptFiles.length }), 'warn'),
+            ].filter(Boolean),
+            subtitle: h('span', { class: 'mono' }, item.skillId),
+            description: item.description || item.note || '',
+            meta: [
+              { label: t('投稿人'), value: item.userName || item.userId },
+              { label: t('文件'), value: fileSummary },
+              { label: t('提交时间'), value: timeCell(item.createdAt) },
+              item.reviewNote && { label: t('审核备注'), value: item.reviewNote },
+            ].filter(Boolean),
+            onclick: () => reviewSubmissionDialog(ctx, item, writable, existingSkillsById.get(item.skillId)),
+          })
+        }),
   })
 
   const existingSkillIds = new Set(skills.map(skill => skill.id))
@@ -509,7 +520,26 @@ async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
   return result
 }
 
-function reviewSubmissionDialog(ctx, item, writable) {
+function riskSignalLabel(signal) {
+  if (signal === 'network') return t('网络请求')
+  if (signal === 'subprocess') return t('子进程/命令执行')
+  if (signal === 'env_access') return t('环境变量读取')
+  if (signal === 'fs_write') return t('文件写入/删除')
+  return signal
+}
+
+function downloadSubmissionZip(skillId, filesMap) {
+  const bytes = createStoredZip(filesMap)
+  const blob = new Blob([bytes], { type: 'application/zip' })
+  const url = URL.createObjectURL(blob)
+  const link = h('a', { href: url, download: `${skillId}-submission.zip` })
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
+}
+
+function reviewSubmissionDialog(ctx, item, writable, existingSkill) {
   let distribution = 'optional'
   const noteInput = h('input', { type: 'text', placeholder: t('可选：填写给投稿员工的审核说明'), value: item.reviewNote ?? '' })
   const distSelect = h('select', {
@@ -519,14 +549,108 @@ function reviewSubmissionDialog(ctx, item, writable) {
   h('option', { value: 'everyone' }, DISTRIBUTION.everyone.label),
   h('option', { value: 'profile' }, DISTRIBUTION.profile.label))
   const filesMap = item.files && typeof item.files === 'object' ? item.files : {}
-  const skillContent = typeof filesMap['SKILL.md'] === 'string'
-    ? filesMap['SKILL.md']
-    : (Object.values(filesMap).find(val => typeof val === 'string') ?? '')
+  const analysis = analyzeSkillFiles(filesMap)
+  const hasFullExistingFiles = Boolean(existingSkill?.files && typeof existingSkill.files === 'object' && !Array.isArray(existingSkill.files))
+  let selectedPath = analysis.filePaths[0] ?? 'SKILL.md'
 
   return openDialog({
     title: item.title,
     wide: true,
     build: (close) => {
+      const codePre = h('pre', { class: 'code notice-text submission-code' }, typeof filesMap[selectedPath] === 'string' ? filesMap[selectedPath] : '')
+      const fileHeader = h('div', { class: 'subsection-head' },
+        h('span', { class: 'mono' }, selectedPath),
+        isScriptPath(selectedPath) ? badge(t('脚本文件'), 'warn') : null)
+      const fileList = h('div', { class: 'file-list', role: 'tablist' })
+      const drawFileTabs = () => {
+        fileList.replaceChildren(...analysis.filePaths.map((path) => {
+          const isScript = isScriptPath(path)
+          return h('button', {
+            type: 'button',
+            role: 'tab',
+            class: 'file-tab' + (path === selectedPath ? ' active' : '') + (isScript ? ' submission-script-tab' : ''),
+            'aria-selected': path === selectedPath ? 'true' : 'false',
+            onclick: () => {
+              selectedPath = path
+              codePre.textContent = typeof filesMap[path] === 'string' ? filesMap[path] : ''
+              fileHeader.replaceChildren(
+                h('span', { class: 'mono' }, path),
+                isScript ? badge(t('脚本文件'), 'warn') : null)
+              drawFileTabs()
+            },
+          }, isScript ? `${path} *` : path)
+        }))
+      }
+      drawFileTabs()
+
+      const formatRiskSummaryText = () => {
+        const listSep = lang === 'en' ? ', ' : '、'
+        const langs = analysis.languages.join(' / ')
+        const signals = analysis.riskSignals.map(riskSignalLabel).join(listSep)
+        if (analysis.languages.length > 0 && analysis.riskSignals.length > 0) {
+          return tf('包含 {n} 个脚本文件（{langs}），检测到特征：{signals}。请逐一审查脚本源码，或下载 .zip 进行离线安全审计。', {
+            n: analysis.scriptFiles.length,
+            langs,
+            signals,
+          })
+        }
+        if (analysis.languages.length > 0) {
+          return tf('包含 {n} 个脚本文件（{langs}），未检测到高危特征关键词。请逐一审查脚本源码，或下载 .zip 进行离线安全审计。', {
+            n: analysis.scriptFiles.length,
+            langs,
+          })
+        }
+        if (analysis.riskSignals.length > 0) {
+          return tf('包含 {n} 个脚本文件，检测到特征：{signals}。请逐一审查脚本源码，或下载 .zip 进行离线安全审计。', {
+            n: analysis.scriptFiles.length,
+            signals,
+          })
+        }
+        return tf('包含 {n} 个脚本文件，未检测到高危特征关键词。请逐一审查脚本源码，或下载 .zip 进行离线安全审计。', {
+          n: analysis.scriptFiles.length,
+        })
+      }
+
+      const riskSummary = analysis.scriptFiles.length > 0
+        ? callout('warn', formatRiskSummaryText())
+        : callout('info', t('该投稿为纯文档 Skill，不包含可执行脚本文件。'))
+
+      const renderDiffCallout = (existingFiles) => {
+        const diff = diffSkillFiles(filesMap, existingFiles)
+        return callout('info', tf('同名 Skill「{id}」已存在：新增 {added} 个，修改 {modified} 个，删除 {removed} 个文件。', {
+          id: item.skillId,
+          added: diff.added.length,
+          modified: diff.modified.length,
+          removed: diff.removed.length,
+        }))
+      }
+      const diffSummary = existingSkill
+        ? (hasFullExistingFiles
+            ? renderDiffCallout(existingSkill.files)
+            : (() => {
+                const holder = h('div', {}, callout('info', tf('同名 Skill「{id}」已存在，正在计算文件变更差异…', { id: item.skillId })))
+                void api('GET', '/admin/api/skills/' + encodeURIComponent(item.skillId))
+                  .then((fullSkill) => {
+                    if (!holder.isConnected) return
+                    if (fullSkill?.files && typeof fullSkill.files === 'object' && !Array.isArray(fullSkill.files)) {
+                      holder.replaceChildren(renderDiffCallout(fullSkill.files))
+                    } else {
+                      holder.replaceChildren(callout('info', tf('同名 Skill「{id}」已存在，审核通过后需确认覆盖。', { id: item.skillId })))
+                    }
+                  })
+                  .catch(() => {
+                    if (!holder.isConnected) return
+                    holder.replaceChildren(callout('info', tf('同名 Skill「{id}」已存在，审核通过后需确认覆盖。', { id: item.skillId })))
+                  })
+                return holder
+              })())
+        : null
+
+      const downloadBtn = button(t('下载 .zip 审计'), {
+        iconName: 'download',
+        onclick: () => { downloadSubmissionZip(item.skillId, filesMap) },
+      })
+
       const submitApprove = async (overwrite = false) => {
         await api('POST', '/admin/api/skill-submissions/' + encodeURIComponent(item.id) + '/approve', {
           distribution,
@@ -575,19 +699,23 @@ function reviewSubmissionDialog(ctx, item, writable) {
             h('dt', {}, t('Skill 标识')), h('dd', { class: 'mono' }, item.skillId),
             h('dt', {}, t('投稿人')), h('dd', {}, item.userName || item.userId),
             h('dt', {}, t('提交时间')), h('dd', {}, timeCell(item.createdAt)),
+            h('dt', {}, t('文件统计')), h('dd', {}, tf('{n} 个文件 · {size}', { n: analysis.fileCount, size: formatBytes(analysis.totalBytes) })),
             item.description && [h('dt', {}, t('简介')), h('dd', {}, item.description)],
             item.note && [h('dt', {}, t('投稿说明')), h('dd', {}, item.note)],
             item.status !== 'pending' && item.reviewerName && [h('dt', {}, t('审核人')), h('dd', {}, item.reviewerName === 'bootstrap' ? t('初始管理员') : item.reviewerName)],
             item.status !== 'pending' && item.reviewedAt && [h('dt', {}, t('审核时间')), h('dd', {}, timeCell(item.reviewedAt))],
             item.status !== 'pending' && item.reviewNote && [h('dt', {}, t('审核备注')), h('dd', {}, item.reviewNote)]),
-          h('h4', {}, 'SKILL.md'),
-          h('pre', { class: 'code notice-text' }, skillContent),
+          riskSummary,
+          diffSummary,
+          h('div', { class: 'file-editor submission-file-editor' },
+            fileList,
+            h('div', { class: 'file-body' }, fileHeader, codePre)),
           writable && item.status === 'pending' && field(t('上架分发方式'), distSelect, t('审核通过后将以此分发方式发布到公司 Skill 库')),
           writable && item.status === 'pending' && field(t('审核备注（可选）'), noteInput),
         ].filter(Boolean),
         actions: writable && item.status === 'pending'
-          ? [button(t('关闭'), { onclick: () => close() }), rejectBtn, approveBtn]
-          : [button(t('关闭'), { onclick: () => close() })],
+          ? [downloadBtn, h('span', { class: 'spacer' }), button(t('关闭'), { onclick: () => close() }), rejectBtn, approveBtn]
+          : [downloadBtn, h('span', { class: 'spacer' }), button(t('关闭'), { onclick: () => close() })],
       }
     },
   })

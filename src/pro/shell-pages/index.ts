@@ -29,6 +29,7 @@ export interface ShellUpdatePayload extends ShellPageOptions {
   readonly mandatory?: boolean
   readonly percent?: number
   readonly phase: string
+  readonly failure?: 'check' | 'download' | 'install'
   readonly error?: string
 }
 
@@ -41,6 +42,27 @@ export interface ShellBootSplashPayload extends ShellPageOptions {
 export interface ShellConfirmButton {
   readonly label: string
   readonly variant?: 'primary' | 'secondary' | 'danger'
+}
+
+export interface ShellModalWindowPolicy {
+  readonly modal: boolean
+  readonly attachParent: boolean
+  readonly minimizable: boolean
+  readonly maximizable: boolean
+}
+
+export function resolveShellModalWindowPolicy(input: {
+  readonly route: 'onboarding' | 'error' | 'enterprise' | 'update'
+  readonly hasMainWindow: boolean
+  readonly mandatoryUpdate: boolean
+}): ShellModalWindowPolicy {
+  const modal = input.hasMainWindow && (input.route !== 'update' || input.mandatoryUpdate)
+  return {
+    modal,
+    attachParent: modal,
+    minimizable: !modal,
+    maximizable: false,
+  }
 }
 
 export interface ShellConfirmPayload extends ShellPageOptions {
@@ -390,24 +412,40 @@ export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
 export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   const zh = opts.chinese
   const notesHtml = opts.notes ? renderReleaseNotes(opts.notes) : ''
-  const busy = opts.phase === 'downloading' || opts.phase === 'installing'
+  const mandatory = opts.mandatory === true
+  const downloading = opts.phase === 'downloading'
+  const installing = opts.phase === 'installing'
+  const busy = downloading || installing
   const percent = Math.max(0, Math.min(100, Math.round(opts.percent ?? 0)))
   const manualInstall = opts.phase === 'restartRequired'
   const titleText = zh
     ? `发现新版本 v${opts.availableVersion}`
     : `Update available: v${opts.availableVersion}`
-  const installLabel = opts.phase === 'downloading'
+  const installLabel = downloading
     ? (zh ? `正在下载 ${String(percent)}%…` : `Downloading ${String(percent)}%…`)
-    : opts.phase === 'installing'
+    : installing
       ? (zh ? '正在安装更新…' : 'Installing update…')
       : manualInstall
         ? (zh ? '在文件夹中查看安装包' : 'Show installer in folder')
         : opts.phase === 'downloaded'
           ? (zh ? '重启并安装' : 'Restart and install')
-          : (zh ? '立即下载并安装' : 'Download and install')
-  const laterLabel = manualInstall ? (zh ? '关闭' : 'Close') : (zh ? '稍后提醒' : 'Later')
+          : opts.phase === 'error' && opts.failure === 'install'
+            ? (zh ? '重试安装' : 'Retry install')
+            : mandatory
+              ? (zh ? '立即下载并安装' : 'Download and install')
+              : (zh ? '下载更新' : 'Download update')
+  const laterLabel = manualInstall
+    ? (zh ? '关闭' : 'Close')
+    : downloading
+      ? (zh ? '后台下载' : 'Download in background')
+      : opts.phase === 'downloaded'
+        ? (zh ? '稍后安装' : 'Install later')
+        : (zh ? '稍后提醒' : 'Later')
   const manualHint = manualInstall
     ? `<p class="hint">${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
+    : ''
+  const backgroundHint = !mandatory && downloading
+    ? `<p class="hint">${zh ? '可关闭此窗口在后台继续下载，完成后可在主界面左下角或托盘重启安装' : 'You can close this window to continue downloading in the background, then restart from the app or tray when ready.'}</p>`
     : ''
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(titleText)}</title><style>
     ${shellModalBaseCss()}
@@ -431,18 +469,19 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
       <header class="header">
         <div class="title-row">
           <h1>${escapeHtml(titleText)}</h1>
-          ${opts.mandatory ? `<span class="tag-warn">${zh ? '必需更新' : 'Required'}</span>` : ''}
+          ${mandatory ? `<span class="tag-warn">${zh ? '必需更新' : 'Required'}</span>` : ''}
         </div>
         <p class="subtitle">${zh ? `当前版本 v${escapeHtml(opts.currentVersion)}` : `Current version v${escapeHtml(opts.currentVersion)}`}</p>
-        ${opts.mandatory ? `<p class="policy-note">${zh ? '组织策略要求升级到此版本后方可继续使用' : 'Organisation policy requires this update before continuing.'}</p>` : ''}
+        ${mandatory ? `<p class="policy-note">${zh ? '组织策略要求升级到此版本后方可继续使用' : 'Organisation policy requires this update before continuing.'}</p>` : ''}
       </header>
       ${notesHtml ? `<section class="notes-scroll"><div class="notes">${notesHtml}</div></section>` : ''}
       <footer class="footer">
         ${manualHint}
         ${opts.error ? `<div class="err" role="alert">${escapeHtml(opts.error)}</div>` : ''}
-        ${opts.phase === 'downloading' ? `<div class="progress"><div id="progress-fill" style="width:${String(Math.max(4, percent))}%"></div></div>` : ''}
+        ${backgroundHint}
+        ${downloading ? `<div class="progress"><div id="progress-fill" style="width:${String(Math.max(4, percent))}%"></div></div>` : ''}
         <div class="actions">
-          ${opts.mandatory && !manualInstall ? '' : `<button type="button" id="later-btn"${busy ? ' disabled' : ''}>${laterLabel}</button>`}
+          ${mandatory && !manualInstall ? '' : `<button type="button" id="later-btn"${installing ? ' disabled' : ''}>${laterLabel}</button>`}
           <button type="button" class="primary" id="install-btn"${busy ? ' disabled' : ''}>${installLabel}</button>
         </div>
       </footer>

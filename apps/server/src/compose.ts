@@ -27,7 +27,7 @@ import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
 import { KB_TOKEN_CREDENTIAL_REF, type KnowledgeStore } from './knowledge-store.ts'
-import type { Market } from './market.ts'
+import { SKILL_TOKEN_CREDENTIAL_REF, type Market } from './market.ts'
 import { hasMaskedMcpSecrets } from './mcp-credentials.ts'
 import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import type { CatalogModel } from './metering.ts'
@@ -133,6 +133,8 @@ interface Content {
   needsGatewayKey: boolean
   /** Whether the device needs an independent device-scoped knowledge base token. */
   needsKnowledgeToken: boolean
+  /** Whether the device needs an independent device-scoped skill submission token. */
+  needsSkillToken: boolean
   fingerprint: string
 }
 
@@ -421,6 +423,7 @@ export function createComposer(
     const routes = Object.values(state.models?.providers ?? {}).filter(route => route.credential === config.gateway.credential)
     const gatewayModels = gateway === undefined ? [] : [...new Set(routes.flatMap(route => route.models.map(model => model.id)))]
     const needsGatewayKey = gateway !== undefined && (gatewayModels.length > 0 || hasProxiedMcp)
+    const needsSkillToken = market !== undefined
     const fingerprintSkills = state.skills?.map(({ name, files }) => {
       let digest = skillDigests.get(files)
       if (digest === undefined) {
@@ -430,7 +433,7 @@ export function createComposer(
       return { name, digest }
     })
     const result: Content = {
-      state, gatewayModels, needsGatewayKey, needsKnowledgeToken,
+      state, gatewayModels, needsGatewayKey, needsKnowledgeToken, needsSkillToken,
       // Everything but the two fields that change without the configuration changing.
       fingerprint: sha256(canonicalJson({ ...state, skills: fingerprintSkills, revision: 0, issuedAt: '' })),
     }
@@ -438,8 +441,9 @@ export function createComposer(
       ...state.credentials,
       ...(needsGatewayKey ? { [config.gateway.credential]: PREVIEW_KEY } : {}),
       ...(needsKnowledgeToken ? { [KB_TOKEN_CREDENTIAL_REF]: PREVIEW_KEY } : {}),
+      ...(needsSkillToken ? { [SKILL_TOKEN_CREDENTIAL_REF]: PREVIEW_KEY } : {}),
     }
-    const baseChecked = validateDesiredState(needsGatewayKey || needsKnowledgeToken
+    const baseChecked = validateDesiredState(needsGatewayKey || needsKnowledgeToken || needsSkillToken
       ? { ...state, credentials: previewCredentials }
       : state)
     if (!baseChecked.ok) throw new Error('composed state is invalid at ' + baseChecked.path + ': ' + baseChecked.reason)
@@ -514,15 +518,21 @@ export function createComposer(
     configuration: Content,
     key: { created_at: number } | undefined,
     kbToken: { created_at: number; token_hash?: string } | undefined,
+    skillToken: { created_at: number; token_hash?: string } | undefined,
   ): string {
     const gatewayPart = configuration.needsGatewayKey && key !== undefined ? String(key.created_at) : ''
     const kbPart = configuration.needsKnowledgeToken && kbToken !== undefined
       ? (kbToken.token_hash !== undefined && kbToken.token_hash !== '' ? kbToken.token_hash.slice(0, 16) : String(kbToken.created_at))
       : ''
-    return sha256(configuration.fingerprint + '|' + gatewayPart + (kbPart === '' ? '' : '|' + kbPart))
+    const skillPart = !configuration.needsSkillToken
+      ? ''
+      : skillToken !== undefined
+        ? (skillToken.token_hash !== undefined && skillToken.token_hash !== '' ? skillToken.token_hash.slice(0, 16) : String(skillToken.created_at))
+        : 'pending'
+    return sha256(configuration.fingerprint + '|' + gatewayPart + (kbPart === '' ? '' : '|' + kbPart) + (skillPart === '' ? '' : '|s:' + skillPart))
   }
 
-  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined }> {
+  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined; skillToken: { created_at: number; token_hash?: string } | undefined }> {
     const configuration = await content(
       person,
       capabilities.mcp !== false,
@@ -537,6 +547,7 @@ export function createComposer(
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
     let keyCreatedAt: number | undefined
     let kbToken: { created_at: number; token_hash?: string } | undefined
+    let skillToken: { created_at: number; token_hash?: string } | undefined
     if (configuration.needsGatewayKey) {
       if (deviceId === undefined) {
         state.credentials = { ...state.credentials, [config.gateway.credential]: PREVIEW_KEY }
@@ -556,7 +567,16 @@ export function createComposer(
         kbToken = { created_at: issued.createdAt, token_hash: issued.tokenHash }
       }
     }
-    return { state, configuration, keyCreatedAt, kbToken }
+    if (configuration.needsSkillToken && market !== undefined) {
+      if (deviceId === undefined) {
+        state.credentials = { ...state.credentials, [SKILL_TOKEN_CREDENTIAL_REF]: PREVIEW_KEY }
+      } else {
+        const issued = await market.ensureSkillDeviceToken(deviceId, person.id)
+        state.credentials = { ...state.credentials, [SKILL_TOKEN_CREDENTIAL_REF]: issued.token }
+        skillToken = { created_at: issued.createdAt, token_hash: issued.tokenHash }
+      }
+    }
+    return { state, configuration, keyCreatedAt, kbToken, skillToken }
   }
 
   async function compose(person: User, deviceId?: string, capabilities: ComposeCapabilities = {}): Promise<DesiredState> {
@@ -571,7 +591,7 @@ export function createComposer(
   return {
     compose,
     async signedFor(person, deviceId, capabilities) {
-      const { state, configuration, keyCreatedAt, kbToken } = await buildState(person, deviceId, capabilities)
+      const { state, configuration, keyCreatedAt, kbToken, skillToken } = await buildState(person, deviceId, capabilities)
       const key = await store.signingKey()
       return {
         signed: signDocument(state, key.privateKey, key.record.keyId),
@@ -579,6 +599,7 @@ export function createComposer(
           configuration,
           keyCreatedAt === undefined ? undefined : { created_at: keyCreatedAt },
           kbToken,
+          skillToken,
         ),
       }
     },
@@ -588,7 +609,7 @@ export function createComposer(
       // Watch is one device; the admin list is a batch. Neither path should scan the whole tenant.
       const deviceIds = [...new Set(devices.map(device => device.id))]
       const userIds = [...new Set(devices.map(device => device.user_id))]
-      const [keys, kbTokens, peopleRows] = await Promise.all([
+      const [keys, kbTokens, skillTokens, peopleRows] = await Promise.all([
         gateway === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number }>(
           'SELECT device_id, created_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
             deviceIds.map((_, index) => '$' + String(index + 3)).join(', ') + ')',
@@ -597,10 +618,15 @@ export function createComposer(
           'SELECT device_id, created_at, token_hash FROM kb_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
             deviceIds.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
           [store.tenantId, ...deviceIds]),
+        market === undefined ? Promise.resolve([]) : store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
+          'SELECT device_id, created_at, token_hash FROM skill_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
+            deviceIds.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
+          [store.tenantId, ...deviceIds]),
         store.usersByIds(userIds),
       ])
       const keyOf = new Map(keys.map(row => [row.device_id, row]))
       const kbTokenOf = new Map(kbTokens.map(row => [row.device_id, row]))
+      const skillTokenOf = new Map(skillTokens.map(row => [row.device_id, row]))
       const people = new Map(peopleRows.map(person => [person.id, person]))
       for (const device of devices) {
         const person = people.get(device.user_id)
@@ -620,6 +646,7 @@ export function createComposer(
               await content(person, includeMcp, includeBranding, includeModelCapabilities, includeAgentRuntime, includeForceUpdates, includePluginPolicies, includeKnowledge),
               keyOf.get(device.id),
               includeKnowledge ? kbTokenOf.get(device.id) : undefined,
+              skillTokenOf.get(device.id),
             ),
           )
         }

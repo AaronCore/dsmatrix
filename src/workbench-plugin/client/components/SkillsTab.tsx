@@ -1,8 +1,21 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import {
+  analyzeSkillPackage,
+  buildSkillPackageFromEntries,
+  detectSecretFindings,
+  isScriptPath,
+  MAX_SKILL_FILE_BYTES,
+  MAX_SKILL_TOTAL_CHARS,
+  parseSkillZip,
+  sortSkillFilePaths,
+  type BuiltSkillPackage,
+  type SkillSecretFinding,
+} from '@dsmatrix/protocol/skill-package'
 import { SearchIcon } from '../icons.tsx'
 import type { CompanySkillItem, CompanySkillSubmissionItem, TranslateFn } from '../types.ts'
 
 type SkillFilter = 'all' | 'profile' | 'everyone' | 'optional' | 'installed'
+type SubmitMode = 'edit' | 'zip' | 'folder'
 
 export interface SkillsTabProps {
   mode: 'file' | 'server' | 'invalid'
@@ -14,6 +27,7 @@ export interface SkillsTabProps {
   onRefresh: () => Promise<void>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
+  onOpenSkillChat?: () => Promise<{ ok: boolean; reason?: 'unavailable' | 'draft-exists' | 'cancelled' | 'failed'; message?: string }>
 }
 
 const DEFAULT_SKILL_MD = `---
@@ -27,6 +41,64 @@ description: Brief description of what this skill helps with
 2. Step two
 `
 
+function utf8ByteLength(value: string): number {
+  let bytes = 0
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
+async function inflateRawBrowser(compressed: Uint8Array): Promise<Uint8Array> {
+  const DecompressionCtor = (globalThis as { DecompressionStream?: new (format: string) => { writable: WritableStream<Uint8Array>; readable: ReadableStream<Uint8Array> } }).DecompressionStream
+  if (typeof DecompressionCtor !== 'function') {
+    throw new Error('deflate_unsupported')
+  }
+  const ds = new DecompressionCtor('deflate-raw')
+  const writer = ds.writable.getWriter()
+  const copy = new Uint8Array(compressed.byteLength)
+  copy.set(compressed)
+  void writer.write(copy).then(() => writer.close(), () => {})
+  const reader = ds.readable.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value !== undefined) {
+      total += value.byteLength
+      if (total > MAX_SKILL_FILE_BYTES) {
+        void reader.cancel().catch(() => {})
+        void writer.abort().catch(() => {})
+        throw new Error('file_too_large')
+      }
+      chunks.push(value)
+    }
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
+}
+
 export function SkillsTab({
   mode,
   skills,
@@ -37,6 +109,7 @@ export function SkillsTab({
   onRefresh,
   onToggleSkill,
   onSubmitSkill,
+  onOpenSkillChat,
 }: SkillsTabProps) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<SkillFilter>('all')
@@ -44,12 +117,19 @@ export function SkillsTab({
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
 
   const [submitOpen, setSubmitOpen] = useState(false)
+  const [submitMode, setSubmitMode] = useState<SubmitMode>('edit')
   const [skillId, setSkillId] = useState('')
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [content, setContent] = useState(DEFAULT_SKILL_MD)
   const [note, setNote] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [importedPkg, setImportedPkg] = useState<BuiltSkillPackage | null>(null)
+  const [activeFilePath, setActiveFilePath] = useState('SKILL.md')
+  const [pkgFatalError, setPkgFatalError] = useState<string | null>(null)
+
+  const zipInputRef = useRef<HTMLInputElement | null>(null)
+  const folderInputRef = useRef<HTMLInputElement | null>(null)
 
   const hasProfileSkills = useMemo(() => skills.some(item => item.distribution === 'profile'), [skills])
 
@@ -67,6 +147,138 @@ export function SkillsTab({
       return true
     })
   }, [skills, query, filter])
+
+  const effectiveFiles = useMemo<Record<string, string>>(
+    () => (importedPkg !== null ? { ...importedPkg.files, 'SKILL.md': content } : { 'SKILL.md': content }),
+    [importedPkg, content],
+  )
+
+  const importedFilePaths = useMemo(
+    () => (importedPkg === null ? [] : sortSkillFilePaths(Object.keys(effectiveFiles))),
+    [importedPkg, effectiveFiles],
+  )
+
+  const liveValidation = useMemo(() => {
+    const analysis = analyzeSkillPackage(effectiveFiles)
+    const findings: SkillSecretFinding[] = detectSecretFindings(effectiveFiles)
+    if (importedPkg !== null) {
+      for (const item of importedPkg.secretFindings) {
+        if (item.reason === 'sensitive_file' && !findings.some(existing => existing.path === item.path && existing.reason === item.reason)) {
+          findings.push(item)
+        }
+      }
+    }
+    const errors: string[] = []
+    if (importedPkg !== null && importedPkg.errors.includes('too_many_files')) {
+      errors.push('too_many_files')
+    }
+    if (utf8ByteLength(content) > MAX_SKILL_FILE_BYTES) {
+      errors.push('file_too_large')
+    }
+    if (analysis.totalChars > MAX_SKILL_TOTAL_CHARS) {
+      errors.push('skill_too_large')
+    }
+    if (findings.length > 0) {
+      errors.push('sensitive_skill_file')
+    }
+    return { analysis, findings, errors }
+  }, [effectiveFiles, importedPkg, content])
+
+  const livePkgError = useMemo(() => {
+    if (pkgFatalError !== null) return pkgFatalError
+    if (liveValidation.findings.length > 0) {
+      const items = liveValidation.findings.slice(0, 5).map(item => `${item.path} (${item.reason})`).join(', ')
+      return t('wb.skills.pkgSecretErr', { items })
+    }
+    if (liveValidation.errors.length > 0) {
+      return t('wb.skills.pkgParseErr', { reason: liveValidation.errors.join(', ') })
+    }
+    return null
+  }, [pkgFatalError, liveValidation, t])
+
+  const applyImportedPackage = (pkg: BuiltSkillPackage, fatalError?: string): void => {
+    if (fatalError !== undefined) {
+      setImportedPkg(null)
+      setPkgFatalError(t('wb.skills.pkgParseErr', { reason: fatalError }))
+      return
+    }
+    setPkgFatalError(null)
+    setImportedPkg(pkg)
+    if (pkg.skillId !== '') setSkillId(pkg.skillId)
+    if (pkg.title !== '') setTitle(pkg.title)
+    if (pkg.description !== '') setDescription(pkg.description)
+    const skillMd = pkg.files['SKILL.md']
+    if (typeof skillMd === 'string') setContent(skillMd)
+    const paths = sortSkillFilePaths(Object.keys(pkg.files))
+    setActiveFilePath(paths[0] ?? 'SKILL.md')
+  }
+
+  const handleZipSelected = async (file: File | undefined): Promise<void> => {
+    if (file === undefined) return
+    try {
+      const buffer = await file.arrayBuffer()
+      const fallbackName = file.name.replace(/\.zip$/i, '')
+      const parsed = await parseSkillZip(new Uint8Array(buffer), inflateRawBrowser, { fallbackName })
+      applyImportedPackage(parsed, parsed.ok ? undefined : parsed.fatalError)
+    } catch (err) {
+      applyImportedPackage(
+        {
+          ok: false,
+          skillId: '',
+          title: '',
+          description: '',
+          files: {},
+          filePaths: [],
+          scriptFiles: [],
+          totalBytes: 0,
+          totalChars: 0,
+          ignoredCount: 0,
+          ignoredDirs: [],
+          skippedFiles: [],
+          secretFindings: [],
+          analysis: { fileCount: 0, totalChars: 0, scriptFiles: [], languages: [], riskSignals: [] },
+          errors: ['zip_invalid'],
+        },
+        err instanceof Error ? err.message : String(err),
+      )
+    }
+  }
+
+  const handleFolderSelected = async (fileList: FileList | null): Promise<void> => {
+    const list = fileList === null ? [] : [...fileList]
+    if (list.length === 0) return
+    try {
+      const entries = list.map(file => ({
+        relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+        size: file.size,
+        readBytes: async () => new Uint8Array(await file.arrayBuffer()),
+      }))
+      const built = await buildSkillPackageFromEntries(entries)
+      applyImportedPackage(built)
+    } catch (err) {
+      setPkgFatalError(t('wb.skills.pkgParseErr', { reason: err instanceof Error ? err.message : String(err) }))
+    }
+  }
+
+  const handleClearPackage = (): void => {
+    setImportedPkg(null)
+    setPkgFatalError(null)
+    setActiveFilePath('SKILL.md')
+  }
+
+  const handleOpenChat = async (): Promise<void> => {
+    if (onOpenSkillChat === undefined) {
+      setFeedback({ text: t('wb.skills.chatUnavailable'), isError: false })
+      return
+    }
+    const res = await onOpenSkillChat()
+    if (res.ok) return
+    if (res.reason === 'draft-exists') {
+      setFeedback({ text: t('wb.skills.chatDraftExists'), isError: false })
+      return
+    }
+    setFeedback({ text: res.message ?? t('wb.skills.chatUnavailable'), isError: res.reason === 'failed' })
+  }
 
   const handleToggle = async (skill: CompanySkillItem, nextInstalled: boolean): Promise<void> => {
     setBusyId(skill.id)
@@ -89,9 +301,17 @@ export function SkillsTab({
   const handleSubmit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
     if (onSubmitSkill === undefined || submitting) return
+    if (liveValidation.errors.length > 0) {
+      setFeedback({ text: livePkgError ?? t('wb.skills.submitMissingSkillMd'), isError: true })
+      return
+    }
     const trimmedId = skillId.trim()
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(trimmedId)) {
       setFeedback({ text: t('wb.skills.submitInvalidId'), isError: true })
+      return
+    }
+    if (content.trim() === '' || !Object.hasOwn(effectiveFiles, 'SKILL.md')) {
+      setFeedback({ text: t('wb.skills.submitMissingSkillMd'), isError: true })
       return
     }
     setSubmitting(true)
@@ -101,7 +321,7 @@ export function SkillsTab({
         skillId: trimmedId,
         title: title.trim(),
         ...description.trim() !== '' && { description: description.trim() },
-        files: { 'SKILL.md': content },
+        files: effectiveFiles,
         ...note.trim() !== '' && { note: note.trim() },
       })
       if (!res.ok) throw new Error(res.error ?? 'Submit failed')
@@ -111,6 +331,10 @@ export function SkillsTab({
       setDescription('')
       setContent(DEFAULT_SKILL_MD)
       setNote('')
+      setImportedPkg(null)
+      setPkgFatalError(null)
+      setSubmitMode('edit')
+      setActiveFilePath('SKILL.md')
       setSubmitOpen(false)
     } catch (err) {
       setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
@@ -120,6 +344,7 @@ export function SkillsTab({
   }
 
   const readOnly = mode !== 'server'
+  const blockedByPkg = liveValidation.errors.length > 0
 
   return (
     <div className="dsh_wb_inner">
@@ -156,6 +381,15 @@ export function SkillsTab({
               {t(labelKey)}
             </button>
           ))}
+          {!readOnly && onOpenSkillChat !== undefined && (
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              onClick={() => { void handleOpenChat() }}
+            >
+              {t('wb.skills.chatSubmitBtn')}
+            </button>
+          )}
           {!readOnly && onSubmitSkill !== undefined && (
             <button
               type="button"
@@ -187,9 +421,94 @@ export function SkillsTab({
         <section className="dsh_wb_card">
           <div className="dsh_wb_cardHead">
             <h3 className="dsh_wb_cardTitle">{t('wb.skills.submitTitle')}</h3>
+            <div className="dsh_wb_skillModeBar" role="tablist">
+              {([
+                ['edit', 'wb.skills.modeEdit'],
+                ['zip', 'wb.skills.modeZip'],
+                ['folder', 'wb.skills.modeFolder'],
+              ] as const).map(([key, labelKey]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={submitMode === key ? 'true' : 'false'}
+                  className={`dsh_wb_filterPill ${submitMode === key ? 'is-active' : ''}`}
+                  onClick={() => { setSubmitMode(key) }}
+                >
+                  {t(labelKey)}
+                </button>
+              ))}
+            </div>
           </div>
           <p className="dsh_wb_cardDesc">{t('wb.skills.submitDesc')}</p>
+
+          <input
+            ref={zipInputRef}
+            type="file"
+            accept=".zip,application/zip"
+            className="dsh_wb_hiddenInput"
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              void handleZipSelected(file)
+            }}
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="dsh_wb_hiddenInput"
+            {...({ webkitdirectory: '' } as Record<string, string>)}
+            onChange={(event) => {
+              const files = event.target.files
+              void handleFolderSelected(files)
+              event.target.value = ''
+            }}
+          />
+
           <form onSubmit={(event) => { void handleSubmit(event) }} className="dsh_wb_formStack">
+            {(submitMode === 'zip' || submitMode === 'folder' || importedPkg !== null) && (
+              <div className="dsh_wb_actionRow">
+                {submitMode === 'zip' && (
+                  <button type="button" className="dsh_wb_btn" onClick={() => { zipInputRef.current?.click() }}>
+                    {t('wb.skills.pickZip')}
+                  </button>
+                )}
+                {submitMode === 'folder' && (
+                  <button type="button" className="dsh_wb_btn" onClick={() => { folderInputRef.current?.click() }}>
+                    {t('wb.skills.pickFolder')}
+                  </button>
+                )}
+                {importedPkg !== null && (
+                  <button type="button" className="dsh_wb_btn" onClick={handleClearPackage}>
+                    {t('wb.skills.clearPackage')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {livePkgError !== null && (
+              <div className="dsh_wb_notice is-err" role="alert">{livePkgError}</div>
+            )}
+
+            {importedPkg !== null && (
+              <div className="dsh_wb_skillPkgMeta">
+                <span className="dsh_wb_badge is-ok">
+                  {t('wb.skills.pkgSummary', {
+                    files: liveValidation.analysis.fileCount,
+                    scripts: liveValidation.analysis.scriptFiles.length,
+                    chars: liveValidation.analysis.totalChars,
+                  })}
+                </span>
+                {importedPkg.ignoredCount > 0 && (
+                  <span>{t('wb.skills.pkgIgnored', { n: importedPkg.ignoredCount })}</span>
+                )}
+                {importedPkg.skippedFiles.length > 0 && (
+                  <span>{t('wb.skills.pkgSkipped', { n: importedPkg.skippedFiles.length })}</span>
+                )}
+              </div>
+            )}
+
             <div className="dsh_wb_splitGrid">
               <label className="dsh_wb_fieldCol">
                 <span>{t('wb.skills.submitId')}</span>
@@ -224,16 +543,55 @@ export function SkillsTab({
                 onChange={(event) => { setDescription(event.target.value) }}
               />
             </label>
-            <label className="dsh_wb_fieldCol">
-              <span>{t('wb.skills.submitContent')}</span>
-              <textarea
-                className="dsh_wb_input dsh_wb_textarea"
-                rows={7}
-                value={content}
-                onChange={(event) => { setContent(event.target.value) }}
-                required
-              />
-            </label>
+
+            {importedPkg !== null && importedFilePaths.length > 0 ? (
+              <div className="dsh_wb_skillFileSplit">
+                <div className="dsh_wb_skillFileList" role="tablist">
+                  {importedFilePaths.map(path => (
+                    <button
+                      key={path}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeFilePath === path ? 'true' : 'false'}
+                      className={`dsh_wb_skillFileItem ${activeFilePath === path ? 'is-active' : ''}`}
+                      onClick={() => { setActiveFilePath(path) }}
+                    >
+                      <span className="dsh_wb_skillFileName">{path}</span>
+                      {isScriptPath(path) && <span className="dsh_wb_badge">JS/PY</span>}
+                    </button>
+                  ))}
+                </div>
+                <div className="dsh_wb_skillFilePreview">
+                  <div className="dsh_wb_skillPkgMeta">
+                    <span className="dsh_wb_mono">{activeFilePath}</span>
+                    {activeFilePath !== 'SKILL.md' && <span>{t('wb.skills.pkgReadOnly')}</span>}
+                  </div>
+                  {activeFilePath === 'SKILL.md' ? (
+                    <textarea
+                      className="dsh_wb_input dsh_wb_textarea"
+                      rows={9}
+                      value={content}
+                      onChange={(event) => { setContent(event.target.value) }}
+                      required
+                    />
+                  ) : (
+                    <pre className="dsh_wb_skillCode">{importedPkg.files[activeFilePath] ?? ''}</pre>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <label className="dsh_wb_fieldCol">
+                <span>{t('wb.skills.submitContent')}</span>
+                <textarea
+                  className="dsh_wb_input dsh_wb_textarea"
+                  rows={7}
+                  value={content}
+                  onChange={(event) => { setContent(event.target.value) }}
+                  required
+                />
+              </label>
+            )}
+
             <label className="dsh_wb_fieldCol">
               <span>{t('wb.skills.submitNote')}</span>
               <input
@@ -248,7 +606,7 @@ export function SkillsTab({
               <button type="button" className="dsh_wb_btn" disabled={submitting} onClick={() => { setSubmitOpen(false) }}>
                 {t('wb.password.cancelBtn')}
               </button>
-              <button type="submit" className="dsh_wb_btn is-primary" disabled={submitting}>
+              <button type="submit" className="dsh_wb_btn is-primary" disabled={submitting || blockedByPkg}>
                 {submitting ? t('wb.skills.submitting') : t('wb.skills.submitSend')}
               </button>
             </div>
@@ -332,7 +690,15 @@ export function SkillsTab({
                       <div className="dsh_wb_cardDesc">{t('wb.skills.reviewNote', { note: sub.reviewNote })}</div>
                     )}
                   </div>
-                  <span className={`dsh_wb_badge ${badgeCls}`}>{badgeLabel}</span>
+                  <div className="dsh_wb_subBadges">
+                    {sub.fileCount !== undefined && (
+                      <span className="dsh_wb_badge">{t('wb.skills.pkgFileBadge', { files: sub.fileCount })}</span>
+                    )}
+                    {sub.scriptCount !== undefined && sub.scriptCount > 0 && (
+                      <span className="dsh_wb_badge">{t('wb.skills.pkgScriptBadge', { scripts: sub.scriptCount })}</span>
+                    )}
+                    <span className={`dsh_wb_badge ${badgeCls}`}>{badgeLabel}</span>
+                  </div>
                 </div>
               )
             })}

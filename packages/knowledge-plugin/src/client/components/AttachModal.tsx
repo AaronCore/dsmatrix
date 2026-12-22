@@ -306,7 +306,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       })
     }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [ctx.remote.knowledge, open, searchQuery, spaceById])
+  }, [ctx, open, searchQuery, spaceById])
 
   const handleScopeChange = (next: AttachScope) => {
     if (next === 'workspace' && workspacePath === undefined) return
@@ -337,7 +337,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
         return next
       })
     }
-  }, [ctx.remote.knowledge])
+  }, [ctx])
 
   const toggleSpaceExpand = (spaceId: string) => {
     setExpandedSpaces((prev) => {
@@ -408,7 +408,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       ...prev,
       [targetScope]: toggleSelectionNode(prev[targetScope], ref, { id: spaceMeta.id, slug: spaceMeta.slug }, mergedEntries),
     }))
-  }, [ctx.remote.knowledge, scope, selectedByScope, spaceById, t])
+  }, [ctx, scope, selectedByScope, spaceById, t])
 
   const clearCurrentScope = () => {
     setSelectedByScope(prev => ({ ...prev, [scope]: new Map() }))

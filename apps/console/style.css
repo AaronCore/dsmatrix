@@ -1156,6 +1156,9 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .skill-batch-files { padding-left: 26px; font-size: 12px; line-height: 18px; color: var(--console-ink-secondary); }
 .skill-batch-files summary { cursor: pointer; user-select: none; }
 .skill-batch-file-list { margin: 6px 0 0; padding-left: 16px; max-height: 140px; overflow-y: auto; display: grid; gap: 2px; }
+.submission-file-editor { margin: 12px 0; }
+.submission-code { max-height: 360px; overflow: auto; }
+.submission-script-tab { color: var(--dsw-alias-state-warn-primary); }
 
 .nav-warn-count { margin-left: auto; }
 .kb-quota-strip { display: flex; align-items: center; gap: 16px 24px; flex-wrap: wrap; padding: 12px 20px; margin-bottom: 18px; background: var(--console-surface); border: 1px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-lg); }

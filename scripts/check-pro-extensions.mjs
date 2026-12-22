@@ -704,6 +704,93 @@ try {
       assert.ok(realPhases.includes('downloaded'))
       assert.equal(realUpdater.getState().phase, expectedPostDownloadPhase)
       assert.deepEqual(readFileSync(join(localDownloadDir, 'dsmatrix-2.0.6.bin')), installerBytes)
+
+      // Two-phase optional update: downloadInstaller must not stop runtime, re-check must preserve downloaded, installDownloaded must reuse cached file.
+      let fileRequests = 0
+      let failDownload = false
+      const twoPhaseServer = createHttpServer((req, res) => {
+        if (req.url === '/v1/client-updates/dsmatrix-latest.json') {
+          const twoPhaseFeed = signClientUpdateFeed({
+            version: '2.0.6',
+            server: `http://127.0.0.1:${String(twoPhaseServer.address().port)}`,
+            organizationId: 'acme',
+            revision: 7,
+            platforms: {
+              [platKey]: {
+                url: `http://127.0.0.1:${String(twoPhaseServer.address().port)}/v1/client-updates/files/${installerSha}/dsmatrix-2.0.6.bin`,
+                sha256: installerSha,
+              },
+            },
+          }, orgKey.privateKeyPem, orgKey.record.keyId)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(twoPhaseFeed))
+          return
+        }
+        if (req.url?.startsWith('/v1/client-updates/files/')) {
+          fileRequests += 1
+          if (failDownload) {
+            res.writeHead(500).end('boom')
+            return
+          }
+          res.writeHead(200, { 'content-length': String(installerBytes.length) })
+          res.end(installerBytes)
+          return
+        }
+        res.writeHead(404).end()
+      })
+      await new Promise((r) => twoPhaseServer.listen(0, '127.0.0.1', r))
+      const twoPhaseOrigin = `http://127.0.0.1:${String(twoPhaseServer.address().port)}`
+      try {
+        let stopRuntimeCalls = 0
+        const optionalUpdater = new proUpdaterMod.ProUpdater({
+          currentVersion: '2.0.5',
+          downloadDir: join(scratch, 'two-phase-optional-updates'),
+          loadPersistence: () => ({}),
+          savePersistence: () => undefined,
+          managedPolicy: () => ({ feedUrl: `${twoPhaseOrigin}/v1/client-updates/dsmatrix-latest.json` }),
+          managedUpdateTrust: () => ({ serverOrigin: twoPhaseOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+          hostControl: () => ({ updateTasks: async () => true }),
+          stopRuntimeForUpdate: async () => { stopRuntimeCalls += 1 },
+          chinese: () => true,
+          fetchImpl: fetch,
+        })
+        const optCheck = await optionalUpdater.checkForUpdates(true)
+        assert.equal(optCheck.phase, 'available')
+        assert.equal(optCheck.mandatory, false)
+        await optionalUpdater.downloadInstaller()
+        assert.equal(optionalUpdater.getState().phase, 'downloaded')
+        assert.equal(stopRuntimeCalls, 0, 'downloadInstaller must not stop runtime')
+        assert.equal(fileRequests, 1)
+
+        const recheckAfterDownload = await optionalUpdater.checkForUpdates(true)
+        assert.equal(recheckAfterDownload.phase, 'downloaded', 're-check for same version must preserve downloaded phase')
+
+        await optionalUpdater.installDownloaded()
+        assert.equal(fileRequests, 1, 'installDownloaded must reuse verified cached installer without re-downloading')
+        assert.equal(optionalUpdater.getState().phase, expectedPostDownloadPhase)
+        assert.equal(stopRuntimeCalls, 0, 'active agent task declined install must not stop runtime')
+
+        failDownload = true
+        const failingUpdater = new proUpdaterMod.ProUpdater({
+          currentVersion: '2.0.5',
+          downloadDir: join(scratch, 'two-phase-fail-updates'),
+          loadPersistence: () => ({}),
+          savePersistence: () => undefined,
+          managedPolicy: () => ({ feedUrl: `${twoPhaseOrigin}/v1/client-updates/dsmatrix-latest.json` }),
+          managedUpdateTrust: () => ({ serverOrigin: twoPhaseOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+          stopRuntimeForUpdate: async () => undefined,
+          chinese: () => true,
+          fetchImpl: fetch,
+        })
+        assert.equal((await failingUpdater.checkForUpdates(true)).phase, 'available')
+        await assert.rejects(() => failingUpdater.downloadInstaller())
+        const failState = failingUpdater.getState()
+        assert.equal(failState.phase, 'error')
+        assert.equal(failState.failure, 'download')
+        assert.equal(updaterMod.toDesktopUpdatePresentation(failState).failure, 'download')
+      } finally {
+        await new Promise((r) => twoPhaseServer.close(r))
+      }
     } finally {
       await new Promise((r) => localUpdateServer.close(r))
     }
@@ -996,6 +1083,14 @@ try {
     }).ok,
     false,
   )
+  assert.equal(
+    ipcValidationMod.validateSkillSubmissionPayload({
+      skillId: 'ok-skill',
+      title: 'Oversized Single File',
+      files: { 'SKILL.md': '# Big\n' + 'A'.repeat(512 * 1024 + 64) },
+    }).ok,
+    false,
+  )
   const expectedWc = { id: 1 }
   const expectedFrame = { url: 'file:///tmp/modal.html?x=1' }
   assert.equal(
@@ -1108,6 +1203,65 @@ try {
     mandatory: true,
   })
   assert.ok(linuxManualHtml.includes('id="later-btn"'), 'restartRequired update modal must keep Close button accessible even when mandatory')
+
+  // Window policy matrix for shell modals.
+  assert.deepEqual(
+    shellMod.resolveShellModalWindowPolicy({ route: 'update', hasMainWindow: true, mandatoryUpdate: false }),
+    { modal: false, attachParent: false, minimizable: true, maximizable: false },
+  )
+  assert.deepEqual(
+    shellMod.resolveShellModalWindowPolicy({ route: 'update', hasMainWindow: true, mandatoryUpdate: true }),
+    { modal: true, attachParent: true, minimizable: false, maximizable: false },
+  )
+  for (const route of ['enterprise', 'error', 'onboarding']) {
+    assert.deepEqual(
+      shellMod.resolveShellModalWindowPolicy({ route, hasMainWindow: true, mandatoryUpdate: false }),
+      { modal: true, attachParent: true, minimizable: false, maximizable: false },
+    )
+    assert.deepEqual(
+      shellMod.resolveShellModalWindowPolicy({ route, hasMainWindow: false, mandatoryUpdate: false }),
+      { modal: false, attachParent: false, minimizable: true, maximizable: false },
+    )
+  }
+  assert.deepEqual(
+    shellMod.resolveShellModalWindowPolicy({ route: 'update', hasMainWindow: false, mandatoryUpdate: true }),
+    { modal: false, attachParent: false, minimizable: true, maximizable: false },
+  )
+
+  // Optional vs mandatory update dialog copy and controls.
+  const optAvailZh = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'available', mandatory: false })
+  assert.ok(optAvailZh.includes('下载更新') && optAvailZh.includes('id="later-btn"'))
+  const optAvailEn = shellMod.renderUpdateDialogHtml({ chinese: false, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'available', mandatory: false })
+  assert.ok(optAvailEn.includes('Download update') && optAvailEn.includes('id="later-btn"'))
+  const optDownloadingZh = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'downloading', percent: 35, mandatory: false })
+  assert.ok(optDownloadingZh.includes('后台下载') && optDownloadingZh.includes('id="later-btn">后台下载</button>') && optDownloadingZh.includes('可关闭此窗口在后台继续下载'))
+  const optDownloadingEn = shellMod.renderUpdateDialogHtml({ chinese: false, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'downloading', percent: 35, mandatory: false })
+  assert.ok(optDownloadingEn.includes('Download in background') && optDownloadingEn.includes('id="later-btn">Download in background</button>'))
+  const optDownloadedZh = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'downloaded', mandatory: false })
+  assert.ok(optDownloadedZh.includes('重启并安装') && optDownloadedZh.includes('稍后安装'))
+  const optDownloadedEn = shellMod.renderUpdateDialogHtml({ chinese: false, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'downloaded', mandatory: false })
+  assert.ok(optDownloadedEn.includes('Restart and install') && optDownloadedEn.includes('Install later'))
+  const optInstallRetryZh = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'error', failure: 'install', error: 'install failed', mandatory: false })
+  assert.ok(optInstallRetryZh.includes('重试安装') && !optInstallRetryZh.includes('下载更新'))
+  const optInstallRetryEn = shellMod.renderUpdateDialogHtml({ chinese: false, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'error', failure: 'install', error: 'install failed', mandatory: false })
+  assert.ok(optInstallRetryEn.includes('Retry install') && !optInstallRetryEn.includes('Download update'))
+  const mandAvailZh = shellMod.renderUpdateDialogHtml({ chinese: true, dark: false, currentVersion: '2.0.5', availableVersion: '2.0.6', phase: 'available', mandatory: true })
+  assert.ok(mandAvailZh.includes('立即下载并安装') && !mandAvailZh.includes('id="later-btn"'))
+  assert.equal(downloadingHtml.includes('id="later-btn"'), false, 'mandatory downloading update modal must hide #later-btn')
+
+  // Tray/Dock update menu label helper.
+  assert.equal(updaterMod.formatUpdateMenuLabel(true, undefined, 'idle'), '检查更新…')
+  assert.equal(updaterMod.formatUpdateMenuLabel(false, undefined, 'idle'), 'Check for Updates…')
+  assert.equal(updaterMod.formatUpdateMenuLabel(true, '2.0.6', 'available'), '更新到 v2.0.6')
+  assert.equal(updaterMod.formatUpdateMenuLabel(false, '2.0.6', 'available'), 'Update to v2.0.6')
+  assert.equal(updaterMod.formatUpdateMenuLabel(true, '2.0.6', 'downloading'), '正在下载更新…')
+  assert.equal(updaterMod.formatUpdateMenuLabel(false, '2.0.6', 'downloading'), 'Downloading Update…')
+  assert.equal(updaterMod.formatUpdateMenuLabel(true, '2.0.6', 'downloaded'), '重启以安装 v2.0.6')
+  assert.equal(updaterMod.formatUpdateMenuLabel(false, '2.0.6', 'downloaded'), 'Restart to Install v2.0.6')
+  assert.equal(updaterMod.formatUpdateMenuLabel(true, '2.0.6', 'installing'), '正在安装更新…')
+  assert.equal(updaterMod.formatUpdateMenuLabel(false, '2.0.6', 'installing'), 'Installing Update…')
+  assert.equal(updaterMod.formatUpdateMenuLabel(true, '2.0.6', 'restartRequired'), '查看已下载的安装包')
+  assert.equal(updaterMod.formatUpdateMenuLabel(false, '2.0.6', 'restartRequired'), 'Show Downloaded Installer')
 
   const runtimeDir = join(scratch, 'dsh-runtime')
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
@@ -1475,7 +1629,15 @@ try {
   assert.ok(updateHtml.includes('overflow-y: auto;'), 'shell modal main container must allow vertical scroll fallback on compact heights')
   const extSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8')
   assert.ok(extSource.includes('useContentSize: true') && extSource.includes('win.setContentSize('), 'shell modals must use content sizing and resize on route reload')
-  assert.match(extSource, /PRO_IPC\.updateInstall[\s\S]{0,400}restoreWindowsAfterUpdateFailure\(\)/, 'settings update install failure path must restore hidden main window')
+  assert.ok(
+    extSource.includes('resolveShellModalWindowPolicy(')
+    && extSource.includes('minimizable: windowPolicy.minimizable')
+    && extSource.includes('maximizable: windowPolicy.maximizable')
+    && extSource.includes('modal: windowPolicy.modal')
+    && extSource.includes('bringWindowToFront(shellWindow)'),
+    'openShellModal must apply resolveShellModalWindowPolicy and restore minimized window via bringWindowToFront',
+  )
+  assert.match(extSource, /PRO_IPC\.updateInstall[\s\S]{0,600}restoreWindowsAfterUpdateFailure\(\)/, 'settings update install failure path must restore hidden main window')
   const updaterSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'updater', 'index.ts'), 'utf8')
   assert.ok(updaterSource.includes('activeAtLock && !activeAtInspect'), 'updater must re-confirm if tasks started during macOS staging before stopping host')
   assert.equal(lockedEnterpriseHtml.includes('id="personal-btn"'), false, 'personalAllowed: false must hide Switch to Personal button')

@@ -59,6 +59,7 @@ const SERVER_TASKS = [
   nodeTask('check:gateway', 'scripts/check-gateway.mjs'),
   nodeTask('check:mcp-gateway', 'scripts/check-mcp-gateway.mjs'),
   nodeTask('check:market', 'scripts/check-market.mjs'),
+  nodeTask('check:skill-submissions', 'scripts/check-skill-submissions.mjs'),
   nodeTask('check:office-catalog', 'scripts/check-office-catalog.mjs'),
   nodeTask('check:preset-catalog', 'scripts/check-preset-catalog.mjs'),
   nodeTask('check:oidc', 'scripts/check-oidc.mjs'),

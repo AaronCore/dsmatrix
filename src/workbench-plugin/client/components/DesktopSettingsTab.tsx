@@ -448,7 +448,16 @@ export function EnterpriseClientSettingsTab({
 
   const ent = status.enterprise
   const updateText = updateSummaryText(update, t)
-  const canInstallUpdate = update?.phase === 'available' || update?.phase === 'downloaded'
+  const canInstallUpdate = update?.phase === 'available'
+    || update?.phase === 'downloaded'
+    || (update?.phase === 'error' && update.info !== null)
+  const updateActionLabel = update?.phase === 'downloaded'
+    ? t('set.update.restartInstall')
+    : update?.phase === 'error' && update.failure === 'install'
+      ? t('set.update.retryInstall')
+      : update?.mandatory === true
+        ? t('set.update.install')
+        : t('set.update.download')
   const showGeneral = section === 'all' || section === 'general'
   const showRuntime = section === 'all' || section === 'runtime'
   const showUpdates = section === 'all' || section === 'updates'
@@ -553,7 +562,7 @@ export function EnterpriseClientSettingsTab({
                   <button
                     type="button"
                     className="dsh_wb_btn"
-                    disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading'}
+                    disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading' || update?.phase === 'installing'}
                     onClick={() => {
                       setUpdateBusy(true)
                       void bridge.update.check().finally(() => { setUpdateBusy(false) })
@@ -565,13 +574,13 @@ export function EnterpriseClientSettingsTab({
                     <button
                       type="button"
                       className="dsh_wb_btn is-primary"
-                      disabled={updateBusy}
+                      disabled={updateBusy || update?.phase === 'downloading' || update?.phase === 'installing'}
                       onClick={() => {
                         setUpdateBusy(true)
                         void bridge.update.install().finally(() => { setUpdateBusy(false) })
                       }}
                     >
-                      {update?.phase === 'downloaded' ? t('set.update.restartInstall') : t('set.update.install')}
+                      {updateActionLabel}
                     </button>
                   )}
                 </div>
@@ -871,7 +880,16 @@ export function PersonalDesktopPage({
   const offerOrg = ent !== undefined && ent.mode === 'personal' && ent.available !== undefined
 
   const updateText = updateSummaryText(update, t)
-  const canInstallUpdate = update?.phase === 'available' || update?.phase === 'downloaded'
+  const canInstallUpdate = update?.phase === 'available'
+    || update?.phase === 'downloaded'
+    || (update?.phase === 'error' && update.info !== null)
+  const updateActionLabel = update?.phase === 'downloaded'
+    ? t('set.update.restartInstall')
+    : update?.phase === 'error' && update.failure === 'install'
+      ? t('set.update.retryInstall')
+      : update?.mandatory === true
+        ? t('set.update.install')
+        : t('set.update.download')
   const versionLine = t('set.update.versions', {
     desktop: status.desktopVersion,
     bundled: status.dshVersion ?? t('set.update.unavailable'),
@@ -1202,7 +1220,7 @@ export function PersonalDesktopPage({
                         <button
                           type="button"
                           className="dsh_wb_btn"
-                          disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading'}
+                          disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading' || update?.phase === 'installing'}
                           onClick={() => {
                             setUpdateBusy(true)
                             void bridge.update.check().finally(() => { setUpdateBusy(false) })
@@ -1214,13 +1232,13 @@ export function PersonalDesktopPage({
                           <button
                             type="button"
                             className="dsh_wb_btn is-primary"
-                            disabled={updateBusy}
+                            disabled={updateBusy || update?.phase === 'downloading' || update?.phase === 'installing'}
                             onClick={() => {
                               setUpdateBusy(true)
                               void bridge.update.install().finally(() => { setUpdateBusy(false) })
                             }}
                           >
-                            {update?.phase === 'downloaded' ? t('set.update.restartInstall') : t('set.update.install')}
+                            {updateActionLabel}
                           </button>
                         )}
                       </div>

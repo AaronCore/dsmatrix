@@ -170,10 +170,34 @@ export function isMandatoryUpdate(policy: ManagedUpdatePolicy | undefined, curre
   return policy.force === true && availableVersion !== undefined && compareVersions(availableVersion, currentVersion) > 0
 }
 
+export function formatUpdateMenuLabel(
+  chinese: boolean,
+  availableVersion: string | undefined,
+  phase?: UpdaterPhase,
+): string {
+  if (phase === 'downloading') {
+    return chinese ? '正在下载更新…' : 'Downloading Update…'
+  }
+  if (phase === 'downloaded' && availableVersion) {
+    return chinese ? `重启以安装 v${availableVersion}` : `Restart to Install v${availableVersion}`
+  }
+  if (phase === 'installing') {
+    return chinese ? '正在安装更新…' : 'Installing Update…'
+  }
+  if (phase === 'restartRequired') {
+    return chinese ? '查看已下载的安装包' : 'Show Downloaded Installer'
+  }
+  if (availableVersion) {
+    return chinese ? `更新到 v${availableVersion}` : `Update to v${availableVersion}`
+  }
+  return chinese ? '检查更新…' : 'Check for Updates…'
+}
+
 export function toDesktopUpdatePresentation(state: {
   phase: UpdaterPhase
   info: { availableVersion: string } | null
   progress: { percent: number } | null
+  failure?: 'check' | 'download' | 'install'
 }): DesktopUpdatePresentation {
   switch (state.phase) {
     case 'checking':
@@ -188,7 +212,7 @@ export function toDesktopUpdatePresentation(state: {
     case 'restartRequired':
       return { phase: 'installing', version: state.info?.availableVersion }
     case 'error':
-      return { phase: 'error', version: state.info?.availableVersion, failure: 'check' }
+      return { phase: 'error', version: state.info?.availableVersion, failure: state.failure ?? 'check' }
     case 'idle':
     case 'upToDate':
     case 'unsupportedPlatform':

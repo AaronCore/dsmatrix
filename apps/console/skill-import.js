@@ -28,7 +28,7 @@ export const IGNORED_DIR_NAMES = new Set([
 
 export const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
 export const IGNORED_FILE_SUFFIXES = ['.pyc', '.pyo']
-const SCRIPT_EXT_RE = /\.(?:py|sh|bash|zsh|ps1|js|mjs|cjs|ts|rb|pl)$/i
+const SCRIPT_EXT_RE = /\.(?:py|sh|bash|zsh|ps1|bat|cmd|js|mjs|cjs|ts|rb|pl)$/i
 const utf8Encoder = new TextEncoder()
 
 function splitNormalizedPath(relativePath) {
@@ -153,8 +153,154 @@ function sortSkillFilePaths(paths) {
   return [...paths].sort((a, b) => (a === 'SKILL.md' ? -1 : b === 'SKILL.md' ? 1 : a.localeCompare(b)))
 }
 
-function isScriptPath(relPath) {
+export function isScriptPath(relPath) {
   return relPath.startsWith('scripts/') || SCRIPT_EXT_RE.test(relPath)
+}
+
+const RISK_NETWORK_RE = /\b(?:fetch|urllib|requests|httpx|axios|curl|wget|http\.request|https\.request|Invoke-WebRequest|Invoke-RestMethod|socket\.socket)\b/
+const RISK_SUBPROCESS_RE = /\b(?:subprocess|os\.system|os\.popen|child_process|execSync|spawnSync|execFile|Popen|Start-Process|eval\(|exec\()\b/
+const RISK_ENV_RE = /\b(?:process\.env|os\.environ|os\.getenv|getenv\(|\$env:)\b/
+const RISK_FS_WRITE_RE = /\b(?:writeFile|writeFileSync|appendFile|rmSync|unlink|shutil\.rmtree|os\.remove|open\([^)]*['"][wa+]|Set-Content|Out-File|Remove-Item)\b/
+
+function detectScriptLanguage(path, content) {
+  const lower = path.toLowerCase()
+  if (lower.endsWith('.py')) return 'python'
+  if (lower.endsWith('.sh') || lower.endsWith('.bash') || lower.endsWith('.zsh')) return 'shell'
+  if (lower.endsWith('.ps1')) return 'powershell'
+  if (lower.endsWith('.bat') || lower.endsWith('.cmd')) return 'batch'
+  if (lower.endsWith('.ts')) return 'typescript'
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript'
+  if (lower.endsWith('.rb')) return 'ruby'
+  if (lower.endsWith('.pl')) return 'perl'
+  if (content.startsWith('#!')) {
+    const firstLine = (content.split(/\r?\n/, 1)[0] ?? '').toLowerCase()
+    if (firstLine.includes('python')) return 'python'
+    if (firstLine.includes('node')) return 'javascript'
+    if (firstLine.includes('bash') || firstLine.includes('sh')) return 'shell'
+    if (firstLine.includes('pwsh') || firstLine.includes('powershell')) return 'powershell'
+  }
+  return null
+}
+
+/** Static risk analysis over a submission's file map for reviewer awareness. */
+export function analyzeSkillFiles(filesMap) {
+  const files = filesMap && typeof filesMap === 'object' ? filesMap : {}
+  const filePaths = sortSkillFilePaths(Object.keys(files).filter(k => typeof files[k] === 'string'))
+  const scriptFiles = []
+  const languages = new Set()
+  const riskSignals = new Set()
+  let totalBytes = 0
+  for (const path of filePaths) {
+    const content = files[path]
+    totalBytes += utf8Encoder.encode(content).byteLength
+    if (!isScriptPath(path) && !content.startsWith('#!')) continue
+    scriptFiles.push(path)
+    const lang = detectScriptLanguage(path, content)
+    if (lang !== null) languages.add(lang)
+    if (RISK_NETWORK_RE.test(content)) riskSignals.add('network')
+    if (RISK_SUBPROCESS_RE.test(content)) riskSignals.add('subprocess')
+    if (RISK_ENV_RE.test(content)) riskSignals.add('env_access')
+    if (RISK_FS_WRITE_RE.test(content)) riskSignals.add('fs_write')
+  }
+  return {
+    filePaths,
+    fileCount: filePaths.length,
+    totalBytes,
+    scriptFiles,
+    languages: [...languages].sort(),
+    riskSignals: [...riskSignals],
+  }
+}
+
+/** Compare a proposed skill submission against the currently published file map. */
+export function diffSkillFiles(nextFiles, existingFiles) {
+  const next = nextFiles && typeof nextFiles === 'object' && !Array.isArray(nextFiles) ? nextFiles : {}
+  const prev = existingFiles && typeof existingFiles === 'object' && !Array.isArray(existingFiles) ? existingFiles : {}
+  const added = []
+  const modified = []
+  const removed = []
+  const unchanged = []
+  for (const path of sortSkillFilePaths(Object.keys(next))) {
+    if (!Object.hasOwn(prev, path)) added.push(path)
+    else if (prev[path] !== next[path]) modified.push(path)
+    else unchanged.push(path)
+  }
+  for (const path of sortSkillFilePaths(Object.keys(prev))) {
+    if (!Object.hasOwn(next, path)) removed.push(path)
+  }
+  return { added, modified, removed, unchanged }
+}
+
+let crc32Table
+function crc32(data) {
+  if (!crc32Table) {
+    crc32Table = new Uint32Array(256)
+    for (let i = 0; i < 256; i += 1) {
+      let c = i
+      for (let j = 0; j < 8; j += 1) c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+      crc32Table[i] = c >>> 0
+    }
+  }
+  let crc = 0xffffffff
+  for (let i = 0; i < data.length; i += 1) crc = crc32Table[(crc ^ data[i]) & 0xff] ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+/** Pure browser Stored ZIP builder for offline security audit downloads. */
+export function createStoredZip(filesMap) {
+  const files = filesMap && typeof filesMap === 'object' ? filesMap : {}
+  const names = sortSkillFilePaths(Object.keys(files).filter(k => typeof files[k] === 'string'))
+  const localParts = []
+  const cdParts = []
+  let offset = 0
+  let cdSize = 0
+  for (const name of names) {
+    const nameBytes = utf8Encoder.encode(name)
+    const contentBytes = utf8Encoder.encode(files[name])
+    const checksum = crc32(contentBytes)
+    const lfh = new Uint8Array(30 + nameBytes.length)
+    const lv = new DataView(lfh.buffer)
+    lv.setUint32(0, 0x04034b50, true)
+    lv.setUint16(4, 20, true)
+    lv.setUint16(6, 0x0800, true)
+    lv.setUint32(14, checksum, true)
+    lv.setUint32(18, contentBytes.length, true)
+    lv.setUint32(22, contentBytes.length, true)
+    lv.setUint16(26, nameBytes.length, true)
+    lfh.set(nameBytes, 30)
+
+    const cdh = new Uint8Array(46 + nameBytes.length)
+    const cv = new DataView(cdh.buffer)
+    cv.setUint32(0, 0x02014b50, true)
+    cv.setUint16(4, 0x0314, true)
+    cv.setUint16(6, 20, true)
+    cv.setUint16(8, 0x0800, true)
+    cv.setUint32(16, checksum, true)
+    cv.setUint32(20, contentBytes.length, true)
+    cv.setUint32(24, contentBytes.length, true)
+    cv.setUint16(28, nameBytes.length, true)
+    cv.setUint32(38, (((isScriptPath(name) ? 0o100755 : 0o100644) << 16) >>> 0), true)
+    cv.setUint32(42, offset, true)
+    cdh.set(nameBytes, 46)
+
+    localParts.push(lfh, contentBytes)
+    cdParts.push(cdh)
+    offset += lfh.length + contentBytes.length
+    cdSize += cdh.length
+  }
+  const eocd = new Uint8Array(22)
+  const ev = new DataView(eocd.buffer)
+  ev.setUint32(0, 0x06054b50, true)
+  ev.setUint16(8, names.length, true)
+  ev.setUint16(10, names.length, true)
+  ev.setUint32(12, cdSize, true)
+  ev.setUint32(16, offset, true)
+  const out = new Uint8Array(offset + cdSize + eocd.length)
+  let pos = 0
+  for (const part of localParts) { out.set(part, pos); pos += part.length }
+  for (const part of cdParts) { out.set(part, pos); pos += part.length }
+  out.set(eocd, pos)
+  return out
 }
 
 function isPrefixParts(prefix, target) {

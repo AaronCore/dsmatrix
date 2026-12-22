@@ -58,6 +58,7 @@
     "check:gateway": "node scripts/check-gateway.mjs",
     "check:mcp-gateway": "node scripts/check-mcp-gateway.mjs",
     "check:market": "node scripts/check-market.mjs && node scripts/check-office-catalog.mjs && node scripts/check-preset-catalog.mjs",
+    "check:skill-submissions": "node scripts/check-skill-submissions.mjs",
     "check:office-catalog": "node scripts/check-office-catalog.mjs",
     "check:preset-catalog": "node scripts/check-preset-catalog.mjs",
     "check:oidc": "node scripts/check-oidc.mjs",

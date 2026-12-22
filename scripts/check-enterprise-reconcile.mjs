@@ -2556,6 +2556,32 @@ try {
     }
     console.log('✓ C2-1 join rollback & C2-2 device key fail-closed verified')
   }
+  {
+    const baseState = {
+      schema: 'dsmatrix/desired-state',
+      version: 1,
+      revision: 1,
+      issuedAt: '2026-12-22T00:00:00Z',
+      organization: { id: 'org1', name: 'Org 1' },
+      credentials: { DSMATRIX_SKILL_TOKEN: 'sk-dsmatrix-skill-test123456' },
+    }
+    const withoutUrl = managedPatchEntries(baseState, { policyPluginAvailable: true, dshHome: '/tmp/dsh' })
+    const wbWithoutUrl = withoutUrl.find(row => row.id === WORKBENCH_PLUGIN_ID)
+    assert.equal(wbWithoutUrl?.config?.skillSubmit, undefined, 'skillSubmit must be omitted when serverUrl is absent')
+
+    const withUrl = managedPatchEntries(baseState, { policyPluginAvailable: true, dshHome: '/tmp/dsh', serverUrl: 'https://ent.example.com' })
+    const wbWithUrl = withUrl.find(row => row.id === WORKBENCH_PLUGIN_ID)
+    assert.deepEqual(wbWithUrl?.config?.skillSubmit, {
+      serverUrl: 'https://ent.example.com',
+      credential: 'DSMATRIX_SKILL_TOKEN',
+      dshHome: '/tmp/dsh',
+    }, 'skillSubmit must be populated when serverUrl and DSMATRIX_SKILL_TOKEN are present')
+
+    const withoutToken = managedPatchEntries({ ...baseState, credentials: {} }, { policyPluginAvailable: true, dshHome: '/tmp/dsh', serverUrl: 'https://ent.example.com' })
+    const wbWithoutToken = withoutToken.find(row => row.id === WORKBENCH_PLUGIN_ID)
+    assert.equal(wbWithoutToken?.config?.skillSubmit, undefined, 'skillSubmit must be omitted when DSMATRIX_SKILL_TOKEN is absent')
+    console.log('✓ skillSubmit config gating verified')
+  }
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

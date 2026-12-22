@@ -82,6 +82,7 @@ export interface UpdateState {
   info: UpdateInfo | null
   progress: UpdateProgress | null
   error: string | null
+  failure?: 'check' | 'download' | 'install'
   dismissed: boolean
   mandatory?: boolean
 }
@@ -185,6 +186,7 @@ export class ProUpdater {
   private info: UpdateInfo | null = null
   private progress: UpdateProgress | null = null
   private error: string | null = null
+  private failure: 'check' | 'download' | 'install' | undefined
   private dismissed = false
   private downloadedFile: string | undefined
   private lastVerifiedFeedRevision: number | undefined
@@ -203,6 +205,7 @@ export class ProUpdater {
       info: this.info,
       progress: this.progress,
       error: this.error,
+      ...(this.failure !== undefined ? { failure: this.failure } : {}),
       dismissed: this.dismissed,
       mandatory: isMandatoryUpdate(this.options.managedPolicy?.(), this.options.currentVersion, this.info?.availableVersion),
     }
@@ -230,7 +233,11 @@ export class ProUpdater {
 
   async checkForUpdates(manual = false): Promise<UpdateState> {
     if (this.phase === 'downloading' || this.phase === 'installing') return this.getState()
+    const alreadyDownloadedVersion = this.phase === 'downloaded' && this.getDownloadedFile() !== undefined
+      ? this.info?.availableVersion
+      : undefined
     this.error = null
+    this.failure = undefined
     this.setPhase('checking')
     const policy = this.options.managedPolicy?.()
     const trust = this.options.managedUpdateTrust?.()
@@ -299,10 +306,15 @@ export class ProUpdater {
       }
       const mandatory = isMandatoryUpdate(policy, this.options.currentVersion, parsed.version)
       this.dismissed = !manual && !mandatory && persisted.dismissedVersion === parsed.version
+      if (alreadyDownloadedVersion === parsed.version && this.getDownloadedFile() !== undefined) {
+        this.setPhase('downloaded')
+        return this.getState()
+      }
       this.setPhase('available')
       return this.getState()
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err)
+      this.failure = 'check'
       this.setPhase('error')
       return this.getState()
     }
@@ -699,6 +711,7 @@ export class ProUpdater {
         ? '更新清单缺少有效的 SHA-256 校验值，已拒绝自动下载安装。请前往发布页手动核验后安装。'
         : 'Update metadata is missing a valid SHA-256 checksum; refusing automatic installation. Verify and download manually from the Releases page.'
       this.error = msg
+      this.failure = 'download'
       this.setPhase('error')
       throw new Error(msg)
     }
@@ -709,6 +722,7 @@ export class ProUpdater {
         ? '内网 HTTP 更新策略下的安装包未通过组织签名校验，已拒绝下载。'
         : 'Installer under intranet HTTP update policy failed organisation signature verification.'
       this.error = msg
+      this.failure = 'download'
       this.setPhase('error')
       throw new Error(msg)
     }
@@ -723,6 +737,7 @@ export class ProUpdater {
           ? '内网 HTTP 安装包未通过组织签名与同源校验，已拒绝下载。'
           : 'Intranet HTTP installer download failed organisation signature or origin verification.'
         this.error = msg
+        this.failure = 'download'
         this.setPhase('error')
         throw new Error(msg)
       }
@@ -731,6 +746,7 @@ export class ProUpdater {
     mkdirSync(this.options.downloadDir, { recursive: true })
     const destination = join(this.options.downloadDir, this.info.fileName)
     this.error = null
+    this.failure = undefined
     this.progress = { total: 0, downloaded: 0, percent: 0 }
     this.setPhase('downloading')
 
@@ -810,9 +826,27 @@ export class ProUpdater {
       return destination
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err)
+      this.failure = 'download'
       this.setPhase('error')
       throw err
     }
+  }
+
+  async installDownloaded(): Promise<void> {
+    if (!this.info) throw new Error('no update available')
+    if (this.phase === 'downloading' || this.phase === 'installing') return
+    const cached = this.getDownloadedFile()
+    if (cached !== undefined && isValidSha256(this.info.sha256)) {
+      const expectedSha = this.info.sha256.trim().toLowerCase()
+      const actual = await sha256File(cached).catch(() => undefined)
+      if (actual === expectedSha) {
+        this.error = null
+        this.failure = undefined
+        await this.handoffInstall(cached, this.info.availableVersion)
+        return
+      }
+    }
+    await this.downloadAndInstall()
   }
 
   async downloadAndInstall(): Promise<void> {
@@ -912,6 +946,7 @@ export class ProUpdater {
         await host?.updateTasks?.('unlock').catch(() => false)
       }
       this.error = err instanceof Error ? err.message : String(err)
+      this.failure = 'install'
       this.setPhase('error')
       throw err
     }

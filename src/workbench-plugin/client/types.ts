@@ -26,6 +26,8 @@ export interface CompanySkillSubmissionItem {
   title: string
   description?: string
   note?: string
+  fileCount?: number
+  scriptCount?: number
   status: 'pending' | 'approved' | 'rejected'
   reviewNote?: string
   createdAt: string
@@ -176,6 +178,7 @@ export interface UpdateState {
   info: UpdateInfo | null
   progress: { total: number; downloaded: number; percent: number } | null
   error: string | null
+  failure?: 'check' | 'download' | 'install'
   dismissed: boolean
   mandatory?: boolean
 }
@@ -351,6 +354,27 @@ export interface CordisClientContext {
       listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDocument[] } | { ok: false; error: { message?: string; code?: string } }>
       previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgePreview } | { ok: false; error: { message?: string; code?: string } }>
       downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDownload } | { ok: false; error: { message?: string; code?: string } }>
+    }
+  }
+  sessions?: {
+    readonly list?: { getSnapshot(): { readonly phase?: string; readonly byId?: Readonly<Record<string, { readonly id: string; readonly updatedAt?: number; readonly retainedBy?: { readonly mainView?: number } }>> } }
+    binding?(sessionId: string): unknown
+    scope?(sessionId: string): unknown
+  }
+  workspaces?: {
+    readonly list?: { getSnapshot(): { readonly phase?: string; readonly items?: readonly { readonly workspaceId: unknown; readonly sessionIds: readonly string[]; readonly createdAt?: string }[] } }
+    initializeDefault?(signal?: AbortSignal): Promise<{ readonly workspaceId?: unknown } | undefined>
+  }
+  uiWorkspace?: {
+    openWorkspace?(workspaceId: unknown, onSession?: (sessionId: string) => void): Promise<unknown>
+  }
+  conversation?: {
+    readonly input?: {
+      requestDraftInitialization?(binding: unknown, options: { prompt: string; whenDraftExists: 'keep' }): string
+      for?(scope: unknown): {
+        readonly state?: { getSnapshot(): { readonly draft?: string; readonly attachmentIds?: readonly unknown[]; readonly phase?: string } }
+        setDraft(prompt: string): void
+      }
     }
   }
 }

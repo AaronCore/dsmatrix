@@ -1,3 +1,5 @@
+import { detectSecretFindings, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_CHARS, SKILL_ID_RE, SKILL_PATH_RE } from '@dsmatrix/protocol'
+
 export interface ValidatedSkillSubmission {
   readonly skillId: string
   readonly title: string
@@ -6,15 +8,13 @@ export interface ValidatedSkillSubmission {
   readonly note?: string
 }
 
-const MAX_SKILL_FILES = 50
-const MAX_SKILL_TOTAL_BYTES = 512 * 1024
-const SKILL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u
+const MAX_SKILL_TOTAL_BYTES = MAX_SKILL_TOTAL_CHARS
 
 function isSafeRelativeFilePath(name: string): boolean {
-  if (name === '' || name.length > 240) return false
+  if (!SKILL_PATH_RE.test(name)) return false
   if (name.startsWith('/') || name.startsWith('\\') || /^[a-zA-Z]:/u.test(name)) return false
-  if (name.includes('\0')) return false
-  const parts = name.split(/[/\\]/u)
+  if (name.includes('\0') || name.includes('\\')) return false
+  const parts = name.split('/')
   return parts.every((part) => part !== '' && part !== '.' && part !== '..')
 }
 
@@ -51,16 +51,30 @@ export function validateSkillSubmissionPayload(
     return { ok: false, error: `Skill must contain between 1 and ${String(MAX_SKILL_FILES)} files` }
   }
   const files: Record<string, string> = {}
-  let totalBytes = 0
+  let totalChars = 0
   for (const [key, val] of entries) {
     if (!isSafeRelativeFilePath(key) || typeof val !== 'string') {
       return { ok: false, error: `Invalid skill file entry: ${key}` }
     }
-    totalBytes += Buffer.byteLength(val, 'utf8')
-    if (totalBytes > MAX_SKILL_TOTAL_BYTES) {
-      return { ok: false, error: 'Skill submission exceeds size limit' }
+    if (val.includes('\0')) {
+      return { ok: false, error: `Binary file is not allowed: ${key}` }
+    }
+    if (Buffer.byteLength(val, 'utf8') > MAX_SKILL_FILE_BYTES) {
+      return { ok: false, error: `Skill file exceeds 512 KB limit: ${key}` }
+    }
+    totalChars += val.length
+    if (totalChars > MAX_SKILL_TOTAL_BYTES) {
+      return { ok: false, error: 'Skill submission exceeds 2 MB limit' }
     }
     files[key] = val
+  }
+  if (!Object.hasOwn(files, 'SKILL.md')) {
+    return { ok: false, error: 'Skill submission must include SKILL.md' }
+  }
+  const secretFindings = detectSecretFindings(files)
+  if (secretFindings.length > 0) {
+    const summary = secretFindings.slice(0, 5).map(item => `${item.path} (${item.reason})`).join(', ')
+    return { ok: false, error: `Sensitive file or credential detected: ${summary}` }
   }
   return {
     ok: true,

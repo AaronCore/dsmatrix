@@ -21,7 +21,7 @@
 
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { DesiredState } from '@dsmatrix/protocol'
+import { isScriptPath, type DesiredState } from '@dsmatrix/protocol'
 import { dump, load } from 'js-yaml'
 import { parsePatch, PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
@@ -65,6 +65,8 @@ export interface ReconcileOptions {
   lockedOverlayPath?: string
   /** Whether the unified workbench/policy plugin is available in this build. */
   policyPluginAvailable?: boolean
+  /** Enterprise server origin passed to the workbench host plugin for in-chat skill submissions. */
+  serverUrl?: string
   /** Employee-facing problem copy follows the host UI language. */
   chinese?(): boolean
 }
@@ -205,6 +207,7 @@ export function managedPatchEntries(
   options: {
     policyPluginAvailable?: boolean
     dshHome?: string
+    serverUrl?: string
     inheritedMcpServers?: Record<string, unknown>
   } = {},
 ): unknown[] {
@@ -330,6 +333,14 @@ export function managedPatchEntries(
     ]),
   ]
   const managedCredentials = Object.keys(state.credentials ?? {})
+  const hasSkillToken = state.credentials?.['DSMATRIX_SKILL_TOKEN'] !== undefined
+  const skillSubmit = options.serverUrl !== undefined && options.serverUrl !== '' && hasSkillToken
+    ? {
+        serverUrl: options.serverUrl,
+        credential: 'DSMATRIX_SKILL_TOKEN',
+        ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
+      }
+    : undefined
   if (options.policyPluginAvailable === true) {
     entries.push({
       id: WORKBENCH_PLUGIN_ID,
@@ -341,6 +352,7 @@ export function managedPatchEntries(
         ...managedMcps.length > 0 && { managedMcps },
         ...lockedIds.length > 0 && { lockedIds },
         ...managedCredentials.length > 0 && { managedCredentials },
+        ...skillSubmit !== undefined && { skillSubmit },
         disableSettingsDocument: true,
         ...options.dshHome !== undefined && { log: join(options.dshHome, DENIAL_LOG_FILE) },
       },
@@ -607,6 +619,7 @@ function reconcilePatch(
     : managedPatchEntries(state, {
         policyPluginAvailable: options.policyPluginAvailable === true,
         dshHome,
+        ...(options.serverUrl !== undefined ? { serverUrl: options.serverUrl } : {}),
         inheritedMcpServers: personalMcps.effective,
       })
   const homePatch = join(dshHome, 'cordis.patch.yml')
@@ -802,8 +815,10 @@ function reconcileSkills(dshHome: string, state: DesiredState | undefined, ledge
     const staging = join(root, '.' + name + '.' + String(process.pid) + '.staging')
     rmSync(staging, { recursive: true, force: true })
     for (const [path, content] of Object.entries(files)) {
-      mkdirSync(dirname(join(staging, path)), { recursive: true })
-      writeFileSync(join(staging, path), content)
+      const target = join(staging, path)
+      mkdirSync(dirname(target), { recursive: true })
+      const executable = process.platform !== 'win32' && (isScriptPath(path) || content.startsWith('#!'))
+      writeFileSync(target, content, executable ? { mode: 0o755 } : undefined)
     }
     writeFileSync(join(staging, SKILL_MARKER), 'dsmatrix managed skill; replaced on every sync\n')
     rmSync(dir, { recursive: true, force: true })

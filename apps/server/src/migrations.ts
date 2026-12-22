@@ -539,6 +539,22 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'ALTER TABLE tenants ADD COLUMN three_admin_mode INTEGER NOT NULL DEFAULT 0',
     ],
   },
+  {
+    id: 28,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS skill_device_tokens (
+        tenant_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        token_sealed TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        expires_at BIGINT,
+        PRIMARY KEY (tenant_id, device_id))`,
+      'CREATE UNIQUE INDEX IF NOT EXISTS skill_device_tokens_hash ON skill_device_tokens (token_hash)',
+      'CREATE INDEX IF NOT EXISTS skill_device_tokens_user ON skill_device_tokens (tenant_id, user_id)',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {

@@ -2056,6 +2056,105 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-module-platform);
 }
+.dsh_wb_skillModeBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dsh_wb_skillPkgMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh_wb_skillFileSplit {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  padding: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh_wb_skillFileList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.dsh_wb_skillFileItem {
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 12px;
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dsh_wb_skillFileItem.is-active {
+  background: var(--dsw-alias-interactive-bg-active);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+@media (hover: hover) {
+  .dsh_wb_skillFileItem:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+.dsh_wb_skillFileName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh_wb_skillFilePreview {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dsh_wb_skillCode {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-sm);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 18px;
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  white-space: pre;
+}
+.dsh_wb_hiddenInput {
+  display: none;
+}
+.dsh_wb_subBadges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+@media (max-width: 720px) {
+  .dsh_wb_skillFileSplit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dsh_wb_skillFileList {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+}
 @media (max-width: 820px) {
   .dsh_wb_kb_browser {
     grid-template-columns: minmax(0, 1fr);

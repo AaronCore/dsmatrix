@@ -2,6 +2,9 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, type BrowserWindow, Menu, nativeImage, nativeTheme, screen, Tray, type MenuItemConstructorOptions } from 'electron'
+import { formatUpdateMenuLabel, type UpdaterPhase } from './updater/feed.ts'
+
+export { formatUpdateMenuLabel }
 
 const WM_SETTINGCHANGE = 0x001A
 const WINDOWS_PERSONALIZE_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
@@ -22,15 +25,9 @@ export interface TrayAndDockState {
   chinese: boolean
   enabled: boolean
   updateAvailableVersion?: string
+  updatePhase?: UpdaterPhase
   iconsDir: string
   actions: TrayAndDockActions
-}
-
-function updateMenuLabel(chinese: boolean, availableVersion: string | undefined): string {
-  if (availableVersion) {
-    return chinese ? `更新到 v${availableVersion}` : `Update to v${availableVersion}`
-  }
-  return chinese ? '检查更新…' : 'Check for Updates…'
 }
 
 function accountItems(chinese: boolean, actions: TrayAndDockActions): MenuItemConstructorOptions[] {
@@ -50,14 +47,14 @@ function accountItems(chinese: boolean, actions: TrayAndDockActions): MenuItemCo
 }
 
 function buildTrayTemplate(state: TrayAndDockState): MenuItemConstructorOptions[] {
-  const { chinese, actions, updateAvailableVersion } = state
+  const { chinese, actions, updateAvailableVersion, updatePhase } = state
   const account = accountItems(chinese, actions)
   return [
     { label: chinese ? '显示主窗口' : 'Show Window', click: actions.showWindow },
     { label: chinese ? '桌面设置…' : 'Desktop Settings…', click: actions.openSettings },
     ...(account.length > 0 ? [{ type: 'separator' as const }, ...account] : []),
     { type: 'separator' },
-    { label: updateMenuLabel(chinese, updateAvailableVersion), click: actions.checkUpdates },
+    { label: formatUpdateMenuLabel(chinese, updateAvailableVersion, updatePhase), click: actions.checkUpdates },
     ...(actions.exportDiagnostics
       ? [{ label: chinese ? '导出诊断信息…' : 'Export Diagnostics…', click: actions.exportDiagnostics }]
       : []),
@@ -68,13 +65,13 @@ function buildTrayTemplate(state: TrayAndDockState): MenuItemConstructorOptions[
 }
 
 function buildDockTemplate(state: TrayAndDockState): MenuItemConstructorOptions[] {
-  const { chinese, actions, updateAvailableVersion } = state
+  const { chinese, actions, updateAvailableVersion, updatePhase } = state
   const account = accountItems(chinese, actions)
   return [
     { label: chinese ? '桌面设置…' : 'Desktop Settings…', click: actions.openSettings },
     ...(account.length > 0 ? [{ type: 'separator' as const }, ...account] : []),
     { type: 'separator' },
-    { label: updateMenuLabel(chinese, updateAvailableVersion), click: actions.checkUpdates },
+    { label: formatUpdateMenuLabel(chinese, updateAvailableVersion, updatePhase), click: actions.checkUpdates },
     ...(actions.exportDiagnostics
       ? [{ label: chinese ? '导出诊断信息…' : 'Export Diagnostics…', click: actions.exportDiagnostics }]
       : []),

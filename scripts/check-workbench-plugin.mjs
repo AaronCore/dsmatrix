@@ -1489,6 +1489,75 @@ try {
   const modalJson = renderKbWithState(true)
   assert.ok(modalJson.includes('role":"dialog"') && modalJson.includes('"wb.kb.download"'), 'preview modal renders dialog role and download button')
 
+  // Verify SkillsTab in server mode renders AI chat submit button and multi-mode submission tabs.
+  mainProps.hooks.workbench.patch({ activeTab: 'skills', skillsLoaded: true, skills: [] })
+  const skillsTabJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(skillsTabJson.includes('wb.skills.chatSubmitBtn'), 'enterprise server skills tab must render AI chat submit button')
+  assert.ok(skillsTabJson.includes('wb.skills.submitBtn'), 'enterprise server skills tab must render manual submit button')
+
+  // Verify stageCompanySkillPrompt matches real upstream sessions.list / workspaces.list snapshot contracts.
+  const chatHandoffMod = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'chat-handoff.ts')).href)
+  let openedWs = null
+  let stagedPrompt = null
+  const upstreamShapedServices = {
+    sessions: {
+      list: { getSnapshot: () => ({ phase: 'ready', byId: { s1: { id: 's1', updatedAt: 1000, retainedBy: { mainView: 1 } } } }) },
+      binding: (sid) => ({ sessionId: sid }),
+    },
+    workspaces: {
+      list: { getSnapshot: () => ({ phase: 'ready', items: [{ workspaceId: 'ws-main', sessionIds: ['s1'] }] }) },
+    },
+    uiWorkspace: {
+      openWorkspace: async (wsId, onSession) => {
+        openedWs = wsId
+        onSession?.('s1')
+      },
+    },
+    conversation: {
+      input: {
+        requestDraftInitialization: (_binding, opts) => {
+          stagedPrompt = opts.prompt
+          return 'applied'
+        },
+      },
+    },
+  }
+  const handoffOk = await chatHandoffMod.stageCompanySkillPrompt(upstreamShapedServices, '/company-skill demo')
+  assert.deepEqual(handoffOk, { ok: true })
+  assert.equal(openedWs, 'ws-main')
+  assert.equal(stagedPrompt, '/company-skill demo')
+
+  // Verify initializeDefault fallback when workspaces.list snapshot is empty.
+  let initializedDefault = false
+  const emptyWsServices = {
+    sessions: {
+      list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) },
+      binding: (sid) => ({ sessionId: sid }),
+    },
+    workspaces: {
+      list: { getSnapshot: () => ({ phase: 'ready', items: [] }) },
+      initializeDefault: async () => {
+        initializedDefault = true
+        return { workspaceId: 'ws-default' }
+      },
+    },
+    uiWorkspace: {
+      openWorkspace: async (wsId, onSession) => {
+        openedWs = wsId
+        onSession?.('s-new')
+      },
+    },
+    conversation: {
+      input: {
+        requestDraftInitialization: () => 'applied',
+      },
+    },
+  }
+  const handoffDefault = await chatHandoffMod.stageCompanySkillPrompt(emptyWsServices, '/company-skill default')
+  assert.deepEqual(handoffDefault, { ok: true })
+  assert.equal(initializedDefault, true)
+  assert.equal(openedWs, 'ws-default')
+
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab & ConfirmModal)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })

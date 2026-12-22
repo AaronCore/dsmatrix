@@ -4,6 +4,7 @@ import { WorkbenchPage } from './components/WorkbenchPage.tsx'
 import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from './icons.tsx'
 import { en, zh } from './locales.ts'
 import { rewriteBrandTitle } from './shared/brand-title.ts'
+import { stageCompanySkillPrompt, type ChatHandoffServices } from './shared/chat-handoff.ts'
 import { adoptStyles } from './styles.ts'
 import type { ConnectionStatus, CordisClientContext, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
 
@@ -93,6 +94,7 @@ export function apply(ctx: CordisClientContext): void {
 
   let liveKnowledgeActions: WorkbenchKnowledgeActions | undefined
   let refreshKnowledgeSnapshot: (() => Promise<void>) | undefined
+  let liveChatServices: ChatHandoffServices | undefined
   let lastKnowledgeMode: string | undefined
   let lastKnowledgeRevision: number | undefined
 
@@ -216,6 +218,18 @@ export function apply(ctx: CordisClientContext): void {
     }
   })
 
+  ctx.inject(['sessions', 'workspaces', 'uiWorkspace', 'conversation'], (chatCtx) => {
+    liveChatServices = {
+      sessions: chatCtx.sessions,
+      workspaces: chatCtx.workspaces,
+      uiWorkspace: chatCtx.uiWorkspace,
+      conversation: chatCtx.conversation,
+    }
+    return () => {
+      liveChatServices = undefined
+    }
+  })
+
   const openWorkbench = (tab?: WorkbenchTabId): void => {
     const targetTab = tab ?? controller.store.getSnapshot().activeTab
     if (tab !== undefined) {
@@ -273,6 +287,7 @@ export function apply(ctx: CordisClientContext): void {
       }
       return res
     },
+    onOpenSkillChat: () => stageCompanySkillPrompt(liveChatServices, t('wb.skills.chatPrompt')),
     onToggleSkill: async (skill: { id: string }, installed: boolean) => {
       const res = await bridge.connection.setEnterpriseSkill({ id: skill.id, installed })
       if (res.saved && res.skills !== undefined) {

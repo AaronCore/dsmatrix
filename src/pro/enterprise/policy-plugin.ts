@@ -31,6 +31,8 @@ export interface PolicyConfig {
   managedCredentials?: unknown
   /** Whether opening the raw settings file from the official UI is disabled (defaults to true). */
   disableSettingsDocument?: unknown
+  /** Optional enterprise skill submission assistant configuration (server mode only). */
+  skillSubmit?: unknown
   /** JSON-lines file the client uploads to the organisation's audit log. */
   log?: unknown
 }

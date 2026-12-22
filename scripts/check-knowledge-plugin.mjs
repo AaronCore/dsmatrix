@@ -898,6 +898,7 @@ try {
         contents: `
           import React, { useMemo } from 'react'
           import { createRoot } from 'react-dom/client'
+          import { Context as CordisContext, Service as CordisService } from './upstream/deepseek-harness/vendor/cordis/lib/index.js'
           import { AttachModal } from './packages/knowledge-plugin/src/client/components/AttachModal.tsx'
           import { AttachPicker } from './packages/knowledge-plugin/src/client/components/AttachPicker.tsx'
           import { KnowledgePanel } from './packages/knowledge-plugin/src/client/components/KnowledgePanel.tsx'
@@ -994,18 +995,31 @@ try {
             return text
           }
           const snapshot = { enabled: true, knowledgeDir: '/kb', syncing: false, spaces, updatedAt: 1 }
+          const rpcCounts = { listEntries: 0, listSpaceDocuments: 0, searchFiles: 0, abortUpload: 0 }
+          window.__kbRpcCounts = rpcCounts
           const remote = {
             getSnapshot: async () => ({ ok: true, value: snapshot }),
             watch: async function* () { yield snapshot },
-            listEntries: async (spaceId, prefix = '') => ({ ok: true, value: tree[spaceId + ':' + prefix] ?? [] }),
-            listSpaceDocuments: async (spaceId) => ({
-              ok: true,
-              value: spaceId === 'sp-3'
-                ? [{ id: 'd-single', relPath: 'reports/spec.md', title: 'spec.md', mimeType: 'text/markdown', sizeBytes: 256, version: 1 }]
-                : [],
-            }),
+            listEntries: async (spaceId, prefix = '') => {
+              rpcCounts.listEntries += 1
+              return { ok: true, value: tree[spaceId + ':' + prefix] ?? [] }
+            },
+            listSpaceDocuments: async (spaceId) => {
+              rpcCounts.listSpaceDocuments += 1
+              return {
+                ok: true,
+                value: spaceId === 'sp-3'
+                  ? [{ id: 'd-single', relPath: 'reports/spec.md', title: 'spec.md', mimeType: 'text/markdown', sizeBytes: 256, version: 1 }]
+                  : [],
+              }
+            },
             listSubmissions: async () => ({ ok: true, value: [] }),
+            abortUpload: async () => {
+              rpcCounts.abortUpload += 1
+              return { ok: true, value: true }
+            },
             searchFiles: async (q, limit = 50, spaceId) => {
+              rpcCounts.searchFiles += 1
               const ql = q.toLowerCase()
               const all = [...noiseEntries, ...tree['sp-1:'].filter(e => e.kind === 'file'), ...tree['sp-1:国标']]
               return {
@@ -1027,11 +1041,38 @@ try {
               return { ok: true, value: items }
             },
           }
-          const ctx = {
-            remote: { knowledge: remote, $stream: () => ({ dispose() {}, async *[Symbol.asyncIterator]() {} }) },
-            sessions: { list: { getSnapshot: () => ({ ids: ['s-1'], byId: { 's-1': { cwd: '/repo/demo' } }, projectionsBySession: {} }) } },
-            sidebarRight: { openResource: () => {}, mounted: { getSnapshot: () => 's-1' } },
+          const rootCtx = new CordisContext()
+          class RemoteSvc extends CordisService {
+            constructor(c) {
+              super(c, 'remote')
+              this.$stream = () => ({ dispose() {}, async *[Symbol.asyncIterator]() {} })
+            }
           }
+          class KnowledgeRemoteSvc extends CordisService {
+            constructor(c) {
+              super(c, 'remote.knowledge')
+              Object.assign(this, remote)
+            }
+          }
+          class SessionsSvc extends CordisService {
+            constructor(c) {
+              super(c, 'sessions')
+              this.list = { getSnapshot: () => ({ ids: ['s-1'], byId: { 's-1': { cwd: '/repo/demo' } }, projectionsBySession: {} }) }
+            }
+          }
+          class SidebarRightSvc extends CordisService {
+            constructor(c) {
+              super(c, 'sidebarRight')
+              this.openResource = () => {}
+              this.mounted = { getSnapshot: () => 's-1' }
+            }
+          }
+          new RemoteSvc(rootCtx)
+          new KnowledgeRemoteSvc(rootCtx)
+          new SessionsSvc(rootCtx)
+          new SidebarRightSvc(rootCtx)
+          const ctx = rootCtx.extend({})
+          window.__kbCordisProxyVerified = (ctx.remote.knowledge !== ctx.remote.knowledge) && (ctx.get('sidebarRight') !== ctx.get('sidebarRight'))
           const store = new KnowledgeClientStore(ctx)
           void store.start()
           function App() {
@@ -1247,6 +1288,17 @@ app.whenReady().then(() => {
       assert.equal(await dialog.isVisible(), true, 'dragging from inside modal to backdrop must not close modal')
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
+
+      assert.equal(await page.evaluate(() => window.__kbCordisProxyVerified), true, 'E2E harness must exercise real Cordis non-identical Service proxies')
+      const countsBeforeIdle = await page.evaluate(() => ({ ...window.__kbRpcCounts }))
+      await page.waitForTimeout(300)
+      const countsAfterIdle = await page.evaluate(() => ({ ...window.__kbRpcCounts }))
+      assert.ok(countsAfterIdle.listEntries <= 25, `unexpected listEntries RPC storm: ${countsAfterIdle.listEntries}`)
+      assert.ok(countsAfterIdle.listSpaceDocuments <= 10, `unexpected listSpaceDocuments RPC storm: ${countsAfterIdle.listSpaceDocuments}`)
+      assert.ok(countsAfterIdle.searchFiles <= 10, `unexpected searchFiles RPC storm: ${countsAfterIdle.searchFiles}`)
+      assert.equal(countsAfterIdle.abortUpload, 0, `unexpected abortUpload call: ${countsAfterIdle.abortUpload}`)
+      assert.equal(countsAfterIdle.listEntries, countsBeforeIdle.listEntries, 'listEntries must not keep firing during idle period')
+      assert.equal(countsAfterIdle.listSpaceDocuments, countsBeforeIdle.listSpaceDocuments, 'listSpaceDocuments must not keep firing during idle period')
 
       assert.equal(pageErrors.length, 0, `unexpected UI page errors: ${pageErrors.map(e => e.message).join('; ')}`)
     } finally {

@@ -39,6 +39,7 @@ declare namespace React {
   }
   interface HTMLAttributes<T> {
     key?: React.Key
+    ref?: RefObject<T | null>
     className?: string
     id?: string
     title?: string
@@ -75,6 +76,8 @@ declare namespace React {
     disabled?: boolean
     checked?: boolean
     required?: boolean
+    accept?: string
+    multiple?: boolean
     maxLength?: number
     autoComplete?: string
     inputMode?: string

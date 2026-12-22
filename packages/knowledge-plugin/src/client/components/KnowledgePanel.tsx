@@ -111,15 +111,16 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const searchSeqRef = useRef(0)
   const panelDragDepthRef = useRef(0)
 
-  const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
   const subscribeMounted = useCallback((listener: () => void) => {
     if (propSessionId !== undefined && propSessionId !== '') return NOOP_UNSUB
+    const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
     return sidebarRightSvc?.mounted.subscribe?.(listener) ?? NOOP_UNSUB
-  }, [propSessionId, sidebarRightSvc])
+  }, [ctx, propSessionId])
   const getMountedSession = useCallback(() => {
     if (propSessionId !== undefined && propSessionId !== '') return propSessionId
+    const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
     return sidebarRightSvc?.mounted.getSnapshot()
-  }, [propSessionId, sidebarRightSvc])
+  }, [ctx, propSessionId])
   const activeSessionId = useSyncExternalStore(subscribeMounted, getMountedSession)
 
   const activeSpace: KnowledgeSpaceState | undefined = snap.spaces.find(s => s.id === selectedSpaceId) ?? snap.spaces[0]
@@ -164,7 +165,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         return next
       })
     }
-  }, [ctx.remote.knowledge, t])
+  }, [ctx, t])
 
   const activeSpaceId = activeSpace?.id
   const activeSpaceHasScopedMaintain = activeSpace !== undefined
@@ -188,7 +189,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       setKnownFilePathsBySpace(prev => (prev[activeSpaceId] !== undefined ? prev : { ...prev, [activeSpaceId]: new Set<string>() }))
     })
     return () => { alive = false }
-  }, [activeSpaceHasScopedMaintain, activeSpaceId, activeSpaceSynced, ctx.remote.knowledge, snap.updatedAt])
+  }, [activeSpaceHasScopedMaintain, activeSpaceId, activeSpaceSynced, ctx, snap.updatedAt])
 
   const activeKnownFilePaths = useMemo(() => {
     if (activeSpaceId === undefined) return undefined
@@ -259,7 +260,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       })
     }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [activeSpaceId, ctx.remote.knowledge, search, snap.updatedAt, t])
+  }, [activeSpaceId, ctx, search, snap.updatedAt, t])
 
   useEffect(() => () => {
     const uploadId = activeUploadIdRef.current
@@ -267,7 +268,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       activeUploadIdRef.current = null
       void ctx.remote.knowledge?.abortUpload(uploadId)
     }
-  }, [ctx.remote.knowledge])
+  }, [ctx])
 
   const loadReviews = async () => {
     const remote = ctx.remote.knowledge
@@ -339,6 +340,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         setFallbackEntry(null)
         return
       }
+      const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
       if (sidebarRightSvc !== undefined) {
         sidebarRightSvc.openResource(address)
         setFallbackEntry(null)

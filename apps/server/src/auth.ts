@@ -613,6 +613,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
           await revokeSession(reused.id)
           if (reused.device_id !== null && reused.device_id !== '') {
             await store.db.run('DELETE FROM kb_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
+            await store.db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
           }
           await store.audit({ actorType: 'system', action: 'session.refresh_reused', actorId: reused.user_id, target: reused.id })
         }

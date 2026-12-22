@@ -26,6 +26,7 @@ export interface WorkbenchPageProps {
   onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
+  onOpenSkillChat?: () => Promise<{ ok: boolean; reason?: 'unavailable' | 'draft-exists' | 'cancelled' | 'failed'; message?: string }>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onInstallPlugin?: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
@@ -51,6 +52,7 @@ export function WorkbenchPage({
   onRevokeDevice,
   onChangePassword,
   onSubmitSkill,
+  onOpenSkillChat,
   onToggleSkill,
   onToggleMcp,
   onInstallPlugin,
@@ -355,6 +357,7 @@ export function WorkbenchPage({
                 onRefresh={onLoadSkills}
                 onToggleSkill={onToggleSkill}
                 onSubmitSkill={onSubmitSkill}
+                onOpenSkillChat={onOpenSkillChat}
               />
             )}
             {activeEnterpriseTab === 'mcps' && (

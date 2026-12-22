@@ -125,6 +125,7 @@ import {
   renderErrorHtml,
   renderOnboardingHtml,
   renderUpdateDialogHtml,
+  resolveShellModalWindowPolicy,
   type ShellConfirmButton,
 } from './shell-pages/index.ts'
 import { ProTrayAndDockController } from './tray-and-dock.ts'
@@ -794,6 +795,9 @@ export function createProExtension(): ProExtensionHooks {
       if (state.phase !== prevPhase || state.info?.availableVersion !== prevVersion) {
         syncTray()
       }
+      if (state.mandatory === true && state.phase === 'downloaded' && prevPhase !== 'downloaded' && !mandatoryUpdateEnforcing) {
+        void enforceMandatoryUpdateModal()
+      }
     },
   })
 
@@ -1177,7 +1181,8 @@ export function createProExtension(): ProExtensionHooks {
     if (!bridgeContext) return
     const settings = settingsStore.loadSettings()
     const { iconsDir } = resolveResourceDirs()
-    const updateInfo = updater.getState().info
+    const updateState = updater.getState()
+    const updateInfo = updateState.info
     const entStatus = enterprise.status()
     const personalOpt = enterprise.personalOption()
     const switchMode = enterprise.active() && personalOpt
@@ -1209,6 +1214,7 @@ export function createProExtension(): ProExtensionHooks {
       chinese: isChineseLocale(),
       enabled: settings.trayIconEnabled !== false,
       updateAvailableVersion: updateInfo?.availableVersion,
+      updatePhase: updateState.phase,
       iconsDir,
       actions: {
         showWindow: () => { focusAndRaisePrimaryWindow() },
@@ -1269,6 +1275,7 @@ export function createProExtension(): ProExtensionHooks {
         mandatory: state.mandatory,
         percent: state.progress?.percent,
         phase: state.phase,
+        failure: state.failure,
         error: state.error ?? undefined,
       })
     }
@@ -1291,6 +1298,7 @@ export function createProExtension(): ProExtensionHooks {
           dshHome,
           lockedOverlayPath: enterprise.lockedOverlayPath(),
           policyPluginAvailable: workbenchPluginEntry !== undefined,
+          ...(enterprise.source.kind === 'server' ? { serverUrl: enterprise.source.enrollment.server } : {}),
           chinese: isChineseLocale,
         })
       }
@@ -1444,7 +1452,8 @@ export function createProExtension(): ProExtensionHooks {
     route: 'onboarding' | 'error' | 'enterprise' | 'update',
     options: { readonly replace?: boolean } = {},
   ): Promise<string | null> => {
-    const parent = bridgeContext?.getMainWindow()
+    const mainWindow = bridgeContext?.getMainWindow()
+    const hasMainWindow = mainWindow !== undefined && !mainWindow.isDestroyed()
     if (shellWindow && !shellWindow.isDestroyed()) {
       if (options.replace === true) {
         const previous = shellWindow
@@ -1456,11 +1465,11 @@ export function createProExtension(): ProExtensionHooks {
           previous.close()
         })
       } else {
-        shellWindow.focus()
+        bringWindowToFront(shellWindow)
         return 'busy'
       }
     }
-    if (parent === undefined || parent.isDestroyed()) {
+    if (!hasMainWindow) {
       acquireBootKeepAlive()
     }
     const useCustomProtocol = bridgeContext !== undefined
@@ -1486,7 +1495,7 @@ export function createProExtension(): ProExtensionHooks {
           + (state.mandatory ? 36 : 0)
           + (state.error ? 56 : 0)
           + (state.phase === 'restartRequired' ? 52 : 0)
-          + (state.phase === 'downloading' ? 20 : 0)
+          + (state.phase === 'downloading' ? (state.mandatory === true ? 20 : 56) : 0)
         return { width: 520, height }
       }
       if (route === 'error') {
@@ -1514,17 +1523,25 @@ export function createProExtension(): ProExtensionHooks {
       let win: BrowserWindow
       try {
         const { width, height } = computeContentSize()
+        const windowPolicy = resolveShellModalWindowPolicy({
+          route,
+          hasMainWindow,
+          mandatoryUpdate: route === 'update' && updater.getState().mandatory === true,
+        })
         win = new BrowserWindow({
           width,
           height,
           useContentSize: true,
           resizable: false,
+          minimizable: windowPolicy.minimizable,
+          maximizable: windowPolicy.maximizable,
+          skipTaskbar: false,
           show: false,
           autoHideMenuBar: true,
           title: resolveBrandName(),
           backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#ffffff',
-          modal: parent !== undefined && !parent.isDestroyed(),
-          ...(parent !== undefined && !parent.isDestroyed() ? { parent } : {}),
+          modal: windowPolicy.modal,
+          ...(windowPolicy.attachParent && mainWindow !== undefined ? { parent: mainWindow } : {}),
           webPreferences: {
             preload: shellPreloadPath(import.meta.url),
             sandbox: true,
@@ -1718,14 +1735,23 @@ export function createProExtension(): ProExtensionHooks {
       ipcMain.handle(PRO_IPC.shellUpdateInstall, async (event: IpcMainInvokeEvent) => {
         assertModalSender(event)
         try {
-          if (updater.getState().phase === 'restartRequired') {
+          const state = updater.getState()
+          if (state.phase === 'restartRequired') {
             const downloaded = updater.getDownloadedFile()
             if (downloaded) shell.showItemInFolder(downloaded)
             return { ok: true }
           }
-          await updater.downloadAndInstall()
-          if (updater.getState().phase === 'restartRequired') {
-            loadCurrentRoute(win)
+          if (state.mandatory === true) {
+            await updater.downloadAndInstall()
+          } else if (state.phase === 'downloaded' || (state.phase === 'error' && state.failure === 'install')) {
+            await updater.installDownloaded()
+          } else {
+            await updater.downloadInstaller()
+            return { ok: true }
+          }
+          const nextPhase = updater.getState().phase
+          if (nextPhase === 'restartRequired' || nextPhase === 'downloaded') {
+            if (!win.isDestroyed()) loadCurrentRoute(win)
             return { ok: true }
           }
           settle('install')
@@ -1733,7 +1759,7 @@ export function createProExtension(): ProExtensionHooks {
           return { ok: true }
         } catch (error) {
           restoreWindowsAfterUpdateFailure(win)
-          loadCurrentRoute(win)
+          if (!win.isDestroyed()) loadCurrentRoute(win)
           return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
       })
@@ -1747,6 +1773,11 @@ export function createProExtension(): ProExtensionHooks {
           return true
         }
         if (state.mandatory === true) return false
+        if (state.phase === 'downloading' || state.phase === 'downloaded') {
+          settle('background')
+          if (!win.isDestroyed()) win.close()
+          return true
+        }
         updater.dismiss()
         settle('later')
         if (!win.isDestroyed()) win.close()
@@ -1772,7 +1803,7 @@ export function createProExtension(): ProExtensionHooks {
     if (mandatoryUpdateEnforcing) return
     const state = updater.getState()
     if (state.mandatory !== true) return
-    if (state.phase !== 'available' && state.phase !== 'downloaded') return
+    if (state.phase !== 'available' && state.phase !== 'downloading' && state.phase !== 'downloaded') return
     mandatoryUpdateEnforcing = true
     try {
       const choice = await openShellModal('update', { replace: true })
@@ -1800,7 +1831,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const checkAndEnforceMandatoryUpdate = async (): Promise<void> => {
     const state = await updater.checkForUpdates(false)
-    if (state.mandatory === true && (state.phase === 'available' || state.phase === 'downloaded')) {
+    if (state.mandatory === true && (state.phase === 'available' || state.phase === 'downloading' || state.phase === 'downloaded')) {
       await enforceMandatoryUpdateModal()
     }
   }
@@ -1862,8 +1893,42 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const openUpdatePrompt = async (manual = false): Promise<void> => {
+    const current = updater.getState()
+    if (
+      current.info !== null
+      && (current.phase === 'downloading'
+        || current.phase === 'downloaded'
+        || current.phase === 'installing'
+        || current.phase === 'restartRequired')
+    ) {
+      if (current.mandatory === true) {
+        await enforceMandatoryUpdateModal()
+        return
+      }
+      const choice = await openShellModal('update')
+      if (choice !== 'replaced' && !fatalErrorShowing && updater.getState().phase === 'restartRequired') {
+        quitClient()
+      }
+      return
+    }
+    if (
+      !manual
+      && current.phase === 'error'
+      && current.info !== null
+      && (current.failure === 'download' || current.failure === 'install')
+    ) {
+      if (current.mandatory === true) {
+        await enforceMandatoryUpdateModal()
+        return
+      }
+      const choice = await openShellModal('update')
+      if (choice !== 'replaced' && !fatalErrorShowing && updater.getState().phase === 'restartRequired') {
+        quitClient()
+      }
+      return
+    }
     const state = await updater.checkForUpdates(manual)
-    if ((state.phase === 'available' || state.phase === 'downloaded') && state.info) {
+    if ((state.phase === 'available' || state.phase === 'downloading' || state.phase === 'downloaded') && state.info) {
       if (state.mandatory === true) {
         await enforceMandatoryUpdateModal()
         return
@@ -2277,7 +2342,10 @@ export function createProExtension(): ProExtensionHooks {
     ipcMain.handle(PRO_IPC.updateInstall, async (event) => {
       assertProductSender(event)
       try {
-        await updater.downloadAndInstall()
+        const state = updater.getState()
+        if (state.mandatory === true) await updater.downloadAndInstall()
+        else if (state.phase === 'downloaded' || (state.phase === 'error' && state.failure === 'install')) await updater.installDownloaded()
+        else await updater.downloadInstaller()
         return { started: true }
       } catch (error) {
         restoreWindowsAfterUpdateFailure()
@@ -3100,6 +3168,7 @@ export function createProExtension(): ProExtensionHooks {
               dshHome,
               lockedOverlayPath: enterprise.lockedOverlayPath(),
               policyPluginAvailable: workbenchPluginEntry !== undefined,
+              ...(enterprise.source.kind === 'server' ? { serverUrl: enterprise.source.enrollment.server } : {}),
               chinese: isChineseLocale,
             })
           }

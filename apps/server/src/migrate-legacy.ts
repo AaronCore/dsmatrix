@@ -498,6 +498,7 @@ export async function migrateLegacy(options: MigrateLegacyOptions): Promise<Migr
 
         deviceKeysDeleted = await tx.run('DELETE FROM device_keys')
         kbDeviceTokensDeleted = await tx.run('DELETE FROM kb_device_tokens')
+        await tx.run('DELETE FROM skill_device_tokens')
         proxyKeysDeleted = await tx.run('DELETE FROM proxy_keys')
         await tx.run('DELETE FROM access_tokens')
         await tx.run('DELETE FROM auth_codes')

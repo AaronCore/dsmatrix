@@ -9,6 +9,7 @@ export interface ManagedBootRequest {
   statePath: string
   lockedOverlayPath?: string
   policyPluginAvailable?: boolean
+  serverUrl?: string
 }
 
 export function prepareManagedDesktopProfile(request: ManagedBootRequest): { changed: boolean; problems: string[] } {
@@ -22,6 +23,7 @@ export function prepareManagedDesktopProfile(request: ManagedBootRequest): { cha
   return applyDesiredState(state.value, {
     dshHome: request.home,
     ...request.lockedOverlayPath !== undefined && { lockedOverlayPath: request.lockedOverlayPath },
+    ...request.serverUrl !== undefined && { serverUrl: request.serverUrl },
     policyPluginAvailable: true,
   })
 }

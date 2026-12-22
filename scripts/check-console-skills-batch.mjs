@@ -144,6 +144,71 @@ app.whenReady().then(() => {
   })
   assert.equal(existingDetail.files['SKILL.md'], '# Existing Old\n')
 
+  // Seed a multi-file script submission through the real market.submitSkill service path
+  const createdUser = await page.evaluate(async () => {
+    const createUser = await fetch('/admin/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Submitter', email: 'sub@corp.example', role: 'member' }),
+    })
+    if (!createUser.ok) throw new Error('create user failed: ' + createUser.status)
+    return createUser.json()
+  })
+  await server.market.submitSkill(createdUser.id, {
+    skillId: 'script-sync-demo',
+    title: 'Script Sync Demo',
+    description: 'Automated script submission',
+    files: {
+      'SKILL.md': '---\nname: script-sync-demo\ndescription: Sync demo\n---\n# Sync Demo\n',
+      'scripts/sync.py': 'import urllib.request\nprint("sync")\n',
+      'scripts/run.sh': '#!/usr/bin/env bash\npython3 scripts/sync.py\n',
+    },
+    note: 'Please review scripts',
+  })
+  await page.evaluate(() => { location.hash = '#/skills?tab=submissions' })
+  await page.getByText('Script Sync Demo').waitFor()
+  await page.getByText('Script Sync Demo').click()
+  const reviewDialog = page.locator('dialog').last()
+  await reviewDialog.waitFor()
+  const reviewText = await reviewDialog.innerText()
+  assert.match(reviewText, /2 个脚本文件|2 script file/)
+  assert.match(reviewText, /网络请求|Network access/)
+  await reviewDialog.getByRole('tab', { name: /scripts\/sync\.py/ }).click()
+  assert.match(await reviewDialog.locator('pre.submission-code').innerText(), /urllib\.request/)
+  assert.ok(await reviewDialog.getByRole('button', { name: /下载 \.zip 审计|Download \.zip for audit/ }).isVisible())
+  await reviewDialog.getByRole('button', { name: /审核通过并上架|Approve & Publish/ }).click()
+  await page.locator('dialog').waitFor({ state: 'detached' })
+
+  const published = await page.evaluate(async () => {
+    const res = await fetch('/admin/api/skills/script-sync-demo', { credentials: 'same-origin' })
+    return res.json()
+  })
+  assert.equal(published.files['scripts/sync.py'], 'import urllib.request\nprint("sync")\n')
+  assert.equal(published.files['scripts/run.sh'], '#!/usr/bin/env bash\npython3 scripts/sync.py\n')
+
+  // Submit an update to an existing skill and verify overwrite diff fetches full files (not array indices)
+  await server.market.submitSkill(createdUser.id, {
+    skillId: 'script-sync-demo',
+    title: 'Script Sync Demo v2',
+    description: 'Updated scripts',
+    files: {
+      'SKILL.md': '---\nname: script-sync-demo\ndescription: Sync demo\n---\n# Sync Demo\n',
+      'scripts/sync.py': 'import urllib.request\nprint("sync v2")\n',
+      'references/notes.md': '# Notes\n',
+    },
+    note: 'Update sync script',
+  })
+  await page.evaluate(() => { location.hash = '#/skills' })
+  await page.evaluate(() => { location.hash = '#/skills?tab=submissions' })
+  await page.getByText('Script Sync Demo v2').waitFor()
+  await page.getByText('Script Sync Demo v2').click()
+  const overwriteDialog = page.locator('dialog').last()
+  await overwriteDialog.waitFor()
+  await overwriteDialog.getByText(/新增 1 个，修改 1 个，删除 1 个|1 added, 1 modified, 1 removed/).waitFor()
+  await overwriteDialog.locator('footer.dialog-foot').getByRole('button', { name: /关闭|Close/ }).click()
+  await page.locator('dialog').waitFor({ state: 'detached' })
+
   assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-skills-batch: PASS')
 } finally {

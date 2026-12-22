@@ -6,7 +6,8 @@
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./skill-package": "./src/skill-package.ts"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
