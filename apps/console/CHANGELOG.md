@@ -4,10 +4,25 @@
 
 ## [Unreleased]
 
+## [2.0.9] - 2026-12-23
+
+升级兼容性说明：本版本将协议版本由 `PROTOCOL_VERSION = 9` 升级至 `10`（通过 `ComposeCapabilities.skillBlobs` 能力门控向下兼容，连接 `v2.0.0`–`v2.0.8` 桌面客户端时自动回退下发内联 Skill 内容，无需同步强制升级存量客户端），新增增量数据库迁移 **Migration 30**（`market_skills` 内容哈希与文件名列、`kb_documents` 复合索引、`gateway_usage.cost_micros` 列及 `user_attributes` 索引表）与 **Migration 31**（`tenants` 下载门户开关与并发/限速覆写列；兼容 SQLite 与 PostgreSQL，升级不改动既有数据卷，启动时自动执行）。启用内容寻址 Skill 包分发时，须先升级管理服务端至 `console-v2.0.9`，再升级桌面客户端至 `v2.0.9` 及以上版本。服务端新增下载流控与高并发保护可选环境变量（均设安全默认值，不修改既有 `docker-compose.yml` 即可生效）。
+
 ### 新功能
 
 - **客户端下载门户与下载流控**：新增数据库迁移 **Migration 31**（向 `tenants` 表追加下载门户开关、接入指引开关及并发/限速覆写字段，兼容 SQLite 与 PostgreSQL，不改动客户端协议版本）；控制台「设备与接入 → 客户端更新」新增默认关闭的「客户端下载门户」配置面板，开启后员工可免登录访问 `/download`（双栏分屏样式、按系统识别推荐、展示各平台矢量 Logo 与可折叠 SHA-256 校验值、一键复制加入地址与中英切换）及稳定平台别名 `/download/latest/:platform`；「员工接入」通知模板在门户已开启且存在发布版本时自动填入内网门户地址。
 - **安装包断点续传、隔离与动态限速**：`/v1/client-updates/files/:sha256/:filename` 新增 HTTP `Range` 断点续传（`206` / `416`）、并发上限保护（`503` + `Retry-After`）与单连接/总带宽令牌桶限速，限流策略支持控制台实时热调整并同步作用于下载门户与应用内自动更新（默认环境变量 `DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT=16`、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS=0`、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS=0`）；免登录下载仅开放当前 `published` 版本资产，草稿与历史归档包改为通过管理员鉴权端点 `/admin/api/client-updates/releases/:version/assets/:platform/download` 下载。
+- **协议 v10 内容寻址 Skill 包分发**：新增数据库迁移 **Migration 30**（`market_skills` 表追加 `files_sha256`、`file_names` 列，同步追加 `kb_documents` 索引、`gateway_usage.cost_micros` 与 `user_attributes` 属性索引表）；面向协议 v10 客户端下发 Skill 内容摘要并经按需鉴权端点分发完整文件包，同时对齐 6 MB UTF-8 Skill 大小上限。
+- **MCP 弹窗内嵌 JSON 导入**：新建 MCP 服务弹窗内置 `mcpServers` JSON 粘贴导入区，兼容 Claude Desktop / Cursor 格式及代码块围栏、支持多服务切换预览、一键批量导入、`streamable_http` 别名识别、不支持传输方式（如旧版 SSE）告警与未完整导入字段提示，并统一场景包与 MCP 库错误文案。
+
+### 改进
+
+- **大规模部署分页、内存缓冲与监听并发保护**：服务端扩展列表分页与流式审计导出、属性查询索引化、增量模型网关与 MCP 分块缓冲预算、长轮询监听并发上限（新增可选环境变量 `DSMATRIX_GATEWAY_MAX_TOTAL_CONCURRENT`、`DSMATRIX_GATEWAY_MAX_TOTAL_BUFFER_MB`、`DSMATRIX_MCP_MAX_SSE_TOTAL`、`DSMATRIX_WATCH_MAX_CONCURRENT`、`DSMATRIX_WATCH_POLL_INTERVAL_MS`）以及支持回滚保护的知识库 Blob GC；控制台同步补充列表分页与输入长度护栏。
+- **控制台界面基元统一**：全控制台对齐统一设计令牌与 `0.5px` 描边规范，引入标准 `Switch` 开关、设置行、卡片复选框、`Pill` 筛选芯片、骨架屏、顶部居中深色 `Toast`、半透明菜单浮层与全局自定义 `Tooltip`，并同步服务端直出页面与宿主令牌样式。
+
+### 错误修复
+
+- **设备令牌提前轮换与监听唤醒**：知识库与 Skill 设备令牌改为到期前 24 小时提前轮换，并在设备密钥或设备令牌临期以及 `expires_at` 为空时主动唤醒 `/v1/watch`，避免设备端出现凭据失效窗口。
 
 ## [2.0.8] - 2026-12-22
 
