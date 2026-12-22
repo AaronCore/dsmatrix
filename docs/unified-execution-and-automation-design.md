@@ -1,7 +1,7 @@
 # 统一执行节点、Web 工作台与自主任务调度技术设计
 
-- 日期：2026-12-20
-- 状态：修订定稿（已完成源码契约核查）
+- 日期：2026-12-22
+- 状态：修订定稿（已完成源码契约核查与安全评审修订）
 - 基线协议版本：`PROTOCOL_VERSION = 9`（当前最新迁移为 `Migration 27`）
 - 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)
 
@@ -20,7 +20,8 @@
 **非目标与范围说明**：
 
 1. [user-requirements-2026-12-18.md](user-requirements-2026-12-18.md) 第 1 节涉及的商业多租户 SaaS 运营能力（租户级套餐、租户/终端席位上限、租户独立管理后台、按部门自定义客户端品牌名称与视觉区分、国产数据库方言适配）归属独立的多租户治理方案，不在本设计交付范围内。
-2. 本设计聚焦执行节点运行时、Web 工作台入口与自主任务调度链路；关于“网页端会话记忆统一存后端”的需求边界详见第 3.4 节。
+2. 面向普通员工反复派单的业务应用层「数字员工 / 专家模板」能力（人设模板目录、结构化表单 `input_schema_json` 渲染、输出契约、跨角色委托派单 RBAC 与发起人级结果隔离）归属独立的企业应用中心设计，不在本设计阶段一实现；本设计在 `task_runs` 预留可空 `job_id`、`triggered_by`、单任务并发上限与运行级权限收窄快照，供上层模板直接编译派发，避免与既有 `profiles`（场景包）、`skills` 及上游 `@deepseek-ai/dsh-persona` 重复建模。
+3. 本设计聚焦执行节点运行时、Web 工作台入口与自主任务调度链路；关于“网页端会话记忆统一存后端”的需求边界详见第 3.4 节。
 
 ### 1.2 架构原则
 
@@ -174,20 +175,25 @@ flowchart TB
 ### 3.1 服务账号全链路隔离治理
 
 1. **账号模型与字段约束**：在 `users` 表引入 `account_kind`（`'human' | 'service'`）与 `owner_user_id`。创建 `account_kind = 'service'` 账号时强制约束：`email = NULL`、`password_hash = NULL`、`source = NULL`、`external_id = NULL`、`role = 'member'`，禁止交互式登录与管理台提权。服务账号必须绑定在职自然人责任人（`owner_user_id`），独立分配场景包、最小化工具策略与周期预算额度。
-2. **既有全表查询隔离清单**：以下 6 类路径显式限定 `account_kind = 'human'`：
+2. **既有全表查询隔离清单**：以下 7 类路径显式限定 `account_kind = 'human'`：
    - OIDC 与账号密码登录（`resolvePerson`、`OIDC_MATCH_ATTRIBUTE` 属性匹配、`passwordLogin`）；
    - 通讯录目录同步的本地账号接管与 `removesLastAdmin` 判断；
    - 管理员应急恢复 CLI（`recover-admin`）；
    - 管理台普通成员列表、CSV 导入映射、改密与角色变更接口（`/admin/api/users/*`）；
    - 侧栏在职成员数（`counts.members`）与知识空间触达人数（`reachCount`）；
-   - 默认员工配额规则回退（`scopeType = 'member_default'`，防止批处理作业被交互式短周期限额误拦截）。
+   - 默认员工配额规则回退（`scopeType = 'member_default'`，防止批处理作业被交互式短周期限额误拦截）；
+   - 全员可见市场资源自动继承（`market.forPerson` 与 `mcp-proxy.ts` 的 `personCanUseMcp` 对 `account_kind = 'service'` 不自动下发 `distribution = 'everyone'` 的 MCP 与 Skill；服务账号仍经 `store.profilesFor` 继承组织级 `target_type = 'tenant'` 场景包，确保全局 `tools.deny`、`plugins.blocked` 等禁用约束 fail-closed 生效，所需业务 MCP/Skill 由显式绑定的场景包授予）。
 3. **责任人离职级联策略**：自然人责任人执行 `offboard` 停用前若未预先将名下服务账号移交其他在职成员，服务端自动暂停该服务账号关联的全部 `scheduled_jobs`（`enabled = 0`）、将其待决审批单转交租户管理员，并写入哈希链审计日志。
 4. **个人定时任务**：员工个人日常提醒与例行脚本通过场景包开关放行上游 `@deepseek-ai/dsh-schedule`，由 `@dsmatrix/plugin-schedule-sync` 汇总至管理控制台统一展示、审计与紧急停用。
 
 ### 3.2 出站拉取式 Worker 池、运行级归因与独立产物存储
 
 1. **隔离部署拓扑与引导机制**：`deploy/docker-compose.yml` 通过独立服务容器定义 `dsmatrix-runner`（置于可选 Compose `profile` 或支持环境变量 `DSMATRIX_RUNNER_BOOTSTRAP_TOKEN` 首次启动自动注册），仅持有节点级接入凭据与模型/MCP 网关地址，与持有 `DSMATRIX_SERVER_SECRET` 及数据库凭据的 `apps/server` 物理隔离。业务部门可在自有 Linux 服务器上运行 `dsmatrix-runner` 并配置标签（`runner_labels`，例如 `["finance-intranet", "gpu"]`），单向出站领取标签匹配的定时任务。
-2. **运行级凭据与精确归因**：服务端在 `/v1/runner/poll` 派发 `TaskRun` 时，按 `(tenant_id, user_id, run_id)` 签发短期运行级 `sk-dsmatrix-*` 网关密钥（写入 `proxy_keys.run_id`）与运行级知识库只读/维护令牌；任务结束、取消或租约回收时立即吊销。模型网关与 MCP 代理网关对绑定活跃 `TaskRun` 租约的运行级令牌免除交互式 `sessions` 空闲检查，直接将 `input_tokens`、`cache_read_tokens`、`output_tokens`、`cost_micros`、`mcp_calls` 写入带 `run_id` 的请求账本并在任务收尾排空计量队列后汇总至 `task_runs`。本地 `stdio` MCP 调用次数与 `ctx.tools.guard` 工具拦截次数（`denial_count`）由 `@dsmatrix/plugin-run-telemetry` 随事件流上报汇总。
+2. **运行级凭据、任务级最小权限收窄与精确归因**：
+   - **双层交集收窄（解决共享服务账号横向越权）**：当部门将同一服务账号复用于多个不同风险等级的定时任务（例如无外部权限的“写周报”与带财务 MCP 的“查财务”）时，单纯按 `user_id` 鉴权会导致低风险任务发生 Prompt Injection 后越权调用该服务账号场景包中的全部模型、MCP 与知识空间。为此，`scheduled_jobs` 与 `task_runs` 支持声明任务级范围收窄字段（`allowed_models_json`、`default_model`、`allowed_mcp_ids_json` 默认 `'[]'`、`allowed_skill_ids_json`、`allowed_kb_space_ids_json` 默认 `'[]'`）。任务范围严格按**只缩不扩（交集）**规则生效，以服务账号有效场景包权限及全局 `tools.deny` / `plugins.blocked` 为上限，禁止反向提权或绕过禁用策略：
+     - **执行面裁剪**：服务端在 `/v1/runner/poll` 合成单次运行级 `DesiredState` 时，按任务范围对 `models`、`mcp`（同时涵盖代理型 MCP 与本地 `stdio` MCP）、`skills` 与 `knowledge.spaces` 取交集裁剪；若配置了 `default_model` 且位于有效模型交集内则覆盖写入 `models.default`；若有效模型交集为空则 fail-closed 拒绝派发并将运行置为 `failed`；若有效知识空间交集为空则省略 `state.knowledge` 且不签发知识库令牌。
+     - **控制面硬拦截**：服务端按 `(tenant_id, user_id, run_id)` 签发短期运行级 `sk-dsmatrix-*` 网关密钥时，将交集后的 `allowed_models_json` 与 `allowed_mcp_ids_json` 固化写入 `proxy_keys`（交互式桌面/Web 设备密钥两列为 `NULL`，沿用账号全量授权；运行级密钥显式写入交集数组，例如无 MCP 任务写入 `'[]'`）。`proxy.ts`（`authenticateDeviceKey` 单次查询直接带出，`GET /llm/v1/models` 与模型转发入口前置校验）与 `mcp-proxy.ts`（`authorize` 入口校验）对超出密钥交集范围的请求直接硬拒绝（`400 model_not_allowed` / `403 mcp_not_allowed`）并携带 `run_id` 记入拒绝审计；LiteLLM 模式下同步向 `gateway.issue` 传入裁剪后的模型白名单。运行级知识库访问凭据独立存于 `kb_run_tokens`（规避 `kb_device_tokens` 主键强绑定 `device_id` 的约束）并绑定 `allowed_space_ids_json`，知识库接口按该白名单执行二次交集校验。
+   - **生命周期与计量归因**：上述运行级网关密钥与知识库令牌在任务结束、取消或租约回收时立即吊销。模型网关与 MCP 代理网关对绑定活跃 `TaskRun` 租约的运行级令牌免除交互式 `sessions` 空闲检查，直接将 `input_tokens`、`cache_read_tokens`、`output_tokens`、`cost_micros`、`mcp_calls` 写入带 `run_id` 的请求账本并在任务收尾排空计量队列后汇总至 `task_runs`。本地 `stdio` MCP 调用次数与 `ctx.tools.guard` 工具拦截次数（`denial_count`）由 `@dsmatrix/plugin-run-telemetry` 随事件流上报汇总。
 3. **独立产物 CAS 池与知识空间归档**：
    - 运行交付物（`task_run_artifacts`）与审批现场截图（`approval_requests.screenshot_sha256`）统一存储于独立 CAS 表 `artifact_blobs` 及对应存储目录，与企业知识库 `kb_blobs` 物理隔离，避免被知识库延迟 1 小时孤儿 GC（`knowledge-store.ts` 的 `runRetention`）物理删除，也不占用企业知识库空间配额 `kb_storage_quota_bytes`；`artifact_blobs` 随运行记录与审批记录保留周期独立清理。
    - 定时任务配置 `archive_kb_space_id` 与 `archive_kb_prefix` 时，在管理台保存任务阶段校验操作管理员对该前缀具备 `maintain` 权限；任务成功后服务端将目标文件同步登记至 `kb_blobs`，默认按 `<archive_kb_prefix>/<YYYY-MM-DD>/<run_id>/<rel_path>` 写入知识空间避免同名覆写冲突并触发授权客户端增量同步。
@@ -286,7 +292,14 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
   schedule_expr TEXT NOT NULL,
   time_zone TEXT NOT NULL,
   runner_labels_json TEXT NOT NULL DEFAULT '[]',
+  allowed_models_json TEXT,                    -- NULL 沿用账号可用模型；非空 JSON 数组时与账号模型取交集
+  default_model TEXT,                          -- 可选；锁定本次运行默认模型（须位于有效模型交集内）
+  allowed_mcp_ids_json TEXT NOT NULL DEFAULT '[]',       -- 默认空集（零 MCP）；与账号 MCP 取交集
+  allowed_skill_ids_json TEXT,                 -- NULL 沿用账号可用 Skill；非空 JSON 数组时取交集
+  allowed_kb_space_ids_json TEXT NOT NULL DEFAULT '[]',  -- 默认空集（不挂载知识空间）；与账号空间取交集
   permission_mode TEXT NOT NULL,
+  max_concurrency INTEGER NOT NULL DEFAULT 1,  -- 单任务最大同时在途运行数
+  overlap_policy TEXT NOT NULL DEFAULT 'skip', -- 'skip' | 'queue'（达到并发上限时的触发策略）
   timeout_seconds INTEGER NOT NULL DEFAULT 1800,
   archive_kb_space_id TEXT,
   archive_kb_prefix TEXT,
@@ -307,10 +320,16 @@ CREATE TABLE IF NOT EXISTS task_runs (
   tenant_id TEXT NOT NULL,
   job_id TEXT,
   trigger_kind TEXT NOT NULL,                  -- 'schedule' | 'manual' | 'remote'
+  triggered_by TEXT,                           -- 触发操作的自然人 user_id（定时触发为 NULL），与执行账号 user_id 区分
   user_id TEXT NOT NULL,
   runner_id TEXT,
   device_id TEXT,
   required_labels_json TEXT NOT NULL DEFAULT '[]',
+  allowed_models_json TEXT,                    -- 运行创建时固化的任务范围快照（交集收窄）
+  default_model TEXT,
+  allowed_mcp_ids_json TEXT,
+  allowed_skill_ids_json TEXT,
+  allowed_kb_space_ids_json TEXT,
   dsh_session_id TEXT,
   prompt TEXT NOT NULL,
   status TEXT NOT NULL,                        -- 'queued' | 'leased' | 'running' | 'awaiting_approval' | 'awaiting_takeover' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled'
@@ -337,7 +356,23 @@ CREATE INDEX IF NOT EXISTS task_runs_user_time ON task_runs (tenant_id, user_id,
 
 ALTER TABLE proxy_keys
   ADD COLUMN run_id TEXT;
+ALTER TABLE proxy_keys
+  ADD COLUMN allowed_models_json TEXT;         -- NULL 表示不额外收窄（交互式设备密钥）；非空 JSON 数组用于运行级硬校验
+ALTER TABLE proxy_keys
+  ADD COLUMN allowed_mcp_ids_json TEXT;        -- NULL 表示不额外收窄；'[]' 表示显式禁止调用任何代理 MCP
 CREATE INDEX IF NOT EXISTS proxy_keys_run ON proxy_keys (tenant_id, run_id);
+
+CREATE TABLE IF NOT EXISTS kb_run_tokens (
+  run_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  allowed_space_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS kb_run_tokens_hash ON kb_run_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS kb_run_tokens_tenant_user ON kb_run_tokens (tenant_id, user_id);
 
 ALTER TABLE gateway_requests
   ADD COLUMN run_id TEXT;
@@ -397,6 +432,7 @@ CREATE INDEX IF NOT EXISTS task_run_artifacts_sha ON task_run_artifacts (tenant_
 2. `apps/server/src/db.ts` 的 `db.transaction()` 在 PostgreSQL 下默认采用 `SERIALIZABLE`；多 Worker 并发调用 `/v1/runner/poll` 抢占队列与定时任务派发时，必须显式传入 `{ isolation: 'read_committed' }`。标签子集匹配在应用层完成后，执行带状态及过期条件的单条原子 `UPDATE`（递增 `attempt` 并写入新 `lease_token`），受影响行数等于 `1` 视为抢占成功；到期 `scheduled_jobs` 派发采用条件乐观锁（`WHERE id = $1 AND next_run_at = $2`）或 PostgreSQL 事务级 advisory lock 防止重复派生。
 3. 所有 `/v1/runner/runs/:id/*` 事件、产物与完成状态回写接口必须校验当前 `lease_token`，防止租约超时重派后旧 Worker 迟到请求覆写新运行记录。
 4. `TaskRun` 处于 `awaiting_approval` 或 `awaiting_takeover` 挂起状态期间，节点继续周期性上报心跳刷新 `lease_heartbeat_at` 与 `lease_expires_at`，挂起超时回收独立依据 `approval_requests.expires_at` 执行，避免僵尸任务回收器误判重跑。
+5. **单任务并发上限与重叠策略**：每个 `scheduled_jobs` 通过 `max_concurrency`（默认 `1`）与 `overlap_policy`（`'skip' | 'queue'`，默认 `'skip'`）约束同一任务的并行实例数。Cron 到期派生时，若 `overlap_policy = 'skip'` 且该 `job_id` 存在活跃运行数（`status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')`）已达 `max_concurrency`，调度器跳过本次派生、正常推进 `next_run_at` 并写入审计日志；若 `overlap_policy = 'queue'` 或管理员显式手动补跑导致多条运行处于 `queued` 态，`/v1/runner/poll` 抢占租约时在事务内校验该 `job_id` 当前在途运行数（`status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`）严格小于 `max_concurrency`（PostgreSQL 下按 `job_id` 加事务级 advisory lock 防止并发超发），保证同一任务不会突破并发上限或挤占全部 Worker 槽位。
 
 ### 4.2 Migration 29（阶段二：个人偏好同步与托管 Web 实例）
 
@@ -496,7 +532,7 @@ CREATE INDEX IF NOT EXISTS approval_requests_screenshot
 
 | 阶段 | 交付范围 | 验收条件 |
 |---|---|---|
-| **阶段一：定时调度与无头执行链路** | 1. Migration 28 与 `PROTOCOL_VERSION = 10`（含 `runners`、`artifact_blobs`、`proxy_keys/gateway_requests/mcp_requests.run_id` 与服务账号全链路过滤）；<br>2. 管理台服务账号、Runner 令牌、定时任务与运行记录视图；<br>3. `packages/runtime-reconciler`、`packages/runner`、`packages/run-telemetry-plugin`；<br>4. `deploy/Dockerfile.runner`（含 Python + Node 双栈办公依赖）并合入 `deploy/docker-compose.yml`；<br>5. 交付物上传至 `artifact_blobs`（可选按日期/`run_id` 前缀发布至知识空间）与 `on_failure` IM 告警。 | 无桌面客户端在线时，管理台创建绑定服务账号的 Cron 任务，隔离的 `dsmatrix-runner` 容器经 `runners` 表拉取任务并执行带 `- insert:` MCP/`present`/办公插件的 `dsh --profile headless`，模型与 MCP 调用按 `run_id` 精确归因至 `task_runs` 并计入服务账号额度；超时终止经 `SIGTERM` 排空后正确标记 `timed_out`；运行交付物在知识库 1 小时 GC 后仍可鉴权下载。 |
+| **阶段一：定时调度与无头执行链路** | 1. Migration 28 与 `PROTOCOL_VERSION = 10`（含 `runners`、`artifact_blobs`、`kb_run_tokens`、`proxy_keys` 运行级交集收窄列、`scheduled_jobs` 并发上限与重叠策略、以及服务账号全链路过滤）；<br>2. 管理台服务账号、Runner 令牌、定时任务（含模型/MCP/知识空间收窄与 `max_concurrency` 配置）与运行记录视图；<br>3. `packages/runtime-reconciler`、`packages/runner`、`packages/run-telemetry-plugin`；<br>4. `deploy/Dockerfile.runner`（含 Python + Node 双栈办公依赖）并合入 `deploy/docker-compose.yml`；<br>5. 交付物上传至 `artifact_blobs`（可选按日期/`run_id` 前缀发布至知识空间）与 `on_failure` IM 告警。 | 无桌面客户端在线时，管理台创建绑定服务账号的 Cron 任务，隔离的 `dsmatrix-runner` 容器经 `runners` 表拉取任务并执行带 `- insert:` MCP/`present`/办公插件的 `dsh --profile headless`，模型与 MCP 调用按 `run_id` 精确归因至 `task_runs` 并计入服务账号额度；共用同一服务账号的多任务受 `allowed_models_json` / `allowed_mcp_ids_json` / `allowed_kb_space_ids_json` 双层交集拦截，无 MCP 任务无法在执行面或直连网关越权调用同账号下其他 MCP；达到 `max_concurrency` 时按 `overlap_policy` 准确跳过或排队；超时终止经 `SIGTERM` 排空后正确标记 `timed_out`；运行交付物在知识库 1 小时 GC 后仍可鉴权下载。 |
 | **阶段二（2.1）：无桌面服务器 Web CLI** | 1. Migration 29 中 `user_preferences` 与 `PROTOCOL_VERSION = 11`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. `packages/workbench-plugin`（经父进程控制桥通讯）、`packages/auth-enterprise-plugin`；<br>4. 桌面客户端接入 `user_preferences` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，通过浏览器完成企业身份验证进入官方 Web UI 与原生「企业工作台」；并发操作订阅切换与刷新令牌时不触发 `session.refresh_reused`；同一账号桌面端与 Web 端配置实时收敛。 |
 | **阶段二（2.2）：中心化按需托管 Web 平台** | 1. Migration 29 中 `web_workspaces` 与 `packages/orchestrator` 最小权限编排代理（支持 `DSMATRIX_CONTAINER_RUNTIME` 配置 `runc` / `runsc`）；<br>2. `/app/:workspaceId/*` 认证反向代理（满足 6 项路径、头、Cookie 与监听约束）；<br>3. 单用户持久卷配额、静默超时 Scale-to-Zero 回收及休眠工作区定时/IM 主动唤醒联动；<br>4. 挂载 `packages/schedule-sync-plugin` 同步全部 7 类个人定时任务及 `next_run_at`。 | 管理服务端不挂载 `docker.sock`，员工经 SSO 登录后自动拉起隔离的 `dsh --profile web` 容器（支持切换 `runsc` 运行时校验）并挂载配额持久卷；子路径访问、WebSocket 长连接与同域多用户 Cookie 均隔离正常；闲置超期停止容器保留磁盘数据，重新访问可恢复进入工作区；工作区处于 `sleeping` 休眠态时，服务端依据 `personal_synced` 的 `next_run_at` 与外部 IM 事件自动唤醒容器并完成定时任务投递。 |
 | **阶段三：自主电脑节点与人工审批接管** | 1. Migration 30 与 `PROTOCOL_VERSION = 12`（含 `cua.mode` 兼容裁剪）；<br>2. `deploy/Dockerfile.virtual-desktop`（`profiles/web` + `cua-driver-mcp`）与鉴权审计 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」与日常办公机保护策略；<br>4. `packages/remote-approval-plugin` 与 Web/IM 带截图审批卡片。 | 用户向云端 Linux 虚拟桌面容器或绑定的 Windows/macOS 主机下发多步骤任务或例行任务，关闭网页后云端节点持续执行；高危工具与原生 CUA 权限确认挂起并在 Web/IM 推送带参数及截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，经鉴权 noVNC 人工完成后恢复执行并强制断开画面流、落盘审计记录。 |
@@ -508,7 +544,7 @@ CREATE INDEX IF NOT EXISTS approval_requests_screenshot
 1. **上游 Cordis 服务契约集成检查（`scripts/check-upstream-cordis-seams.mjs`）**：在真实 `upstream/deepseek-harness` Loader 树上挂载上述全部 `@dsmatrix/*-plugin` 包，实际校验 `ctx.typert.register`、`'connection.authentication'`、`ctx.deviceHub.bindLogin`、`'session-telemetry/record'`、`ctx.schedule.catalog/edit`、`'approval/request'`、`'user-questions/request'`、`request_human_takeover` 工具注册与 `ctx.tools.guard` 运行时交互契约。每次更新上游子模块提交时作为必过门禁执行。
 2. **架构边界静态检查（扩展 `scripts/check-architecture-boundaries.mjs`）**：将新增 `packages/*` 纳入扫描范围，强制校验纯 Node 模块零 `electron` 引用、Client 模块零 `node:*` 引用、Host 模块零 `@deepseek-ai/*` 与 `zod` 静态导入，以及 `upstream-patches/` 目标文件与行数预算未变动。
 3. **文档驱动端到端（E2E）验收**：
-   - 阶段一：启动真实 PostgreSQL、`apps/server` 与 `dsmatrix-runner`，验证：① 服务账号在认证、目录同步、`recover-admin` 与 `member_default` 配额中的隔离行为；② 并发 Worker `read_committed` 抢占与 `lease_token` 防覆写；③ `headless` 下 `- insert:` 的 MCP 与 `present` 正常执行、`task_runs` 按 `run_id` 精确统计、`SIGTERM` 超时准确标记 `timed_out`；④ `task_run_events` 同时兼容 `ledger` 与无序号 `ops` 记录；⑤ 知识库 `runRetention` GC 跑完后 `artifact_blobs` 仍可鉴权下载。
+   - 阶段一：启动真实 PostgreSQL、`apps/server` 与 `dsmatrix-runner`，验证：① 服务账号在认证、目录同步、`recover-admin`、`member_default` 配额与 `distribution = 'everyone'` 资源继承中的隔离行为；② 并发 Worker `read_committed` 抢占、`lease_token` 防覆写及 `max_concurrency` / `overlap_policy`（`'skip'` 与 `'queue'`）并发门控；③ 共用服务账号场景下的双层权限交集收窄（配置 `allowed_mcp_ids_json = '[]'` 与锁定单模型的任务，不仅在运行级 `DesiredState` 中被剥离其他 MCP/模型，即使在容器内持 `sk-dsmatrix-*` 直连 `/llm/v1` 或 `/mcp/<other>` 仍被网关返回 `400 model_not_allowed` / `403 mcp_not_allowed` 并记入 `run_id` 审计，`kb_run_tokens` 越权访问其他空间返回 `403`）；④ `headless` 下 `- insert:` 的 MCP 与 `present` 正常执行、`task_runs` 按 `run_id` 精确统计、`SIGTERM` 超时准确标记 `timed_out`；⑤ `task_run_events` 同时兼容 `ledger` 与无序号 `ops` 记录；⑥ 知识库 `runRetention` GC 跑完后 `artifact_blobs` 仍可鉴权下载。
    - 阶段二：启动真实 `dsmatrix web` 容器与桌面端协调器，验证无密钥环凭据密封、父子进程控制桥并发订阅切换不触发 Refresh Token 重放熔断、`/app/:workspaceId/*` 6 项反向代理约束（含 `308` 跳转、Cookie `Path` 隔离与 WebSocket 联通）、`user_preferences` 跨端收敛、`packages/orchestrator` 的 `DSMATRIX_CONTAINER_RUNTIME`（`runc` / `runsc`）透传，以及 `web_workspaces` 进入 `sleeping` 态后服务端按 `personal_synced` 的 `next_run_at` 自动唤醒容器并完成定时任务投递。
    - 阶段三：在真实 `Dockerfile.virtual-desktop` 容器中运行多步骤任务，验证 Linux 下无 `cuaEnabled` 激活 `cua-driver-mcp`、GUI 互斥队列、挂起期间心跳保活不触发重跑、双瀑布审批与 `request_human_takeover` 接管期间 noVNC WebSocket 鉴权开闭与审计落库。
 
