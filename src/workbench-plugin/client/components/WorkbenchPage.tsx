@@ -193,11 +193,33 @@ export function WorkbenchPage({
     setBusyAction(action)
     if (action === 'sync') setBanner({ text: t('wb.syncing'), isError: false })
     try {
-      const actionPromise = onEnterpriseAction(action)
-      let result: { ok: boolean; error?: string }
       if (action === 'sync') {
         let timedOut = false
-        const safeActionPromise = actionPromise.catch((err: unknown) => {
+        const syncWork = (async (): Promise<{ ok: boolean; error?: string; kbError?: string }> => {
+          const res = await onEnterpriseAction('sync')
+          if (timedOut || !mountedRef.current) return { ok: false, error: '' }
+          await onRefreshStatus()
+          if (timedOut || !mountedRef.current) return { ok: false, error: '' }
+          const kbSyncPromise = state.knowledgeAvailable && knowledgeActions !== undefined
+            ? knowledgeActions.syncNow().catch((err: unknown) => ({
+                ok: false as const,
+                error: err instanceof Error ? err.message : String(err),
+              }))
+            : Promise.resolve(undefined)
+          const [, , , , , kbRes] = await Promise.all([
+            onLoadSkills(),
+            onLoadMcps(),
+            onLoadPlugins?.(),
+            onLoadQuotas(),
+            onLoadAccount?.(),
+            kbSyncPromise,
+          ])
+          return {
+            ok: res.ok,
+            ...(res.error !== undefined ? { error: res.error } : {}),
+            ...(kbRes !== undefined && !kbRes.ok ? { kbError: kbRes.error ?? t('wb.kb.syncFail') } : {}),
+          }
+        })().catch((err: unknown) => {
           if (timedOut) return { ok: false as const, error: '' }
           throw err
         })
@@ -205,54 +227,38 @@ export function WorkbenchPage({
           syncTimeoutRef.current = setTimeout(() => {
             timedOut = true
             syncTimeoutRef.current = null
-            resolve({
-              ok: false,
-              error: chinese ? '同步超时，后台可能仍在处理，请稍后刷新查看状态。' : 'Sync timed out. Background processing may still be running; refresh later to check status.',
-            })
+            resolve({ ok: false, error: t('wb.syncTimeout') })
           }, 60_000)
         })
-        result = await Promise.race([safeActionPromise, timeoutPromise])
+        const syncResult = await Promise.race([syncWork, timeoutPromise])
         if (syncTimeoutRef.current !== null) {
           clearTimeout(syncTimeoutRef.current)
           syncTimeoutRef.current = null
         }
         if (!mountedRef.current) return
         if (timedOut) {
-          await onRefreshStatus()
-          if (mountedRef.current) setBanner({ text: result.error ?? 'Sync timed out', isError: true })
+          void onRefreshStatus().catch(() => undefined)
+          setBanner({ text: syncResult.error ?? t('wb.syncTimeout'), isError: true })
           return
         }
-      } else {
-        result = await actionPromise
-      }
-      if (!mountedRef.current) return
-      if (!result.ok) {
-        if (action === 'sync') {
-          await onRefreshStatus()
-          await Promise.all([
-            onLoadSkills(),
-            onLoadMcps(),
-            onLoadPlugins?.(),
-            onLoadQuotas(),
-            onLoadAccount?.(),
-            state.knowledgeAvailable ? knowledgeActions?.syncNow().catch(() => ({ ok: false })) : undefined,
-          ])
+        if (!syncResult.ok) {
+          setBanner({ text: syncResult.error ?? 'Operation failed', isError: true })
+          return
         }
-        if (mountedRef.current) setBanner({ text: result.error ?? 'Operation failed', isError: true })
+        if (syncResult.kbError !== undefined) {
+          setBanner({ text: t('wb.syncPartialKb', { error: syncResult.kbError }), isError: true })
+          return
+        }
+        setBanner({ text: t('wb.syncDone'), isError: false })
         return
       }
-      if (action === 'sync') {
-        await onRefreshStatus()
-        await Promise.all([
-          onLoadSkills(),
-          onLoadMcps(),
-          onLoadPlugins?.(),
-          onLoadQuotas(),
-          onLoadAccount?.(),
-          state.knowledgeAvailable ? knowledgeActions?.syncNow().catch(() => ({ ok: false })) : undefined,
-        ])
-        if (mountedRef.current) setBanner({ text: t('wb.syncDone'), isError: false })
-      } else if (action === 'diagnostics') {
+      const result = await onEnterpriseAction(action)
+      if (!mountedRef.current) return
+      if (!result.ok) {
+        setBanner({ text: result.error ?? 'Operation failed', isError: true })
+        return
+      }
+      if (action === 'diagnostics') {
         setBanner({ text: t('wb.exportDone'), isError: false })
       } else {
         setBanner(null)
@@ -433,6 +439,11 @@ export function WorkbenchPage({
                 authError={state.knowledgeAuthError}
                 spaces={state.knowledgeSpaces}
                 actions={knowledgeActions}
+                onRefreshEnterprise={async () => {
+                  const res = await onEnterpriseAction('sync')
+                  await onRefreshStatus()
+                  return res
+                }}
                 t={t}
               />
             )}

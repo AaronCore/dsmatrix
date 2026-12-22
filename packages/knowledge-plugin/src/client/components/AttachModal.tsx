@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { KnowledgeAttachmentRef, KnowledgeEntryItem, KnowledgeSpaceState } from '../../shared/types.ts'
-import { depthStyle, formatSize, formatText, parentDirOf } from '../format.ts'
+import { depthStyle, formatRemoteError, formatSize, formatText, parentDirOf } from '../format.ts'
 import { BookIcon, CheckIcon, ChevronRightIcon, CloseIcon, FileIcon, FolderIcon, SearchIcon } from '../icons.tsx'
 import {
   areAttachmentMapsEqual,
@@ -168,7 +168,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     if (!attResult.ok) {
       setEntriesByNode(loadedEntries)
       setExpandedSpaces(syncedSpaces.length === 1 && syncedSpaces[0] !== undefined ? new Set([syncedSpaces[0].id]) : new Set())
-      setErrorMsg(attResult.error.message ?? formatText(t, 'attach.loadFail'))
+      setErrorMsg(formatRemoteError(attResult.error, formatText(t, 'attach.loadFail'), t))
       setRetryLoadNeeded(true)
       setLoading(false)
       return
@@ -442,7 +442,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       }))
       const failed = fetched.find(item => !item.res.ok)
       if (failed !== undefined && !failed.res.ok) {
-        setErrorMsg(failed.res.error.message ?? formatText(t, 'attach.loadFail'))
+        setErrorMsg(formatRemoteError(failed.res.error, formatText(t, 'attach.loadFail'), t))
         return
       }
       const fetchedMap: Record<string, KnowledgeEntryItem[]> = {}
@@ -475,7 +475,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
         const nextWsSnapshot = new Map(selectedByScope.workspace)
         const res = await remote.setAttachments('workspace', workspacePath, [...nextWsSnapshot.values()])
         if (!res.ok) {
-          setErrorMsg(res.error.message ?? formatText(t, 'browse.saveFail'))
+          setErrorMsg(formatRemoteError(res.error, formatText(t, 'browse.saveFail'), t))
           return
         }
         anySaved = true
@@ -486,7 +486,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
         const res = await remote.setAttachments('session', sessionId, [...nextSessSnapshot.values()])
         if (!res.ok) {
           if (anySaved) store.notifyAttachmentsChanged()
-          setErrorMsg(res.error.message ?? formatText(t, 'browse.saveFail'))
+          setErrorMsg(formatRemoteError(res.error, formatText(t, 'browse.saveFail'), t))
           return
         }
         anySaved = true

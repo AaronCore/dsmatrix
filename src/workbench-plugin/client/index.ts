@@ -98,7 +98,40 @@ export function apply(ctx: CordisClientContext): void {
   let lastKnowledgeMode: string | undefined
   let lastKnowledgeRevision: number | undefined
 
-  const knowledgeError = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+  const formatRemoteError = (error: { message?: string; code?: string } | undefined): string => {
+    const code = error?.code ?? ''
+    const message = error?.message ?? ''
+    if (
+      code === 'gateway/carrier-lost'
+      || (code === 'gateway/internal' && /failed to fetch|no longer mounted|client api:/i.test(message))
+      || /failed to fetch/i.test(message)
+    ) {
+      return t('wb.kb.connectionError')
+    }
+    if (code === 'unauthorized' || /\b401\b|knowledge credential missing|unauthorized/i.test(message)) {
+      return t('wb.kb.authError')
+    }
+    if (code !== '' && message !== '' && !message.includes(code)) {
+      return `${code}: ${message}`
+    }
+    return message || code || 'Request failed'
+  }
+
+  const knowledgeError = (error: unknown): string => {
+    if (error instanceof Error) {
+      const rawCode = (error as { code?: unknown }).code
+      const code = typeof rawCode === 'string' ? rawCode : undefined
+      return formatRemoteError({ ...(code !== undefined ? { code } : {}), message: error.message })
+    }
+    if (error !== null && typeof error === 'object') {
+      const e = error as { code?: unknown; message?: unknown }
+      return formatRemoteError({
+        ...(typeof e.code === 'string' ? { code: e.code } : {}),
+        ...(typeof e.message === 'string' ? { message: e.message } : {}),
+      })
+    }
+    return formatRemoteError({ message: String(error) })
+  }
 
   const knowledgeActionsFacade: WorkbenchKnowledgeActions = {
     async syncNow() {
@@ -123,15 +156,6 @@ export function apply(ctx: CordisClientContext): void {
     },
   }
 
-  const formatRemoteError = (error: { message?: string; code?: string } | undefined): string => {
-    const code = error?.code
-    const message = error?.message
-    if (typeof code === 'string' && code !== '' && typeof message === 'string' && message !== '' && !message.includes(code)) {
-      return `${code}: ${message}`
-    }
-    return message ?? code ?? 'Request failed'
-  }
-
   ctx.inject(['remote', 'remote.knowledge'], (kbCtx) => {
     const remoteKnowledge = kbCtx.remote?.knowledge
     if (remoteKnowledge === undefined) return
@@ -143,6 +167,9 @@ export function apply(ctx: CordisClientContext): void {
         const res = await remoteKnowledge.syncNow()
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         applyKnowledgeSnapshot(res.value)
+        if (typeof res.value.authError === 'string' && res.value.authError !== '') {
+          return { ok: false, error: t('wb.kb.authError') }
+        }
         return { ok: true }
       },
       async setSubscription(spaceId, subscribed) {

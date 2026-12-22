@@ -25,3 +25,24 @@ export function parentDirOf(relPath: string): string {
 export function depthStyle(depth: number): CSSProperties {
   return { '--kb-depth': depth } as CSSProperties
 }
+
+export function formatRemoteError(
+  error: { code?: string; message?: string } | undefined,
+  fallback: string,
+  t: TranslateFn,
+): string {
+  const code = error?.code ?? ''
+  const message = error?.message ?? ''
+  if (code === 'kb_forbidden') return t('browse.rangeForbidden')
+  if (
+    code === 'gateway/carrier-lost'
+    || (code === 'gateway/internal' && /failed to fetch|no longer mounted|client api:/i.test(message))
+    || /failed to fetch/i.test(message)
+  ) {
+    return t('sync.connectionError')
+  }
+  if (code === 'unauthorized' || /\b401\b|knowledge credential missing|unauthorized/i.test(message)) {
+    return t('sync.authError')
+  }
+  return message !== '' ? message : fallback
+}

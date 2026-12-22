@@ -296,6 +296,9 @@ try {
   let currentLocale = { active: 'zh', revision: 1 }
   const registrations = []
   const events = []
+  let mockKbSyncAuthError
+  let mockKbListError
+  let mockKbListThrow
   let fakeRemoteKnowledge = {
     getSnapshot: async () => ({
       ok: true,
@@ -321,13 +324,25 @@ try {
     watch: async function * () {},
     syncNow: async () => ({
       ok: true,
-      value: { enabled: true, knowledgeDir: '/tmp/kb', syncing: false, updatedAt: Date.now(), spaces: [] },
+      value: {
+        enabled: true,
+        knowledgeDir: '/tmp/kb',
+        syncing: false,
+        ...(mockKbSyncAuthError !== undefined ? { authError: mockKbSyncAuthError } : {}),
+        updatedAt: Date.now(),
+        spaces: [],
+      },
     }),
     setSubscription: async () => ({
       ok: true,
       value: { enabled: true, knowledgeDir: '/tmp/kb', syncing: false, updatedAt: Date.now(), spaces: [] },
     }),
-    listSpaceDocuments: async () => ({ ok: true, value: [] }),
+    listSpaceDocuments: async () => {
+      if (mockKbListThrow !== undefined) throw mockKbListThrow
+      return mockKbListError !== undefined
+        ? { ok: false, error: mockKbListError }
+        : { ok: true, value: [] }
+    },
     previewDocument: async () => ({
       ok: true,
       value: { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 12, text: '# Secret' },
@@ -428,6 +443,25 @@ try {
   await new Promise((resolve) => { setTimeout(resolve, 10) })
   const afterKbMount = await mainProps.knowledgeActions.listSpaceDocuments('kbs_viewonly')
   assert.equal(afterKbMount.ok, true, 'cached facade delegates to live knowledgeActions after delayed mount')
+  mockKbListError = { code: 'gateway/internal', message: 'client api: knowledge/listSpaceDocuments failed: Failed to fetch' }
+  const transportFail = await mainProps.knowledgeActions.listSpaceDocuments('kbs_viewonly')
+  assert.equal(transportFail.ok, false)
+  assert.equal(transportFail.error, 'wb.kb.connectionError', 'gateway transport error maps to readable connectionError key')
+  mockKbListError = { code: 'gateway/internal', message: 'manifest request failed (403)' }
+  const deterministicHostFail = await mainProps.knowledgeActions.listSpaceDocuments('kbs_viewonly')
+  assert.equal(deterministicHostFail.ok, false)
+  assert.equal(deterministicHostFail.error, 'gateway/internal: manifest request failed (403)', 'deterministic host error must not be misclassified as connectionError')
+  mockKbListError = undefined
+  mockKbListThrow = new TypeError('Failed to fetch')
+  const thrownFetchFail = await mainProps.knowledgeActions.listSpaceDocuments('kbs_viewonly')
+  assert.equal(thrownFetchFail.ok, false)
+  assert.equal(thrownFetchFail.error, 'wb.kb.connectionError', 'thrown Failed to fetch must be routed through formatRemoteError')
+  mockKbListThrow = undefined
+  mockKbSyncAuthError = 'HTTP 401'
+  const syncAuthFail = await mainProps.knowledgeActions.syncNow()
+  assert.equal(syncAuthFail.ok, false, 'syncNow returns ok: false when snapshot reports authError')
+  assert.equal(syncAuthFail.error, 'wb.kb.authError')
+  mockKbSyncAuthError = undefined
   assert.equal(mainProps.hooks.workbench.getSnapshot().sidebarPinned, true)
   // Switching to quotas / overview tab and navigating back refreshes /v1/quotas and deduplicates concurrent calls.
   const callsBeforeTab = quotasCallCount
@@ -1488,6 +1522,29 @@ try {
   assert.ok(listJson.includes('Secret Guide') && listJson.includes('"wb.kb.download"'), 'non-empty row renders doc and download button')
   const modalJson = renderKbWithState(true)
   assert.ok(modalJson.includes('role":"dialog"') && modalJson.includes('"wb.kb.download"'), 'preview modal renders dialog role and download button')
+
+  // Verify authError renders localized wb.kb.authError copy and docsError includes retry button
+  globalThis.__kbStateIdx = 0
+  globalThis.__kbStatePresets = { 3: 'wb.kb.connectionError' }
+  let errJson = ''
+  try {
+    errJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+      available: true,
+      syncing: false,
+      authError: 'HTTP 401',
+      spaces: [{
+        id: 'kbs_1', slug: 'docs', name: 'Docs', permission: 'read', syncPolicy: 'auto',
+        subscribed: true, status: 'auth_error', fileCount: 0, totalBytes: 0, syncedFiles: 0,
+      }],
+      actions: mainProps.knowledgeActions,
+      t: (k) => k,
+    })))
+  } finally {
+    delete globalThis.__kbStateIdx
+    delete globalThis.__kbStatePresets
+  }
+  assert.ok(errJson.includes('"wb.kb.authError"') && !errJson.includes('"HTTP 401"'), 'KnowledgeTab renders localized auth error copy instead of raw HTTP 401')
+  assert.ok(errJson.includes('"wb.kb.retry"'), 'KnowledgeTab renders retry button alongside docsError')
 
   // Verify SkillsTab in server mode renders AI chat submit button and multi-mode submission tabs.
   mainProps.hooks.workbench.patch({ activeTab: 'skills', skillsLoaded: true, skills: [] })

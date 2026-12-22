@@ -30,6 +30,7 @@ import { parsePluginTarball } from './tarball.ts'
 export const SKILL_TOKEN_CREDENTIAL_REF = 'DSMATRIX_SKILL_TOKEN'
 export const SKILL_TOKEN_PREFIX = 'sk-dsmatrix-skill-'
 export const SKILL_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS = 24 * 60 * 60 * 1000
 
 export const SKILL_DISTRIBUTIONS = ['everyone', 'optional', 'profile'] as const
 export type SkillDistribution = typeof SKILL_DISTRIBUTIONS[number]
@@ -1218,7 +1219,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
         [tenantId, deviceId],
       )
       const now = Date.now()
-      if (existing !== undefined && existing.user_id === userId && existing.expires_at !== null && Number(existing.expires_at) > now) {
+      if (existing !== undefined && existing.user_id === userId && existing.expires_at !== null && Number(existing.expires_at) - now > SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS) {
         return { token: sealer.open(existing.token_sealed), tokenHash: existing.token_hash, createdAt: Number(existing.created_at) }
       }
       const token = SKILL_TOKEN_PREFIX + randomToken(32)

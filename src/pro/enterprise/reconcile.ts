@@ -1002,9 +1002,9 @@ function reconcile(state: DesiredState | undefined, options: ReconcileOptions): 
   const result: ReconcileResult = { problems: [], changed: false }
   const { ledger, hasMcpsLedger } = readLedgerState(options.dshHome)
   const steps: Array<[string, () => void]> = [
+    ['credentials', () => { reconcileCredentials(options.dshHome, state, ledger, result, options) }],
     ['profile patch layer', () => { reconcilePatch(options.dshHome, state, ledger, hasMcpsLedger, options, result) }],
     ['profile bundles', () => { reconcileBundles(options.dshHome, state, ledger, result, options) }],
-    ['credentials', () => { reconcileCredentials(options.dshHome, state, ledger, result, options) }],
     ['skills', () => { reconcileSkills(options.dshHome, state, ledger, result, options) }],
     ['knowledge', () => { reconcileKnowledge(options.dshHome, state, result) }],
   ]

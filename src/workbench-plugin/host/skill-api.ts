@@ -43,8 +43,25 @@ export interface EnterpriseSkillApi {
 }
 
 const REQUEST_TIMEOUT_MS = 20_000
+const CREDENTIAL_SETTLE_RETRY_MS = 250
 const JSON_META_MAX_BYTES = 2 * 1024 * 1024
 const ERROR_BODY_MAX_BYTES = 64 * 1024
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 async function readTextCapped(response: Response, maxBytes: number, label: string): Promise<string> {
   const declared = response.headers.get('content-length')
@@ -105,24 +122,49 @@ export function createEnterpriseSkillApi(
   const origin = serverUrl.replace(/\/+$/, '')
 
   async function request(method: 'GET' | 'POST', path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-    const token = await resolveToken()
-    if (typeof token !== 'string' || token.trim() === '') {
-      throw new Error('skill_token_missing: DSMatrix skill submission credential is unavailable; sync with your organisation server and retry.')
+    let rawToken = await resolveToken()
+    if (typeof rawToken !== 'string' || rawToken.trim() === '') {
+      await sleepAbortable(CREDENTIAL_SETTLE_RETRY_MS, signal)
+      rawToken = await resolveToken()
     }
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${token.trim()}`,
+    const token = typeof rawToken === 'string' ? rawToken.trim() : ''
+    if (token === '') {
+      throw new Error('skill_token_missing: DSMatrix skill submission credential is unavailable; sync with your organisation server and retry.')
     }
     let encodedBody: string | undefined
     if (body !== undefined) {
-      headers['content-type'] = 'application/json'
       encodedBody = JSON.stringify(body)
     }
-    const response = await fetch(`${origin}${path}`, {
-      method,
-      headers,
-      ...(encodedBody !== undefined ? { body: encodedBody } : {}),
-      signal: combineSignal(signal),
-    })
+    const send = (bearerToken: string): Promise<Response> => {
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${bearerToken}`,
+      }
+      if (encodedBody !== undefined) {
+        headers['content-type'] = 'application/json'
+      }
+      return fetch(`${origin}${path}`, {
+        method,
+        headers,
+        ...(encodedBody !== undefined ? { body: encodedBody } : {}),
+        signal: combineSignal(signal),
+      })
+    }
+    let response = await send(token)
+    if (response.status === 401) {
+      let nextToken = ''
+      try {
+        await sleepAbortable(CREDENTIAL_SETTLE_RETRY_MS, signal)
+        const nextRaw = await resolveToken()
+        nextToken = typeof nextRaw === 'string' ? nextRaw.trim() : ''
+      } catch (error) {
+        await response.body?.cancel().catch(() => undefined)
+        throw error
+      }
+      if (nextToken !== '' && nextToken !== token) {
+        await response.body?.cancel().catch(() => undefined)
+        response = await send(nextToken)
+      }
+    }
     if (!response.ok) {
       throw new Error(await parseError(response))
     }

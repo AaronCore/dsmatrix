@@ -19,7 +19,7 @@ import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMap
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { changePasswordPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
-import { createComposer, type Composer } from './compose.ts'
+import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
 import { csvCell, parseCsv, sendCsv } from './csv.ts'
@@ -33,7 +33,7 @@ import {
   bearer, cancelResponseBody, cookies, createRouter, HttpError, readBoundedText, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
-import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LocalizedText, type Market, type SkillDistribution, type SkillMeta, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
+import { createMarket, isValidPackageName, SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LocalizedText, type Market, type SkillDistribution, type SkillMeta, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
 import { MCP_SECRET_MASK, redactMcpConfig, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { createMetering, localDay, type Metering } from './metering.ts'
 import { OFFICE_SKILLS_CATALOG_VERSION, OFFICE_SKILLS_SOURCE, OFFICE_STARTER_SKILLS, officeCatalogEntries } from './office-catalog.ts'
@@ -43,7 +43,7 @@ import {
 import { startRetention } from './retention.ts'
 import { createClientReleaseStore, type ClientReleaseStore } from './client-releases.ts'
 import {
-  classifyPreview, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_TOKEN_PREFIX,
+  classifyPreview, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_DEVICE_TOKEN_RENEW_BEFORE_MS, KB_TOKEN_PREFIX,
   matchesIfNoneMatch, normalizeFolderPrefix, normalizeRelPath, type KbPermissionInput,
 } from './knowledge-store.ts'
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
@@ -1048,10 +1048,13 @@ export async function createApp(options: AppOptions): Promise<App> {
           served_fingerprint: string | null
           person_status: string | null
           key_created_at: number | null
+          key_expires_at: number | null
           kb_token_hash: string | null
           kb_token_created_at: number | null
+          kb_token_expires_at: number | null
           skill_token_hash: string | null
           skill_token_created_at: number | null
+          skill_token_expires_at: number | null
           session_revoked: number | null
           session_expires_at: number | null
           session_created_at: number | null
@@ -1059,9 +1062,9 @@ export async function createApp(options: AppOptions): Promise<App> {
         }>(
           `SELECT t.config_revision AS revision, t.kb_revision AS kb_revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
             d.status AS device_status, d.served_fingerprint,
-            u.status AS person_status, k.created_at AS key_created_at,
-            kt.token_hash AS kb_token_hash, kt.created_at AS kb_token_created_at,
-            st.token_hash AS skill_token_hash, st.created_at AS skill_token_created_at,
+            u.status AS person_status, k.created_at AS key_created_at, k.expires_at AS key_expires_at,
+            kt.token_hash AS kb_token_hash, kt.created_at AS kb_token_created_at, kt.expires_at AS kb_token_expires_at,
+            st.token_hash AS skill_token_hash, st.created_at AS skill_token_created_at, st.expires_at AS skill_token_expires_at,
             s.revoked AS session_revoked, s.expires_at AS session_expires_at,
             s.created_at AS session_created_at, s.last_active_at AS session_last_active_at
           FROM tenants t
@@ -1093,9 +1096,20 @@ export async function createApp(options: AppOptions): Promise<App> {
         let changed = true
         if (row?.device_status === 'active' && row.person_status === 'active' && sessionValid) {
           const marketBucket = market.tokenBucket()
-          const keyCreatedAt = row.key_created_at
-          const kbTokenHash = trackKb ? (row.kb_token_hash ?? null) : null
-          const skillTokenHash = row.skill_token_hash ?? null
+          const keyFresh = row.key_created_at !== null
+            && (row.key_expires_at === null || Number(row.key_expires_at) - now > GATEWAY_KEY_RENEW_BEFORE_MS)
+          const kbTokenFresh = trackKb
+            && row.kb_token_hash !== null
+            && row.kb_token_created_at !== null
+            && row.kb_token_expires_at !== null
+            && Number(row.kb_token_expires_at) - now > KB_DEVICE_TOKEN_RENEW_BEFORE_MS
+          const skillTokenFresh = row.skill_token_hash !== null
+            && row.skill_token_created_at !== null
+            && row.skill_token_expires_at !== null
+            && Number(row.skill_token_expires_at) - now > SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS
+          const keyCreatedAt = keyFresh ? row.key_created_at : null
+          const kbTokenHash = kbTokenFresh ? row.kb_token_hash : null
+          const skillTokenHash = skillTokenFresh ? row.skill_token_hash : null
           if (
             previous === undefined
             || previous.revision !== revision
@@ -1116,11 +1130,12 @@ export async function createApp(options: AppOptions): Promise<App> {
               prefetched: {
                 ...(!revisionChanged ? { person } : {}),
                 keyCreatedAt,
-                kbToken: trackKb && kbTokenHash !== null && row.kb_token_created_at !== null
-                  ? { created_at: row.kb_token_created_at, token_hash: kbTokenHash }
+                keyExpiresAt: keyFresh ? row.key_expires_at : null,
+                kbToken: kbTokenFresh && kbTokenHash !== null && row.kb_token_created_at !== null
+                  ? { created_at: row.kb_token_created_at, token_hash: kbTokenHash, expires_at: row.kb_token_expires_at }
                   : undefined,
-                skillToken: skillTokenHash !== null && row.skill_token_created_at !== null
-                  ? { created_at: row.skill_token_created_at, token_hash: skillTokenHash }
+                skillToken: skillTokenFresh && skillTokenHash !== null && row.skill_token_created_at !== null
+                  ? { created_at: row.skill_token_created_at, token_hash: skillTokenHash, expires_at: row.skill_token_expires_at }
                   : undefined,
               },
             }])

@@ -525,10 +525,114 @@ try {
   hostCtx.emit('credentials/reference-updated', 'DSMATRIX_KB_TOKEN')
   const authSnap = await providedService.syncNow()
   assert.equal(authSnap.authError, 'HTTP 401')
-  activeToken = kbToken
+
+  // Credential hot-reload settle retry: stale token rotated + credentials/reference-updated emitted during settle window wakes and heals in the same syncNow()
+  activeToken = 'kb-dsmatrix-stale-before-reload'
+  setTimeout(() => {
+    activeToken = kbToken
+    hostCtx.emit('credentials/reference-updated', 'DSMATRIX_KB_TOKEN')
+  }, 80)
+  const settledSnap = await providedService.syncNow()
+  assert.equal(settledSnap.authError, undefined, 'syncNow must recover when credential settles and emits reference-updated during debounce window')
+  assert.equal(settledSnap.spaces[0]?.status, 'synced')
+
+  // NULL expires_at on kb_device_tokens must also wake /v1/watch (matching ensureDeviceToken's non-null expiry requirement)
+  await db.run(
+    'UPDATE kb_device_tokens SET expires_at = NULL WHERE device_id = $1',
+    [enrolled.deviceId],
+  )
+  const nullExpWatchProof = createDeviceProof(kp.privateKey, 'GET', API.watch, Date.now(), '')
+  const nullExpWatchRes = await fetch(base + API.watch + `?revision=${String(ds.payload.revision)}`, {
+    headers: {
+      authorization: 'Bearer ' + tokens.access_token,
+      [DEVICE_ID_HEADER]: enrolled.deviceId,
+      [DEVICE_PROOF_HEADER]: nullExpWatchProof,
+      [PROTOCOL_HEADER]: '9',
+    },
+  })
+  assert.equal(nullExpWatchRes.status, 200)
+  assert.equal((await nullExpWatchRes.json()).changed, true, '/v1/watch must wake device when kb_device_tokens.expires_at is NULL')
+
+  // Near-expiry KB device token triggers /v1/watch wakeup and rotates on /v1/desired-state
+  await db.run(
+    'UPDATE kb_device_tokens SET expires_at = $1 WHERE device_id = $2',
+    [Date.now() + 60_000, enrolled.deviceId],
+  )
+  const watchProof = createDeviceProof(kp.privateKey, 'GET', API.watch, Date.now(), '')
+  const watchRes = await fetch(base + API.watch + `?revision=${String(ds.payload.revision)}`, {
+    headers: {
+      authorization: 'Bearer ' + tokens.access_token,
+      [DEVICE_ID_HEADER]: enrolled.deviceId,
+      [DEVICE_PROOF_HEADER]: watchProof,
+      [PROTOCOL_HEADER]: '9',
+    },
+  })
+  assert.equal(watchRes.status, 200)
+  const watchBody = await watchRes.json()
+  assert.equal(watchBody.changed, true, '/v1/watch must wake device when kb_device_tokens enters renewal window')
+  const dsProof2 = createDeviceProof(kp.privateKey, 'GET', API.desiredState, Date.now(), '')
+  const ds2 = await (await fetch(base + API.desiredState, {
+    headers: {
+      authorization: 'Bearer ' + tokens.access_token,
+      [DEVICE_ID_HEADER]: enrolled.deviceId,
+      [DEVICE_PROOF_HEADER]: dsProof2,
+      [PROTOCOL_HEADER]: '9',
+    },
+  })).json()
+  const rotatedKbToken = ds2.payload.credentials.DSMATRIX_KB_TOKEN
+  assert.ok(rotatedKbToken.startsWith('kb-dsmatrix-') && rotatedKbToken !== kbToken, 'desired-state must rotate near-expiry KB token')
+  activeToken = rotatedKbToken
   writeFileSync(desiredSpacesPath, JSON.stringify({ version: 1, spaces: ds.payload.knowledge.spaces }))
   hostCtx.emit('credentials/reference-updated', 'DSMATRIX_KB_TOKEN')
   await providedService.syncNow()
+
+  // Deferred credentials mount: Host plugin mounted before credentials service must wait and sync cleanly once credentials arrives
+  {
+    const deferredDir = join(work, 'deferred-cred-kb')
+    mkdirSync(deferredDir, { recursive: true })
+    const deferredDesired = join(deferredDir, KNOWLEDGE_DESIRED_FILE)
+    writeFileSync(deferredDesired, JSON.stringify({ version: 1, spaces: ds.payload.knowledge.spaces }))
+    const deferredCtx = new CordisContext()
+    const deferredTypert = deferredCtx.plugin(TypertRegistry)
+    const deferredHost = deferredCtx.plugin(hostMod, {
+      enabled: true,
+      serverUrl: base,
+      credential: 'DSMATRIX_KB_TOKEN',
+      knowledgeDir: deferredDir,
+      desiredFile: deferredDesired,
+      dshHome,
+      maxFileBytes: 10 * 1024 * 1024,
+    })
+    await new Promise(resolveFn => setTimeout(resolveFn, 80))
+    const deferredSvc = deferredCtx.get('dsmatrixKnowledge')
+    assert.ok(deferredSvc !== undefined, 'knowledge service registers even while waiting for credentials')
+    assert.equal((await deferredSvc.getSnapshot()).authError, undefined, 'must not trigger spurious HTTP 401 before credentials service mounts')
+    deferredCtx.provide('credentials', { resolve: async () => rotatedKbToken })
+    const deadline = Date.now() + 5_000
+    let deferredSnap = await deferredSvc.getSnapshot()
+    while (Date.now() < deadline && deferredSnap.spaces[0]?.status !== 'synced') {
+      await new Promise(resolveFn => setTimeout(resolveFn, 40))
+      deferredSnap = await deferredSvc.getSnapshot()
+    }
+    assert.equal(deferredSnap.authError, undefined, 'deferred credentials mount must sync without authError')
+    assert.equal(deferredSnap.spaces[0]?.status, 'synced', 'deferred credentials mount must reach synced state')
+    deferredHost.dispose()
+    deferredTypert.dispose()
+    console.log('✓ deferred credentials mount, settle retry, and near-expiry KB token /v1/watch rotation verified')
+  }
+
+  // Verify formatRemoteError maps gateway transport and 401 failures to readable localized keys
+  {
+    const { formatRemoteError } = await import('../packages/knowledge-plugin/src/client/format.ts')
+    assert.equal(
+      formatRemoteError({ code: 'gateway/internal', message: 'client api: knowledge/listSpaceDocuments failed: Failed to fetch' }, 'fallback', k => k),
+      'sync.connectionError',
+    )
+    assert.equal(
+      formatRemoteError({ code: 'unauthorized', message: 'HTTP 401' }, 'fallback', k => k),
+      'sync.authError',
+    )
+  }
 
   // Verify chunked upload + abortUpload flow
   const aborted = await providedService.beginUpload(space.id, 'aborted/doc.md', 'Aborted', 'test', 100)

@@ -10,7 +10,7 @@ import {
   type KnowledgeSpaceState,
   type KnowledgeSubmissionView,
 } from '../../shared/types.ts'
-import { depthStyle, formatSize, formatText, parentDirOf } from '../format.ts'
+import { depthStyle, formatRemoteError, formatSize, formatText, parentDirOf } from '../format.ts'
 import {
   BookIcon,
   ChevronRightIcon,
@@ -63,7 +63,7 @@ const SEARCH_DEBOUNCE_MS = 150
 const NOOP_UNSUB = () => {}
 
 function remoteErrorMessage(error: { code?: string; message?: string }, fallback: string, t: TranslateFn): string {
-  return error.code === 'kb_forbidden' ? t('browse.rangeForbidden') : (error.message ?? fallback)
+  return formatRemoteError(error, fallback, t)
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {
@@ -174,7 +174,10 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const activeSpaceId = activeSpace?.id
   const activeSpaceHasScopedMaintain = activeSpace !== undefined
     && (activeSpace.maintainPrefixes ?? []).some(p => normalizePrefixKey(p) !== '')
-  const activeSpaceContentKey = activeSpace === undefined || activeSpace.status === 'syncing'
+  const activeSpaceContentKey = activeSpace === undefined
+    || activeSpace.status === 'syncing'
+    || activeSpace.status === 'auth_error'
+    || (typeof snap.authError === 'string' && snap.authError !== '')
     ? ''
     : `${activeSpace.id}|${String(activeSpace.manifestRevision ?? '')}|${activeSpace.manifestHash ?? ''}|${String(activeSpace.syncedFiles)}`
 

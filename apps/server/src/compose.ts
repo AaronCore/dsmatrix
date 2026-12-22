@@ -26,15 +26,16 @@ import {
 import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
-import { KB_TOKEN_CREDENTIAL_REF, type KnowledgeStore } from './knowledge-store.ts'
-import { SKILL_TOKEN_CREDENTIAL_REF, type Market } from './market.ts'
+import { KB_DEVICE_TOKEN_RENEW_BEFORE_MS, KB_TOKEN_CREDENTIAL_REF, type KnowledgeStore } from './knowledge-store.ts'
+import { SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, SKILL_TOKEN_CREDENTIAL_REF, type Market } from './market.ts'
 import { hasMaskedMcpSecrets } from './mcp-credentials.ts'
 import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import type { CatalogModel } from './metering.ts'
 import { tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type User } from './store.ts'
 
 /** Reissue a gateway key this long before it expires. */
-const RENEW_BEFORE_MS = 3 * 24 * 60 * 60 * 1000
+export const GATEWAY_KEY_RENEW_BEFORE_MS = 3 * 24 * 60 * 60 * 1000
+const RENEW_BEFORE_MS = GATEWAY_KEY_RENEW_BEFORE_MS
 
 /** Stands in for the key in a preview: keys exist per device and are never shown. */
 const PREVIEW_KEY = 'issued-per-device'
@@ -119,8 +120,9 @@ export interface ExpectedDeviceInput {
   prefetched?: {
     person?: User
     keyCreatedAt: number | null
-    kbToken?: { created_at: number; token_hash: string }
-    skillToken?: { created_at: number; token_hash: string }
+    keyExpiresAt?: number | null
+    kbToken?: { created_at: number; token_hash: string; expires_at?: number | null }
+    skillToken?: { created_at: number; token_hash: string; expires_at?: number | null }
   }
 }
 
@@ -575,10 +577,16 @@ export function createComposer(
     kbToken: { created_at: number; token_hash?: string } | undefined,
     skillToken: { created_at: number; token_hash?: string } | undefined,
   ): string {
-    const gatewayPart = configuration.needsGatewayKey && key !== undefined ? String(key.created_at) : ''
-    const kbPart = configuration.needsKnowledgeToken && kbToken !== undefined
-      ? (kbToken.token_hash !== undefined && kbToken.token_hash !== '' ? kbToken.token_hash.slice(0, 16) : String(kbToken.created_at))
-      : ''
+    const gatewayPart = !configuration.needsGatewayKey
+      ? ''
+      : key !== undefined
+        ? String(key.created_at)
+        : 'pending'
+    const kbPart = !configuration.needsKnowledgeToken
+      ? ''
+      : kbToken !== undefined
+        ? (kbToken.token_hash !== undefined && kbToken.token_hash !== '' ? kbToken.token_hash.slice(0, 16) : String(kbToken.created_at))
+        : 'pending'
     const skillPart = !configuration.needsSkillToken
       ? ''
       : skillToken !== undefined
@@ -690,23 +698,35 @@ export function createComposer(
       const [keys, kbTokens, skillTokens, peopleRows] = deviceIds.length === 0 && userIds.length === 0
         ? [[], [], [], []]
         : await Promise.all([
-            deviceIds.length === 0 || gateway === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number }>(
-              'SELECT device_id, created_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
+            deviceIds.length === 0 || gateway === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; expires_at: number | null }>(
+              'SELECT device_id, created_at, expires_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
                 slice.map((_, index) => '$' + String(index + 3)).join(', ') + ')',
               [store.tenantId, gateway.kind, ...slice])),
-            deviceIds.length === 0 || knowledgeStore === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
-              'SELECT device_id, created_at, token_hash FROM kb_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
+            deviceIds.length === 0 || knowledgeStore === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; token_hash: string; expires_at: number | null }>(
+              'SELECT device_id, created_at, token_hash, expires_at FROM kb_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
                 slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
               [store.tenantId, ...slice])),
-            deviceIds.length === 0 || market === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; token_hash: string }>(
-              'SELECT device_id, created_at, token_hash FROM skill_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
+            deviceIds.length === 0 || market === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; token_hash: string; expires_at: number | null }>(
+              'SELECT device_id, created_at, token_hash, expires_at FROM skill_device_tokens WHERE tenant_id = $1 AND device_id IN (' +
                 slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
               [store.tenantId, ...slice])),
             userIds.length === 0 ? Promise.resolve([]) : store.usersByIds(userIds),
           ])
-      const keyOf = new Map(keys.map(row => [row.device_id, row]))
-      const kbTokenOf = new Map(kbTokens.map(row => [row.device_id, row]))
-      const skillTokenOf = new Map(skillTokens.map(row => [row.device_id, row]))
+      const now = Date.now()
+      const freshByExpiry = <T extends { expires_at?: number | null }>(row: T | undefined, renewBeforeMs: number, allowNullExpiry: boolean): T | undefined => {
+        if (row === undefined) return undefined
+        if (row.expires_at === undefined) return row
+        if (row.expires_at === null) {
+          return allowNullExpiry ? row : undefined
+        }
+        if (Number(row.expires_at) - now <= renewBeforeMs) {
+          return undefined
+        }
+        return row
+      }
+      const keyOf = new Map(keys.map(row => [row.device_id, freshByExpiry(row, RENEW_BEFORE_MS, true)]))
+      const kbTokenOf = new Map(kbTokens.map(row => [row.device_id, freshByExpiry(row, KB_DEVICE_TOKEN_RENEW_BEFORE_MS, false)]))
+      const skillTokenOf = new Map(skillTokens.map(row => [row.device_id, freshByExpiry(row, SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, false)]))
       const people = new Map(peopleRows.map(person => [person.id, person]))
       const uniqueContentKeys = new Map<string, { person: User; proto: number }>()
       for (const device of devices) {
@@ -745,10 +765,18 @@ export function createComposer(
           const resolved = contentByKey.get(person.id + '|' + String(proto))
           if (resolved === undefined) continue
           const keyRowForDevice = pre !== undefined
-            ? (pre.keyCreatedAt === null ? undefined : { created_at: pre.keyCreatedAt })
+            ? freshByExpiry(
+                pre.keyCreatedAt === null ? undefined : { created_at: pre.keyCreatedAt, expires_at: pre.keyExpiresAt ?? null },
+                RENEW_BEFORE_MS,
+                true,
+              )
             : keyOf.get(device.id)
-          const kbRowForDevice = pre !== undefined ? pre.kbToken : kbTokenOf.get(device.id)
-          const skillRowForDevice = pre !== undefined ? pre.skillToken : skillTokenOf.get(device.id)
+          const kbRowForDevice = pre !== undefined
+            ? freshByExpiry(pre.kbToken, KB_DEVICE_TOKEN_RENEW_BEFORE_MS, false)
+            : kbTokenOf.get(device.id)
+          const skillRowForDevice = pre !== undefined
+            ? freshByExpiry(pre.skillToken, SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, false)
+            : skillTokenOf.get(device.id)
           out.set(
             device.id,
             deviceFingerprint(

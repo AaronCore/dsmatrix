@@ -340,6 +340,7 @@ export interface KnowledgeTabProps {
   authError: string | null
   spaces: WorkbenchKnowledgeSpace[]
   actions?: WorkbenchKnowledgeActions
+  onRefreshEnterprise?: () => Promise<{ ok: boolean; error?: string }>
   t: TranslateFn
 }
 
@@ -353,7 +354,7 @@ interface ContainerLike {
   querySelectorAll?: (selector: string) => ArrayLike<FocusTargetLike>
 }
 
-export function KnowledgeTab({ available, syncing, authError, spaces, actions, t }: KnowledgeTabProps) {
+export function KnowledgeTab({ available, syncing, authError, spaces, actions, onRefreshEnterprise, t }: KnowledgeTabProps) {
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null)
   const [docs, setDocs] = useState<WorkbenchKnowledgeDocument[]>([])
   const [docsLoading, setDocsLoading] = useState(false)
@@ -374,6 +375,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
   const [previewData, setPreviewData] = useState<WorkbenchKnowledgePreview | null>(null)
   const [previewSpaceId, setPreviewSpaceId] = useState<string | null>(null)
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null)
+  const [syncBusy, setSyncBusy] = useState(false)
 
   const mountedRef = useRef(true)
   const previewRequestIdRef = useRef(0)
@@ -411,7 +413,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
 
   const activeSpace = spaces.find(s => s.id === selectedSpaceId) ?? spaces[0] ?? null
   const activeSpaceId = activeSpace?.id ?? null
-  const activeSpaceContentKey = activeSpace === null || activeSpace.status === 'syncing'
+  const activeSpaceStatus = activeSpace?.status ?? null
+  const hasAuthError = authError !== null || activeSpaceStatus === 'auth_error'
+  const activeSpaceContentKey = activeSpace === null || hasAuthError || activeSpace.status === 'syncing'
     ? ''
     : `${String(activeSpace.manifestRevision ?? '')}|${activeSpace.manifestHash ?? ''}|${String(activeSpace.fileCount ?? 0)}`
 
@@ -454,36 +458,70 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
       return
     }
     if (activeSpaceContentKey === '') {
-      // Skip refetching while the already-loaded active space is syncing; keep spinner cleared.
+      // Skip refetching while syncing or unauthenticated; clear stale errors in auth_error state.
+      if (hasAuthError) {
+        loadedSpaceKeyRef.current = ''
+        setDocs([])
+        setDocsError(null)
+      }
       setDocsLoading(false)
       return
     }
     const fetchKey = `${activeSpaceId}|${activeSpaceContentKey}|${String(syncEpoch)}`
     if (loadedSpaceKeyRef.current === fetchKey) return
     let alive = true
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    const connectionErrorText = t('wb.kb.connectionError')
+    const isTransientConnectionError = (msg: string): boolean => (
+      msg === connectionErrorText
+      || /failed to fetch|gateway\/carrier-lost|no longer mounted|client api:/i.test(msg)
+    )
     setDocsLoading(true)
     setDocsError(null)
-    void actions.listSpaceDocuments(activeSpaceId).then((res) => {
-      if (!alive) return
-      if (res.ok) {
-        loadedSpaceKeyRef.current = fetchKey
-        shouldInitExpandRef.current = true
-        setDocs(res.documents ?? [])
-      } else {
+    const runLoad = (attempt: number): void => {
+      void actions.listSpaceDocuments(activeSpaceId).then((res) => {
+        if (!alive) return
+        if (res.ok) {
+          loadedSpaceKeyRef.current = fetchKey
+          shouldInitExpandRef.current = true
+          setDocs(res.documents ?? [])
+          setDocsLoading(false)
+          return
+        }
+        const message = res.error ?? t('wb.kb.loadDocsFail')
+        if (attempt === 0 && isTransientConnectionError(message)) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined
+            if (alive) runLoad(1)
+          }, 400)
+          return
+        }
         loadedSpaceKeyRef.current = ''
         setDocs([])
-        setDocsError(res.error ?? t('wb.kb.loadDocsFail'))
-      }
-    }).catch((err: unknown) => {
-      if (!alive) return
-      loadedSpaceKeyRef.current = ''
-      setDocs([])
-      setDocsError(err instanceof Error ? err.message : String(err))
-    }).finally(() => {
-      if (alive) setDocsLoading(false)
-    })
-    return () => { alive = false }
-  }, [activeSpaceId, activeSpaceContentKey, syncEpoch, actions, t])
+        setDocsError(isTransientConnectionError(message) ? connectionErrorText : message)
+        setDocsLoading(false)
+      }).catch((err: unknown) => {
+        if (!alive) return
+        const message = err instanceof Error ? err.message : String(err)
+        if (attempt === 0 && isTransientConnectionError(message)) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined
+            if (alive) runLoad(1)
+          }, 400)
+          return
+        }
+        loadedSpaceKeyRef.current = ''
+        setDocs([])
+        setDocsError(isTransientConnectionError(message) ? connectionErrorText : message)
+        setDocsLoading(false)
+      })
+    }
+    runLoad(0)
+    return () => {
+      alive = false
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+    }
+  }, [activeSpaceId, hasAuthError, activeSpaceContentKey, syncEpoch, actions, t])
 
   useEffect(() => {
     if (previewData?.kind === 'pdf' && previewData.dataUrl !== undefined) {
@@ -612,14 +650,30 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
   }
 
   const handleSync = async () => {
-    if (actions === undefined) return
+    if (actions === undefined || syncBusy) return
+    setSyncBusy(true)
     setFeedback(null)
-    const res = await actions.syncNow()
-    if (!mountedRef.current) return
-    if (!res.ok) setFeedback({ text: res.error ?? t('wb.kb.syncFail'), isError: true })
-    else {
-      setSyncEpoch(n => n + 1)
-      setFeedback({ text: t('wb.kb.syncDone'), isError: false })
+    try {
+      if (authError !== null && onRefreshEnterprise !== undefined) {
+        const entRes = await onRefreshEnterprise().catch((err: unknown) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : String(err),
+        }))
+        if (!mountedRef.current) return
+        if (!entRes.ok) {
+          setFeedback({ text: entRes.error ?? t('wb.kb.syncFail'), isError: true })
+          return
+        }
+      }
+      const res = await actions.syncNow()
+      if (!mountedRef.current) return
+      if (!res.ok) setFeedback({ text: res.error ?? t('wb.kb.syncFail'), isError: true })
+      else {
+        setSyncEpoch(n => n + 1)
+        setFeedback({ text: t('wb.kb.syncDone'), isError: false })
+      }
+    } finally {
+      if (mountedRef.current) setSyncBusy(false)
     }
   }
 
@@ -780,8 +834,8 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
     return (
       <div className="dsh_wb_empty">
         <p>{t('wb.kb.emptySpaces')}</p>
-        <button type="button" className="dsh_wb_btn" disabled={syncing} onClick={() => { void handleSync() }}>
-          {syncing ? t('wb.syncing') : t('wb.kb.syncNow')}
+        <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
+          {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
         </button>
       </div>
     )
@@ -789,7 +843,11 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
 
   return (
     <div className="dsh_wb_kb_wrap">
-      {authError !== null && <div className="dsh_wb_notice is-err" role="alert">{authError}</div>}
+      {authError !== null && (
+        <div className="dsh_wb_notice is-err" role="alert">
+          {t('wb.kb.authError')}
+        </div>
+      )}
       {feedback !== null && (
         <div className={`dsh_wb_notice ${feedback.isError ? 'is-err' : 'is-ok'}`} role={feedback.isError ? 'alert' : 'status'}>
           {feedback.text}
@@ -800,8 +858,8 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
         <aside className="dsh_wb_kb_sidebar">
           <div className="dsh_wb_kb_sideHead">
             <span className="dsh_wb_kb_sideTitle">{t('wb.kb.spaces')}</span>
-            <button type="button" className="dsh_wb_btn" disabled={syncing} onClick={() => { void handleSync() }}>
-              {syncing ? t('wb.syncing') : t('wb.kb.syncNow')}
+            <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
+              {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
             </button>
           </div>
 
@@ -886,7 +944,19 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
           </div>
 
           {docsError !== null && (
-            <div className="dsh_wb_notice is-err" role="alert">{docsError}</div>
+            <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
+              <span>{docsError}</span>
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                onClick={() => {
+                  loadedSpaceKeyRef.current = ''
+                  setSyncEpoch(n => n + 1)
+                }}
+              >
+                {t('wb.kb.retry')}
+              </button>
+            </div>
           )}
 
           {docsLoading ? (

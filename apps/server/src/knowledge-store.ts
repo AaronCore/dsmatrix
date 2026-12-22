@@ -21,6 +21,7 @@ export const KB_TOKEN_PREFIX = 'kb-dsmatrix-'
 export const KB_TOKEN_CREDENTIAL_REF = 'DSMATRIX_KB_TOKEN'
 const DAY_MS = 86_400_000
 const KB_DEVICE_TOKEN_TTL_MS = 30 * DAY_MS
+export const KB_DEVICE_TOKEN_RENEW_BEFORE_MS = DAY_MS
 const HOUR_MS = 3_600_000
 const BLOB_GC_GRACE_MS = HOUR_MS
 const TMP_ORPHAN_AGE_MS = BLOB_GC_GRACE_MS
@@ -3048,7 +3049,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         [tenantId, deviceId],
       )
       const now = Date.now()
-      if (existing !== undefined && existing.user_id === userId && existing.expires_at !== null && Number(existing.expires_at) > now) {
+      if (existing !== undefined && existing.user_id === userId && existing.expires_at !== null && Number(existing.expires_at) - now > KB_DEVICE_TOKEN_RENEW_BEFORE_MS) {
         return { token: sealer.open(existing.token_sealed), tokenHash: existing.token_hash, createdAt: Number(existing.created_at) }
       }
       const token = KB_TOKEN_PREFIX + randomToken(32)

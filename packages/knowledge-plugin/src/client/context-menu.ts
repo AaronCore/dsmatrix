@@ -1,4 +1,5 @@
 import { canMaintainKnowledgePath, normalizePosixPath, type KnowledgeSpaceState } from '../shared/types.ts'
+import { formatRemoteError } from './format.ts'
 import { resolveSessionWorkspace, safeGetClientService, type KnowledgeClientStore } from './store.ts'
 import type { KnowledgeClientContext, TranslateFn } from './types.ts'
 
@@ -93,7 +94,7 @@ export function registerShareContextMenu(
             undefined,
           )
           if (!res.ok) {
-            contextMenus.notify?.(res.error.message ?? t('menu.shareFail'), false)
+            contextMenus.notify?.(formatRemoteError(res.error, t('menu.shareFail'), t), false)
             return
           }
           contextMenus.notify?.(t('menu.shareOk'), true)

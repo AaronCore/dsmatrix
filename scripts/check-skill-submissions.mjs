@@ -400,9 +400,10 @@ try {
   let approvalOutcome = 'rejected'
   let approvalCalls = 0
   let approvalAvailable = true
+  let liveSkillToken = skillToken
   const mockHostCtx = {
     get(key) {
-      if (key === 'credentials') return { resolve: async (ref) => (ref === 'DSMATRIX_SKILL_TOKEN' ? skillToken : undefined) }
+      if (key === 'credentials') return { resolve: async (ref) => (ref === 'DSMATRIX_SKILL_TOKEN' ? liveSkillToken : undefined) }
       if (key === 'workingDirectory') return { get: () => workspaceDir }
       if (key === 'approval') {
         if (!approvalAvailable) return undefined
@@ -507,6 +508,24 @@ try {
   assert.equal(zipInspect.sourceKind, 'zip')
   assert.equal(zipInspect.skillId, 'data-sync')
 
+  // Near-expiry skill token triggers /v1/watch wakeup, rotates on /v1/desired-state, and skill-api recovers across debounce window
+  await db.run(
+    'UPDATE skill_device_tokens SET expires_at = $1 WHERE device_id = $2',
+    [Date.now() + 60_000, alice.deviceId],
+  )
+  const nearExpiryWatchRes = await alice.deviceCall('GET', `${API.watch}?timeout=1`)
+  assert.equal(nearExpiryWatchRes.status, 200)
+  assert.equal((await nearExpiryWatchRes.json()).changed, true, '/v1/watch must wake device when skill_device_tokens enters renewal window')
+  const rotatedDsRes = await alice.deviceCall('GET', API.desiredState)
+  assert.equal(rotatedDsRes.status, 200)
+  const rotatedDs = await rotatedDsRes.json()
+  const rotatedSkillToken = rotatedDs.payload.credentials?.DSMATRIX_SKILL_TOKEN
+  assert.ok(typeof rotatedSkillToken === 'string' && rotatedSkillToken.startsWith('sk-dsmatrix-skill-') && rotatedSkillToken !== skillToken, 'desired-state must rotate near-expiry skill token')
+  liveSkillToken = 'sk-dsmatrix-skill-stale-before-reload'
+  setTimeout(() => { liveSkillToken = rotatedSkillToken }, 80)
+  const settledList = JSON.parse(await tool.execute({ action: 'list_my_submissions' }, execCtx))
+  assert.ok(Array.isArray(settledList.submissions), 'skill-api must retry and succeed when DSMATRIX_SKILL_TOKEN settles during debounce window')
+
   // Logout revokes skill token immediately
   const logoutRes = await fetch(`${base}${API.logout}`, {
     method: 'POST',
@@ -514,7 +533,7 @@ try {
     body: new URLSearchParams({ refresh_token: alice.tokens.refresh_token }).toString(),
   })
   assert.equal(logoutRes.status, 200)
-  const afterLogout = await fetch(`${base}${API.skillSubmissions}`, { headers: authHeaders })
+  const afterLogout = await fetch(`${base}${API.skillSubmissions}`, { headers: { authorization: `Bearer ${rotatedSkillToken}` } })
   assert.equal(afterLogout.status, 401, 'revoked device skill token must be rejected immediately')
 
   // Verify readFileSync works on built artifact (ensures no stale external imports)

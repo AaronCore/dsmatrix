@@ -56,11 +56,15 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
   if (!config.serverUrl || !config.credential || !config.knowledgeDir) return
 
   const knowledgeDir = config.knowledgeDir
+  const credentialRef = config.credential
   const desiredFile = config.desiredFile ?? join(knowledgeDir, DESIRED_SPACES_FILENAME)
   const attachments = new KnowledgeAttachmentsStore(knowledgeDir)
 
+  let liveCredentials: HostContextLike['credentials'] | undefined = safeGet<HostContextLike['credentials']>(ctx, 'credentials')
+  let syncStarted = false
+
   const resolveToken = async (refName: string): Promise<string | undefined> => {
-    const svc = safeGet<{ resolve?(ref: string): Promise<string | { value?: string } | undefined> }>(ctx, 'credentials')
+    const svc = liveCredentials ?? safeGet<{ resolve?(ref: string): Promise<string | { value?: string } | undefined> }>(ctx, 'credentials')
     if (svc?.resolve === undefined) return process.env[refName]
     const resolved = await svc.resolve(refName)
     if (typeof resolved === 'string') return resolved
@@ -144,8 +148,17 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       })
       if (typeof unsubSessionEvent === 'function') disposers.push(unsubSessionEvent)
     }
-    sync.start()
+    const startSyncOnce = (): void => {
+      if (syncStarted) return
+      syncStarted = true
+      sync.start()
+    }
+    // Wait for the Cordis credentials service when neither it nor an env fallback is ready yet.
+    if (liveCredentials !== undefined || process.env[credentialRef] !== undefined || hostCtx.inject === undefined) {
+      startSyncOnce()
+    }
     disposers.push(() => {
+      syncStarted = false
       sync.dispose()
       remoteService.dispose()
     })
@@ -181,6 +194,22 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
   }
 
   if (ctx.inject !== undefined) {
+    ctx.inject(['credentials'], (credCtx) => {
+      const nextCreds = safeGet<HostContextLike['credentials']>(credCtx, 'credentials')
+      const changed = nextCreds !== liveCredentials
+      liveCredentials = nextCreds
+      if (!syncStarted) {
+        syncStarted = true
+        sync.start()
+      } else if (changed) {
+        sync.onCredentialUpdated(credentialRef)
+      }
+      return () => {
+        if (liveCredentials === nextCreds) {
+          liveCredentials = undefined
+        }
+      }
+    })
     ctx.inject(['typert'], (typertCtx) => registerTypert(typertCtx))
     ctx.inject(['systemPrompt', 'workingDirectory'], (child) => {
       const promptSvc = safeGet<HostContextLike['systemPrompt']>(child, 'systemPrompt')

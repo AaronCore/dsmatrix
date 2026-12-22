@@ -35,6 +35,7 @@ const LOCKED_SPACE_RETRY_MAX_MS = 300_000
 const FETCH_DEFAULT_TIMEOUT_MS = 30_000
 const FETCH_BLOB_TIMEOUT_MS = 120_000
 const FETCH_UPLOAD_TIMEOUT_MS = 300_000
+const CREDENTIAL_SETTLE_RETRY_MS = 250
 const WATCHER_RESTART_MS = 2_000
 const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
 const PREVIEW_IMAGE_MAX_BYTES = 10 * 1024 * 1024
@@ -262,6 +263,10 @@ async function sleep(ms: number): Promise<void> {
   await new Promise(resolveFn => setTimeout(resolveFn, ms))
 }
 
+function isReplayableBody(body: RequestInit['body']): boolean {
+  return body === undefined || body === null || typeof body === 'string' || body instanceof Uint8Array || body instanceof ArrayBuffer || body instanceof Blob
+}
+
 async function renameWithRetry(src: string, dest: string): Promise<void> {
   for (let attempt = 0; attempt <= LOCK_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
@@ -398,9 +403,11 @@ export class KnowledgeSyncEngine {
   private ledgerChain: Promise<void> = Promise.resolve()
   private ledgerCache: { key: string; doc: LedgerDocument } | undefined
   private inFlightDownloads = new Map<string, Promise<string>>()
+  private credentialWaiters = new Set<() => void>()
   private listeners = new Set<(snapshot: KnowledgeSnapshot) => void>()
   private subscriptionOverrides = new Map<string, boolean>()
   private snapshot: KnowledgeSnapshot
+  private started = false
   private disposed = false
 
   constructor(
@@ -442,6 +449,8 @@ export class KnowledgeSyncEngine {
   }
 
   start(): void {
+    if (this.disposed || this.started) return
+    this.started = true
     mkdirSync(this.objectsDir, { recursive: true })
     this.refreshSpacesFromDesired()
     this.startWatching()
@@ -450,6 +459,7 @@ export class KnowledgeSyncEngine {
 
   dispose(): void {
     this.disposed = true
+    this.started = false
     if (this.debounceTimer !== undefined) {
       clearTimeout(this.debounceTimer)
       this.debounceTimer = undefined
@@ -464,6 +474,8 @@ export class KnowledgeSyncEngine {
     }
     this.activeAbort?.abort()
     this.activeAbort = undefined
+    for (const wake of [...this.credentialWaiters]) wake()
+    this.credentialWaiters.clear()
     this.watcher?.close()
     this.watcher = undefined
     this.inFlightDownloads.clear()
@@ -472,11 +484,43 @@ export class KnowledgeSyncEngine {
 
   onCredentialUpdated(refName: string): void {
     if (refName !== this.credentialName) return
+    if (this.credentialWaiters.size > 0) {
+      // Wake in-flight 401/empty-token settle waiters directly instead of aborting the active sync.
+      this.snapshot = { ...this.snapshot, authError: undefined }
+      this.emit()
+      for (const wake of [...this.credentialWaiters]) wake()
+      return
+    }
     this.activeAbort?.abort()
     this.activeAbort = undefined
     this.snapshot = { ...this.snapshot, authError: undefined }
     this.emit()
     this.scheduleSync(50)
+  }
+
+  private waitForCredentialSettle(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+    }
+    return new Promise<void>((resolveFn, rejectFn) => {
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        this.credentialWaiters.delete(wake)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const wake = (): void => {
+        cleanup()
+        resolveFn()
+      }
+      const onAbort = (): void => {
+        cleanup()
+        rejectFn(signal?.reason instanceof Error ? signal.reason : new Error('aborted'))
+      }
+      const timer = setTimeout(wake, ms)
+      timer.unref?.()
+      this.credentialWaiters.add(wake)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
   }
 
   private startWatching(): void {
@@ -926,19 +970,42 @@ export class KnowledgeSyncEngine {
   }
 
   private async fetchWithAuth(path: string, init: RequestInit, signal?: AbortSignal, timeoutMs = FETCH_DEFAULT_TIMEOUT_MS): Promise<Response> {
-    const token = await this.resolveToken(this.credentialName)
+    let token = await this.resolveToken(this.credentialName)
+    if (token === undefined || token === '') {
+      // Allow credentials-local's watcher write-settle window (100ms) to finish before failing with 401.
+      await this.waitForCredentialSettle(CREDENTIAL_SETTLE_RETRY_MS, signal)
+      token = await this.resolveToken(this.credentialName)
+    }
     if (token === undefined || token === '') {
       const error = new Error('knowledge credential missing') as Error & { status?: number }
       error.status = 401
       throw error
     }
-    const headers = new Headers(init.headers)
-    headers.set('authorization', 'Bearer ' + token)
-    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined
-    const effectiveSignal = signal !== undefined && timeoutSignal !== undefined
-      ? AbortSignal.any([signal, timeoutSignal])
-      : (signal ?? timeoutSignal)
-    return fetch(this.serverUrl + path, { ...init, headers, signal: effectiveSignal })
+    const send = (bearerToken: string): Promise<Response> => {
+      const headers = new Headers(init.headers)
+      headers.set('authorization', 'Bearer ' + bearerToken)
+      const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined
+      const effectiveSignal = signal !== undefined && timeoutSignal !== undefined
+        ? AbortSignal.any([signal, timeoutSignal])
+        : (signal ?? timeoutSignal)
+      return fetch(this.serverUrl + path, { ...init, headers, signal: effectiveSignal })
+    }
+    const first = await send(token)
+    if (first.status === 401 && isReplayableBody(init.body)) {
+      let refreshed: string | undefined
+      try {
+        await this.waitForCredentialSettle(CREDENTIAL_SETTLE_RETRY_MS, signal)
+        refreshed = await this.resolveToken(this.credentialName)
+      } catch (error) {
+        await this.cancelBody(first)
+        throw error
+      }
+      if (refreshed !== undefined && refreshed !== '' && refreshed !== token) {
+        await this.cancelBody(first)
+        return send(refreshed)
+      }
+    }
+    return first
   }
 
   private async downloadBlobToObject(sha256: string, sizeBytes: number, signal: AbortSignal): Promise<string> {
@@ -1250,6 +1317,7 @@ export class KnowledgeSyncEngine {
         try {
           res = await this.fetchWithAuth(`/v1/knowledge/spaces/${encodeURIComponent(space.id)}/manifest`, { method: 'GET' }, abort.signal)
         } catch (error) {
+          if (abort.signal.aborted || this.disposed) break
           const status = (error as { status?: number }).status
           if (status === 401 || status === 403) {
             sawAuthError = true
@@ -1359,6 +1427,7 @@ export class KnowledgeSyncEngine {
               mimeType: doc.mimeType,
             }
           } catch (error) {
+            if (abort.signal.aborted || this.disposed) return
             const status = (error as { status?: number }).status
             if (status === 401 || status === 403) {
               authFailed = true
