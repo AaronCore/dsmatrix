@@ -38,6 +38,12 @@ export interface GatewayConfig {
   maxBudget?: number
   /** `direct`: requests one person may have running at once. */
   maxConcurrent: number
+  /** `direct`: total LLM/MCP POST requests the server process may hold in flight at once. */
+  maxTotalConcurrent: number
+  /** `direct`: total request-body buffering budget (bytes) across in-flight LLM/MCP requests. */
+  maxTotalBufferBytes: number
+  /** `direct`: total MCP GET SSE streams the server process may hold open at once. */
+  mcpMaxSseTotal: number
   /** `direct`: maximum idle time (ms) waiting for upstream headers or the next stream chunk. */
   streamIdleTimeoutMs: number
 }
@@ -102,6 +108,10 @@ export interface ServerConfig {
   consoleDir?: string
   /** IANA time zone that days, weeks and months of usage and limits follow. */
   timeZone: string
+  /** Maximum concurrent `/v1/desired-state/watch` long-poll connections per server process. */
+  watchMaxConcurrent: number
+  /** Fallback polling interval (ms) for `/v1/desired-state/watch` when no push notification arrives. */
+  watchPollIntervalMs: number
   /** How long records are kept; see retention.ts. */
   retention: { requestDays: number; auditDays: number }
   directory?: DirectoryConfig
@@ -239,11 +249,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   if (Buffer.byteLength(secret) < 32) throw new Error('DSMATRIX_SERVER_SECRET must be at least 32 characters')
   const gatewayKind = env['DSMATRIX_GATEWAY'] ?? 'direct'
   if (gatewayKind !== 'none' && gatewayKind !== 'litellm' && gatewayKind !== 'direct') throw new Error('DSMATRIX_GATEWAY must be none, direct or litellm')
+  const maxConcurrent = Math.max(1, Math.floor(Number(env['DSMATRIX_GATEWAY_MAX_CONCURRENT'] ?? 8)) || 8)
   const gateway: GatewayConfig = {
     kind: gatewayKind,
     credential: env['DSMATRIX_GATEWAY_CREDENTIAL'] ?? 'DSMATRIX_ORG_GATEWAY_KEY',
     duration: env['DSMATRIX_GATEWAY_KEY_DURATION'] ?? '30d',
-    maxConcurrent: Math.max(1, Math.floor(Number(env['DSMATRIX_GATEWAY_MAX_CONCURRENT'] ?? 8)) || 8),
+    maxConcurrent,
+    maxTotalConcurrent: boundedInt(env['DSMATRIX_GATEWAY_MAX_TOTAL_CONCURRENT'], Math.max(64, maxConcurrent * 16), 1, 10_000, 'DSMATRIX_GATEWAY_MAX_TOTAL_CONCURRENT'),
+    maxTotalBufferBytes: boundedInt(env['DSMATRIX_GATEWAY_MAX_TOTAL_BUFFER_MB'], 256, 16, 4096, 'DSMATRIX_GATEWAY_MAX_TOTAL_BUFFER_MB') * 1024 * 1024,
+    mcpMaxSseTotal: boundedInt(env['DSMATRIX_MCP_MAX_SSE_TOTAL'], 1000, 16, 50_000, 'DSMATRIX_MCP_MAX_SSE_TOTAL'),
     streamIdleTimeoutMs: positiveMs(env['DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS'], DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS, 'DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS'),
   }
   if (gatewayKind === 'litellm') {
@@ -302,6 +316,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     accessTokenSeconds: Number(env['DSMATRIX_ACCESS_TOKEN_SECONDS'] ?? 3600),
     refreshTokenDays: Number(env['DSMATRIX_REFRESH_TOKEN_DAYS'] ?? 30),
     timeZone,
+    watchMaxConcurrent: boundedInt(env['DSMATRIX_WATCH_MAX_CONCURRENT'], 2000, 10, 100_000, 'DSMATRIX_WATCH_MAX_CONCURRENT'),
+    watchPollIntervalMs: boundedInt(env['DSMATRIX_WATCH_POLL_INTERVAL_MS'], 10_000, 100, 60_000, 'DSMATRIX_WATCH_POLL_INTERVAL_MS'),
     retention: { requestDays: days(env['DSMATRIX_REQUEST_RETENTION_DAYS'], 400), auditDays: days(env['DSMATRIX_AUDIT_RETENTION_DAYS'], 0) },
     directorySync: {
       intervalMinutes: Math.max(1, days(env['DSMATRIX_DIRECTORY_SYNC_MINUTES'], 15)),

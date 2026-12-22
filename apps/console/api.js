@@ -143,6 +143,7 @@ const KNOWN_ERRORS = {
   not_dsh_plugin: t('该安装包不是有效的 DSH 插件（package.json 缺少 dsh.bundle 声明）'),
   package_too_large: t('安装包体积超过服务端允许的上限'),
   body_too_large: t('上传文件体积超过服务端允许的上限'),
+  csv_too_many_rows: t('CSV 超过 5000 行上限，请拆分后导入'),
   package_name_mismatch: t('上传的插件包名与当前更新的插件不一致'),
   plugin_in_use: t('该插件仍被场景包设为必装，请先从相关场景包移除，或确认同步移除后下架'),
   invalid_runtime_pack: t('运行时包格式无效，请上传通过构建脚本生成的 .zip 文件（必须包含有效的 runtime.json）'),

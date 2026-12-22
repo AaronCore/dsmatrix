@@ -105,7 +105,7 @@ function credentialiseMcpSecrets(state: DesiredState): void {
 }
 
 /** Optional sections a client can parse. Older clients reject unknown keys wholesale, so newer sections are capability-gated. */
-export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean; knowledge?: boolean }
+export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean; knowledge?: boolean; skillBlobs?: boolean }
 
 export interface CatalogSnapshot {
   models: CatalogModel[]
@@ -131,6 +131,8 @@ export interface Composer {
   signedFor(person: User, deviceId: string, capabilities?: ComposeCapabilities): Promise<{ signed: SignedDocument<DesiredState>; fingerprint: string }>
   /** The fingerprint each device should currently hold. Read-only: issues nothing. */
   expected(devices: ReadonlyArray<ExpectedDeviceInput>): Promise<Map<string, string>>
+  /** Resolve a skill bundle by SHA-256 only if it belongs to this person's active desired state. */
+  skillBundleFor(person: User, sha256Hex: string): Promise<Record<string, string> | undefined>
   /** End one device's gateway key. */
   revokeDeviceKey(deviceId: string): Promise<void>
   /** End every gateway key of a person. */
@@ -165,8 +167,23 @@ export function createComposer(
   const cache = new Map<string, { revision: number; marketBucket: number; kbRevision: number; content: Content }>()
   const contentInFlight = new Map<string, Promise<Content>>()
   const issuingKeys = new Map<string, Promise<{ key: string; createdAt: number }>>()
-  const skillDigests = new WeakMap<ManagedSkill['files'], string>()
+  const skillDigests = new WeakMap<Record<string, string>, { sha256: string; fileCount: number; totalBytes: number }>()
   let cacheScope = ''
+
+  function skillBundleMeta(files: Record<string, string>): { sha256: string; fileCount: number; totalBytes: number } {
+    let cached = skillDigests.get(files)
+    if (cached === undefined) {
+      let totalBytes = 0
+      for (const content of Object.values(files)) totalBytes += Buffer.byteLength(content, 'utf8')
+      cached = {
+        sha256: sha256(canonicalJson(files)),
+        fileCount: Object.keys(files).length,
+        totalBytes,
+      }
+      skillDigests.set(files, cached)
+    }
+    return cached
+  }
 
   /** The person's configuration without credentials. Pure: nothing is issued or written. */
   async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean, includeKnowledge: boolean): Promise<Content> {
@@ -444,13 +461,11 @@ export function createComposer(
     const gatewayModels = gateway === undefined ? [] : [...new Set(routes.flatMap(route => route.models.map(model => model.id)))]
     const needsGatewayKey = gateway !== undefined && (gatewayModels.length > 0 || hasProxiedMcp)
     const needsSkillToken = market !== undefined
-    const fingerprintSkills = state.skills?.map(({ name, files }) => {
-      let digest = skillDigests.get(files)
-      if (digest === undefined) {
-        digest = sha256(canonicalJson(files))
-        skillDigests.set(files, digest)
+    const fingerprintSkills = state.skills?.map((skill) => {
+      if (skill.files === undefined) {
+        return { name: skill.name, digest: skill.bundle?.sha256 ?? '' }
       }
-      return { name, digest }
+      return { name: skill.name, digest: skillBundleMeta(skill.files).sha256 }
     })
     const result: Content = {
       state, gatewayModels, needsGatewayKey, needsKnowledgeToken, needsSkillToken,
@@ -583,8 +598,14 @@ export function createComposer(
       capabilities.pluginPolicies !== false,
       capabilities.knowledge === true,
     )
-    // A fresh object each time: the cached one must not pick up a device's key.
+    // A fresh object each time: the cached one must not pick up a device's key or bundle projection.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
+    if (capabilities.skillBlobs === true && state.skills !== undefined) {
+      state.skills = state.skills.map((skill) => {
+        if (skill.files === undefined) return skill
+        return { name: skill.name, bundle: skillBundleMeta(skill.files) }
+      })
+    }
     let keyCreatedAt: number | undefined
     let kbToken: { created_at: number; token_hash?: string } | undefined
     let skillToken: { created_at: number; token_hash?: string } | undefined
@@ -642,6 +663,14 @@ export function createComposer(
           skillToken,
         ),
       }
+    },
+    async skillBundleFor(person, sha256Hex) {
+      const configuration = await content(person, true, true, true, true, true, true, true)
+      for (const skill of configuration.state.skills ?? []) {
+        if (skill.files === undefined) continue
+        if (skillBundleMeta(skill.files).sha256 === sha256Hex) return skill.files
+      }
+      return undefined
     },
     async expected(devices) {
       const out = new Map<string, string>()

@@ -62,7 +62,44 @@ export function WorkbenchPage({
   knowledgeActions,
   bridge,
 }: WorkbenchPageProps) {
-  const state = useWorkbench(s => s)
+  const activeTab = useWorkbench(s => s.activeTab)
+  const status = useWorkbench(s => s.status)
+  const statusError = useWorkbench(s => s.statusError)
+  const sidebarPinned = useWorkbench(s => s.sidebarPinned)
+  const skills = useWorkbench(s => s.skills)
+  const skillsLoaded = useWorkbench(s => s.skillsLoaded)
+  const skillsLoading = useWorkbench(s => s.skillsLoading)
+  const skillsError = useWorkbench(s => s.skillsError)
+  const skillSubmissions = useWorkbench(s => s.skillSubmissions)
+  const mcps = useWorkbench(s => s.mcps)
+  const mcpsLoaded = useWorkbench(s => s.mcpsLoaded)
+  const mcpsLoading = useWorkbench(s => s.mcpsLoading)
+  const mcpsError = useWorkbench(s => s.mcpsError)
+  const plugins = useWorkbench(s => s.plugins)
+  const pluginsLoaded = useWorkbench(s => s.pluginsLoaded)
+  const pluginsLoading = useWorkbench(s => s.pluginsLoading)
+  const pluginsError = useWorkbench(s => s.pluginsError)
+  const quotas = useWorkbench(s => s.quotas)
+  const quotasLoaded = useWorkbench(s => s.quotasLoaded)
+  const quotasLoading = useWorkbench(s => s.quotasLoading)
+  const quotasError = useWorkbench(s => s.quotasError)
+  const quotasTimeZone = useWorkbench(s => s.quotasTimeZone)
+  const account = useWorkbench(s => s.account)
+  const accountLoading = useWorkbench(s => s.accountLoading)
+  const accountError = useWorkbench(s => s.accountError)
+  const knowledgeAvailable = useWorkbench(s => s.knowledgeAvailable)
+  const knowledgeSyncing = useWorkbench(s => s.knowledgeSyncing)
+  const knowledgeAuthError = useWorkbench(s => s.knowledgeAuthError)
+  const knowledgeSpaces = useWorkbench(s => s.knowledgeSpaces)
+  const state = {
+    activeTab, status, statusError, sidebarPinned,
+    skills, skillsLoaded, skillsLoading, skillsError, skillSubmissions,
+    mcps, mcpsLoaded, mcpsLoading, mcpsError,
+    plugins, pluginsLoaded, pluginsLoading, pluginsError,
+    quotas, quotasLoaded, quotasLoading, quotasError, quotasTimeZone,
+    account, accountLoading, accountError,
+    knowledgeAvailable, knowledgeSyncing, knowledgeAuthError, knowledgeSpaces,
+  }
   const chinese = isChinese()
   const [busyAction, setBusyAction] = useState<'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
@@ -92,7 +129,6 @@ export function WorkbenchPage({
     }
   }, [entMode, entUser])
 
-  const status = state.status
   if (status === null) {
     return (
       <div className="dsh_wb_page">

@@ -230,7 +230,12 @@ try {
   state = await session.fetchDesiredState()
   assert.ok(state.revision > before, 'installing a skill raises the revision, so the client fetches again')
   assert.deepEqual(state.skills.map(skill => skill.name).sort(), ['contract-review', 'weekly'])
-  assert.equal(state.skills.find(skill => skill.name === 'contract-review').files['checklist.md'], '- parties\n')
+  const contractSkill = state.skills.find(skill => skill.name === 'contract-review')
+  assert.equal(contractSkill.files, undefined, 'protocol 10 desired state omits inline skill files')
+  assert.ok(contractSkill.bundle?.sha256, 'protocol 10 desired state carries bundle metadata')
+  const contractFiles = await session.fetchSkillBundle(contractSkill.bundle.sha256)
+  assert.equal(contractFiles['checklist.md'], '- parties\n')
+  await assert.rejects(bob.fetchSkillBundle(contractSkill.bundle.sha256), /HTTP 404/, 'another person cannot fetch an unassigned skill bundle')
   assert.deepEqual((await bob.fetchDesiredState()).skills.map(skill => skill.name), ['weekly'], 'one person\'s choice does not reach another')
   await assert.rejects(session.setSkill('weekly', false), /HTTP 409/, 'a skill for everyone cannot be removed by one person')
   const detail = (await admin('GET', '/admin/api/skills/contract-review')).body
@@ -244,7 +249,8 @@ try {
   const own = (await admin('POST', '/admin/api/profiles', { name: 'Own', spec: { skills: [{ name: 'weekly', files: { 'SKILL.md': '# Team version\n' } }] } })).body
   const ownBinding = (await admin('POST', '/admin/api/bindings', { profileId: own.id, targetType: 'user', targetId: alice.id })).body
   state = await session.fetchDesiredState()
-  assert.equal(state.skills.find(skill => skill.name === 'weekly').files['SKILL.md'], '# Team version\n')
+  const overriddenWeekly = state.skills.find(skill => skill.name === 'weekly')
+  assert.equal((await session.fetchSkillBundle(overriddenWeekly.bundle.sha256))['SKILL.md'], '# Team version\n')
   await admin('DELETE', '/admin/api/bindings/' + ownBinding.id)
   await admin('DELETE', '/admin/api/skills/contract-review')
   assert.deepEqual((await session.listSkills()).map(skill => skill.id), ['weekly'])
@@ -261,10 +267,10 @@ try {
   const libProfile = (await admin('POST', '/admin/api/profiles', { name: 'SkillLib', spec: { skillLibrary: ['team-guide'] } })).body
   const libBinding = (await admin('POST', '/admin/api/bindings', { profileId: libProfile.id, targetType: 'user', targetId: alice.id })).body
   state = await session.fetchDesiredState()
-  assert.equal(state.skills.find(s => s.name === 'team-guide')?.files['SKILL.md'], '# Guide v1\n', 'FIX-014: bound user gets live skillLibrary content')
+  assert.equal((await session.fetchSkillBundle(state.skills.find(s => s.name === 'team-guide').bundle.sha256))['SKILL.md'], '# Guide v1\n', 'FIX-014: bound user gets live skillLibrary content')
   await admin('PUT', '/admin/api/skills/team-guide', { title: 'Team guide', distribution: 'profile', files: { 'SKILL.md': '# Guide v2\n' } })
   state = await session.fetchDesiredState()
-  assert.equal(state.skills.find(s => s.name === 'team-guide')?.files['SKILL.md'], '# Guide v2\n', 'FIX-014: updating library skill propagates without re-saving profile')
+  assert.equal((await session.fetchSkillBundle(state.skills.find(s => s.name === 'team-guide').bundle.sha256))['SKILL.md'], '# Guide v2\n', 'FIX-014: updating library skill propagates without re-saving profile')
   await admin('DELETE', '/admin/api/skills/team-guide')
   state = await session.fetchDesiredState()
   assert.equal(state.skills.some(s => s.name === 'team-guide'), false, 'FIX-014: deleting library skill removes it from profile-bound devices')
@@ -301,8 +307,9 @@ try {
   assert.deepEqual(batchCreated.body, { created: ['batch-alpha', 'batch-beta'], updated: [], skipped: [] })
   state = await session.fetchDesiredState()
   assert.equal(state.revision, revBeforeBatch + 1, 'batch import bumps revision once for the whole batch')
-  assert.equal(state.skills.find(s => s.name === 'batch-alpha')?.files['scripts/run.py'], 'print("hello alpha")\n')
-  assert.equal(state.skills.find(s => s.name === 'batch-alpha')?.files['references/guide.md'], '# Guide\n')
+  const batchAlphaFiles = await session.fetchSkillBundle(state.skills.find(s => s.name === 'batch-alpha').bundle.sha256)
+  assert.equal(batchAlphaFiles['scripts/run.py'], 'print("hello alpha")\n')
+  assert.equal(batchAlphaFiles['references/guide.md'], '# Guide\n')
 
   // Subscribe alice to optional batch-beta, then test skip vs overwrite + subscription clearing
   await session.setSkill('batch-beta', true)

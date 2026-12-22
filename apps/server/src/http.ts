@@ -5,8 +5,10 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
-import { gzip } from 'node:zlib'
+import { createGzip, gzip } from 'node:zlib'
 
 const gzipAsync = promisify(gzip)
 
@@ -118,6 +120,21 @@ export async function sendJsonCompressed(req: IncomingMessage, res: ServerRespon
     res.end(text)
     return
   }
+  if (size >= 64 * 1024) {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-encoding': 'gzip',
+      vary: 'accept-encoding',
+    })
+    try {
+      await pipeline(Readable.from([text]), createGzip(), res)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (res.destroyed || res.closed || code === 'ERR_STREAM_PREMATURE_CLOSE') return
+      throw error
+    }
+    return
+  }
   const compressed = await gzipAsync(Buffer.from(text, 'utf8'))
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -141,15 +158,35 @@ export function redirect(res: ServerResponse, location: string): void {
   res.end()
 }
 
-async function readBody(req: IncomingMessage, limit: number): Promise<string> {
+export interface ReadBodyOptions {
+  onChunk?: (chunkBytes: number) => void
+}
+
+async function readBody(req: IncomingMessage, limit: number, options?: ReadBodyOptions): Promise<string> {
+  const declared = req.headers['content-length']
+  if (typeof declared === 'string' && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > limit) {
+    throw new HttpError(413, 'body_too_large')
+  }
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
-    size += (chunk as Buffer).length
-    if (size > limit) throw new HttpError(413, 'body_too_large')
-    chunks.push(chunk as Buffer)
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > limit) {
+      req.pause()
+      throw new HttpError(413, 'body_too_large')
+    }
+    if (options?.onChunk !== undefined) {
+      try {
+        options.onChunk(buf.length)
+      } catch (error) {
+        req.pause()
+        throw error
+      }
+    }
+    chunks.push(buf)
   }
-  return Buffer.concat(chunks).toString('utf8')
+  return Buffer.concat(chunks, size).toString('utf8')
 }
 
 export async function readJson(req: IncomingMessage, limit = 1_000_000): Promise<unknown> {
@@ -174,17 +211,24 @@ export async function readForm(req: IncomingMessage, limit = 64_000): Promise<UR
   return new URLSearchParams(await readBody(req, limit))
 }
 
-export async function readText(req: IncomingMessage, limit = 5_000_000): Promise<string> {
-  return readBody(req, limit)
+export async function readText(req: IncomingMessage, limit = 5_000_000, options?: ReadBodyOptions): Promise<string> {
+  return readBody(req, limit, options)
 }
 
 export async function readBuffer(req: IncomingMessage, limit: number): Promise<Buffer> {
+  const declared = req.headers['content-length']
+  if (typeof declared === 'string' && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > limit) {
+    throw new HttpError(413, 'body_too_large')
+  }
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buf.length
-    if (size > limit) throw new HttpError(413, 'body_too_large')
+    if (size > limit) {
+      req.pause()
+      throw new HttpError(413, 'body_too_large')
+    }
     chunks.push(buf)
   }
   return Buffer.concat(chunks, size)
@@ -227,7 +271,7 @@ export async function readMultipart(req: IncomingMessage, limit: number): Promis
       const name = dispMatch[1]
       const fileMatch = /;\s*filename="([^"]*)"/i.exec(headerText)
       if (fileMatch !== null) {
-        files[name] = { filename: fileMatch[1] ?? '', data: Buffer.from(body) }
+        files[name] = { filename: fileMatch[1] ?? '', data: body }
       } else {
         fields[name] = body.toString('utf8')
       }

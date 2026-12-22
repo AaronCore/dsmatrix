@@ -251,7 +251,7 @@ export type BindingSelection = { profileId: string; targets: BindingTarget[] } |
 
 const BINDING_COLUMNS = 'id, profile_id, target_type, target_id, priority'
 
-export function createStore(db: Db, tenantId: string, sealer: Sealer) {
+export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevisionChanged?: (reason: string, options?: { localOnly?: boolean }) => void) {
   const CACHE_TTL_MS = 2_000
   const SIGNING_KEY_CACHE_TTL_MS = 60_000
   let version = 0
@@ -307,19 +307,34 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     await appendAuditBatch(db, tenantId, inputs)
   }
 
+  async function emitRevisionAfterUpdate(inner: Db, reason: string, invalidate: () => void): Promise<void> {
+    if (inner !== db && inner.onCommit !== undefined) {
+      if (inner.engine === 'postgres') {
+        await inner.run('SELECT pg_notify($1, $2)', ['dsmatrix_rev', reason.slice(0, 64)])
+      }
+      inner.onCommit(() => {
+        invalidate()
+        onRevisionChanged?.(reason, { localOnly: inner.engine === 'postgres' })
+      })
+      return
+    }
+    invalidate()
+    onRevisionChanged?.(reason)
+  }
+
   async function bumpRevision(inner: Db = db): Promise<void> {
     await inner.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
-    invalidateCache()
+    await emitRevisionAfterUpdate(inner, 'config', invalidateCache)
   }
 
   async function bumpKbRevision(inner: Db = db): Promise<void> {
     await inner.run('UPDATE tenants SET kb_revision = kb_revision + 1 WHERE id = $1', [tenantId])
-    invalidateTenantCache()
+    await emitRevisionAfterUpdate(inner, 'kb', invalidateTenantCache)
   }
 
   async function bumpConfigAndKbRevision(inner: Db = db): Promise<void> {
     await inner.run('UPDATE tenants SET config_revision = config_revision + 1, kb_revision = kb_revision + 1 WHERE id = $1', [tenantId])
-    invalidateCache()
+    await emitRevisionAfterUpdate(inner, 'both', invalidateCache)
   }
 
   async function ensureTenant(name: string, options?: { passwordLoginEnabled?: boolean }): Promise<void> {
@@ -591,6 +606,40 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     return (await db.all<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 ORDER BY name', [tenantId])).map(toUser)
   }
 
+  async function usersPaged(options: {
+    limit: number
+    offset: number
+    status?: string
+    departmentId?: string
+    q?: string
+  }): Promise<{ items: User[]; total: number; hasMore: boolean }> {
+    const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(Math.floor(options.limit), 200)) : 100
+    const offset = Number.isFinite(options.offset) ? Math.max(0, Math.floor(options.offset)) : 0
+    const params: Param[] = [tenantId]
+    let whereSql = 'tenant_id = $1'
+    if (options.status === 'active' || options.status === 'disabled') {
+      params.push(options.status)
+      whereSql += ' AND status = $' + String(params.length)
+    }
+    if (options.departmentId !== undefined && options.departmentId !== '') {
+      params.push(options.departmentId)
+      whereSql += ' AND department_id = $' + String(params.length)
+    }
+    if (options.q !== undefined && options.q !== '') {
+      const escaped = escapeLike(options.q.toLowerCase())
+      params.push('%' + escaped + '%')
+      const p = '$' + String(params.length)
+      whereSql += ` AND (LOWER(name) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(email, '')) LIKE ${p} ESCAPE '!')`
+    }
+    const [countRow, rows] = await Promise.all([
+      db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM users WHERE ${whereSql}`, params),
+      db.all<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE ${whereSql} ORDER BY name ASC, id ASC LIMIT ${String(limit)} OFFSET ${String(offset)}`, params),
+    ])
+    const total = Number(countRow?.n ?? 0)
+    const items = rows.map(toUser)
+    return { items, total, hasMore: offset + items.length < total }
+  }
+
   async function usersByIds(ids: readonly string[]): Promise<User[]> {
     if (ids.length === 0) return []
     const unique = [...new Set(ids)]
@@ -738,18 +787,94 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     return value.replace(/[!%_]/g, char => '!' + char)
   }
 
-  async function userByAttribute(key: string, value: string): Promise<{ match?: User; ambiguous: boolean }> {
-    const keyToken = JSON.stringify(key)
-    const valueToken = JSON.stringify(value)
-    const pattern = '%' + escapeLike(keyToken + ':' + valueToken) + '%'
-    const rows = await db.all<UserRow>(
-      "SELECT " + USER_COLUMNS + " FROM users WHERE tenant_id = $1 AND attributes <> '{}' AND attributes LIKE $2 ESCAPE '!'",
-      [tenantId, pattern],
+  async function writeUserAttributesRows(tx: Db, userId: string, attributes: Record<string, string>): Promise<void> {
+    await tx.run('DELETE FROM user_attributes WHERE tenant_id = $1 AND user_id = $2', [tenantId, userId])
+    const entries = Object.entries(attributes)
+    if (entries.length === 0) return
+    const valuesSql: string[] = []
+    const params: Param[] = []
+    for (const [key, value] of entries) {
+      const offset = params.length
+      params.push(tenantId, userId, key, value)
+      valuesSql.push(`($${String(offset + 1)}, $${String(offset + 2)}, $${String(offset + 3)}, $${String(offset + 4)})`)
+    }
+    await tx.run(
+      'INSERT INTO user_attributes (tenant_id, user_id, attr_key, attr_value) VALUES ' + valuesSql.join(', '),
+      params,
     )
-    const matches = rows.map(toUser).filter(entry => Object.hasOwn(entry.attributes, key) && entry.attributes[key] === value)
-    if (matches.length === 0) return { ambiguous: false }
-    if (matches.length > 1) return { ambiguous: true }
-    return { match: matches[0], ambiguous: false }
+  }
+
+  let userAttributesBackfillDone = false
+  let userAttributesBackfillPromise: Promise<void> | undefined
+
+  async function ensureUserAttributesIndexed(): Promise<void> {
+    if (userAttributesBackfillDone) return
+    if (userAttributesBackfillPromise !== undefined) return userAttributesBackfillPromise
+    userAttributesBackfillPromise = (async () => {
+      const BATCH_SIZE = 500
+      const INSERT_CHUNK_ROWS = 200
+      let lastId = ''
+      for (;;) {
+        const rows = await db.all<{ id: string }>(
+          "SELECT u.id FROM users u WHERE u.tenant_id = $1 AND u.attributes <> '{}' AND u.id > $2"
+            + ' AND NOT EXISTS (SELECT 1 FROM user_attributes ua WHERE ua.tenant_id = u.tenant_id AND ua.user_id = u.id)'
+            + ' ORDER BY u.id ASC LIMIT ' + String(BATCH_SIZE),
+          [tenantId, lastId],
+        )
+        if (rows.length === 0) break
+        const ids = rows.map(row => row.id)
+        const idPlaceholders = ids.map((_, idx) => '$' + String(idx + 2)).join(', ')
+        await retryTransaction(db, async (tx) => {
+          const latestRows = await tx.all<{ id: string; attributes: string | null }>(
+            `SELECT u.id, u.attributes FROM users u WHERE u.tenant_id = $1 AND u.id IN (${idPlaceholders})`
+              + ' AND NOT EXISTS (SELECT 1 FROM user_attributes ua WHERE ua.tenant_id = u.tenant_id AND ua.user_id = u.id)',
+            [tenantId, ...ids],
+          )
+          const pending: Array<[string, string, string]> = []
+          for (const latest of latestRows) {
+            const parsed = parseStoredAttributes(latest.attributes)
+            for (const [key, value] of Object.entries(parsed)) {
+              pending.push([latest.id, key, value])
+            }
+          }
+          for (let offset = 0; offset < pending.length; offset += INSERT_CHUNK_ROWS) {
+            const chunk = pending.slice(offset, offset + INSERT_CHUNK_ROWS)
+            const valuesSql: string[] = []
+            const params: Param[] = []
+            for (const [userId, key, value] of chunk) {
+              const base = params.length
+              params.push(tenantId, userId, key, value)
+              valuesSql.push(`($${String(base + 1)}, $${String(base + 2)}, $${String(base + 3)}, $${String(base + 4)})`)
+            }
+            await tx.run(
+              'INSERT INTO user_attributes (tenant_id, user_id, attr_key, attr_value) VALUES '
+                + valuesSql.join(', ')
+                + ' ON CONFLICT (tenant_id, user_id, attr_key) DO NOTHING',
+              params,
+            )
+          }
+        }, { isolation: 'read_committed' })
+        lastId = (rows.at(-1) as { id: string }).id
+        if (rows.length < BATCH_SIZE) break
+      }
+      userAttributesBackfillDone = true
+    })().finally(() => {
+      userAttributesBackfillPromise = undefined
+    })
+    return userAttributesBackfillPromise
+  }
+
+  async function userByAttribute(key: string, value: string): Promise<{ match?: User; ambiguous: boolean }> {
+    await ensureUserAttributesIndexed()
+    const indexedRows = await db.all<UserRow>(
+      'SELECT ' + USER_COLUMNS.split(', ').map(c => 'u.' + c).join(', ')
+        + ' FROM user_attributes ua JOIN users u ON u.tenant_id = ua.tenant_id AND u.id = ua.user_id'
+        + ' WHERE ua.tenant_id = $1 AND ua.attr_key = $2 AND ua.attr_value = $3 LIMIT 2',
+      [tenantId, key, value],
+    )
+    if (indexedRows.length === 0) return { ambiguous: false }
+    if (indexedRows.length > 1) return { ambiguous: true }
+    return { match: toUser(indexedRows[0] as UserRow), ambiguous: false }
   }
 
   async function hasIdentity(userId: string, provider: string): Promise<boolean> {
@@ -794,14 +919,17 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     const id = newId('usr')
     const now = Date.now()
     const attributes = input.attributes === undefined ? {} : normalizeUserAttributes(input.attributes)
-    await db.run(
-      'INSERT INTO users (id, tenant_id, name, email, role, status, department_id, attributes, password_hash, password_updated_at, must_change_password, can_create_kb_space, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)',
-      [
-        id, tenantId, input.name, input.email?.toLowerCase() ?? null, input.role ?? 'member', 'active', input.departmentId ?? null,
-        JSON.stringify(attributes), input.password?.hash ?? null, input.password !== undefined ? now : null,
-        input.password?.mustChangePassword === true ? 1 : 0, input.canCreateKbSpace === true ? 1 : 0, now,
-      ],
-    )
+    await db.transaction(async (tx) => {
+      await tx.run(
+        'INSERT INTO users (id, tenant_id, name, email, role, status, department_id, attributes, password_hash, password_updated_at, must_change_password, can_create_kb_space, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)',
+        [
+          id, tenantId, input.name, input.email?.toLowerCase() ?? null, input.role ?? 'member', 'active', input.departmentId ?? null,
+          JSON.stringify(attributes), input.password?.hash ?? null, input.password !== undefined ? now : null,
+          input.password?.mustChangePassword === true ? 1 : 0, input.canCreateKbSpace === true ? 1 : 0, now,
+        ],
+      )
+      await writeUserAttributesRows(tx, id, attributes)
+    })
     if (input.attributes !== undefined) invalidateAttributeKeysCache()
     if (input.bumpRevision !== false) await bumpRevision()
     return (await user(id)) as User
@@ -843,6 +971,9 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
         patch.departmentId === undefined ? current.department_id : patch.departmentId, disabledBy, JSON.stringify(nextAttributes),
         nextCanCreateKbSpace ? 1 : 0, Date.now(), tenantId, id,
       ])
+      if (patch.attributes !== undefined) {
+        await writeUserAttributesRows(tx, id, nextAttributes)
+      }
     })
     if (patch.attributes !== undefined) invalidateAttributeKeysCache()
     if (options?.bumpRevision !== false) await bumpRevision()
@@ -888,6 +1019,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
       if (diff.length === 0) return
       changedKeys = diff
       await tx.run('UPDATE users SET attributes = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [JSON.stringify(next), Date.now(), tenantId, userId])
+      await writeUserAttributesRows(tx, userId, next)
     })
     if (changedKeys.length > 0) invalidateAttributeKeysCache()
     return changedKeys
@@ -1195,7 +1327,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
 
   return {
     db, tenantId, invalidateCache, invalidateTenantCache, invalidateTenantCacheIfStale, cacheVersion, audit, auditBatch, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
-    users, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
+    users, usersPaged, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
     departments, createDepartment, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,

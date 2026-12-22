@@ -12,8 +12,8 @@
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { EnterpriseBranding, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. */
-export const PROTOCOL_VERSION = 9
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. */
+export const PROTOCOL_VERSION = 10
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -40,6 +40,8 @@ export const API = {
   enrollment: '/v1/enrollment',
   /** The organisation's skill library; `/v1/skills/<id>/subscription` installs or removes an optional one. */
   skills: '/v1/skills',
+  /** Content-addressed skill bundle downloads (protocol >= 10). */
+  skillBundles: '/v1/skills/bundles',
   /** Employee skill contribution submissions awaiting administrator review. */
   skillSubmissions: '/v1/skills/submissions',
   /** The organisation's MCP library; `/v1/mcp/<id>/subscription` installs or removes an optional one. */

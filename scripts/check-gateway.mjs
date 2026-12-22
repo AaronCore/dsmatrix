@@ -558,6 +558,8 @@ try {
       await migDb.run('CREATE TABLE IF NOT EXISTS profile_bindings (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, profile_id TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL)')
       await migDb.run('CREATE TABLE IF NOT EXISTS skill_subscriptions (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, skill_id TEXT NOT NULL, PRIMARY KEY (tenant_id, user_id, skill_id))')
       await migDb.run('CREATE TABLE IF NOT EXISTS mcp_subscriptions (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, mcp_id TEXT NOT NULL, PRIMARY KEY (tenant_id, user_id, mcp_id))')
+      await migDb.run('CREATE TABLE IF NOT EXISTS market_skills (tenant_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (tenant_id, id))')
+      await migDb.run('CREATE TABLE IF NOT EXISTS gateway_usage (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (tenant_id, user_id, day))')
       await migDb.run('CREATE TABLE IF NOT EXISTS audit_events (seq BIGINT NOT NULL, tenant_id TEXT NOT NULL, at BIGINT NOT NULL, action TEXT NOT NULL, received_at BIGINT, PRIMARY KEY (tenant_id, seq))')
       await migDb.run(`CREATE TABLE IF NOT EXISTS catalog_models (
         tenant_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, upstream_id TEXT NOT NULL, upstream_model TEXT NOT NULL,

@@ -284,11 +284,15 @@ export function buildDirectoryTree(docs = [], extraFolders = [], permissions = [
   }
 }
 
+const CSV_MAX_COLS = 50
+const CSV_MAX_CELLS = 10_000
+
 function parseCsvRows(text, delimiter = ',') {
   const rows = []
   let row = []
   let cell = ''
   let inQuotes = false
+  let colsTruncated = false
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]
     if (inQuotes) {
@@ -303,10 +307,16 @@ function parseCsvRows(text, delimiter = ',') {
       continue
     }
     if (ch === '"') { inQuotes = true; continue }
-    if (ch === delimiter) { row.push(cell); cell = ''; continue }
+    if (ch === delimiter) {
+      if (row.length < CSV_MAX_COLS) row.push(cell)
+      else colsTruncated = true
+      cell = ''
+      continue
+    }
     if (ch === '\r') continue
     if (ch === '\n') {
-      row.push(cell)
+      if (row.length < CSV_MAX_COLS) row.push(cell)
+      else colsTruncated = true
       rows.push(row)
       row = []
       cell = ''
@@ -316,9 +326,11 @@ function parseCsvRows(text, delimiter = ',') {
     cell += ch
   }
   if ((cell !== '' || row.length > 0) && rows.length <= CSV_MAX_ROWS + 1) {
-    row.push(cell)
+    if (row.length < CSV_MAX_COLS) row.push(cell)
+    else colsTruncated = true
     rows.push(row)
   }
+  rows.colsTruncated = colsTruncated
   return rows
 }
 
@@ -393,15 +405,20 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
             } else if (ext === '.csv' || ext === '.tsv') {
               const rows = parseCsvRows(text, ext === '.tsv' ? '\t' : ',')
               const header = rows[0] ?? []
-              const bodyRows = rows.slice(1, CSV_MAX_ROWS + 1)
-              const colCount = Math.max(header.length, ...bodyRows.map(r => r.length), 0)
+              const rawBodyRows = rows.slice(1, CSV_MAX_ROWS + 1)
+              const colCount = Math.min(CSV_MAX_COLS, Math.max(header.length, ...rawBodyRows.map(r => r.length), 0))
+              const maxBodyRows = colCount > 0 ? Math.max(1, Math.floor(CSV_MAX_CELLS / colCount)) : CSV_MAX_ROWS
+              const bodyRows = rawBodyRows.slice(0, maxBodyRows)
               const colIndices = Array.from({ length: colCount }, (_, i) => i)
+              const truncatedColsOrCells = Boolean(rows.colsTruncated) || rawBodyRows.length > maxBodyRows
               contentHost.replaceChildren(...[
                 h('div', { class: 'kb-csv-wrap' },
                   h('table', { class: 'data' },
                     h('thead', {}, h('tr', {}, colIndices.map(i => h('th', {}, header[i] ?? '')))),
                     h('tbody', {}, bodyRows.map(r => h('tr', {}, colIndices.map(i => h('td', {}, r[i] ?? ''))))))),
-                rows.length > CSV_MAX_ROWS + 1 ? h('p', { class: 'muted' }, tf('仅展示前 {n} 行，完整内容请下载查看', { n: CSV_MAX_ROWS })) : null,
+                truncatedColsOrCells
+                  ? h('p', { class: 'muted' }, tf('已截断预览（最多 {cols} 列 / {cells} 个单元格），完整内容请下载查看', { cols: CSV_MAX_COLS, cells: CSV_MAX_CELLS }))
+                  : rows.length > CSV_MAX_ROWS + 1 ? h('p', { class: 'muted' }, tf('仅展示前 {n} 行，完整内容请下载查看', { n: CSV_MAX_ROWS })) : null,
               ].filter(Boolean))
             } else {
               contentHost.replaceChildren(renderCodeWithLines(text))
@@ -882,14 +899,32 @@ export async function renderList(ctx) {
 async function collectDroppedFiles(dataTransfer) {
   const out = []
   const items = [...(dataTransfer?.items ?? [])]
-  const readEntry = async (entry, prefix) => {
-    if (!entry) return
+  const MAX_DROP_FILES = 500
+  const MAX_DROP_DEPTH = 16
+  const MAX_DROP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+  let totalBytes = 0
+  let truncated = false
+  const pushFile = (file, rel) => {
+    if (out.length >= MAX_DROP_FILES || totalBytes + (file.size || 0) > MAX_DROP_TOTAL_BYTES) {
+      truncated = true
+      return false
+    }
+    if (!IGNORED_UPLOAD_NAMES.has(file.name.toLowerCase())) {
+      out.push({ file, rel })
+      totalBytes += file.size || 0
+    }
+    return true
+  }
+  const readEntry = async (entry, prefix, depth) => {
+    if (!entry || truncated) return
+    if (depth > MAX_DROP_DEPTH) {
+      truncated = true
+      return
+    }
     if (entry.isFile) {
       await new Promise((resolve) => {
         entry.file((file) => {
-          if (!IGNORED_UPLOAD_NAMES.has(file.name.toLowerCase())) {
-            out.push({ file, rel: prefix ? prefix + '/' + file.name : file.name })
-          }
+          pushFile(file, prefix ? prefix + '/' + file.name : file.name)
           resolve()
         }, () => resolve())
       })
@@ -904,23 +939,31 @@ async function collectDroppedFiles(dataTransfer) {
         })
         if (!batch || batch.length === 0) break
         children.push(...batch)
+        if (children.length > MAX_DROP_FILES * 2) {
+          truncated = true
+          break
+        }
       }
       const nextPrefix = prefix ? prefix + '/' + entry.name : entry.name
       for (const child of children) {
-        await readEntry(child, nextPrefix)
+        if (truncated) break
+        await readEntry(child, nextPrefix, depth + 1)
       }
     }
   }
   const entries = items.map(item => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null)).filter(Boolean)
   if (entries.length > 0) {
-    for (const entry of entries) await readEntry(entry, '')
+    for (const entry of entries) {
+      if (truncated) break
+      await readEntry(entry, '', 0)
+    }
+    if (truncated) toast(tf('拖拽文件超过上限（最多 {n} 个文件 / {depth} 层目录 / 2 GB），超出部分已忽略', { n: MAX_DROP_FILES, depth: MAX_DROP_DEPTH }), 'warn')
     return out
   }
   for (const file of [...(dataTransfer?.files ?? [])]) {
-    if (!IGNORED_UPLOAD_NAMES.has(file.name.toLowerCase())) {
-      out.push({ file, rel: file.webkitRelativePath || file.name })
-    }
+    if (!pushFile(file, file.webkitRelativePath || file.name)) break
   }
+  if (truncated) toast(tf('拖拽文件超过上限（最多 {n} 个文件 / {depth} 层目录 / 2 GB），超出部分已忽略', { n: MAX_DROP_FILES, depth: MAX_DROP_DEPTH }), 'warn')
   return out
 }
 
@@ -1032,12 +1075,13 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
   const tab = rawTab === 'permissions' || rawTab === 'settings'
     ? rawTab
     : (isSecadminOnly ? 'permissions' : 'documents')
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [space, docs, allSpaces, orgPicker, allProfiles] = await Promise.all([
-    api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId)),
-    tab === 'documents' && !isSecadminOnly ? api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/documents') : Promise.resolve([]),
-    tab === 'documents' && !isSecadminOnly ? api('GET', '/admin/api/kb/spaces?includeArchived=1').catch(() => []) : Promise.resolve([]),
-    tab === 'permissions' ? api('GET', '/admin/api/kb/org-picker').catch(() => ({ departments: [], users: [], allowTenant: false, crossDeptAllowed: false })) : Promise.resolve({ departments: [], users: [], allowTenant: true, crossDeptAllowed: true }),
-    tab === 'permissions' && !ctx.isKbManagerOnly() ? api('GET', '/admin/api/profiles').catch(() => []) : Promise.resolve([]),
+    api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId), undefined, reqOpts),
+    tab === 'documents' && !isSecadminOnly ? api('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/documents', undefined, reqOpts) : Promise.resolve([]),
+    tab === 'documents' && !isSecadminOnly ? api('GET', '/admin/api/kb/spaces?includeArchived=1', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
+    tab === 'permissions' ? api('GET', '/admin/api/kb/org-picker', undefined, reqOpts).catch(() => ({ departments: [], users: [], allowTenant: false, crossDeptAllowed: false })) : Promise.resolve({ departments: [], users: [], allowTenant: true, crossDeptAllowed: true }),
+    tab === 'permissions' && !ctx.isKbManagerOnly() ? api('GET', '/admin/api/profiles', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
   ])
   const departments = orgPicker.departments ?? []
   const users = orgPicker.users ?? []
@@ -1061,6 +1105,17 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
     let searchText = ''
     let treeQuery = ''
     let listScope = 'current'
+    const DOCS_PAGE_SIZE = 100
+    let docsPage = 0
+    const docsPagerHost = h('div', { class: 'toolbar hidden' })
+    let treeSearchTimer = null
+    let docSearchTimer = null
+    if (ctx.signal) {
+      ctx.signal.addEventListener('abort', () => {
+        if (treeSearchTimer !== null) clearTimeout(treeSearchTimer)
+        if (docSearchTimer !== null) clearTimeout(docSearchTimer)
+      }, { once: true })
+    }
     const extraFolders = []
     let treeData = buildDirectoryTree(docs, extraFolders, space.permissions)
     const expanded = new Set([''])
@@ -1136,6 +1191,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
                 expandAncestors(clean)
                 if (clean !== '') expanded.add(clean)
                 listScope = 'current'
+                docsPage = 0
                 drawAll()
                 close(true)
               } }),
@@ -1161,6 +1217,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
       expandAncestors(selectedFolder)
       if (shouldExpand && selectedFolder !== '') expanded.add(selectedFolder)
       listScope = 'current'
+      docsPage = 0
       drawAll()
     }
 
@@ -1433,6 +1490,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
                 if (selectedFolder !== node.path) {
                   selectedFolder = node.path
                   listScope = 'current'
+                  docsPage = 0
                   drawAll()
                 }
                 openDocPreview(doc)
@@ -1525,17 +1583,18 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           type: 'button',
           class: listScope === 'current' ? 'active' : null,
           'aria-pressed': listScope === 'current' ? 'true' : 'false',
-          onclick: () => { if (listScope !== 'current') { listScope = 'current'; drawDocs() } },
+          onclick: () => { if (listScope !== 'current') { listScope = 'current'; drawDocs(true) } },
         }, t('当前目录')),
         h('button', {
           type: 'button',
           class: listScope === 'all' ? 'active' : null,
           'aria-pressed': listScope === 'all' ? 'true' : 'false',
-          onclick: () => { if (listScope !== 'all') { listScope = 'all'; drawDocs() } },
+          onclick: () => { if (listScope !== 'all') { listScope = 'all'; drawDocs(true) } },
         }, t('全部子文件'))))
     }
 
-    const drawDocs = () => {
+    const drawDocs = (resetPage = false) => {
+      if (resetPage) docsPage = 0
       drawScopeSwitch()
       dropBanner.textContent = tf('松开鼠标上传至「{target}」', { target: selectedFolder || t('根目录') })
       const node = treeData.nodesByPath.get(selectedFolder) ?? treeData.root
@@ -1558,6 +1617,9 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         filtered.sort((a, b) => a.relPath.localeCompare(b.relPath, 'zh'))
         for (const doc of filtered) entries.push({ kind: 'doc', doc })
       }
+      const totalPages = Math.max(1, Math.ceil(entries.length / DOCS_PAGE_SIZE))
+      if (docsPage >= totalPages) docsPage = totalPages - 1
+      const pageEntries = entries.slice(docsPage * DOCS_PAGE_SIZE, (docsPage + 1) * DOCS_PAGE_SIZE)
 
       docTableHost.replaceChildren(table([
         { label: t('名称'), cell: (entry) => {
@@ -1619,7 +1681,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
               },
             }))
         } },
-      ], entries, {
+      ], pageEntries, {
         onRow: (entry) => {
           if (entry.kind === 'folder') selectFolder(entry.node.path, true)
           else openDocPreview(entry.doc)
@@ -1632,6 +1694,18 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
             : (writable ? t('拖入文件或点击上方「上传文档」添加到此空间') : t('该目录暂无文档')),
         }),
       }))
+      if (totalPages > 1) {
+        docsPagerHost.replaceChildren(
+          h('span', { class: 'muted' }, tf('第 {page} / {total} 页（共 {n} 项）', { page: docsPage + 1, total: totalPages, n: entries.length })),
+          h('span', { class: 'spacer' }),
+          button(t('上一页'), { kind: 'small', disabled: docsPage <= 0, onclick: () => { docsPage -= 1; drawDocs() } }),
+          button(t('下一页'), { kind: 'small', disabled: docsPage + 1 >= totalPages, onclick: () => { docsPage += 1; drawDocs() } }),
+        )
+        docsPagerHost.classList.remove('hidden')
+      } else {
+        docsPagerHost.replaceChildren()
+        docsPagerHost.classList.add('hidden')
+      }
     }
 
     const drawAll = () => {
@@ -1738,19 +1812,26 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
             onclick: () => openCreateFolderDialog(selectedFolder),
           }))),
       (treeData.allFolderPaths.length + docs.length > 8) && h('div', { class: 'kb-tree-search' },
-        searchBox(t('筛选目录或文件'), (val) => { treeQuery = val; drawTree() })),
+        searchBox(t('筛选目录或文件'), (val) => {
+          if (treeSearchTimer !== null) clearTimeout(treeSearchTimer)
+          treeSearchTimer = setTimeout(() => { treeSearchTimer = null; treeQuery = val; drawTree() }, 200)
+        })),
       treeHost)
 
     const mainPane = h('div', { class: 'kb-main' },
       contextBarHost,
       h('div', { class: 'toolbar kb-toolbar' },
-        searchBox(t('搜索文件名或路径'), (val) => { searchText = val; drawDocs() }),
+        searchBox(t('搜索文件名或路径'), (val) => {
+          if (docSearchTimer !== null) clearTimeout(docSearchTimer)
+          docSearchTimer = setTimeout(() => { docSearchTimer = null; searchText = val; drawDocs(true) }, 200)
+        }),
         scopeHost,
         uploadStatus,
         h('span', { class: 'spacer' }),
         writable && button(t('上传文件夹'), { kind: 'small', iconName: 'folder', onclick: () => { uploadTargetOverride = null; dirInput.click() } }),
         writable && button(t('上传文档'), { kind: 'small primary', iconName: 'upload', onclick: () => { uploadTargetOverride = null; fileInput.click() } })),
-      dropZone)
+      dropZone,
+      docsPagerHost)
 
     body = panel({
       flush: true,

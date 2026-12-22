@@ -578,6 +578,23 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS devices_last_seen ON devices (tenant_id, last_seen_at)',
     ],
   },
+  {
+    id: 30,
+    statements: [
+      'ALTER TABLE market_skills ADD COLUMN files_sha256 TEXT',
+      'ALTER TABLE market_skills ADD COLUMN file_names TEXT',
+      'CREATE INDEX IF NOT EXISTS kb_documents_deleted_at ON kb_documents (tenant_id, deleted_at)',
+      'CREATE INDEX IF NOT EXISTS kb_documents_space_updated ON kb_documents (tenant_id, space_id, deleted_at, updated_at)',
+      'ALTER TABLE gateway_usage ADD COLUMN cost_micros BIGINT NOT NULL DEFAULT 0',
+      `CREATE TABLE IF NOT EXISTS user_attributes (
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        attr_key TEXT NOT NULL,
+        attr_value TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, user_id, attr_key))`,
+      'CREATE INDEX IF NOT EXISTS user_attributes_lookup ON user_attributes (tenant_id, attr_key, attr_value)',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {

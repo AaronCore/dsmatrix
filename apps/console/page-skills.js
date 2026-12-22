@@ -26,16 +26,17 @@ function starter(id, title) {
 }
 
 export async function renderList(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const tab = ctx.query?.get('tab') === 'submissions' ? 'submissions' : 'library'
   const [skills, profiles, office, presetCatalog, submissions] = await Promise.all([
-    api('GET', '/admin/api/skills'),
-    api('GET', '/admin/api/profiles'),
-    api('GET', '/admin/api/office-skills'),
-    api('GET', '/admin/api/preset-skills').catch(() => ({ skills: [] })),
-    api('GET', '/admin/api/skill-submissions').catch(() => []),
+    api('GET', '/admin/api/skills', undefined, reqOpts),
+    api('GET', '/admin/api/profiles', undefined, reqOpts),
+    api('GET', '/admin/api/office-skills', undefined, reqOpts),
+    api('GET', '/admin/api/preset-skills', undefined, reqOpts).catch(() => ({ skills: [] })),
+    api('GET', tab === 'submissions' ? '/admin/api/skill-submissions' : '/admin/api/skill-submissions?status=pending', undefined, reqOpts).catch(() => []),
   ])
   const writable = ctx.canWrite()
   const pendingSubmissions = (submissions ?? []).filter(item => item.status === 'pending')
-  const tab = ctx.query?.get('tab') === 'submissions' ? 'submissions' : 'library'
   const usedIn = new Map()
   for (const profile of profiles) {
     const ids = new Set([
@@ -110,7 +111,8 @@ export async function renderList(ctx) {
   }
 
   const existingSkillsById = new Map(skills.map(skill => [skill.id, skill]))
-  const submissionsPanel = panel({
+  let openingSubmissionId = null
+  const submissionsPanel = tab !== 'submissions' ? null : panel({
     title: t('员工 Skill 投稿'),
     description: t('员工可在客户端「企业工作台 → 公司 Skill」或对话（/company-skill）中提交脚本型 Skill，审核通过后发布到公司 Skill 库'),
     body: (submissions ?? []).length === 0
@@ -120,16 +122,20 @@ export async function renderList(ctx) {
           text: t('员工提交 Skill 分享申请后将显示在此处，供管理员审查文件清单与脚本源码并审核上架或驳回'),
         })
       : cardGrid(submissions, (item) => {
-          const analysis = analyzeSkillFiles(item.files)
-          const fileSummary = analysis.scriptFiles.length > 0
-            ? tf('{n} 个文件（含 {scripts} 个脚本）', { n: analysis.fileCount, scripts: analysis.scriptFiles.length })
-            : tf('{n} 个文件', { n: analysis.fileCount })
+          const fallbackNames = item.files && typeof item.files === 'object' ? Object.keys(item.files) : []
+          const fileCount = typeof item.fileCount === 'number' ? item.fileCount : fallbackNames.length
+          const scriptCount = typeof item.scriptCount === 'number'
+            ? item.scriptCount
+            : fallbackNames.filter(name => isScriptPath(name)).length
+          const fileSummary = scriptCount > 0
+            ? tf('{n} 个文件（含 {scripts} 个脚本）', { n: fileCount, scripts: scriptCount })
+            : tf('{n} 个文件', { n: fileCount })
           return resourceCard({
             leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
             title: item.title,
             titleExtras: [
               badge(submissionStatus[item.status]?.[0] ?? item.status, submissionStatus[item.status]?.[1] ?? 'plain'),
-              analysis.scriptFiles.length > 0 && badge(tf('{n} 脚本', { n: analysis.scriptFiles.length }), 'warn'),
+              scriptCount > 0 && badge(tf('{n} 脚本', { n: scriptCount }), 'warn'),
             ].filter(Boolean),
             subtitle: h('span', { class: 'mono' }, item.skillId),
             description: item.description || item.note || '',
@@ -139,7 +145,23 @@ export async function renderList(ctx) {
               { label: t('提交时间'), value: timeCell(item.createdAt) },
               item.reviewNote && { label: t('审核备注'), value: item.reviewNote },
             ].filter(Boolean),
-            onclick: () => reviewSubmissionDialog(ctx, item, writable, existingSkillsById.get(item.skillId)),
+            onclick: async () => {
+              if (openingSubmissionId !== null) return
+              openingSubmissionId = item.id
+              try {
+                const target = item.files && typeof item.files === 'object'
+                  ? item
+                  : await api('GET', '/admin/api/skill-submissions/' + encodeURIComponent(item.id), undefined, reqOpts).catch((err) => {
+                    if (err?.name === 'AbortError' || ctx.signal?.aborted) return null
+                    toast(err?.message || t('加载投稿详情失败'), 'bad')
+                    return null
+                  })
+                if (!target || ctx.signal?.aborted) return
+                await reviewSubmissionDialog(ctx, target, writable, existingSkillsById.get(item.skillId))
+              } finally {
+                if (openingSubmissionId === item.id) openingSubmissionId = null
+              }
+            },
           })
         }),
   })

@@ -325,9 +325,21 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const toggleDirExpand = (spaceId: string, relPath: string) => {
     const key = nodeStorageKey(spaceId, relPath)
     if (expandedDirs.has(key)) {
+      const childPrefix = `${key}/`
       setExpandedDirs((prev) => {
         const next = new Set(prev)
         next.delete(key)
+        for (const item of prev) {
+          if (item.startsWith(childPrefix)) next.delete(item)
+        }
+        return next
+      })
+      setEntriesByNode((prev) => {
+        const next: Record<string, KnowledgeEntryItem[]> = {}
+        for (const [k, v] of Object.entries(prev)) {
+          if (k === key || k.startsWith(childPrefix)) continue
+          next[k] = v
+        }
         return next
       })
       return
@@ -537,6 +549,10 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   }
 
   const selectSpace = (spaceId: string) => {
+    if (spaceId !== selectedSpaceId) {
+      setExpandedDirs(new Set())
+      setEntriesByNode({})
+    }
     setSelectedSpaceId(spaceId)
     setSearch('')
     setSearchResults([])

@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, watch, type FSWatcher } from 'node:fs'
+import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { open, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
@@ -40,6 +40,51 @@ const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
 const PREVIEW_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 const PREVIEW_PDF_MAX_BYTES = 15 * 1024 * 1024
 const DOWNLOAD_RPC_MAX_BYTES = 50 * 1024 * 1024
+const MANIFEST_MAX_BYTES = 16 * 1024 * 1024
+const JSON_META_MAX_BYTES = 2 * 1024 * 1024
+const ERROR_BODY_MAX_BYTES = 64 * 1024
+const MAX_PRUNE_DEPTH = 32
+const MAX_PRUNE_ENTRIES = 100_000
+const MAX_REPORTED_LOCKED_FILES = 50
+
+async function readTextCapped(res: Response, maxBytes: number, label: string): Promise<string> {
+  const declared = res.headers.get('content-length')
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > maxBytes) {
+    await res.body?.cancel().catch(() => undefined)
+    throw new Error(`${label} exceeded maximum size of ${String(maxBytes)} bytes`)
+  }
+  if (res.body === null) {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`${label} exceeded maximum size of ${String(maxBytes)} bytes`)
+    }
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error(`${label} exceeded maximum size of ${String(maxBytes)} bytes`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return chunks.length === 0 ? '' : Buffer.concat(chunks, total).toString('utf8')
+}
+
+async function readJsonCapped<T>(res: Response, maxBytes: number, label: string): Promise<T> {
+  const text = await readTextCapped(res, maxBytes, label)
+  return JSON.parse(text) as T
+}
 const PREVIEW_IMAGE_MIMES: Readonly<Record<string, string>> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -351,6 +396,7 @@ export class KnowledgeSyncEngine {
   private pendingForceManifest = false
   private syncRunning = false
   private ledgerChain: Promise<void> = Promise.resolve()
+  private ledgerCache: { key: string; doc: LedgerDocument } | undefined
   private inFlightDownloads = new Map<string, Promise<string>>()
   private listeners = new Set<(snapshot: KnowledgeSnapshot) => void>()
   private subscriptionOverrides = new Map<string, boolean>()
@@ -509,12 +555,31 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  private readLedgerSync(): LedgerDocument {
+  private readLedgerSync(fresh = false): LedgerDocument {
+    let key: string
+    try {
+      const info = statSync(this.ledgerFile, { bigint: true })
+      key = `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`
+    } catch {
+      this.ledgerCache = undefined
+      return emptyLedger()
+    }
+    if (!fresh && this.ledgerCache !== undefined && this.ledgerCache.key === key) {
+      return { version: 1, spaces: { ...this.ledgerCache.doc.spaces } }
+    }
     try {
       const parsed = JSON.parse(readFileSync(this.ledgerFile, 'utf8')) as Partial<LedgerDocument>
-      if (parsed.version !== 1 || typeof parsed.spaces !== 'object') return emptyLedger()
-      return { version: 1, spaces: { ...parsed.spaces } }
+      if (parsed.version !== 1 || typeof parsed.spaces !== 'object') {
+        this.ledgerCache = undefined
+        return emptyLedger()
+      }
+      const doc: LedgerDocument = { version: 1, spaces: { ...parsed.spaces } }
+      if (!fresh) {
+        this.ledgerCache = { key, doc }
+      }
+      return { version: 1, spaces: { ...doc.spaces } }
     } catch {
+      this.ledgerCache = undefined
       return emptyLedger()
     }
   }
@@ -523,7 +588,7 @@ export class KnowledgeSyncEngine {
     const next = this.ledgerChain.then(async () => {
       mkdirSync(this.knowledgeDir, { recursive: true })
       const tmp = `${this.ledgerFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
-      const writeContent = JSON.stringify(doc, null, 2) + '\n'
+      const writeContent = JSON.stringify(doc)
       const fsWrite = createWriteStream(tmp)
       await new Promise<void>((resolveFn, rejectFn) => {
         fsWrite.on('error', rejectFn)
@@ -532,6 +597,7 @@ export class KnowledgeSyncEngine {
       })
       try {
         await renameWithRetry(tmp, this.ledgerFile)
+        this.ledgerCache = undefined
       } catch (error) {
         await rm(tmp, { force: true }).catch(() => undefined)
         throw error
@@ -566,6 +632,7 @@ export class KnowledgeSyncEngine {
         syncedFiles: files.length,
         ...(prev?.lastError !== undefined ? { lastError: prev.lastError } : {}),
         ...(prev?.lockedFiles !== undefined ? { lockedFiles: prev.lockedFiles } : {}),
+        ...(prev?.lockedFilesCount !== undefined ? { lockedFilesCount: prev.lockedFilesCount } : {}),
       }
     })
     this.snapshot = { ...this.snapshot, spaces: nextSpaces }
@@ -644,7 +711,16 @@ export class KnowledgeSyncEngine {
       }
     }
 
-    const walk = async (dir: string): Promise<void> => {
+    let seenEntries = 0
+    let entryLimitHit = false
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (entryLimitHit) return
+      if (depth > MAX_PRUNE_DEPTH) {
+        const rel = normalizePosixPath(relative(spaceRoot, dir)) || '.'
+        failed.push(rel)
+        firstError ??= `prune traversal depth limit exceeded (${String(MAX_PRUNE_DEPTH)})`
+        return
+      }
       let entries
       try {
         entries = readdirSync(dir, { withFileTypes: true })
@@ -670,6 +746,14 @@ export class KnowledgeSyncEngine {
         }
       }
       for (const entry of entries) {
+        seenEntries += 1
+        if (seenEntries > MAX_PRUNE_ENTRIES) {
+          entryLimitHit = true
+          const rel = normalizePosixPath(relative(spaceRoot, dir)) || '.'
+          failed.push(rel)
+          firstError ??= `prune traversal entry limit exceeded (${String(MAX_PRUNE_ENTRIES)})`
+          return
+        }
         const fullPath = join(dir, entry.name)
         const relPath = normalizePosixPath(relative(spaceRoot, fullPath))
         let info
@@ -708,7 +792,7 @@ export class KnowledgeSyncEngine {
           continue
         }
         if (info.isDirectory()) {
-          await walk(fullPath)
+          await walk(fullPath, depth + 1)
           try {
             if (readdirSync(fullPath).length === 0) {
               try {
@@ -760,7 +844,7 @@ export class KnowledgeSyncEngine {
       }
     }
 
-    await walk(spaceRoot)
+    await walk(spaceRoot, 0)
     return { locked, failed, ...(firstError !== undefined ? { firstError } : {}) }
   }
 
@@ -1038,7 +1122,7 @@ export class KnowledgeSyncEngine {
     this.syncRunning = true
     this.snapshot = { ...this.snapshot, syncing: true }
     const desired = this.refreshSpacesFromDesired()
-    const ledger = this.readLedgerSync()
+    const ledger = this.readLedgerSync(true)
     const activeIds = new Set(desired.filter(s => isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
     let sawAuthError = false
     let sawLockedSpace = false
@@ -1143,13 +1227,15 @@ export class KnowledgeSyncEngine {
             if (mergedLocked.length > 0) sawLockedSpace = true
             const prevState = this.snapshot.spaces.find(s => s.id === space.id)
             const nextStatus: KnowledgeSpaceState['status'] = pruned.failed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced')
-            const nextLocked = mergedLocked.length > 0 ? mergedLocked : undefined
+            const nextLocked = mergedLocked.length > 0 ? mergedLocked.slice(0, MAX_REPORTED_LOCKED_FILES) : undefined
+            const nextLockedCount = mergedLocked.length > 0 ? mergedLocked.length : undefined
             const stateChanged = this.updateSpaceState(space.id, {
               status: nextStatus,
               fileCount: files.length,
               syncedFiles: Math.max(0, files.length - lockedFiles.length),
               totalBytes: spaceBytes,
               lockedFiles: nextLocked,
+              lockedFilesCount: nextLockedCount,
               lastError: pruned.firstError,
             })
             if (ledgerDirty || stateChanged || prevState === undefined || pruned.locked.length > 0 || pruned.failed.length > 0 || lockedFiles.length > 0) {
@@ -1186,7 +1272,7 @@ export class KnowledgeSyncEngine {
           this.updateSpaceState(space.id, { status: 'error', lastError: `HTTP ${res.status}` })
           continue
         }
-        const manifest = await res.json() as ManifestResponse
+        const manifest = await readJsonCapped<ManifestResponse>(res, MANIFEST_MAX_BYTES, 'knowledge manifest')
         const prevFiles = led !== undefined && led.slug === space.slug ? led.files : {}
         const desiredPaths = new Set(manifest.documents.map(d => d.relPath))
         const lockedFiles: string[] = []
@@ -1323,7 +1409,8 @@ export class KnowledgeSyncEngine {
           fileCount: manifest.documents.length,
           syncedFiles: syncedList.length,
           totalBytes: spaceBytes,
-          lockedFiles: mergedLocked.length > 0 ? mergedLocked : undefined,
+          lockedFiles: mergedLocked.length > 0 ? mergedLocked.slice(0, MAX_REPORTED_LOCKED_FILES) : undefined,
+          lockedFilesCount: mergedLocked.length > 0 ? mergedLocked.length : undefined,
           lastError: firstError,
         })
       }
@@ -1360,13 +1447,14 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  listEntries(spaceId: string, prefix = ''): KnowledgeEntryItem[] {
+  listEntries(spaceId: string, prefix = '', limit = 50_000): KnowledgeEntryItem[] {
     const ledger = this.readLedgerSync()
     const space = ledger.spaces[spaceId]
     if (space === undefined) return []
     const cleanPrefix = normalizePosixPath(prefix).replace(/^\/+|\/+$/g, '')
     const dirSeen = new Set<string>()
     const out: KnowledgeEntryItem[] = []
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(Math.floor(limit), 50_000)) : 50_000
     for (const file of Object.values(space.files)) {
       if (cleanPrefix !== '' && !file.relPath.startsWith(cleanPrefix + '/')) continue
       const rest = cleanPrefix === '' ? file.relPath : file.relPath.slice(cleanPrefix.length + 1)
@@ -1402,7 +1490,8 @@ export class KnowledgeSyncEngine {
         })
       }
     }
-    return out.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)))
+    const sorted = out.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)))
+    return sorted.length > cap ? sorted.slice(0, cap) : sorted
   }
 
   searchFiles(query: string, limit = 50, spaceId?: string): KnowledgeEntryItem[] {
@@ -1456,7 +1545,7 @@ export class KnowledgeSyncEngine {
       await this.cancelBody(res)
       throw Object.assign(new Error(`manifest request failed (${res.status})`), { status: res.status })
     }
-    return await res.json() as ManifestResponse
+    return await readJsonCapped<ManifestResponse>(res, MANIFEST_MAX_BYTES, 'knowledge manifest')
   }
 
   private async fetchBlobBytes(sha256: string, maxBytes: number, signal?: AbortSignal, meta?: PreviewErrorMeta): Promise<Buffer> {
@@ -1830,10 +1919,10 @@ export class KnowledgeSyncEngine {
         FETCH_UPLOAD_TIMEOUT_MS,
       )
       if (!res.ok) {
-        const text = await res.text()
+        const text = await readTextCapped(res, ERROR_BODY_MAX_BYTES, 'upload error').catch(() => '')
         throw new Error(`upload failed (${res.status}): ${text}`)
       }
-      const json = await res.json() as { id: string }
+      const json = await readJsonCapped<{ id: string }>(res, JSON_META_MAX_BYTES, 'upload response')
       if (!params.asSubmission) void this.syncNow({ forceManifest: true })
       return { ok: true, id: json.id }
     } finally {
@@ -1862,7 +1951,7 @@ export class KnowledgeSyncEngine {
       await this.cancelBody(res)
       throw new Error(`list submissions failed (${res.status})`)
     }
-    const data = await res.json() as { submissions?: KnowledgeSubmissionView[] }
+    const data = await readJsonCapped<{ submissions?: KnowledgeSubmissionView[] }>(res, JSON_META_MAX_BYTES, 'knowledge submissions')
     return data.submissions ?? []
   }
 

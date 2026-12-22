@@ -15,12 +15,13 @@ const INITIAL_REASONING_EFFORTS = { off: null, low: 'low', medium: 'medium', hig
 const HTTP_URL_RE = /^https?:\/\/[^\s#]+$/i
 
 export async function render(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [catalog, profileList, bindings, users, departments] = await Promise.all([
-    api('GET', '/admin/api/catalog'),
-    api('GET', '/admin/api/profiles'),
-    api('GET', '/admin/api/bindings'),
-    api('GET', '/admin/api/users'),
-    api('GET', '/admin/api/departments'),
+    api('GET', '/admin/api/catalog', undefined, reqOpts),
+    api('GET', '/admin/api/profiles', undefined, reqOpts),
+    api('GET', '/admin/api/bindings', undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts),
   ])
   const specs = new Map(profileList.map(profile => [profile.id, profile.spec ?? {}]))
   const referencedBy = new Map()

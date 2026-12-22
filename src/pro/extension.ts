@@ -819,7 +819,13 @@ export function createProExtension(): ProExtensionHooks {
       pendingUpdatePresentation?.(presentation)
       const mainWin = bridgeContext?.getMainWindow()
       if (mainWin && !mainWin.isDestroyed()) {
-        mainWin.webContents.send(PRO_IPC.updateStatusChanged, state)
+        const payload = state.phase === 'downloading'
+          && prevPhase === 'downloading'
+          && state.info !== null
+          && state.info.availableVersion === prevVersion
+          ? { ...state, info: { ...state.info, notes: undefined } }
+          : state
+        mainWin.webContents.send(PRO_IPC.updateStatusChanged, payload)
       }
       if (shellWindowRoute === 'update' && shellWindow && !shellWindow.isDestroyed()) {
         if (state.phase === 'downloading' && prevPhase === 'downloading') {
@@ -1343,6 +1349,7 @@ export function createProExtension(): ProExtensionHooks {
         applyDesiredState(cached, {
           dshHome,
           lockedOverlayPath: enterprise.lockedOverlayPath(),
+          skillBlobsDir: enterprise.skillBlobsDir(),
           policyPluginAvailable: workbenchPluginEntry !== undefined,
           ...(enterprise.source.kind === 'server' ? { serverUrl: enterprise.source.enrollment.server } : {}),
           chinese: isChineseLocale,
@@ -2625,7 +2632,7 @@ export function createProExtension(): ProExtensionHooks {
     ipcMain.handle(PRO_IPC.enterpriseChangePassword, async (event, payload: unknown) => {
       assertProductSender(event)
       const p = (payload && typeof payload === 'object' ? payload : {}) as { currentPassword?: unknown; newPassword?: unknown }
-      if (typeof p.currentPassword !== 'string' || typeof p.newPassword !== 'string') {
+      if (typeof p.currentPassword !== 'string' || typeof p.newPassword !== 'string' || p.currentPassword.length > 1024 || p.newPassword.length > 1024) {
         return { ok: false, error: 'Invalid password payload' }
       }
       try {
@@ -3245,6 +3252,7 @@ export function createProExtension(): ProExtensionHooks {
             applyDesiredState(cached, {
               dshHome,
               lockedOverlayPath: enterprise.lockedOverlayPath(),
+              skillBlobsDir: enterprise.skillBlobsDir(),
               policyPluginAvailable: workbenchPluginEntry !== undefined,
               ...(enterprise.source.kind === 'server' ? { serverUrl: enterprise.source.enrollment.server } : {}),
               chinese: isChineseLocale,

@@ -1194,6 +1194,7 @@ app.whenReady().then(() => {
       const spaceCb = dialog.getByRole('checkbox', { name: '产品材料' })
       await spaceCb.waitFor()
       await spaceCb.check()
+      await dialog.locator('[data-kb-node="space:sp-1"]').getByRole('button', { name: '展开' }).click()
       await dialog.locator('[data-kb-node="dir:sp-1:国标"]').getByRole('button', { name: '展开' }).click()
       const gb1Cb = dialog.getByRole('checkbox', { name: 'GB 45438-2025《网络安全技术 人工智能生成合成内容标识办法》.pdf' })
       await gb1Cb.waitFor()

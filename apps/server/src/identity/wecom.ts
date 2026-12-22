@@ -13,7 +13,7 @@
  * @module @dsmatrix/server/identity/wecom
  */
 
-import { cachedToken, callJson, IdentityError, mapWithConcurrency, type DirectoryConnector, type DirectoryUser, type SignInConnector } from './types.ts'
+import { cachedToken, callJson, IdentityError, mapWithConcurrency, MAX_DIRECTORY_DEPARTMENTS, MAX_DIRECTORY_USERS, type DirectoryConnector, type DirectoryUser, type SignInConnector } from './types.ts'
 
 export interface WeComConfig {
   corpId: string
@@ -107,6 +107,9 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
       try {
         const list = await get<WeComAnswer & { department?: Array<{ id?: number; name?: string; parentid?: number }> }>('/cgi-bin/department/list', {}, 'WeCom departments')
         const all = (list.department ?? []).filter(dep => dep.id !== undefined)
+        if (all.length > MAX_DIRECTORY_DEPARTMENTS) {
+          throw new IdentityError('directory_too_large', `WeCom directory exceeded maximum department count (${String(MAX_DIRECTORY_DEPARTMENTS)})`, 422)
+        }
         const ids = new Set(all.map(dep => String(dep.id)))
         // The organisation itself is the department without a parent in the list; its children are top level here.
         const roots = new Set(all.filter(dep => dep.parentid === undefined || dep.parentid === 0 || !ids.has(String(dep.parentid))).map(dep => String(dep.id)))
@@ -116,12 +119,14 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
           parentExternalId: roots.has(String(dep.parentid)) ? null : String(dep.parentid),
         }))
         const users = new Map<string, DirectoryUser>()
-        const memberLists = await mapWithConcurrency(all, 4, department =>
-          get<WeComAnswer & { userlist?: Array<{ userid?: string; name?: string; email?: string; biz_mail?: string; department?: number[]; main_department?: number; status?: number }> }>(
-            '/cgi-bin/user/list', { department_id: String(department.id) }, 'WeCom department members'))
-        for (const members of memberLists) {
+        await mapWithConcurrency(all, 4, async (department) => {
+          const members = await get<WeComAnswer & { userlist?: Array<{ userid?: string; name?: string; email?: string; biz_mail?: string; department?: number[]; main_department?: number; status?: number }> }>(
+            '/cgi-bin/user/list', { department_id: String(department.id) }, 'WeCom department members')
           for (const member of members.userlist ?? []) {
             if (typeof member.userid !== 'string' || users.has(member.userid)) continue
+            if (users.size >= MAX_DIRECTORY_USERS) {
+              throw new IdentityError('directory_too_large', `WeCom directory exceeded maximum user count (${String(MAX_DIRECTORY_USERS)})`, 422)
+            }
             const primary = member.main_department ?? member.department?.[0]
             users.set(member.userid, {
               externalId: member.userid,
@@ -132,7 +137,7 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
               departmentExternalId: primary === undefined || roots.has(String(primary)) ? null : String(primary),
             })
           }
-        }
+        })
         return { departments, users: [...users.values()] }
       } catch (error) { throw explainDirectoryError(error) }
     },

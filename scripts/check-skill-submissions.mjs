@@ -245,8 +245,8 @@ try {
   assert.equal(analyzeSkillPackage({ 'SKILL.md': '# Doc\n' }).scriptFiles.length, 0)
   console.log('✓ shared skill-package ZIP parsing, security blocks, secret scanning, and risk analysis verified')
 
-  // ---- 2. Real server + SQLite + Migration 28 + DSMATRIX_SKILL_TOKEN ----
-  assert.equal(PROTOCOL_VERSION, 9, 'PROTOCOL_VERSION must stay at 9 for Phase 1')
+  // ---- 2. Real server + SQLite + Migration 28/30 + DSMATRIX_SKILL_TOKEN ----
+  assert.equal(PROTOCOL_VERSION, 10, 'PROTOCOL_VERSION bumped to 10 for content-addressed skill bundles')
   const config = loadConfig({
     DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
     DSMATRIX_SERVER_SECRET: 's'.repeat(40),
@@ -474,6 +474,12 @@ try {
   const adminSubs = await (await fetch(`${base}/admin/api/skill-submissions`, { headers: { cookie: adminCookie } })).json()
   const hrSub = adminSubs.find(item => item.skillId === 'hr-sync')
   assert.ok(hrSub)
+  assert.equal('files' in hrSub, false, 'submission list must omit inline files payload')
+  assert.equal(hrSub.fileCount, 2)
+  assert.equal(hrSub.scriptCount, 1)
+  assert.ok(Array.isArray(hrSub.fileNames) && hrSub.fileNames.includes('SKILL.md'))
+  const hrSubDetail = await (await fetch(`${base}/admin/api/skill-submissions/${encodeURIComponent(hrSub.id)}`, { headers: { cookie: adminCookie } })).json()
+  assert.equal(typeof hrSubDetail.files?.['SKILL.md'], 'string', 'submission detail must return full files')
   const rejRes = await fetch(`${base}/admin/api/skill-submissions/${encodeURIComponent(hrSub.id)}/reject`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', cookie: adminCookie },

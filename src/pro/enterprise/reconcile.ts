@@ -19,9 +19,10 @@
  * @module dsmatrix/enterprise/reconcile
  */
 
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { isScriptPath, type DesiredState } from '@dsmatrix/protocol'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { canonicalJson, isScriptPath, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateSkillFiles, type DesiredState, type ManagedSkill } from '@dsmatrix/protocol'
 import { dump, load } from 'js-yaml'
 import { parsePatch, PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
@@ -67,6 +68,8 @@ export interface ReconcileOptions {
   policyPluginAvailable?: boolean
   /** Enterprise server origin passed to the workbench host plugin for in-chat skill submissions. */
   serverUrl?: string
+  /** Local cache directory containing verified `<sha256>.json` skill bundles (protocol >= 10). */
+  skillBlobsDir?: string
   /** Employee-facing problem copy follows the host UI language. */
   chinese?(): boolean
 }
@@ -774,15 +777,44 @@ function readMarker(dir: string): boolean {
 
 function skillContent(dir: string): Record<string, string> | undefined {
   const files: Record<string, string> = {}
+  let fileCount = 0
+  let totalBytes = 0
+  let aborted = false
   const walk = (relative: string): void => {
+    if (aborted) return
     for (const entry of readdirSync(join(dir, relative), { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) {
+        aborted = true
+        return
+      }
       const path = relative === '' ? entry.name : relative + '/' + entry.name
-      if (entry.isDirectory()) walk(path)
-      else if (path !== SKILL_MARKER) files[path] = readFileSync(join(dir, path), 'utf8')
+      if (entry.isDirectory()) {
+        walk(path)
+        if (aborted) return
+        continue
+      }
+      if (path === SKILL_MARKER) continue
+      if (!entry.isFile()) {
+        aborted = true
+        return
+      }
+      fileCount += 1
+      if (fileCount > MAX_SKILL_FILES) {
+        aborted = true
+        return
+      }
+      const fullPath = join(dir, path)
+      const stat = lstatSync(fullPath)
+      if (!stat.isFile() || stat.size > MAX_SKILL_FILE_BYTES || totalBytes + stat.size > MAX_SKILL_BUNDLE_BYTES) {
+        aborted = true
+        return
+      }
+      totalBytes += stat.size
+      files[path] = readFileSync(fullPath, 'utf8')
     }
   }
   try { walk('') } catch { return undefined }
-  return files
+  return aborted ? undefined : files
 }
 
 function sameFiles(a: Record<string, string> | undefined, b: Record<string, string>): boolean {
@@ -791,16 +823,49 @@ function sameFiles(a: Record<string, string> | undefined, b: Record<string, stri
   return Object.keys(a).length === keys.length && keys.every(key => a[key] === b[key])
 }
 
+function resolveSkillFiles(skill: ManagedSkill, options: ReconcileOptions): Record<string, string> | undefined {
+  if (skill.files !== undefined) return skill.files
+  if (skill.bundle === undefined || options.skillBlobsDir === undefined) return undefined
+  if (!/^[0-9a-f]{64}$/.test(skill.bundle.sha256)) return undefined
+  const blobPath = join(options.skillBlobsDir, skill.bundle.sha256 + '.json')
+  try {
+    const info = lstatSync(blobPath)
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_SKILL_BUNDLE_BYTES + 2 * 1024 * 1024) {
+      return undefined
+    }
+    const raw = readFileSync(blobPath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    const checked = validateSkillFiles(parsed, '$.files')
+    if (!checked.ok) return undefined
+    const files = checked.value
+    const entries = Object.entries(files)
+    const totalBytes = entries.reduce((sum, [, content]) => sum + Buffer.byteLength(content, 'utf8'), 0)
+    if (entries.length !== skill.bundle.fileCount || totalBytes !== skill.bundle.totalBytes) return undefined
+    const digest = createHash('sha256').update(canonicalJson(files)).digest('hex')
+    if (digest !== skill.bundle.sha256) return undefined
+    return files
+  } catch {
+    return undefined
+  }
+}
+
 function reconcileSkills(dshHome: string, state: DesiredState | undefined, ledger: Ledger, result: ReconcileResult, options: ReconcileOptions): void {
   const root = join(dshHome, 'skills')
-  const desired = new Map((state?.skills ?? []).map(skill => [skill.name, skill.files]))
+  const desired = new Map((state?.skills ?? []).map(skill => [skill.name, skill]))
   for (const name of [...ledger.skills]) {
     if (desired.has(name)) continue
     const dir = join(root, name)
     if (readMarker(dir)) { rmSync(dir, { recursive: true, force: true }); result.changed = true }
     ledger.skills.splice(ledger.skills.indexOf(name), 1)
   }
-  for (const [name, files] of desired) {
+  for (const [name, skill] of desired) {
+    const files = resolveSkillFiles(skill, options)
+    if (files === undefined) {
+      result.problems.push(zh(options,
+        '公司 Skill「' + name + '」的资源包尚未就绪或校验失败，已暂跳过更新。',
+        'Company skill "' + name + '" bundle is missing or failed verification and was skipped.'))
+      continue
+    }
     const dir = join(root, name)
     if (existsSync(dir) && !readMarker(dir) && !ledger.skills.includes(name)) {
       result.problems.push(zh(options,
@@ -814,12 +879,25 @@ function reconcileSkills(dshHome: string, state: DesiredState | undefined, ledge
     // must never pick up a half-written skill.
     const staging = join(root, '.' + name + '.' + String(process.pid) + '.staging')
     rmSync(staging, { recursive: true, force: true })
+    const canonicalStaging = resolve(staging)
+    const stagingPrefix = canonicalStaging.endsWith(sep) ? canonicalStaging : canonicalStaging + sep
+    let unsafePath = false
     for (const [path, content] of Object.entries(files)) {
-      const target = join(staging, path)
+      const target = resolve(canonicalStaging, path)
+      const rel = relative(canonicalStaging, target)
+      if (!target.startsWith(stagingPrefix) || rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+        rmSync(staging, { recursive: true, force: true })
+        result.problems.push(zh(options,
+          '公司 Skill「' + name + '」包含不安全文件路径，已跳过安装。',
+          'Company skill "' + name + '" contains an unsafe file path and was skipped.'))
+        unsafePath = true
+        break
+      }
       mkdirSync(dirname(target), { recursive: true })
       const executable = process.platform !== 'win32' && (isScriptPath(path) || content.startsWith('#!'))
       writeFileSync(target, content, executable ? { mode: 0o755 } : undefined)
     }
+    if (unsafePath) continue
     writeFileSync(join(staging, SKILL_MARKER), 'dsmatrix managed skill; replaced on every sync\n')
     rmSync(dir, { recursive: true, force: true })
     renameSync(staging, dir)

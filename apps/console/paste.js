@@ -295,8 +295,12 @@ function parseEnvOrJson(text) {
  * Parse any common pasted provider setup (curl, .env, export, JSON, or plain URL + key).
  * Returns null if the text does not contain a recognizable provider configuration.
  */
+const MAX_PASTE_CHARS = 256 * 1024
+
 export function parsePastedConfig(text) {
-  const cleaned = cleanPaste(text)
+  const raw = String(text ?? '')
+  if (raw.length > MAX_PASTE_CHARS) return null
+  const cleaned = cleanPaste(raw)
   if (!cleaned) return null
   return parseCurl(cleaned) ?? parseEnvOrJson(cleaned)
 }

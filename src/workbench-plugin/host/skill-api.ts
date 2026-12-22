@@ -43,6 +43,47 @@ export interface EnterpriseSkillApi {
 }
 
 const REQUEST_TIMEOUT_MS = 20_000
+const JSON_META_MAX_BYTES = 2 * 1024 * 1024
+const ERROR_BODY_MAX_BYTES = 64 * 1024
+
+async function readTextCapped(response: Response, maxBytes: number, label: string): Promise<string> {
+  const declared = response.headers.get('content-length')
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > maxBytes) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new Error(`${label} exceeded maximum size of ${String(maxBytes)} bytes`)
+  }
+  if (response.body === null) {
+    const text = await response.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`${label} exceeded maximum size of ${String(maxBytes)} bytes`)
+    }
+    return text
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error(`${label} exceeded maximum size of ${String(maxBytes)} bytes`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return chunks.length === 0 ? '' : Buffer.concat(chunks, total).toString('utf8')
+}
+
+async function readJsonCapped<T>(response: Response, maxBytes: number, label: string): Promise<T> {
+  const text = await readTextCapped(response, maxBytes, label)
+  return JSON.parse(text) as T
+}
 
 function combineSignal(signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
@@ -51,7 +92,7 @@ function combineSignal(signal?: AbortSignal): AbortSignal {
 }
 
 async function parseError(response: Response): Promise<string> {
-  const payload = await response.json().catch(() => undefined) as { error?: unknown; message?: unknown } | undefined
+  const payload = await readJsonCapped<{ error?: unknown; message?: unknown }>(response, ERROR_BODY_MAX_BYTES, 'skill error').catch(() => undefined)
   const code = typeof payload?.error === 'string' && payload.error !== '' ? payload.error : `http_${String(response.status)}`
   const message = typeof payload?.message === 'string' && payload.message !== '' ? payload.message : ''
   return message !== '' && message !== code ? `${code}: ${message}` : code
@@ -91,17 +132,17 @@ export function createEnterpriseSkillApi(
   return {
     async listCompanySkills(signal) {
       const response = await request('GET', '/v1/skills', undefined, signal)
-      const data = await response.json() as { skills?: EnterpriseSkillSummary[] }
+      const data = await readJsonCapped<{ skills?: EnterpriseSkillSummary[] }>(response, JSON_META_MAX_BYTES, 'company skills')
       return Array.isArray(data?.skills) ? data.skills : []
     },
     async listMySubmissions(signal) {
       const response = await request('GET', '/v1/skills/submissions', undefined, signal)
-      const data = await response.json() as { submissions?: EnterpriseSkillSubmissionSummary[] }
+      const data = await readJsonCapped<{ submissions?: EnterpriseSkillSubmissionSummary[] }>(response, JSON_META_MAX_BYTES, 'skill submissions')
       return Array.isArray(data?.submissions) ? data.submissions : []
     },
     async submitSkill(input, signal) {
       const response = await request('POST', '/v1/skills/submissions', input, signal)
-      const data = await response.json() as { submission?: EnterpriseSkillSubmissionSummary }
+      const data = await readJsonCapped<{ submission?: EnterpriseSkillSubmissionSummary }>(response, JSON_META_MAX_BYTES, 'submit skill response')
       if (data?.submission === undefined) {
         throw new Error('invalid_response: server did not return the created submission')
       }

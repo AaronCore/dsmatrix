@@ -218,8 +218,21 @@ assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
 assert.equal(validateProfileSpec(arMerged).ok, true)
 console.log('✓ agentRuntime policy validation and profile merge rules verified')
 
-// Knowledge space validation & protocol v9
-assert.equal(PROTOCOL_VERSION, 9)
+// Knowledge space validation & protocol v10 content-addressed skill bundles
+assert.equal(PROTOCOL_VERSION, 10)
+const bundleDoc = validateDesiredState({
+  ...base,
+  skills: [{ name: 'bundled-skill', bundle: { sha256: 'a'.repeat(64), fileCount: 2, totalBytes: 128 } }],
+})
+assert.equal(bundleDoc.ok, true, 'protocol v10 skill.bundle must validate')
+assert.equal(validateDesiredState({
+  ...base,
+  skills: [{ name: 'both', files: { 'SKILL.md': '# hi' }, bundle: { sha256: 'a'.repeat(64), fileCount: 1, totalBytes: 4 } }],
+}).ok, false, 'skill must not set both files and bundle')
+assert.equal(validateDesiredState({
+  ...base,
+  skills: [{ name: 'bad-sha', bundle: { sha256: 'not-hex', fileCount: 1, totalBytes: 4 } }],
+}).ok, false, 'skill.bundle.sha256 must be 64-char hex')
 const kbDoc = validateDesiredState({
   ...base,
   knowledge: {

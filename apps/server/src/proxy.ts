@@ -128,15 +128,32 @@ export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: A
   return { person: found, deviceId: row.device_id }
 }
 
-export function installProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, auth?: Auth): void {
+export interface SharedGatewayBudget {
+  totalInFlight: number
+  totalBufferedBytes: number
+  readonly maxTotalConcurrent: number
+  readonly maxTotalBufferBytes: number
+}
+
+export function createSharedGatewayBudget(gateway: ServerConfig['gateway']): SharedGatewayBudget {
+  return {
+    totalInFlight: 0,
+    totalBufferedBytes: 0,
+    maxTotalConcurrent: gateway.maxTotalConcurrent ?? Math.max(64, gateway.maxConcurrent * 16),
+    maxTotalBufferBytes: gateway.maxTotalBufferBytes ?? 256 * 1024 * 1024,
+  }
+}
+
+export function installProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, auth?: Auth, sharedBudget?: SharedGatewayBudget): void {
   const gateway = config.gateway
   if (gateway.kind !== 'direct') return
 
   /** The person behind a device key; nobody when the key, the device or the person is no longer good. */
   const caller = (ctx: Context) => authenticateDeviceKey(store, ctx, auth)
 
-  /** Requests each person has in flight. */
+  /** Requests each person has in flight, plus shared process-wide concurrency and buffer budgets. */
   const inFlight = new Map<string, number>()
+  const budget = sharedBudget ?? createSharedGatewayBudget(gateway)
   /** Requests in a row whose record could not be written. */
   let unrecorded = 0
   const UNRECORDED_LIMIT = 3
@@ -199,10 +216,45 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         openAiError(ctx.res, 429, 'too_many_requests', 'You already have ' + String(running) + ' requests running through the organisation gateway; wait for one to finish', { 'retry-after': '5' })
         return
       }
+      if (budget.totalInFlight >= budget.maxTotalConcurrent) {
+        openAiError(ctx.res, 503, 'server_busy', 'The organisation gateway is at capacity; retry shortly', { 'retry-after': '2' })
+        return
+      }
+      const declaredLen = ctx.req.headers['content-length']
+      const reservedEstimate = typeof declaredLen === 'string' && /^\d+$/.test(declaredLen.trim())
+        ? Math.min(Number(declaredLen.trim()), 32_000_000)
+        : 0
+      if (budget.totalBufferedBytes + reservedEstimate > budget.maxTotalBufferBytes) {
+        openAiError(ctx.res, 503, 'server_busy', 'The organisation gateway request buffer budget is full; retry shortly', { 'retry-after': '2' })
+        return
+      }
       inFlight.set(found.id, running + 1)
+      budget.totalInFlight += 1
+      let reservedBytes = reservedEstimate
+      let receivedBytes = 0
+      budget.totalBufferedBytes += reservedBytes
+      const releaseBytes = (): void => {
+        if (reservedBytes === 0) return
+        budget.totalBufferedBytes = Math.max(0, budget.totalBufferedBytes - reservedBytes)
+        reservedBytes = 0
+      }
+      const adjustBytes = (actualBytes: number): boolean => {
+        const delta = actualBytes - reservedBytes
+        if (delta > 0 && budget.totalBufferedBytes + delta > budget.maxTotalBufferBytes) return false
+        budget.totalBufferedBytes = Math.max(0, budget.totalBufferedBytes + delta)
+        reservedBytes = actualBytes
+        return true
+      }
+      const reserveChunk = (chunkBytes: number): boolean => {
+        receivedBytes += chunkBytes
+        if (receivedBytes <= reservedBytes) return true
+        return adjustBytes(receivedBytes)
+      }
       try {
-        await forward(ctx, path, found, from.deviceId, startedAt)
+        await forward(ctx, path, found, from.deviceId, startedAt, reserveChunk, adjustBytes, releaseBytes)
       } finally {
+        releaseBytes()
+        budget.totalInFlight = Math.max(0, budget.totalInFlight - 1)
         const left = (inFlight.get(found.id) ?? 1) - 1
         if (left <= 0) inFlight.delete(found.id)
         else inFlight.set(found.id, left)
@@ -210,9 +262,39 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
     })
   }
 
-  async function forward(ctx: Context, path: string, found: User, deviceId: string, startedAt: number): Promise<void> {
+  class BufferBudgetExceededError extends Error {}
+
+  async function forward(
+    ctx: Context,
+    path: string,
+    found: User,
+    deviceId: string,
+    startedAt: number,
+    reserveChunk: (chunkBytes: number) => boolean,
+    adjustBytes: (actualBytes: number) => boolean,
+    releaseBytes: () => void,
+  ): Promise<void> {
     {
-      const text = await readText(ctx.req, 32_000_000)
+      let text: string | undefined
+      try {
+        text = await readText(ctx.req, 32_000_000, {
+          onChunk: (chunkBytes) => {
+            if (!reserveChunk(chunkBytes)) throw new BufferBudgetExceededError()
+          },
+        })
+      } catch (error) {
+        if (error instanceof BufferBudgetExceededError) {
+          openAiError(ctx.res, 503, 'server_busy', 'The organisation gateway request buffer budget is full; retry shortly', { 'retry-after': '2' })
+          return
+        }
+        throw error
+      }
+      const requestByteLength = Buffer.byteLength(text, 'utf8')
+      if (!adjustBytes(requestByteLength)) {
+        text = undefined
+        openAiError(ctx.res, 503, 'server_busy', 'The organisation gateway request buffer budget is full; retry shortly', { 'retry-after': '2' })
+        return
+      }
       let body: { model?: unknown; stream?: unknown; stream_options?: unknown }
       try { body = JSON.parse(text) as typeof body } catch { openAiError(ctx.res, 400, 'invalid_request_error', 'Request body is not JSON'); return }
       const asked = typeof body.model === 'string' ? body.model : ''
@@ -286,17 +368,24 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         return
       }
       // Force streamed chat to emit a final usage chunk regardless of client stream_options.
-      const outgoing: Record<string, unknown> = { ...body, model: entry?.upstreamModel ?? model }
-      let rewroteStreamOptions = false
-      if (path === 'chat/completions' && stream) {
-        const rawOptions = body.stream_options
-        const baseOptions = rawOptions !== null && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
-          ? (rawOptions as Record<string, unknown>)
-          : {}
-        outgoing['stream_options'] = { ...baseOptions, include_usage: true }
-        rewroteStreamOptions = true
+      const buildOutgoingBody = (): string => {
+        const outgoing: Record<string, unknown> = { ...body, model: entry?.upstreamModel ?? model }
+        let rewroteStreamOptions = false
+        if (path === 'chat/completions' && stream) {
+          const rawOptions = body.stream_options
+          const baseOptions = rawOptions !== null && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+            ? (rawOptions as Record<string, unknown>)
+            : {}
+          outgoing['stream_options'] = { ...baseOptions, include_usage: true }
+          rewroteStreamOptions = true
+        }
+        return entry?.upstreamModel === asked && fallbackFrom === null && !rewroteStreamOptions && text !== undefined
+          ? text
+          : JSON.stringify(outgoing)
       }
-      const forwarded = entry.upstreamModel === asked && fallbackFrom === null && !rewroteStreamOptions ? text : JSON.stringify(outgoing)
+      let forwarded: string | undefined = buildOutgoingBody()
+      text = undefined
+      body = {}
       const record = { ...base, model, fallbackFrom, upstreamId }
 
       if (ctx.res.destroyed || ctx.res.closed) return
@@ -308,13 +397,16 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let upstream: Response
       try {
         idle.arm()
+        const bodyToSend = forwarded
+        forwarded = undefined
         upstream = await fetchImpl(target.url + '/' + path, {
           method: 'POST',
           headers: { ...target.key !== undefined && { authorization: 'Bearer ' + target.key }, 'content-type': 'application/json', accept: String(ctx.req.headers.accept ?? '*/*') },
-          body: forwarded,
+          body: bodyToSend,
           signal: abort.signal,
         })
       } catch (error) {
+        releaseBytes()
         ctx.res.off('close', onClose)
         if (idle.hasTimedOut()) {
           idle.dispose()
@@ -329,6 +421,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         openAiError(ctx.res, 502, 'upstream_unreachable', 'The organisation model service is unreachable: ' + message)
         return
       } finally {
+        releaseBytes()
         idle.disarm()
       }
       const type = upstream.headers.get('content-type') ?? 'application/json'
@@ -472,7 +565,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           ? Math.max(1, Math.ceil(streamedTextBytes / 4))
           : Math.max(1, Math.ceil(streamedBytes / 16))
         tokens = {
-          input: Math.max(1, Math.ceil(Buffer.byteLength(text, 'utf8') / 4)),
+          input: Math.max(1, Math.ceil(requestByteLength / 4)),
           cacheRead: 0,
           output: estimatedOutput,
           reasoning: 0,

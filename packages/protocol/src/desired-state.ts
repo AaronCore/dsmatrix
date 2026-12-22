@@ -14,6 +14,7 @@
  * @module @dsmatrix/protocol/desired-state
  */
 
+import { MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_CHARS } from './skill-package.ts'
 import { logoToSafeImageUrl, validateSafeLogoSvg } from './svg-sanitize.ts'
 import {
   array, asResult, boolean, fail, httpUrl, integer, isoTimestamp, onlyKeys, optionalBoolean, optionalString, record,
@@ -74,11 +75,20 @@ export interface RequiredPlugin {
   policy?: PluginInstallPolicy
 }
 
+export interface ManagedSkillBundle {
+  /** Lowercase hex SHA-256 of canonicalJson(files). */
+  sha256: string
+  fileCount: number
+  totalBytes: number
+}
+
 export interface ManagedSkill {
   /** Directory name under `<DSH_HOME>/skills`. */
   name: string
-  /** Relative path → UTF-8 content. Must include `SKILL.md`. */
-  files: Record<string, string>
+  /** Relative path → UTF-8 content. Must include `SKILL.md`. Present for inline skills (protocol <= 9 and profiles). */
+  files?: Record<string, string>
+  /** Content-addressed bundle pointer (protocol >= 10 desired states). */
+  bundle?: ManagedSkillBundle
 }
 
 export const MCP_TRANSPORTS = ['stdio', 'streamable-http'] as const
@@ -244,6 +254,9 @@ const TOOL_NAME = /^[a-z][a-z0-9_]{0,127}$/
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const ID = /^[\w.-]{1,128}$/
 
+export const MAX_SKILL_BUNDLE_BYTES = 6_000_000
+const FORBIDDEN_SKILL_KEYS = new Set(['.dsmatrix-managed', '__proto__', 'constructor', 'prototype'])
+
 /** A relative, forward-slash path inside a skill directory. */
 function skillPath(value: string, path: string): string {
   if (value.startsWith('/') || value.includes('\\') || value.split('/').some(part => part === '' || part === '.' || part === '..')) {
@@ -251,6 +264,45 @@ function skillPath(value: string, path: string): string {
   }
   if (!/^[\w./ -]{1,200}$/.test(value)) fail(path, 'contains unsupported characters')
   return value
+}
+
+function parseSkillFilesObject(raw: unknown, at: string): Record<string, string> {
+  const files = record(raw, at)
+  const fileEntries = Object.entries(files)
+  if (fileEntries.length === 0) fail(at, 'must include SKILL.md')
+  if (fileEntries.length > MAX_SKILL_FILES) {
+    fail(at, 'has more than ' + String(MAX_SKILL_FILES) + ' files')
+  }
+  const out: Record<string, string> = {}
+  let totalChars = 0
+  let totalBytes = 0
+  const encoder = new TextEncoder()
+  for (const [file, content] of fileEntries) {
+    if (FORBIDDEN_SKILL_KEYS.has(file) || file.split('/').some(part => FORBIDDEN_SKILL_KEYS.has(part))) {
+      fail(at + '.' + file, 'uses a reserved file name')
+    }
+    skillPath(file, at + '.' + file)
+    if (typeof content !== 'string') fail(at + '.' + file, 'must be text')
+    const byteLen = content.length > MAX_SKILL_FILE_BYTES ? MAX_SKILL_FILE_BYTES + 1 : encoder.encode(content).byteLength
+    if (content.length > MAX_SKILL_FILE_BYTES || byteLen > MAX_SKILL_FILE_BYTES) {
+      fail(at + '.' + file, 'is larger than ' + String(MAX_SKILL_FILE_BYTES) + ' bytes')
+    }
+    totalChars += content.length
+    totalBytes += byteLen
+    out[file] = content
+  }
+  if (!Object.hasOwn(out, 'SKILL.md')) fail(at, 'must include SKILL.md')
+  if (totalChars > MAX_SKILL_TOTAL_CHARS) {
+    fail(at, 'has more than ' + String(MAX_SKILL_TOTAL_CHARS) + ' characters')
+  }
+  if (totalBytes > MAX_SKILL_BUNDLE_BYTES) {
+    fail(at, 'is larger than ' + String(MAX_SKILL_BUNDLE_BYTES) + ' bytes')
+  }
+  return out
+}
+
+export function validateSkillFiles(raw: unknown, pathPrefix = '$.files'): Result<Record<string, string>> {
+  return asResult(() => parseSkillFilesObject(raw, pathPrefix))
 }
 
 /** Install targets the client is willing to run: an exact npm version or a pinned Git/tarball URL. */
@@ -606,21 +658,25 @@ function parse(value: unknown): DesiredState {
     state.skills = array(doc['skills'], '$.skills', 200).map((item, index) => {
       const at = '$.skills[' + String(index) + ']'
       const skill = record(item, at)
-      onlyKeys(skill, at, ['name', 'files'])
+      onlyKeys(skill, at, ['name', 'files', 'bundle'])
       const name = string(skill['name'], at + '.name', { pattern: SKILL_NAME })
       if (names.has(name)) fail(at + '.name', 'is a duplicate')
       names.add(name)
-      const files = record(skill['files'], at + '.files')
-      const out: Record<string, string> = {}
-      let bytes = 0
-      for (const [file, content] of Object.entries(files)) {
-        skillPath(file, at + '.files.' + file)
-        if (typeof content !== 'string') fail(at + '.files.' + file, 'must be text')
-        bytes += content.length
-        out[file] = content
+      if (skill['files'] === undefined && skill['bundle'] === undefined) {
+        fail(at, 'must include files or bundle')
       }
-      if (!Object.hasOwn(out, 'SKILL.md')) fail(at + '.files', 'must include SKILL.md')
-      if (bytes > 2_000_000) fail(at + '.files', 'is larger than 2 MB')
+      if (skill['files'] !== undefined && skill['bundle'] !== undefined) {
+        fail(at, 'must not specify both files and bundle')
+      }
+      if (skill['bundle'] !== undefined) {
+        const bundle = record(skill['bundle'], at + '.bundle')
+        onlyKeys(bundle, at + '.bundle', ['sha256', 'fileCount', 'totalBytes'])
+        const sha256 = string(bundle['sha256'], at + '.bundle.sha256', { pattern: /^[0-9a-f]{64}$/ })
+        const fileCount = integer(bundle['fileCount'], at + '.bundle.fileCount', 1, MAX_SKILL_FILES)
+        const totalBytes = integer(bundle['totalBytes'], at + '.bundle.totalBytes', 0, MAX_SKILL_BUNDLE_BYTES)
+        return { name, bundle: { sha256, fileCount, totalBytes } }
+      }
+      const out = parseSkillFilesObject(skill['files'], at + '.files')
       return { name, files: out }
     })
   }

@@ -17,7 +17,44 @@
  * @module dsmatrix/enterprise/policy-plugin
  */
 
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, closeSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+
+const MAX_DENIAL_LOG_BYTES = 1 * 1024 * 1024
+const DENIAL_LOG_KEEP_BYTES = 256 * 1024
+
+function trimDenialLogIfNeeded(filePath: string): void {
+  let size = 0
+  try {
+    size = statSync(filePath).size
+  } catch {
+    return
+  }
+  if (size < MAX_DENIAL_LOG_BYTES) return
+  let fd: number | undefined
+  let tail: Buffer
+  try {
+    fd = openSync(filePath, 'r')
+    const length = Math.min(DENIAL_LOG_KEEP_BYTES, size)
+    const offset = Math.max(0, size - length)
+    tail = Buffer.allocUnsafe(length)
+    const bytesRead = readSync(fd, tail, 0, length, offset)
+    tail = tail.subarray(0, bytesRead)
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+  const firstNewline = tail.indexOf(0x0a)
+  const kept = firstNewline >= 0 && firstNewline + 1 < tail.length ? tail.subarray(firstNewline + 1) : tail
+  const tmp = `${filePath}.${String(process.pid)}.tmp`
+  try {
+    writeFileSync(tmp, kept, { mode: 0o600 })
+    renameSync(tmp, filePath)
+  } catch (err) {
+    try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw err
+  }
+}
 
 export interface PolicyConfig {
   enterprise?: unknown
@@ -441,7 +478,10 @@ export function applyEnterprisePolicy(ctx: PolicyContext, config: PolicyConfig |
     ? undefined
     : (tool: string): void => {
         // Names and times only: never the call's arguments.
-        try { appendFileSync(log, JSON.stringify({ at: new Date().toISOString(), tool }) + '\n', { mode: 0o600 }) } catch { /* the guard still refuses */ }
+        try {
+          trimDenialLogIfNeeded(log)
+          appendFileSync(log, JSON.stringify({ at: new Date().toISOString(), tool }) + '\n', { mode: 0o600 })
+        } catch { /* the guard still refuses */ }
       }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], child => {

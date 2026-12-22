@@ -797,7 +797,13 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   }
 }
 
+const MAX_EXTRACTED_FILES = 100_000
+const MAX_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024
+
 export function assertSafeArchiveEntries(entries: readonly string[]): void {
+  if (entries.length > MAX_EXTRACTED_FILES) {
+    throw new Error(`archive exceeds maximum entry count (${String(MAX_EXTRACTED_FILES)})`)
+  }
   for (const rawEntry of entries) {
     const entry = rawEntry.replace(/\r$/u, '')
     if (entry === '') continue
@@ -817,10 +823,16 @@ export function assertSafeArchiveEntries(entries: readonly string[]): void {
 export function assertSafeExtractedTree(rootDir: string): void {
   const canonicalRoot = realpathSync(rootDir)
   const stack: string[] = [canonicalRoot]
+  let entryCount = 0
+  let totalBytes = 0
   while (stack.length > 0) {
     const current = stack.pop()
     if (!current) continue
     for (const entry of readdirSync(current, { withFileTypes: true })) {
+      entryCount += 1
+      if (entryCount > MAX_EXTRACTED_FILES) {
+        throw new Error(`extracted runtime exceeds maximum entry count (${String(MAX_EXTRACTED_FILES)})`)
+      }
       const fullPath = join(current, entry.name)
       const st = lstatSync(fullPath)
       if (st.isSymbolicLink()) {
@@ -842,6 +854,11 @@ export function assertSafeExtractedTree(rootDir: string): void {
       }
       if (st.isDirectory()) {
         stack.push(fullPath)
+        continue
+      }
+      totalBytes += st.size
+      if (totalBytes > MAX_EXTRACTED_BYTES) {
+        throw new Error(`extracted runtime exceeds maximum total size (${String(MAX_EXTRACTED_BYTES)} bytes)`)
       }
     }
   }
@@ -858,10 +875,16 @@ export function isZipArchiveUrl(rawUrl: string): boolean {
 export async function assertSafeExtractedTreeAsync(rootDir: string): Promise<void> {
   const canonicalRoot = await realpath(rootDir)
   const stack: string[] = [canonicalRoot]
+  let fileCount = 0
+  let totalBytes = 0
   while (stack.length > 0) {
     const current = stack.pop()
     if (!current) continue
     for (const entry of await readdir(current, { withFileTypes: true })) {
+      fileCount += 1
+      if (fileCount > MAX_EXTRACTED_FILES) {
+        throw new Error(`extracted runtime exceeds maximum file count (${String(MAX_EXTRACTED_FILES)})`)
+      }
       const fullPath = join(current, entry.name)
       const st = await lstat(fullPath)
       if (st.isSymbolicLink()) {
@@ -883,6 +906,11 @@ export async function assertSafeExtractedTreeAsync(rootDir: string): Promise<voi
       }
       if (st.isDirectory()) {
         stack.push(fullPath)
+        continue
+      }
+      totalBytes += st.size
+      if (totalBytes > MAX_EXTRACTED_BYTES) {
+        throw new Error(`extracted runtime exceeds maximum total size (${String(MAX_EXTRACTED_BYTES)} bytes)`)
       }
     }
   }
@@ -936,7 +964,7 @@ export async function installEnterpriseCustomRuntime(options: {
       throw new Error(`custom agent runtime SHA-256 mismatch: expected ${options.sha256}, got ${actualSha}`)
     }
 
-    const execOpts = { encoding: 'utf8' as const, maxBuffer: 32 * 1024 * 1024, timeout: 300_000, windowsHide: true }
+    const execOpts = { encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024, timeout: 300_000, windowsHide: true }
     if (isZipArchiveUrl(options.url)) {
       const { stdout: listOut } = await execFileAsync(
         process.platform === 'win32' ? 'tar.exe' : 'unzip',

@@ -17,6 +17,29 @@ import type { Db } from './db.ts'
 
 const DAY_MS = 86_400_000
 const HOUR_MS = 3_600_000
+const REQUEST_SELECT_BATCH = 1_000
+const REQUEST_DELETE_CHUNK = 200
+
+async function deleteRequestsInBatches(db: Db, tenantId: string, table: 'gateway_requests' | 'mcp_requests', cutoff: number): Promise<number> {
+  let deleted = 0
+  for (;;) {
+    const rows = await db.all<{ id: string }>(
+      `SELECT id FROM ${table} WHERE tenant_id = $1 AND started_at < $2 LIMIT ${String(REQUEST_SELECT_BATCH)}`,
+      [tenantId, cutoff],
+    )
+    if (rows.length === 0) break
+    for (let i = 0; i < rows.length; i += REQUEST_DELETE_CHUNK) {
+      const slice = rows.slice(i, i + REQUEST_DELETE_CHUNK).map(row => row.id)
+      const placeholders = slice.map((_, idx) => '$' + String(idx + 2)).join(', ')
+      deleted += await db.run(
+        `DELETE FROM ${table} WHERE tenant_id = $1 AND id IN (${placeholders})`,
+        [tenantId, ...slice],
+      )
+    }
+    if (rows.length < REQUEST_SELECT_BATCH) break
+  }
+  return deleted
+}
 
 export interface RetentionConfig {
   /** Days of per-request gateway records; 0 keeps them. */
@@ -44,8 +67,8 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   let requests = 0
   if (config.requestDays > 0) {
     const cutoff = now - config.requestDays * DAY_MS
-    requests += await db.run('DELETE FROM gateway_requests WHERE tenant_id = $1 AND started_at < $2', [tenantId, cutoff])
-    requests += await db.run('DELETE FROM mcp_requests WHERE tenant_id = $1 AND started_at < $2', [tenantId, cutoff])
+    requests += await deleteRequestsInBatches(db, tenantId, 'gateway_requests', cutoff)
+    requests += await deleteRequestsInBatches(db, tenantId, 'mcp_requests', cutoff)
   }
 
   let audit = 0

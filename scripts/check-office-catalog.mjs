@@ -120,10 +120,15 @@ try {
 
   const previewResponse = await fetch(base + '/admin/api/users/' + alice.id + '/desired-state', { headers: { cookie, 'accept-encoding': 'gzip' } })
   assert.equal(previewResponse.status, 200)
-  assert.equal(previewResponse.headers.get('content-encoding'), 'gzip', 'large desired-state payloads use gzip when accepted')
-  const preview = await previewResponse.json()
-  assert.equal(preview.skills.some(skill => skill.name === 'docx'), true, 'compressed JSON is decoded transparently')
-  console.log('✓ large desired-state payloads are gzip compressed and transparently decoded')
+  const previewText = await previewResponse.text()
+  assert.ok(previewText.length < 4096, 'protocol 10 desired-state preview stays compact via skill bundles')
+  const preview = JSON.parse(previewText)
+  assert.equal(preview.skills.some(skill => skill.name === 'docx' && skill.bundle?.sha256 && skill.files === undefined), true, 'desired-state preview carries bundle pointers')
+  const presetGzipRes = await fetch(base + '/admin/api/preset-skills', { headers: { cookie, 'accept-encoding': 'gzip' } })
+  assert.equal(presetGzipRes.status, 200)
+  assert.equal(presetGzipRes.headers.get('content-encoding'), 'gzip', 'large payloads use gzip when accepted')
+  assert.ok((await presetGzipRes.json()).skills.length > 0, 'compressed JSON is decoded transparently')
+  console.log('✓ protocol 10 desired-state stays compact and large payloads are gzip compressed')
 
   const bob = (await admin('POST', '/admin/api/users', { name: 'Bob', email: 'bob@acme.example' })).body
   const bobPerson = (await app.store.users()).find(user => user.id === bob.id)

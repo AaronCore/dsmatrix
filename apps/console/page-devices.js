@@ -38,23 +38,72 @@ function runtimeIntegrityLabel(ar) {
 }
 
 export async function render(ctx) {
-  const [devices, users] = await Promise.all([api('GET', '/admin/api/devices'), api('GET', '/admin/api/users').catch(() => [])])
-  const userName = new Map(users.map(user => [user.id, user.name]))
+  const PAGE_SIZE = 100
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const revision = ctx.me.organization.revision
   const filters = { text: '', state: ctx.query.get('state') ?? '', user: ctx.query.get('user') ?? '' }
+  let offset = 0
+  let total = 0
+  let items = []
+  let rolloutSummary = null
+  let resolvedUserName = ''
+  let loading = false
+  let loadController
+  let searchTimer = null
+  if (ctx.signal) {
+    ctx.signal.addEventListener('abort', () => {
+      if (searchTimer !== null) clearTimeout(searchTimer)
+      loadController?.abort()
+    }, { once: true })
+  }
   const tableHost = h('div')
+  const pagerHost = h('div', { class: 'toolbar hidden' })
   const result = h('span', { class: 'result' })
   const userFilterHost = h('span')
+  const rolloutHost = h('div')
+
+  const buildParams = (targetOffset) => {
+    const params = new URLSearchParams({
+      paged: '1',
+      limit: String(PAGE_SIZE),
+      offset: String(targetOffset),
+      includeSummary: '1',
+    })
+    if (filters.state !== '') {
+      params.set('state', filters.state)
+    } else {
+      params.set('status', 'active')
+    }
+    if (filters.user !== '') params.set('userId', filters.user)
+    if (filters.text.trim() !== '') params.set('q', filters.text.trim())
+    return params
+  }
+
+  const resolveFilterUserName = async () => {
+    if (filters.user === '') { resolvedUserName = ''; return }
+    const hit = items.find(d => d.user_id === filters.user)?.user_name
+    if (hit) { resolvedUserName = hit; return }
+    try {
+      const lookup = await api('GET', '/admin/api/directory/lookup?userIds=' + encodeURIComponent(filters.user), undefined, reqOpts)
+      if (!ctx.signal?.aborted) {
+        resolvedUserName = lookup?.users?.[filters.user] ?? filters.user
+      }
+    } catch {
+      resolvedUserName = filters.user
+    }
+  }
+
   const draw = () => {
-    const text = filters.text.trim().toLowerCase()
-    const rows = devices.filter(device =>
-      (filters.state === '' ? device.status === 'active' : deviceState(device) === filters.state)
-      && (filters.user === '' || device.user_id === filters.user)
-      && (text === '' || (device.hostname ?? '').toLowerCase().includes(text) || (device.user_name ?? '').toLowerCase().includes(text)))
-    result.textContent = tf('{n} 台', { n: rows.length })
-    const filteredPerson = filters.user ? (userName.get(filters.user) ?? devices.find(d => d.user_id === filters.user)?.user_name ?? filters.user) : ''
+    result.textContent = tf('{n} 台', { n: total })
+    const filteredPerson = filters.user ? (items.find(d => d.user_id === filters.user)?.user_name ?? (resolvedUserName || filters.user)) : ''
     userFilterHost.replaceChildren(...(filters.user
-      ? [button(tf('成员：{name}', { name: filteredPerson }), { kind: 'small', iconName: 'x', onclick: () => { filters.user = ''; draw() } })]
+      ? [button(tf('成员：{name}', { name: filteredPerson }), { kind: 'small', iconName: 'x', onclick: () => { filters.user = ''; resolvedUserName = ''; void loadPage(0) } })]
+      : []))
+    const summaryTotal = rolloutSummary
+      ? (rolloutSummary.current + rolloutSummary.pending + rolloutSummary.attention + rolloutSummary.offline + rolloutSummary.personal)
+      : 0
+    rolloutHost.replaceChildren(...(rolloutSummary && summaryTotal > 0 && offset === 0 && filters.text === '' && filters.user === ''
+      ? [h('section', { class: 'panel' }, rolloutPanel(rolloutSummary, revision, { compact: true }))]
       : []))
     tableHost.replaceChildren(table([
       { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, (OS[device.platform] ?? device.platform) + ' ' + device.arch)) },
@@ -70,16 +119,81 @@ export async function render(ctx) {
       { label: t('Agent 运行时'), cell: device => runtimeSummaryBadge(device.agent_runtime) },
       { label: t('最后在线'), cell: device => timeCell(device.last_seen_at) },
       { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
-    ], rows, {
+    ], items, {
       onRow: device => deviceDrawer(ctx, device, revision),
       emptyState: empty({
-        iconName: 'device', title: devices.length === 0 ? t('暂无已接入设备') : t('没有符合条件的设备'),
-        text: devices.length === 0 ? t('员工在客户端登录企业账号后，设备将自动显示在此') : t('尝试调整筛选条件'),
-        action: devices.length === 0 ? h('a', { class: 'btn primary', href: '#/distribution' }, t('配置员工接入')) : null,
+        iconName: 'device', title: total === 0 && filters.text === '' && filters.state === '' && filters.user === '' ? t('暂无已接入设备') : t('没有符合条件的设备'),
+        text: total === 0 && filters.text === '' && filters.state === '' && filters.user === '' ? t('员工在客户端登录企业账号后，设备将自动显示在此') : t('尝试调整筛选条件'),
+        action: total === 0 && filters.text === '' && filters.state === '' && filters.user === '' ? h('a', { class: 'btn primary', href: '#/distribution' }, t('配置员工接入')) : null,
       }),
     }))
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+    const currentPage = Math.min(Math.floor(offset / PAGE_SIZE), totalPages - 1)
+    if (totalPages > 1) {
+      pagerHost.replaceChildren(
+        h('span', { class: 'muted' }, tf('第 {page} / {total} 页（共 {n} 台）', { page: currentPage + 1, total: totalPages, n: total })),
+        h('span', { class: 'spacer' }),
+        button(t('上一页'), { kind: 'small', disabled: loading || offset <= 0, onclick: () => { void loadPage(Math.max(0, offset - PAGE_SIZE)) } }),
+        button(t('下一页'), { kind: 'small', disabled: loading || offset + items.length >= total, onclick: () => { void loadPage(offset + PAGE_SIZE) } }),
+      )
+      pagerHost.classList.remove('hidden')
+    } else {
+      pagerHost.replaceChildren()
+      pagerHost.classList.add('hidden')
+    }
   }
-  const active = devices.filter(device => device.status === 'active')
+
+  const applyResponse = (res, targetOffset) => {
+    if (Array.isArray(res)) {
+      items = res
+      total = res.length
+      offset = 0
+      rolloutSummary = null
+      return
+    }
+    items = res.items ?? []
+    total = Number(res.total ?? items.length)
+    offset = targetOffset
+    if (res.rolloutSummary) rolloutSummary = res.rolloutSummary
+  }
+
+  const loadPage = async (targetOffset = offset, allowClampRetry = true) => {
+    if (ctx.signal?.aborted) return
+    loadController?.abort()
+    const controller = new AbortController()
+    loadController = controller
+    loading = true
+    draw()
+    try {
+      const res = await api('GET', '/admin/api/devices?' + buildParams(targetOffset).toString(), undefined, { signal: controller.signal })
+      if (controller.signal.aborted || ctx.signal?.aborted) return
+      const nextTotal = Array.isArray(res) ? res.length : Number(res.total ?? 0)
+      if (allowClampRetry && nextTotal > 0 && targetOffset >= nextTotal) {
+        const clampedOffset = Math.floor((nextTotal - 1) / PAGE_SIZE) * PAGE_SIZE
+        await loadPage(clampedOffset, false)
+        return
+      }
+      applyResponse(res, targetOffset)
+      if (filters.user !== '' && !items.some(d => d.user_id === filters.user)) {
+        await resolveFilterUserName()
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted || ctx.signal?.aborted || err?.status === 401) return
+      toast(err?.message || t('加载失败'), 'bad')
+    } finally {
+      if (loadController === controller) {
+        loading = false
+        if (!ctx.signal?.aborted) draw()
+      }
+    }
+  }
+
+  const initialRes = await api('GET', '/admin/api/devices?' + buildParams(0).toString(), undefined, reqOpts)
+  applyResponse(initialRes, 0)
+  if (filters.user !== '' && !items.some(d => d.user_id === filters.user)) {
+    await resolveFilterUserName()
+  }
+
   ctx.render([{ label: t('设备与接入') }], [
     pageHead({
       title: t('设备与接入'),
@@ -89,16 +203,24 @@ export async function render(ctx) {
       { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
       { id: 'updates', label: t('客户端更新'), href: '#/updates' },
     ], 'devices'),
-    active.length > 0 && h('section', { class: 'panel' }, rolloutPanel(active, revision, { compact: true })),
+    rolloutHost,
     panel({
       flush: true,
       body: [
         h('div', { class: 'toolbar' },
-          searchBox(t('按设备名或成员搜索'), value => { filters.text = value; draw() }),
-          select([['', t('全部在用设备')], ...Object.entries(DEVICE_STATE).map(([key, state]) => [key, state.label])], filters.state, value => { filters.state = value; draw() }, t('同步状态')),
+          searchBox(t('按设备名或成员搜索'), value => {
+            filters.text = value
+            if (searchTimer !== null) clearTimeout(searchTimer)
+            searchTimer = setTimeout(() => { searchTimer = null; void loadPage(0) }, 200)
+          }),
+          select([['', t('全部在用设备')], ...Object.entries(DEVICE_STATE).map(([key, state]) => [key, state.label])], filters.state, value => {
+            filters.state = value
+            void loadPage(0)
+          }, t('同步状态')),
           userFilterHost,
           h('span', { class: 'spacer' }), result),
         tableHost,
+        pagerHost,
       ],
     }),
   ].filter(Boolean))

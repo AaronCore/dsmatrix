@@ -16,13 +16,14 @@
  * @module dsmatrix/enterprise/controller
  */
 
-import type { X509Certificate } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes, type X509Certificate } from 'node:crypto'
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { API, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, normalizeKeyFingerprint, parseAndValidateCaPem, usableOffline, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, usableOffline, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
 import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
+import { readJsonCapped } from './bounded-fetch.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
 import {
@@ -70,7 +71,7 @@ export type Readiness =
   | { kind: 'sign-in'; organization: string; server: string; personalAllowed: boolean; reason?: string; reasonKind?: 'retired' | 'sign-in-required' }
   | { kind: 'blocked'; title: string; reason: string; personalAllowed?: boolean }
 
-interface CachedState { receivedAt: number; source: 'file' | 'server'; state: DesiredState }
+interface CachedState { receivedAt: number; source: 'file' | 'server'; state: DesiredState; contentHash?: string }
 
 type SyncOutcome = 'unavailable' | 'failed' | 'unchanged' | 'applied' | 'partial'
 
@@ -93,6 +94,7 @@ export interface EnterpriseOptions {
   agentRuntimeReport?(): DeviceAgentRuntimeReport | undefined
   /** Override poll / offline-retry intervals in tests. */
   pollIntervalMs?: number
+  watchMinIntervalMs?: number
   offlineRetryBaseMs?: number
   offlineRetryMaxMs?: number
   pluginRetryBaseMs?: number
@@ -631,6 +633,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
+  function stateContentHash(state: DesiredState): string {
+    return createHash('sha256').update(canonicalJson({ ...state, issuedAt: '' })).digest('hex')
+  }
+
   function readCache(): CachedState | undefined {
     const stamp = stateFileStamp()
     if (stamp === undefined) {
@@ -644,7 +650,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       const cached = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<CachedState>
       const state = validateDesiredState(cached.state)
       if (!state.ok || typeof cached.receivedAt !== 'number' || (cached.source !== 'file' && cached.source !== 'server')) return undefined
-      const value: CachedState = { receivedAt: cached.receivedAt, source: cached.source, state: state.value }
+      const value: CachedState = {
+        receivedAt: cached.receivedAt,
+        source: cached.source,
+        state: state.value,
+        ...(typeof cached.contentHash === 'string' ? { contentHash: cached.contentHash } : {}),
+      }
       cacheMemo = { stamp, value }
       return value
     } catch {
@@ -652,15 +663,15 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
-  function writeCache(state: DesiredState, from: 'file' | 'server'): void {
+  function writeCache(state: DesiredState, from: 'file' | 'server', contentHash: string): void {
     mkdirSync(root, { recursive: true, mode: 0o700 })
     const temporary = statePath + '.' + String(process.pid) + '.tmp'
     const receivedAt = Date.now()
     // The document can carry credentials; the cache is private to this user.
-    writeFileSync(temporary, JSON.stringify({ receivedAt, source: from, state } satisfies CachedState) + '\n', { mode: 0o600 })
+    writeFileSync(temporary, JSON.stringify({ receivedAt, source: from, state, contentHash } satisfies CachedState) + '\n', { mode: 0o600 })
     renameSync(temporary, statePath)
     const stamp = stateFileStamp()
-    cacheMemo = stamp !== undefined ? { stamp, value: { receivedAt, source: from, state } } : undefined
+    cacheMemo = stamp !== undefined ? { stamp, value: { receivedAt, source: from, state, contentHash } } : undefined
   }
 
   /**
@@ -675,9 +686,18 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       options.log('[enterprise] ignored revision ' + String(state.revision) + ' older than ' + String(cached.state.revision))
       return 'ignored'
     }
-    const stripIssuedAt = (doc: DesiredState): string => JSON.stringify({ ...doc, issuedAt: '' })
-    const changed = cached === undefined || stripIssuedAt(cached.state) !== stripIssuedAt(state)
-    writeCache(state, from)
+    const incomingHash = stateContentHash(state)
+    const cachedHash = cached === undefined
+      ? undefined
+      : (cached.contentHash ?? stateContentHash(cached.state))
+    if (cached !== undefined && cached.contentHash === undefined) {
+      cached.contentHash = cachedHash
+    }
+    const changed = cached === undefined || cachedHash !== incomingHash
+    const now = Date.now()
+    if (changed || cached === undefined || cached.source !== from || now - cached.receivedAt >= 5 * 60_000) {
+      writeCache(state, from, incomingHash)
+    }
     if (state.allowPersonal === false) rmSync(personalChoicePath, { force: true })
     return changed ? 'accepted' : 'unchanged'
   }
@@ -724,6 +744,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
       removeManagedConfiguration({ dshHome: dshHome(), lockedOverlayPath: lockedOverlayFile })
       rmSync(statePath, { force: true })
+      rmSync(skillBlobsDir, { recursive: true, force: true })
       cacheMemo = undefined
       rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
       if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
@@ -790,7 +811,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         await response.body?.cancel().catch(() => undefined)
         return
       }
-      const body = await response.json().catch(() => undefined)
+      const body = await readJsonCapped(response, 512 * 1024, '/v1/tls-ca').catch(() => undefined)
       const verified = verifyEnterpriseTlsCaBundle(body, {
         expectedServerOrigin: serverOrigin,
         pinnedKeys: keys,
@@ -888,6 +909,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           return { kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason }
         }
         accept(state, 'server')
+        await ensureSkillBundles(state)
         clearRetiredNotice()
         await syncEnterpriseTlsCa(source.enrollment.server, source.enrollment.keys)
         return { kind: 'ready' }
@@ -979,14 +1001,127 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     })
   }
 
+  const skillBlobsDir = join(root, 'skill-blobs')
+
   function applyLocalFiles(state: DesiredState) {
     return applyDesiredState(state, {
       dshHome: dshHome(),
       lockedOverlayPath: lockedOverlayFile,
+      skillBlobsDir,
       policyPluginAvailable: options.policyPluginAvailable(),
       ...source.kind === 'server' && { serverUrl: source.enrollment.server },
       chinese: options.chinese,
     })
+  }
+
+  const inFlightSkillBundles = new Map<string, Promise<void>>()
+  const verifiedSkillBlobs = new Map<string, { ino: bigint; size: bigint; mtimeNs: bigint }>()
+  const MAX_SKILL_BLOB_FILE_BYTES = BigInt(MAX_SKILL_BUNDLE_BYTES + 2 * 1024 * 1024)
+
+  async function ensureSkillBundles(state: DesiredState): Promise<void> {
+    const needed = [...new Set(
+      (state.skills ?? [])
+        .map(skill => skill.bundle?.sha256)
+        .filter((sha): sha is string => typeof sha === 'string' && /^[0-9a-f]{64}$/.test(sha)),
+    )]
+    const neededSet = new Set(needed)
+    const pruneUnusedBlobs = (): void => {
+      for (const sha of verifiedSkillBlobs.keys()) {
+        if (!neededSet.has(sha)) verifiedSkillBlobs.delete(sha)
+      }
+      if (!existsSync(skillBlobsDir)) return
+      try {
+        const keep = new Set(needed.map(sha => sha + '.json'))
+        for (const entry of readdirSync(skillBlobsDir)) {
+          if (entry.endsWith('.json') && !keep.has(entry)) {
+            rmSync(join(skillBlobsDir, entry), { force: true })
+          }
+        }
+      } catch { /* best-effort prune */ }
+    }
+    if (needed.length === 0) {
+      pruneUnusedBlobs()
+      return
+    }
+    const current = serverSession()
+    if (current === undefined || !current.isSignedIn()) return
+    mkdirSync(skillBlobsDir, { recursive: true, mode: 0o700 })
+    const missing: string[] = []
+    for (const sha of needed) {
+      const target = join(skillBlobsDir, sha + '.json')
+      let info: { isSymbolicLink(): boolean; isFile(): boolean; ino: bigint; size: bigint; mtimeNs: bigint }
+      try {
+        info = lstatSync(target, { bigint: true })
+      } catch {
+        verifiedSkillBlobs.delete(sha)
+        missing.push(sha)
+        continue
+      }
+      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_SKILL_BLOB_FILE_BYTES) {
+        verifiedSkillBlobs.delete(sha)
+        missing.push(sha)
+        continue
+      }
+      const cached = verifiedSkillBlobs.get(sha)
+      if (cached !== undefined && cached.ino === info.ino && cached.size === info.size && cached.mtimeNs === info.mtimeNs) {
+        continue
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(target, 'utf8')) as unknown
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+          || createHash('sha256').update(canonicalJson(parsed)).digest('hex') !== sha) {
+          verifiedSkillBlobs.delete(sha)
+          missing.push(sha)
+        } else {
+          verifiedSkillBlobs.set(sha, { ino: info.ino, size: info.size, mtimeNs: info.mtimeNs })
+        }
+      } catch {
+        verifiedSkillBlobs.delete(sha)
+        missing.push(sha)
+      }
+    }
+    const fetchOneBundle = (sha: string): Promise<void> => {
+      const existing = inFlightSkillBundles.get(sha)
+      if (existing !== undefined) return existing
+      const task = (async () => {
+        const files = await current.fetchSkillBundle(sha)
+        const target = join(skillBlobsDir, sha + '.json')
+        const tmp = `${target}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
+        try {
+          writeFileSync(tmp, JSON.stringify(files), { mode: 0o600 })
+          renameSync(tmp, target)
+          try {
+            const info = lstatSync(target, { bigint: true })
+            if (!info.isSymbolicLink() && info.isFile()) {
+              verifiedSkillBlobs.set(sha, { ino: info.ino, size: info.size, mtimeNs: info.mtimeNs })
+            }
+          } catch {
+            verifiedSkillBlobs.delete(sha)
+          }
+        } catch (err) {
+          rmSync(tmp, { force: true })
+          throw err
+        }
+      })().finally(() => {
+        inFlightSkillBundles.delete(sha)
+      })
+      inFlightSkillBundles.set(sha, task)
+      return task
+    }
+    const CONCURRENCY = Math.min(3, missing.length)
+    let cursor = 0
+    await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+      while (cursor < missing.length) {
+        const sha = missing[cursor++]
+        if (sha === undefined) break
+        try {
+          await fetchOneBundle(sha)
+        } catch (error) {
+          options.log('[enterprise] failed to fetch skill bundle ' + sha.slice(0, 12) + ': ' + (error instanceof Error ? error.message : String(error)))
+        }
+      }
+    }))
+    pruneUnusedBlobs()
   }
 
   async function resolveHostedPluginRegistries(state: DesiredState): Promise<ReadonlyMap<string, string>> {
@@ -1135,21 +1270,51 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    * for the next one; a failed upload puts the batch back. File mode has no
    * server: only the newest records are kept, for the diagnostics bundle.
    */
+  function readTailUtf8(filePath: string, maxBytes = 512 * 1024): string {
+    let fd: number | undefined
+    try {
+      fd = openSync(filePath, 'r')
+      const size = fstatSync(fd).size
+      if (size <= 0) return ''
+      const length = Math.min(size, maxBytes)
+      const offset = size - length
+      const buf = Buffer.allocUnsafe(length)
+      const read = readSync(fd, buf, 0, length, offset)
+      const slice = buf.subarray(0, read)
+      if (offset > 0) {
+        const nl = slice.indexOf(0x0a)
+        if (nl >= 0 && nl + 1 < slice.length) return slice.subarray(nl + 1).toString('utf8')
+        return ''
+      }
+      return slice.toString('utf8')
+    } catch {
+      return ''
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
+    }
+  }
+
   async function uploadDenials(): Promise<void> {
     const file = join(dshHome(), DENIAL_LOG_FILE)
     if (!existsSync(file)) return
     const current = serverSession()
     if (current === undefined) {
       try {
-        const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean)
-        if (lines.length > 500) writeFileSync(file, lines.slice(-200).join('\n') + '\n', { mode: 0o600 })
+        const lines = readTailUtf8(file).split('\n').filter(Boolean)
+        if (lines.length > 500) {
+          const tmp = file + '.' + String(process.pid) + '.tmp'
+          writeFileSync(tmp, lines.slice(-200).join('\n') + '\n', { mode: 0o600 })
+          renameSync(tmp, file)
+        }
       } catch { /* diagnostics only */ }
       return
     }
     if (!current.isSignedIn()) return
     const sending = file + '.sending'
     try { renameSync(file, sending) } catch { return }
-    const lines = readFileSync(sending, 'utf8').split('\n').filter(Boolean)
+    const lines = readTailUtf8(sending).split('\n').filter(Boolean)
     const events: AuditEventInput[] = []
     for (const line of lines.slice(-500)) {
       try {
@@ -1162,7 +1327,15 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       rmSync(sending, { force: true })
     } catch (error) {
       options.log('[enterprise] denial upload failed: ' + (error instanceof Error ? error.message : String(error)))
-      try { appendFileSync(file, readFileSync(sending, 'utf8'), { mode: 0o600 }); rmSync(sending, { force: true }) } catch { /* next time */ }
+      try {
+        const prevLines = readTailUtf8(sending).split('\n').filter(Boolean)
+        const freshLines = existsSync(file) ? readTailUtf8(file).split('\n').filter(Boolean) : []
+        const merged = [...prevLines, ...freshLines].slice(-500)
+        const tmp = file + '.' + String(process.pid) + '.tmp'
+        writeFileSync(tmp, merged.length > 0 ? merged.join('\n') + '\n' : '', { mode: 0o600 })
+        renameSync(tmp, file)
+        rmSync(sending, { force: true })
+      } catch { /* next time */ }
     }
   }
 
@@ -1271,6 +1444,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           await syncEnterpriseTlsCa(enrollment.server, enrollment.keys)
         }
         if (outcome === 'ignored') return 'unchanged'
+        await ensureSkillBundles(state)
         const changed = outcome === 'accepted'
         if (changed || (lastApplication !== undefined && lastApplication.revision < state.revision)) {
           resetPluginRetryBudget()
@@ -1370,6 +1544,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    */
   async function watchLoop(tick: () => Promise<SyncOutcome>, onTerminalError: (error: SessionError) => Promise<void>): Promise<void> {
     let failures = 0
+    let fastReturns = 0
+    const minIntervalMs = options.watchMinIntervalMs ?? 1_000
     while (!stopped) {
       const current = serverSession()
       const revision = readCache()?.state.revision
@@ -1378,10 +1554,22 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         continue
       }
       const wasOffline = offlineReason !== undefined
+      const startedAt = Date.now()
       watchAbort = new AbortController()
+      const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => {
+        if (signal.aborted || ms <= 0) return Promise.resolve()
+        return new Promise((resolve) => {
+          const onAbort = (): void => { clearTimeout(timer); resolve() }
+          const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+          timer.unref()
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+      }
       try {
         const answer = await current.watch(revision, watchAbort.signal)
         if (stopped) return
+        const elapsedMs = Date.now() - startedAt
+        let appliedUpdate = false
         if (wasOffline || answer.changed) {
           const outcome = await tick()
           if (stopped) return
@@ -1390,10 +1578,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
             const base = options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS
             const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
             const delay = Math.min(max, base * 2 ** Math.min(failures - 1, 3))
-            await new Promise(resolve => setTimeout(resolve, delay).unref())
+            await abortableSleep(delay, watchAbort.signal)
             continue
           }
           failures = 0
+          appliedUpdate = answer.changed && outcome === 'applied'
         } else {
           failures = 0
           // Either answer means the server was reached and the document is current.
@@ -1401,21 +1590,39 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           lastCheckedAt = Date.now()
           await uploadDenials()
         }
+        if (minIntervalMs > 0) {
+          let waitMs = minIntervalMs
+          if (appliedUpdate) {
+            fastReturns = 0
+          } else if (elapsedMs < minIntervalMs) {
+            fastReturns += 1
+            const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
+            const backoff = Math.min(max, minIntervalMs * 2 ** Math.min(fastReturns - 1, 5))
+            waitMs = backoff + Math.floor(Math.random() * Math.min(500, Math.ceil(backoff * 0.25)))
+          } else {
+            fastReturns = 0
+          }
+          await abortableSleep(waitMs, watchAbort.signal)
+        }
       } catch (error) {
         if (stopped || (error instanceof SessionError && error.kind === 'cancelled')) return
         failures += 1
+        fastReturns = 0
         if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
           await onTerminalError(error)
           return
         }
-        const unsupportedWatch = error instanceof SessionError && /HTTP 404\b/.test(error.message)
-        if (!unsupportedWatch) wentOffline(error)
+        const unsupportedWatch = error instanceof SessionError && (error.httpStatus === 404 || /HTTP 404\b/.test(error.message))
+        const serverBusy = error instanceof SessionError && error.httpStatus === 503 && error.retryAfterMs !== undefined
+        if (!unsupportedWatch && !serverBusy) wentOffline(error)
         const base = options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS
         const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
-        const delay = unsupportedWatch
-          ? Math.min(300_000, 15_000 * 2 ** Math.min(failures, 4))
-          : Math.min(max, base * 2 ** Math.min(failures - 1, 3))
-        await new Promise(resolve => setTimeout(resolve, delay).unref())
+        const delay = serverBusy
+          ? (error.retryAfterMs ?? base) + Math.floor(Math.random() * Math.min(2_000, Math.max(250, Math.ceil((error.retryAfterMs ?? base) * 0.25))))
+          : unsupportedWatch
+            ? Math.min(300_000, 15_000 * 2 ** Math.min(failures, 4))
+            : Math.min(max, base * 2 ** Math.min(failures - 1, 3))
+        await abortableSleep(delay, watchAbort.signal)
       } finally {
         watchAbort = undefined
       }
@@ -2326,7 +2533,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   return {
     get source() { return source },
-    reloadManagedSource, active, dshHome, needsStartupSecrets, lockedOverlayPath: () => lockedOverlayFile, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
+    reloadManagedSource, active, dshHome, needsStartupSecrets, lockedOverlayPath: () => lockedOverlayFile, skillBlobsDir: () => skillBlobsDir, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,

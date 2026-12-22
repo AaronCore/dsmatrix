@@ -526,7 +526,7 @@ export function createMetering(
   async function writeRecordBatch(batch: readonly PendingGatewayRecord[]): Promise<void> {
     const params: Param[] = []
     const valuesSql: string[] = []
-    const dailyTotals = new Map<string, { userId: string; day: string; requests: number; promptTokens: number; completionTokens: number }>()
+    const dailyTotals = new Map<string, { userId: string; day: string; requests: number; promptTokens: number; completionTokens: number; costMicros: number }>()
     for (const item of batch) {
       const entry = item.entry
       const offset = params.length
@@ -545,6 +545,7 @@ export function createMetering(
       )
       if (item.daily !== undefined) {
         const key = item.daily.userId + '|' + item.day
+        const costMicros = entry.costMicros ?? 0
         const existing = dailyTotals.get(key)
         if (existing === undefined) {
           dailyTotals.set(key, {
@@ -553,11 +554,13 @@ export function createMetering(
             requests: 1,
             promptTokens: item.daily.promptTokens,
             completionTokens: item.daily.completionTokens,
+            costMicros,
           })
         } else {
           existing.requests += 1
           existing.promptTokens += item.daily.promptTokens
           existing.completionTokens += item.daily.completionTokens
+          existing.costMicros += costMicros
         }
       }
     }
@@ -574,13 +577,14 @@ export function createMetering(
       await tx.run(insertSql, params)
       for (const agg of sortedDaily) {
         await tx.run(
-          `INSERT INTO gateway_usage (tenant_id, user_id, day, requests, prompt_tokens, completion_tokens)
-           VALUES ($1, $2, $3, $4, $5, $6)
+          `INSERT INTO gateway_usage (tenant_id, user_id, day, requests, prompt_tokens, completion_tokens, cost_micros)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
            ON CONFLICT (tenant_id, user_id, day) DO UPDATE SET
              requests = gateway_usage.requests + EXCLUDED.requests,
              prompt_tokens = gateway_usage.prompt_tokens + EXCLUDED.prompt_tokens,
-             completion_tokens = gateway_usage.completion_tokens + EXCLUDED.completion_tokens`,
-          [tenantId, agg.userId, agg.day, agg.requests, agg.promptTokens, agg.completionTokens],
+             completion_tokens = gateway_usage.completion_tokens + EXCLUDED.completion_tokens,
+             cost_micros = gateway_usage.cost_micros + EXCLUDED.cost_micros`,
+          [tenantId, agg.userId, agg.day, agg.requests, agg.promptTokens, agg.completionTokens, agg.costMicros],
         )
       }
     }, { isolation: 'read_committed' })
@@ -697,11 +701,17 @@ export function createMetering(
     return row === undefined ? null : Number(row.v)
   }
 
-  async function summary(filter: UsageFilter) {
+  async function summary(filter: UsageFilter, topN = 50) {
+    const cap = Math.max(1, Math.min(Math.floor(topN) || 50, 200))
     const clause = where(filter)
-    const group = async (column: string) => (await db.all<Record<string, unknown>>('SELECT ' + column + ' AS k, ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql
-      + ' GROUP BY ' + column, clause.params)).map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...sums(row) }))
-      .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests)
+    const group = async (column: string, limit?: number) => {
+      const limitSql = limit === undefined
+        ? ''
+        : ' ORDER BY COALESCE(SUM(cost_micros), 0) DESC, COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens + reasoning_tokens), 0) DESC, COUNT(*) DESC LIMIT ' + String(limit)
+      return (await db.all<Record<string, unknown>>('SELECT ' + column + ' AS k, ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql
+        + ' GROUP BY ' + column + limitSql, clause.params)).map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...sums(row) }))
+        .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests)
+    }
     const [totalsRow, seriesRows, byUser, byDepartment, byModel, byClient, byStatus] = await Promise.all([
       db.get<Record<string, unknown>>(
         'SELECT ' + SUMS
@@ -712,11 +722,11 @@ export function createMetering(
         clause.params,
       ),
       group('day'),
-      group('user_id'),
-      group('department_id'),
-      group('model'),
-      group('client'),
-      group('error'),
+      group('user_id', cap),
+      group('department_id', cap),
+      group('model', cap),
+      group('client', cap),
+      group('error', cap),
     ])
     const totals = sums(totalsRow)
     const ttftCount = Number(totalsRow?.['ttft_count'] ?? 0)
@@ -759,9 +769,10 @@ export function createMetering(
     const clause = where(filter)
     if (cursor !== undefined) addCursor(clause, cursor)
     else if (before !== undefined) { clause.params.push(before); clause.sql += ' AND started_at < $' + String(clause.params.length) }
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(Math.floor(limit), 1_000)) : 50
     return db.all<Record<string, unknown>>('SELECT id, user_id, department_id, started_at, endpoint, model, served_model, upstream_id, fallback_from, client, stream, status, http_status, '
       + 'error, stop_reason, input_tokens, cache_read_tokens, output_tokens, reasoning_tokens, cost_micros, ttft_ms, duration_ms FROM gateway_requests WHERE '
-      + clause.sql + ' ORDER BY started_at DESC, id DESC LIMIT ' + String(Math.max(1, Math.min(limit, 100_000))), clause.params)
+      + clause.sql + ' ORDER BY started_at DESC, id DESC LIMIT ' + String(cap), clause.params)
   }
 
   // ---------- mcp requests ----------
@@ -824,12 +835,18 @@ export function createMetering(
     }
   }
 
-  async function mcpSummary(filter: McpUsageFilter) {
+  async function mcpSummary(filter: McpUsageFilter, topN = 50) {
+    const cap = Math.max(1, Math.min(Math.floor(topN) || 50, 200))
     const clause = mcpWhere(filter)
-    const group = async (column: string, extraSql = '') => (await db.all<Record<string, unknown>>(
-      'SELECT ' + column + ' AS k, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + extraSql + ' GROUP BY ' + column, clause.params))
-      .map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...mcpSums(row) }))
-      .sort((a, b) => b.calls - a.calls || b.ok - a.ok)
+    const group = async (column: string, extraSql = '', limit?: number) => {
+      const limitSql = limit === undefined
+        ? ''
+        : " ORDER BY COUNT(*) DESC, SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) DESC LIMIT " + String(limit)
+      return (await db.all<Record<string, unknown>>(
+        'SELECT ' + column + ' AS k, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + extraSql + ' GROUP BY ' + column + limitSql, clause.params))
+        .map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...mcpSums(row) }))
+        .sort((a, b) => b.calls - a.calls || b.ok - a.ok)
+    }
     const [totalsRow, toolRows, seriesRows, byMcp, byUser, byDepartment, byError] = await Promise.all([
       db.get<Record<string, unknown>>(
         'SELECT ' + MCP_SUMS
@@ -838,12 +855,12 @@ export function createMetering(
         clause.params,
       ),
       db.all<Record<string, unknown>>(
-        'SELECT mcp_id, tool_name, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + ' AND tool_name IS NOT NULL GROUP BY mcp_id, tool_name', clause.params),
+        'SELECT mcp_id, tool_name, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + ' AND tool_name IS NOT NULL GROUP BY mcp_id, tool_name ORDER BY COUNT(*) DESC LIMIT ' + String(cap), clause.params),
       group('day'),
-      group('mcp_id'),
-      group('user_id'),
-      group('department_id'),
-      group('error', ' AND error IS NOT NULL'),
+      group('mcp_id', '', cap),
+      group('user_id', '', cap),
+      group('department_id', '', cap),
+      group('error', ' AND error IS NOT NULL', cap),
     ])
     const totals = mcpSums(totalsRow)
     const durCount = Number(totalsRow?.['dur_count'] ?? 0)
@@ -879,9 +896,10 @@ export function createMetering(
     const clause = mcpWhere(filter)
     if (cursor !== undefined) addCursor(clause, cursor)
     else if (before !== undefined) { clause.params.push(before); clause.sql += ' AND started_at < $' + String(clause.params.length) }
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(Math.floor(limit), 1_000)) : 50
     return db.all<Record<string, unknown>>(
       'SELECT id, user_id, device_id, department_id, started_at, mcp_id, method, tool_name, client, status, http_status, error, duration_ms FROM mcp_requests WHERE '
-      + clause.sql + ' ORDER BY started_at DESC, id DESC LIMIT ' + String(Math.max(1, Math.min(limit, 100_000))), clause.params)
+      + clause.sql + ' ORDER BY started_at DESC, id DESC LIMIT ' + String(cap), clause.params)
   }
 
   // ---------- departments ----------
@@ -893,11 +911,31 @@ export function createMetering(
     return new Map(rows.map(row => [row.id, row.parent_id]))
   }
 
-  /** A department and everything under it. */
+  /** A department and everything under it (O(|departments|)). */
   async function subtree(departmentId: string): Promise<string[]> {
     const tree = await departmentTree()
+    const children = new Map<string, string[]>()
+    for (const [id, parent] of tree) {
+      if (parent === null) continue
+      let list = children.get(parent)
+      if (list === undefined) {
+        list = []
+        children.set(parent, list)
+      }
+      list.push(id)
+    }
+    const seen = new Set<string>([departmentId])
     const out = [departmentId]
-    for (let index = 0; index < out.length; index += 1) for (const [id, parent] of tree) if (parent === out[index] && !out.includes(id)) out.push(id)
+    for (let index = 0; index < out.length; index += 1) {
+      const current = out[index]
+      if (current === undefined) continue
+      for (const childId of children.get(current) ?? []) {
+        if (!seen.has(childId)) {
+          seen.add(childId)
+          out.push(childId)
+        }
+      }
+    }
     return out
   }
 
@@ -1152,9 +1190,9 @@ export function createMetering(
           [tenantId, window.start])
       }
       const overridden = new Set(all.filter(item => item.scopeType === 'user' && item.targetType === quota.targetType && item.targetId === quota.targetId && item.period === quota.period && item.metric === quota.metric).map(item => item.scopeId))
-      const people = rows.map(row => ({ userId: row.user_id, used: Number(row.used) || 0 }))
+      const matchedPeople = rows.map(row => ({ userId: row.user_id, used: Number(row.used) || 0 }))
         .filter(row => !overridden.has(row.userId) && row.used >= quota.amount * 0.8).sort((a, b) => b.used - a.used)
-      out.push({ quota, used: null, reset: window.rolling ? null : window.reset ?? null, people })
+      out.push({ quota, used: null, reset: window.rolling ? null : window.reset ?? null, people: matchedPeople.slice(0, 100), totalPeople: matchedPeople.length })
     }
     return out
   }

@@ -108,6 +108,15 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
   const loadedSessionRef = useRef<string | null>(null)
   const backdropPointerDownRef = useRef(false)
   const lastScopeBySessionRef = useRef<Map<string, AttachScope>>(new Map())
+  const rememberSessionScope = (targetSessionId: string, next: AttachScope) => {
+    const map = lastScopeBySessionRef.current
+    map.delete(targetSessionId)
+    map.set(targetSessionId, next)
+    if (map.size > 500) {
+      const oldest = map.keys().next().value
+      if (oldest !== undefined) map.delete(oldest)
+    }
+  }
 
   const syncedSpaces = useMemo(
     () => snap.spaces.filter(s => s.syncPolicy === 'auto' || s.subscribed),
@@ -136,30 +145,29 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     const ws = resolveSessionWorkspace(ctx, targetSessionId)
     setWorkspacePath(ws)
 
-    const [attResult, rootResults] = await Promise.all([
+    const onlySpace = syncedSpaces.length === 1 ? syncedSpaces[0] : undefined
+    const [attResult, firstRootResult] = await Promise.all([
       remote.getAttachments(targetSessionId, ws).catch((err: unknown) => ({
         ok: false as const,
         error: { message: err instanceof Error ? err.message : formatText(t, 'attach.loadFail') },
       })),
-      Promise.all(syncedSpaces.map(async (space) => {
-        try {
-          const res = await remote.listEntries(space.id, '')
-          return { spaceId: space.id, res }
-        } catch {
-          return { spaceId: space.id, res: { ok: false as const, error: {} } }
-        }
-      })),
+      onlySpace !== undefined
+        ? remote.listEntries(onlySpace.id, '').then(
+            res => ({ spaceId: onlySpace.id, res }),
+            () => ({ spaceId: onlySpace.id, res: { ok: false as const, error: {} } }),
+          )
+        : Promise.resolve(undefined),
     ])
     if (seq !== loadSeqRef.current) return
 
     const loadedEntries: Record<string, KnowledgeEntryItem[]> = {}
-    for (const item of rootResults) {
-      if (item.res.ok) loadedEntries[nodeStorageKey(item.spaceId, '')] = item.res.value
+    if (firstRootResult !== undefined && firstRootResult.res.ok) {
+      loadedEntries[nodeStorageKey(firstRootResult.spaceId, '')] = firstRootResult.res.value
     }
 
     if (!attResult.ok) {
       setEntriesByNode(loadedEntries)
-      setExpandedSpaces(new Set(syncedSpaces.map(s => s.id)))
+      setExpandedSpaces(syncedSpaces.length === 1 && syncedSpaces[0] !== undefined ? new Set([syncedSpaces[0].id]) : new Set())
       setErrorMsg(attResult.error.message ?? formatText(t, 'attach.loadFail'))
       setRetryLoadNeeded(true)
       setLoading(false)
@@ -187,19 +195,37 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     setScope(nextScope)
 
     const allSelectedItems = [...wsMap.values(), ...sessMap.values()]
+    const selectedSpaceIds = new Set(allSelectedItems.map(item => item.spaceId).filter(id => spaceById.has(id)))
+    const initialExpandedSpaces = selectedSpaceIds.size > 0
+      ? selectedSpaceIds
+      : (syncedSpaces.length === 1 && syncedSpaces[0] !== undefined ? new Set([syncedSpaces[0].id]) : new Set<string>())
+    const missingRootSpaces = [...initialExpandedSpaces].filter(id => loadedEntries[nodeStorageKey(id, '')] === undefined)
     const ancestorDirs = getAncestorDirPaths(allSelectedItems).filter(d => spaceById.has(d.spaceId))
     const nextExpandedDirs = new Set<string>()
-    if (ancestorDirs.length > 0) {
-      const dirResults = await Promise.all(ancestorDirs.map(async (coord) => {
-        const key = nodeStorageKey(coord.spaceId, coord.relPath)
-        try {
-          const res = await remote.listEntries(coord.spaceId, coord.relPath)
-          return { key, res }
-        } catch {
-          return { key, res: { ok: false as const, error: {} } }
-        }
-      }))
+    if (missingRootSpaces.length > 0 || ancestorDirs.length > 0) {
+      const [rootResults, dirResults] = await Promise.all([
+        Promise.all(missingRootSpaces.map(async (spaceId) => {
+          try {
+            const res = await remote.listEntries(spaceId, '')
+            return { spaceId, res }
+          } catch {
+            return { spaceId, res: { ok: false as const, error: {} } }
+          }
+        })),
+        Promise.all(ancestorDirs.map(async (coord) => {
+          const key = nodeStorageKey(coord.spaceId, coord.relPath)
+          try {
+            const res = await remote.listEntries(coord.spaceId, coord.relPath)
+            return { key, res }
+          } catch {
+            return { key, res: { ok: false as const, error: {} } }
+          }
+        })),
+      ])
       if (seq !== loadSeqRef.current) return
+      for (const item of rootResults) {
+        if (item.res.ok) loadedEntries[nodeStorageKey(item.spaceId, '')] = item.res.value
+      }
       for (const item of dirResults) {
         if (item.res.ok) {
           loadedEntries[item.key] = item.res.value
@@ -209,7 +235,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     }
 
     setEntriesByNode(loadedEntries)
-    setExpandedSpaces(new Set(syncedSpaces.map(s => s.id)))
+    setExpandedSpaces(initialExpandedSpaces)
     setExpandedDirs(nextExpandedDirs)
     setLoading(false)
   }, [ctx, spaceById, store, syncedSpaces, t])
@@ -317,7 +343,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
   const handleScopeChange = (next: AttachScope) => {
     if (next === 'workspace' && workspacePath === undefined) return
     setScope(next)
-    lastScopeBySessionRef.current.set(sessionId, next)
+    rememberSessionScope(sessionId, next)
   }
 
   const ensureDirLoaded = useCallback(async (spaceId: string, relPath: string): Promise<KnowledgeEntryItem[] | undefined> => {
@@ -345,21 +371,37 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     }
   }, [ctx])
 
-  const toggleSpaceExpand = (spaceId: string) => {
+  const toggleSpaceExpand = async (spaceId: string) => {
+    const expanding = !expandedSpaces.has(spaceId)
     setExpandedSpaces((prev) => {
       const next = new Set(prev)
       if (next.has(spaceId)) next.delete(spaceId)
       else next.add(spaceId)
       return next
     })
+    if (expanding) {
+      await ensureDirLoaded(spaceId, '')
+    }
   }
 
   const toggleDirExpand = async (spaceId: string, relPath: string) => {
     const key = nodeStorageKey(spaceId, relPath)
     if (expandedDirs.has(key)) {
+      const childPrefix = `${key}/`
       setExpandedDirs((prev) => {
         const next = new Set(prev)
         next.delete(key)
+        for (const item of prev) {
+          if (item.startsWith(childPrefix)) next.delete(item)
+        }
+        return next
+      })
+      setEntriesByNode((prev) => {
+        const next: Record<string, KnowledgeEntryItem[]> = {}
+        for (const [k, v] of Object.entries(prev)) {
+          if (k === key || k.startsWith(childPrefix)) continue
+          next[k] = v
+        }
         return next
       })
       return
@@ -454,7 +496,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       for (const k of selectedByScope.workspace.keys()) nextEffective.add(k)
       for (const k of selectedByScope.session.keys()) nextEffective.add(k)
       store.setEffectiveCount(sessionId, nextEffective.size)
-      lastScopeBySessionRef.current.set(sessionId, scope)
+      rememberSessionScope(sessionId, scope)
       if (anySaved) store.notifyAttachmentsChanged()
       loadedSessionRef.current = null
       backdropPointerDownRef.current = false

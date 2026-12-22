@@ -425,7 +425,16 @@ export async function assignTargetProfilesDialog(ctx, { targetType, targetId, ta
 // ---------- detail ----------
 
 /** Unsaved drafts per profile, kept while switching tabs or across 401 re-login. */
+const MAX_PROFILE_DRAFTS = 20
 const drafts = new Map()
+function setDraft(id, draft) {
+  if (drafts.has(id)) drafts.delete(id)
+  drafts.set(id, draft)
+  while (drafts.size > MAX_PROFILE_DRAFTS) {
+    const oldest = drafts.keys().next().value
+    if (oldest !== undefined) drafts.delete(oldest)
+  }
+}
 const DRAFT_STORAGE_PREFIX = 'dsmatrix-profile-draft:'
 
 function draftContainsCredentials(draft) {
@@ -479,7 +488,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
     draft = stored !== undefined && stored.base === profile.current_version
       ? stored
       : { base: profile.current_version, spec: structuredClone(saved), name: profile.name, description: profile.description ?? '' }
-    if (editable) drafts.set(id, draft)
+    if (editable) setDraft(id, draft)
   }
   const mine = bindings.filter(binding => binding.profile_id === id)
   const scope = '#/profiles/' + id
@@ -1684,7 +1693,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
       title: 'JSON',
       body: h('details', { class: 'details-box', open: openJson ? true : null },
         h('summary', {}, t('展开编辑原始 JSON')),
-        jsonTab(draft, changed, writable)),
+        jsonTab(draft, changed, writable, ctx.signal)),
     }),
   )
 }
@@ -2057,27 +2066,48 @@ function compareDialog(versions, version) {
 
 // ---------- json tab ----------
 
-function jsonTab(draft, changed, writable) {
+const MAX_JSON_EDITOR_CHARS = 2 * 1024 * 1024
+
+function jsonTab(draft, changed, writable, signal) {
   const editor = h('textarea', { class: 'code', spellcheck: 'false', disabled: !writable, 'aria-label': t('场景包 JSON') })
   editor.value = JSON.stringify(draft.spec, null, 2)
   const status = h('div', { class: 'help' }, t('模型与工具权限请在对应页签中编辑；此处可用于调整其余高级字段'))
+  let timer = null
+  if (signal) {
+    signal.addEventListener('abort', () => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }, { once: true })
+  }
   editor.addEventListener('input', () => {
-    try {
-      const next = JSON.parse(editor.value)
-      if (next === null || typeof next !== 'object' || Array.isArray(next)) throw new Error(t('JSON 顶层必须是对象'))
-      if (stableJson(next.models) !== stableJson(draft.spec.models) || stableJson(next.tools) !== stableJson(draft.spec.tools)) {
+    if (timer !== null) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      if (!editor.isConnected || signal?.aborted) return
+      if (editor.value.length > MAX_JSON_EDITOR_CHARS) {
         status.className = 'error'
-        status.textContent = t('请在「模型」或「工具权限」页签中修改对应配置')
+        status.textContent = t('JSON 文本超过 2 MB 上限，无法实时解析')
         return
       }
-      draft.spec = next
-      status.className = 'help'
-      status.textContent = t('JSON 格式有效')
-      changed()
-    } catch (error) {
-      status.className = 'error'
-      status.textContent = tf('JSON 格式错误：{message}', { message: error.message })
-    }
+      try {
+        const next = JSON.parse(editor.value)
+        if (next === null || typeof next !== 'object' || Array.isArray(next)) throw new Error(t('JSON 顶层必须是对象'))
+        if (stableJson(next.models) !== stableJson(draft.spec.models) || stableJson(next.tools) !== stableJson(draft.spec.tools)) {
+          status.className = 'error'
+          status.textContent = t('请在「模型」或「工具权限」页签中修改对应配置')
+          return
+        }
+        draft.spec = next
+        status.className = 'help'
+        status.textContent = t('JSON 格式有效')
+        changed()
+      } catch (error) {
+        status.className = 'error'
+        status.textContent = tf('JSON 格式错误：{message}', { message: error.message })
+      }
+    }, 200)
   })
   return h('div', { class: 'field' }, editor, status)
 }

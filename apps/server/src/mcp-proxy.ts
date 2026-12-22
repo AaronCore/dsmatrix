@@ -23,12 +23,13 @@ import type { ServerConfig } from './config.ts'
 import { readText, type Context, type Router } from './http.ts'
 import type { LibraryMcp, Market } from './market.ts'
 import type { McpRequestRecord, Metering } from './metering.ts'
-import { authenticateDeviceKey, clientName, createIdleTimer, PERIOD_TEXT } from './proxy.ts'
+import { authenticateDeviceKey, clientName, createIdleTimer, createSharedGatewayBudget, PERIOD_TEXT, type SharedGatewayBudget } from './proxy.ts'
 import type { Store, User } from './store.ts'
 
 export const MCP_PROXY_PREFIX = '/mcp'
 
 const MAX_BODY_BYTES = 16_000_000
+const MAX_JSONRPC_BATCH = 64
 const UNRECORDED_LIMIT = 3
 const NEEDS_DEPARTMENT_PATH_RE = /\{\{\s*user\.department\s*\}\}/
 
@@ -81,12 +82,13 @@ function sendToolQuotaRefusal(res: ServerResponse, parsed: ParsedJsonRpc, messag
   res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32029, message, data: { type: 'quota_exceeded' } } }))
 }
 
-function parseJsonRpc(text: string): ParsedJsonRpc | null {
+function parseJsonRpc(text: string): ParsedJsonRpc | 'batch_too_large' | null {
   let raw: unknown
   try { raw = JSON.parse(text) as unknown } catch { return null }
   const isBatch = Array.isArray(raw)
   const items: unknown[] = Array.isArray(raw) ? raw : [raw]
   if (items.length === 0) return null
+  if (isBatch && items.length > MAX_JSONRPC_BATCH) return 'batch_too_large'
   const messages: Array<Record<string, unknown>> = []
   const toolCalls: ToolCallEntry[] = []
   let firstMethod = ''
@@ -275,12 +277,15 @@ async function streamUpstreamResponse(
   return { tail: tailSlice.toString('utf8'), cut, type }
 }
 
-export function installMcpProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, market: Market, auth?: Auth): void {
+export function installMcpProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, market: Market, auth?: Auth, sharedBudget?: SharedGatewayBudget): void {
   const gateway = config.gateway
   if (gateway.kind !== 'direct') return
 
   const inFlight = new Map<string, number>()
   const sseInFlight = new Map<string, number>()
+  const budget = sharedBudget ?? createSharedGatewayBudget(gateway)
+  let totalSseInFlight = 0
+  const maxSseTotal = gateway.mcpMaxSseTotal ?? 1000
   const mcpAccessCache = new Map<string, { at: number; storeVersion: number; allowed: boolean }>()
   const MCP_ACCESS_CACHE_TTL_MS = 2_000
   const MAX_MCP_ACCESS_CACHE = 10_000
@@ -398,7 +403,12 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         sendJsonError(ctx.res, 429, 'too_many_requests', 'Too many concurrent MCP SSE streams', { 'retry-after': '5' })
         return
       }
+      if (totalSseInFlight >= maxSseTotal) {
+        sendJsonError(ctx.res, 503, 'server_busy', 'The organisation MCP SSE stream budget is full; retry shortly', { 'retry-after': '2' })
+        return
+      }
       sseInFlight.set(person.id, running + 1)
+      totalSseInFlight += 1
     }
     try {
       const needsDept = item.identityHeaders.some(rule => NEEDS_DEPARTMENT_PATH_RE.test(rule.value))
@@ -450,6 +460,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
       if (method === 'GET') {
+        totalSseInFlight = Math.max(0, totalSseInFlight - 1)
         const left = (sseInFlight.get(person.id) ?? 1) - 1
         if (left <= 0) sseInFlight.delete(person.id)
         else sseInFlight.set(person.id, left)
@@ -470,11 +481,68 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       sendJsonError(ctx.res, 429, 'too_many_requests', 'You already have ' + String(running) + ' MCP requests running through the organisation gateway; wait for one to finish', { 'retry-after': '5' })
       return
     }
+    if (budget.totalInFlight >= budget.maxTotalConcurrent) {
+      sendJsonError(ctx.res, 503, 'server_busy', 'The organisation MCP gateway is at capacity; retry shortly', { 'retry-after': '2' })
+      return
+    }
+    const declaredLen = ctx.req.headers['content-length']
+    const reservedEstimate = typeof declaredLen === 'string' && /^\d+$/.test(declaredLen.trim())
+      ? Math.min(Number(declaredLen.trim()), MAX_BODY_BYTES)
+      : 0
+    if (budget.totalBufferedBytes + reservedEstimate > budget.maxTotalBufferBytes) {
+      sendJsonError(ctx.res, 503, 'server_busy', 'The organisation MCP request buffer budget is full; retry shortly', { 'retry-after': '2' })
+      return
+    }
     inFlight.set(person.id, running + 1)
+    budget.totalInFlight += 1
+    let reservedBytes = reservedEstimate
+    let receivedBytes = 0
+    budget.totalBufferedBytes += reservedBytes
+    const releaseBytes = (): void => {
+      if (reservedBytes === 0) return
+      budget.totalBufferedBytes = Math.max(0, budget.totalBufferedBytes - reservedBytes)
+      reservedBytes = 0
+    }
+    const adjustBytes = (actualBytes: number): boolean => {
+      const delta = actualBytes - reservedBytes
+      if (delta > 0 && budget.totalBufferedBytes + delta > budget.maxTotalBufferBytes) return false
+      budget.totalBufferedBytes = Math.max(0, budget.totalBufferedBytes + delta)
+      reservedBytes = actualBytes
+      return true
+    }
+    class BufferBudgetExceededError extends Error {}
     try {
-      const text = await readText(ctx.req, MAX_BODY_BYTES)
+      let text: string | undefined
+      try {
+        text = await readText(ctx.req, MAX_BODY_BYTES, {
+          onChunk: (chunkBytes) => {
+            receivedBytes += chunkBytes
+            if (receivedBytes > reservedBytes && !adjustBytes(receivedBytes)) {
+              throw new BufferBudgetExceededError()
+            }
+          },
+        })
+      } catch (error) {
+        if (error instanceof BufferBudgetExceededError) {
+          sendJsonError(ctx.res, 503, 'server_busy', 'The organisation MCP request buffer budget is full; retry shortly', { 'retry-after': '2' })
+          return
+        }
+        throw error
+      }
+      const actualBytes = Buffer.byteLength(text, 'utf8')
+      if (!adjustBytes(actualBytes)) {
+        text = undefined
+        sendJsonError(ctx.res, 503, 'server_busy', 'The organisation MCP request buffer budget is full; retry shortly', { 'retry-after': '2' })
+        return
+      }
       const parsed = parseJsonRpc(text)
+      if (parsed === 'batch_too_large') {
+        text = undefined
+        sendJsonError(ctx.res, 400, 'batch_too_large', 'JSON-RPC batch exceeds maximum of ' + String(MAX_JSONRPC_BATCH) + ' items')
+        return
+      }
       if (parsed === null) {
+        text = undefined
         sendJsonError(ctx.res, 400, 'invalid_json', 'Request body must be a valid JSON-RPC 2.0 object or non-empty batch')
         return
       }
@@ -532,13 +600,16 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       let upstream: Response
       try {
         idle.arm()
+        const bodyToSend = text
+        text = undefined
         upstream = await fetchImpl(item.config.url as string, {
           method: 'POST',
           headers: built.headers,
-          body: text,
+          body: bodyToSend,
           signal: abort.signal,
         })
       } catch (error) {
+        releaseBytes()
         ctx.res.off('close', onClose)
         if (idle.hasTimedOut()) {
           idle.dispose()
@@ -553,6 +624,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
         return
       } finally {
+        releaseBytes()
         idle.disarm()
       }
 
@@ -573,6 +645,8 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       }
       if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
+      releaseBytes()
+      budget.totalInFlight = Math.max(0, budget.totalInFlight - 1)
       const left = (inFlight.get(person.id) ?? 1) - 1
       if (left <= 0) inFlight.delete(person.id)
       else inFlight.set(person.id, left)

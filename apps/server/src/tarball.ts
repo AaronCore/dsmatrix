@@ -57,6 +57,8 @@ const ALLOWED_TAR_TYPES = new Set(['0', '5', 'x', 'g', 'L', 'V', 'D'])
 const DIRECTORY = /^[\w.@+-]+(?:\/[\w.@+-]+)*$/
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/
 const MAX_ICON_BYTES = 32 * 1024
+const MAX_ICON_FILES = 32
+const MAX_TAR_ENTRIES = 20_000
 const MAX_TEXT_ENTRY_BYTES = 512 * 1024
 const DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 
@@ -149,11 +151,15 @@ interface ExtractedFiles {
   files: Map<string, Buffer>
 }
 
-function shouldKeepFile(relPath: string, size: number): boolean {
+function isIconPath(relPath: string): boolean {
+  return /\.(?:svg|png|jpe?g|webp)$/.test(relPath.toLowerCase())
+}
+
+function shouldKeepFile(relPath: string, size: number, iconCount: number): boolean {
   const lower = relPath.toLowerCase()
   if (/^(?:[^/]+\/)?package\.json$/.test(lower)) return size <= MAX_TEXT_ENTRY_BYTES
   if (/^(?:[^/]+\/)?locale\/[^/]+\.json$/.test(lower)) return size <= MAX_TEXT_ENTRY_BYTES
-  if (/\.(?:svg|png|jpe?g|webp)$/.test(lower)) return size <= MAX_ICON_BYTES
+  if (isIconPath(lower)) return iconCount < MAX_ICON_FILES && size <= MAX_ICON_BYTES
   return false
 }
 
@@ -164,6 +170,7 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
 
   const entries: string[] = []
   const files = new Map<string, Buffer>()
+  let iconCount = 0
   let totalBytes = 0
   let nextLongName: string | undefined
   let globalPax: Record<string, string> = {}
@@ -255,9 +262,13 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
           state = { kind: 'skip', remaining: size + padding }
           continue
         }
+        if (entries.length >= MAX_TAR_ENTRIES) {
+          throw new HttpError(413, 'tarball_too_many_entries', `tar archive exceeds maximum entry count (${String(MAX_TAR_ENTRIES)})`)
+        }
         entries.push(cleanPath)
-        const capture = typeFlag === '0' && shouldKeepFile(cleanPath, size)
+        const capture = typeFlag === '0' && shouldKeepFile(cleanPath, size, iconCount)
         if (capture) {
+          if (isIconPath(cleanPath)) iconCount += 1
           state = { kind: 'entry', typeFlag, combined, size, padding, capture: true, cleanPath, chunks: [], remaining: size }
         } else {
           state = { kind: 'skip', remaining: size + padding }

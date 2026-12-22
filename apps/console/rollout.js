@@ -11,9 +11,11 @@ export function tally(devices) {
   return counts
 }
 
-/** `compact` drops the headline figure, for use inside other pages. */
-export function rolloutPanel(devices, revision, { compact = false, caption } = {}) {
-  const counts = tally(devices)
+/** `compact` drops the headline figure, for use inside other pages. Accepts either a device list or a server rolloutSummary counts object. */
+export function rolloutPanel(devicesOrCounts, revision, { compact = false, caption } = {}) {
+  const counts = Array.isArray(devicesOrCounts)
+    ? tally(devicesOrCounts)
+    : { current: 0, pending: 0, attention: 0, offline: 0, revoked: 0, left: 0, personal: 0, ...devicesOrCounts }
   const total = ORDER.reduce((sum, state) => sum + counts[state], 0)
   const percent = total === 0 ? 0 : Math.round(counts.current / total * 100)
   const bar = h('div', { class: 'rollout-bar', role: 'img', 'aria-label': tf('已生效 {n} 台，共 {total} 台', { n: counts.current, total }) },

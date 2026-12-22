@@ -37,6 +37,8 @@ function captureActiveElement(): FocusableElementLike | null {
   return active !== null && typeof active.focus === 'function' ? active : null
 }
 
+const MAX_TRACKED_SESSIONS = 500
+
 export class KnowledgeClientStore {
   private snapshot: KnowledgeSnapshot = {
     enabled: false,
@@ -68,9 +70,17 @@ export class KnowledgeClientStore {
   getEffectiveCount = (sessionId: string): number => this.sessionEffectiveCounts.get(sessionId) ?? 0
 
   setEffectiveCount(sessionId: string, count: number): void {
+    const existed = this.sessionEffectiveCounts.has(sessionId)
     const prev = this.sessionEffectiveCounts.get(sessionId) ?? 0
-    if (prev === count && this.sessionEffectiveCounts.has(sessionId)) return
+    if (existed) {
+      this.sessionEffectiveCounts.delete(sessionId)
+    }
     this.sessionEffectiveCounts.set(sessionId, count)
+    if (this.sessionEffectiveCounts.size > MAX_TRACKED_SESSIONS) {
+      const oldest = this.sessionEffectiveCounts.keys().next().value
+      if (oldest !== undefined) this.sessionEffectiveCounts.delete(oldest)
+    }
+    if (prev === count && existed) return
     for (const listener of this.listeners) listener()
   }
 

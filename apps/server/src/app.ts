@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { extname, join, normalize, sep } from 'node:path'
-import { createPublicKey, type KeyObject } from 'node:crypto'
+import { createHash, createPublicKey, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
   API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
@@ -23,7 +23,7 @@ import { createComposer, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
 import { csvCell, parseCsv, sendCsv } from './csv.ts'
-import { isSerializationFailure, retryTransaction, type Db } from './db.ts'
+import { createRevisionNotifier, isSerializationFailure, retryTransaction, type Db } from './db.ts'
 import { createGateway } from './gateway.ts'
 import { identityConfigFingerprint } from './identity/fingerprint.ts'
 import { createIdentitySources } from './identity/index.ts'
@@ -33,7 +33,7 @@ import {
   bearer, cancelResponseBody, cookies, createRouter, HttpError, readBoundedText, readBuffer, readForm, readJson, readJsonObject, readMultipart, readText, redirect, securityHeaders, sendHtml, sendJson, sendJsonCompressed, setCookie, type Context,
 } from './http.ts'
 import { migrate } from './migrations.ts'
-import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LibrarySkill, type LocalizedText, type Market, type SkillDistribution, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
+import { createMarket, isValidPackageName, SKILL_DISTRIBUTIONS, SKILL_SUBMISSION_STATUSES, SKILL_TOKEN_PREFIX, type LocalizedText, type Market, type SkillDistribution, type SkillMeta, type SkillSubmissionRecord, type SkillSubmissionStatus } from './market.ts'
 import { MCP_SECRET_MASK, redactMcpConfig, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { createMetering, localDay, type Metering } from './metering.ts'
 import { OFFICE_SKILLS_CATALOG_VERSION, OFFICE_SKILLS_SOURCE, OFFICE_STARTER_SKILLS, officeCatalogEntries } from './office-catalog.ts'
@@ -44,11 +44,11 @@ import { startRetention } from './retention.ts'
 import { createClientReleaseStore, type ClientReleaseStore } from './client-releases.ts'
 import {
   classifyPreview, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_TOKEN_PREFIX,
-  matchesIfNoneMatch, normalizeRelPath, type KbPermissionInput,
+  matchesIfNoneMatch, normalizeFolderPrefix, normalizeRelPath, type KbPermissionInput,
 } from './knowledge-store.ts'
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
 import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
-import { installProxy, PROXY_PREFIX } from './proxy.ts'
+import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.ts'
 import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
@@ -231,7 +231,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
-  const store = createStore(db, config.tenant.id, sealer)
+  const revisionNotifier = createRevisionNotifier(db, config.databaseUrl)
+  const store = createStore(db, config.tenant.id, sealer, (reason, options) => revisionNotifier.notify(reason, options))
   await store.ensureTenant(config.tenant.name, { passwordLoginEnabled: config.passwordLogin })
 
   // Live identity settings: database overrides .env so IT can connect Feishu,
@@ -346,7 +347,17 @@ export async function createApp(options: AppOptions): Promise<App> {
   const secureCookies = config.publicUrl.startsWith('https:')
   /** Ends waiting long polls before the database closes. */
   let shuttingDown = false
+  const parseBoundedInt = (raw: string | null, fallback: number, min: number, max: number): number => {
+    if (raw === null || raw.trim() === '') return fallback
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed)) return fallback
+    return Math.max(min, Math.min(Math.floor(parsed), max))
+  }
   const activeWatchWakers = new Set<() => void>()
+  const activeWatchByDevice = new Map<string, () => void>()
+  let activeWatchCount = 0
+  const maxWatchConcurrent = config.watchMaxConcurrent ?? 2000
+  const watchPollIntervalMs = config.watchPollIntervalMs ?? 10_000
   const stopRetention = startRetention(db, store.tenantId, {
     ...config.retention,
     runKnowledgeRetention: (now) => knowledgeStore.runRetention(now).then(() => undefined),
@@ -445,9 +456,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     return Number.isInteger(version) && version >= 1 && version <= 99 ? version : fallback
   }
 
-  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8; enterprise knowledge base in protocol 9. Older clients reject unknown keys. */
-  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean; knowledge: boolean } {
-    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8, knowledge: protocol >= 9 }
+  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8; enterprise knowledge base in protocol 9; content-addressed skill bundles in protocol 10. Older clients reject unknown keys. */
+  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean; knowledge: boolean; skillBlobs: boolean } {
+    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8, knowledge: protocol >= 9, skillBlobs: protocol >= 10 }
   }
 
   router.get(API.discovery, async ({ req, res }) => {
@@ -613,14 +624,15 @@ export async function createApp(options: AppOptions): Promise<App> {
   const usedProofs = new Map<string, number>()
   const MAX_USED_PROOFS = 200_000
   const USED_PROOFS_PRUNE_MS = 10_000
-  function pruneUsedProofs(now: number): void {
-    // Entries share a fixed TTL and Map preserves insertion order, so stop at the first live entry.
+  let lastProofPruneAt = 0
+  function pruneUsedProofs(now: number, force = false): void {
+    if (!force && now - lastProofPruneAt < USED_PROOFS_PRUNE_MS && usedProofs.size < MAX_USED_PROOFS) return
+    lastProofPruneAt = now
     for (const [seen, until] of usedProofs) {
-      if (until > now) break
-      usedProofs.delete(seen)
+      if (until <= now) usedProofs.delete(seen)
     }
   }
-  const usedProofsTimer = setInterval(() => pruneUsedProofs(Date.now()), USED_PROOFS_PRUNE_MS)
+  const usedProofsTimer = setInterval(() => pruneUsedProofs(Date.now(), true), USED_PROOFS_PRUNE_MS)
   usedProofsTimer.unref()
   let lastProofOverflowLogAt = 0
 
@@ -662,16 +674,22 @@ export async function createApp(options: AppOptions): Promise<App> {
     const proof = String(ctx.req.headers[DEVICE_PROOF_HEADER] ?? '')
     const now = Date.now()
     if (!checkDeviceProof(key, proof, ctx.method, ctx.url.pathname, now, raw)) throw new HttpError(401, 'invalid_device_proof')
+    const proofHash = createHash('sha256').update(proof).digest('base64url')
     pruneUsedProofs(now)
-    if ((usedProofs.get(proof) ?? 0) > now) throw new HttpError(401, 'replayed_device_proof')
+    if ((usedProofs.get(proofHash) ?? 0) > now) throw new HttpError(401, 'replayed_device_proof')
     if (usedProofs.size >= MAX_USED_PROOFS) {
-      if (now - lastProofOverflowLogAt >= 30_000) {
-        lastProofOverflowLogAt = now
-        console.warn('[server] usedProofs capacity reached (' + String(MAX_USED_PROOFS) + '); rejecting new device requests to preserve replay protection')
+      pruneUsedProofs(now, true)
+      if (usedProofs.size >= MAX_USED_PROOFS) {
+        if (now - lastProofOverflowLogAt >= 30_000) {
+          lastProofOverflowLogAt = now
+          console.warn('[server] usedProofs capacity reached (' + String(MAX_USED_PROOFS) + '); rejecting new device requests to preserve replay protection')
+        }
+        throw new HttpError(429, 'too_many_requests', 'Server replay-protection buffer is full; retry shortly.')
       }
-      throw new HttpError(429, 'too_many_requests', 'Server replay-protection buffer is full; retry shortly.')
     }
-    usedProofs.set(proof, now + DEVICE_PROOF_WINDOW_MS * 2)
+    const proofTs = Number(proof.split('.')[0])
+    const validUntil = (Number.isFinite(proofTs) ? proofTs : now) + DEVICE_PROOF_WINDOW_MS + 5_000
+    usedProofs.set(proofHash, validUntil)
     const seen = deviceLastSeen.get(deviceId)
     if (seen === undefined || seen.protocol !== protocol || now - seen.at >= DEVICE_LAST_SEEN_THROTTLE_MS) {
       await db.run('UPDATE devices SET last_seen_at = $1, protocol = $2 WHERE tenant_id = $3 AND id = $4', [now, protocol, store.tenantId, deviceId])
@@ -839,6 +857,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         await composer.revokeDeviceKey(victimId)
         await knowledgeStore.revokeDeviceToken(victimId)
         await market.revokeSkillDeviceToken(victimId)
+        revisionNotifier.notify('device_evicted')
         await store.audit({
           actorType: 'system',
           actorId: person.id,
@@ -860,6 +879,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await composer.revokeDeviceKey(deviceId)
     await knowledgeStore.revokeDeviceToken(deviceId)
     await market.revokeSkillDeviceToken(deviceId)
+    revisionNotifier.notify('device_left')
     await store.audit({ actorType: 'device', actorId: person.id, action: 'device.left', target: deviceId })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -923,6 +943,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await composer.revokeDeviceKey(targetId)
     await knowledgeStore.revokeDeviceToken(targetId)
     await market.revokeSkillDeviceToken(targetId)
+    revisionNotifier.notify('device_revoked')
     await store.audit({ actorType: 'user', actorId: person.id, action: 'device.self_revoked', target: targetId, detail: { fromDevice: deviceId } })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -955,15 +976,49 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get(API.watch, async (ctx) => {
     const { person, deviceId, sessionId, protocol } = await device(ctx)
     if (ctx.res.closed || ctx.res.destroyed) return
+    const existingSupersede = activeWatchByDevice.get(deviceId)
+    if (existingSupersede !== undefined) existingSupersede()
+    if (activeWatchCount >= maxWatchConcurrent) {
+      const retryAfter = 3 + Math.floor(Math.random() * 6)
+      ctx.res.setHeader('retry-after', String(retryAfter))
+      sendJson(ctx.res, 503, { error: 'watch_capacity_reached' })
+      return
+    }
+    activeWatchCount += 1
+    let slotReleased = false
+    const releaseSlot = (): void => {
+      if (slotReleased) return
+      slotReleased = true
+      activeWatchCount = Math.max(0, activeWatchCount - 1)
+    }
     const deadline = Date.now() + 50_000
     let closed = false
+    let superseded = false
     let wakeSleep: (() => void) | undefined
-    const onClose = (): void => {
+    let lastRevision = 0
+    const cancelWatch = (isSupersede = false): void => {
+      if (isSupersede) {
+        superseded = true
+        releaseSlot()
+      }
       closed = true
       wakeSleep?.()
     }
+    const supersedeWatch = (): void => {
+      cancelWatch(true)
+      if (!ctx.res.headersSent && !ctx.res.destroyed && !ctx.res.writableEnded) {
+        try { sendJson(ctx.res, 200, { revision: lastRevision, changed: false } satisfies WatchResponse) } catch { /* socket already closed */ }
+      }
+    }
+    const onClose = (): void => {
+      cancelWatch(false)
+    }
+    activeWatchByDevice.set(deviceId, supersedeWatch)
+    const unsubscribeRevision = revisionNotifier.subscribe(() => {
+      wakeSleep?.()
+    })
     const sleepWithWake = (ms: number): Promise<void> => new Promise<void>((resolve) => {
-      if (closed || shuttingDown) { resolve(); return }
+      if (closed || shuttingDown || ms <= 0) { resolve(); return }
       let done = false
       const wake = (): void => {
         if (done) return
@@ -1020,6 +1075,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           [store.tenantId, deviceId, person.id, config.gateway.kind, sessionId])
         if (closed) return
         const revision = row?.revision ?? 0
+        lastRevision = revision
         const kbRevision = trackKb ? Number(row?.kb_revision ?? 0) : 0
         const now = Date.now()
         const idleEnabled = Number(row?.idle_timeout_enabled ?? 0) !== 0
@@ -1073,13 +1129,21 @@ export async function createApp(options: AppOptions): Promise<App> {
           changed = previous.fingerprint !== row.served_fingerprint
         }
         if (changed || closed || Date.now() >= deadline) {
-          if (!closed && !ctx.res.headersSent) sendJson(ctx.res, 200, { revision, changed } satisfies WatchResponse)
+          if (!superseded && !closed && !ctx.res.headersSent && !ctx.res.destroyed) {
+            sendJson(ctx.res, 200, { revision, changed } satisfies WatchResponse)
+          }
           return
         }
-        await sleepWithWake(1_500 + Math.floor(Math.random() * 500))
+        const remaining = deadline - Date.now()
+        const jitter = Math.floor(Math.random() * Math.max(50, Math.floor(watchPollIntervalMs * 0.5)))
+        const pollDelay = Math.min(Math.max(0, remaining), watchPollIntervalMs + jitter)
+        await sleepWithWake(pollDelay)
       }
     } finally {
       ctx.res.off('close', onClose)
+      unsubscribeRevision()
+      if (activeWatchByDevice.get(deviceId) === supersedeWatch) activeWatchByDevice.delete(deviceId)
+      releaseSlot()
       wakeSleep?.()
     }
   })
@@ -1108,6 +1172,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     await knowledgeStore.revokeOtherUserTokens(person.id, deviceId)
     await market.revokeOtherUserSkillTokens(person.id, deviceId)
+    if (revokedDevices.length > 0) revisionNotifier.notify('password_changed')
     sendJson(ctx.res, 200, { ok: true })
   })
 
@@ -1947,10 +2012,54 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     await knowledgeStore.revokeUserTokens(me.id)
     await market.revokeUserSkillTokens(me.id)
+    if (revokedDevices.length > 0) revisionNotifier.notify('password_changed')
     sendJson(ctx.res, 200, { ok: true })
   })
 
-  router.get('/admin/api/users', async (ctx) => { await admin(ctx, false); sendJson(ctx.res, 200, await store.users()) })
+  router.get('/admin/api/users', async (ctx) => {
+    await admin(ctx, false)
+    if (ctx.url.searchParams.get('paged') !== '1') {
+      sendJson(ctx.res, 200, await store.users())
+      return
+    }
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200)
+    const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 1_000_000)
+    const status = ctx.url.searchParams.get('status')?.trim() ?? ''
+    const dept = ctx.url.searchParams.get('departmentId')?.trim() ?? ''
+    const q = ctx.url.searchParams.get('q')?.trim() ?? ''
+    sendJson(ctx.res, 200, await store.usersPaged({
+      limit,
+      offset,
+      ...(status !== '' ? { status } : {}),
+      ...(dept !== '' ? { departmentId: dept } : {}),
+      ...(q !== '' ? { q } : {}),
+    }))
+  })
+
+  router.get('/admin/api/directory/lookup', async (ctx) => {
+    await admin(ctx, false)
+    const parseIds = (raw: string | null): string[] => {
+      if (raw === null || raw.trim() === '') return []
+      return [...new Set(raw.split(',').map(item => item.trim()).filter(Boolean))].slice(0, 200)
+    }
+    const userIds = parseIds(ctx.url.searchParams.get('userIds'))
+    const deptIds = parseIds(ctx.url.searchParams.get('departmentIds'))
+    const users: Record<string, string> = {}
+    const departments: Record<string, string> = {}
+    if (userIds.length > 0) {
+      const ph = userIds.map((_, i) => '$' + String(i + 2)).join(', ')
+      for (const row of await db.all<{ id: string; name: string }>(`SELECT id, name FROM users WHERE tenant_id = $1 AND id IN (${ph})`, [store.tenantId, ...userIds])) {
+        users[row.id] = row.name
+      }
+    }
+    if (deptIds.length > 0) {
+      const ph = deptIds.map((_, i) => '$' + String(i + 2)).join(', ')
+      for (const row of await db.all<{ id: string; name: string }>(`SELECT id, name FROM departments WHERE tenant_id = $1 AND id IN (${ph})`, [store.tenantId, ...deptIds])) {
+        departments[row.id] = row.name
+      }
+    }
+    sendJson(ctx.res, 200, { users, departments })
+  })
 
   router.get('/admin/api/attribute-keys', async (ctx) => {
     await admin(ctx, false)
@@ -2137,7 +2246,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'system_role_required')
-    const rows = parseCsv(await readText(ctx.req))
+    const rows = parseCsv(await readText(ctx.req, 2_000_000))
+    if (rows.length > 5_001) {
+      throw new HttpError(400, 'csv_too_many_rows', 'CSV import supports at most 5,000 rows per upload.')
+    }
     const rawHeader = rows[0]?.map(cell => cell.trim()) ?? []
     const header = rawHeader.map(cell => cell.toLowerCase())
     const column = (name: string): number => header.indexOf(name)
@@ -2272,10 +2384,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     let needsRevisionBump = false
     const errors: string[] = []
     const credentials: Array<{ name: string; email: string; password: string }> = []
-    const existingUsersByEmail = new Map<string, User>()
-    for (const existingUser of await store.users()) {
-      if (existingUser.email !== null) existingUsersByEmail.set(existingUser.email.toLowerCase(), existingUser)
-    }
+    const existingUsersByEmail = new Map<string, User>(byEmail)
     const departmentCache = new Map<string, string | null>()
     const resolveDepartmentId = async (path: string): Promise<string | null> => {
       if (departmentCache.has(path)) return departmentCache.get(path) ?? null
@@ -2534,10 +2643,109 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/devices', async (ctx) => {
     await admin(ctx, false)
-    const rawRows = await db.all<Record<string, unknown>>(
-      'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE d.tenant_id = $1 ORDER BY d.last_seen_at DESC',
-      [store.tenantId],
-    )
+    const paged = ctx.url.searchParams.get('paged') === '1'
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200)
+    const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 1_000_000)
+    const statusFilter = ctx.url.searchParams.get('status')?.trim() ?? ''
+    const stateFilter = ctx.url.searchParams.get('state')?.trim() ?? ''
+    const userIdFilter = ctx.url.searchParams.get('userId')?.trim() ?? ''
+    const includeSummary = ctx.url.searchParams.get('includeSummary') === '1'
+    const q = ctx.url.searchParams.get('q')?.trim().toLowerCase() ?? ''
+    const offlineCutoff = Date.now() - 3 * 86_400_000
+    const params: Array<string | number> = [store.tenantId]
+    let whereSql = 'd.tenant_id = $1'
+    const needsInSyncFilter = paged && (stateFilter === 'current' || stateFilter === 'pending')
+    if (paged) {
+      if (stateFilter === 'left') {
+        whereSql += " AND d.status = 'left'"
+      } else if (stateFilter === 'evicted') {
+        whereSql += " AND d.status = 'evicted'"
+      } else if (stateFilter === 'revoked') {
+        whereSql += " AND d.status NOT IN ('active', 'left', 'evicted')"
+      } else if (stateFilter === 'personal') {
+        whereSql += " AND d.status = 'active' AND d.mode = 'personal'"
+      } else if (stateFilter === 'attention') {
+        whereSql += " AND d.status = 'active' AND (d.mode IS NULL OR d.mode <> 'personal') AND d.applied_result IN ('failed', 'partial')"
+      } else if (stateFilter === 'offline') {
+        params.push(offlineCutoff)
+        whereSql += " AND d.status = 'active' AND (d.mode IS NULL OR d.mode <> 'personal') AND (d.applied_result IS NULL OR d.applied_result NOT IN ('failed', 'partial')) AND d.last_seen_at < $" + String(params.length)
+      } else if (stateFilter === 'current' || stateFilter === 'pending') {
+        params.push(offlineCutoff)
+        whereSql += " AND d.status = 'active' AND (d.mode IS NULL OR d.mode <> 'personal') AND (d.applied_result IS NULL OR d.applied_result NOT IN ('failed', 'partial')) AND d.last_seen_at >= $" + String(params.length)
+      } else if (statusFilter === 'active' || statusFilter === 'revoked' || statusFilter === 'left' || statusFilter === 'evicted') {
+        params.push(statusFilter)
+        whereSql += ' AND d.status = $' + String(params.length)
+      }
+      if (userIdFilter !== '') {
+        params.push(userIdFilter)
+        whereSql += ' AND d.user_id = $' + String(params.length)
+      }
+      if (q !== '') {
+        const escaped = q.replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')
+        params.push('%' + escaped + '%')
+        const p = '$' + String(params.length)
+        whereSql += ` AND (LOWER(COALESCE(d.hostname, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(u.name, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(u.email, '')) LIKE ${p} ESCAPE '!')`
+      }
+    }
+    const baseSelect = 'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE ' + whereSql
+    let rawRows: Array<Record<string, unknown>>
+    let totalCount = 0
+    let precomputedExpected: Map<string, string> | undefined
+    if (needsInSyncFilter) {
+      const candidates = await db.all<Record<string, unknown>>(`${baseSelect} ORDER BY d.last_seen_at DESC, d.id ASC`, params)
+      const fpInputs = candidates.map(row => ({
+        id: String(row['id']),
+        user_id: String(row['user_id']),
+        protocol: row['protocol'] === null || row['protocol'] === undefined ? null : Number(row['protocol']),
+        applied_fingerprint: row['applied_fingerprint'] === null || row['applied_fingerprint'] === undefined ? null : String(row['applied_fingerprint']),
+      }))
+      precomputedExpected = await composer.expected(fpInputs)
+      const matched = candidates.filter((row) => {
+        const isCurrent = row['applied_result'] === 'applied'
+          && row['applied_fingerprint'] !== null
+          && row['applied_fingerprint'] === precomputedExpected?.get(String(row['id']))
+        return stateFilter === 'current' ? isCurrent : !isCurrent
+      })
+      totalCount = matched.length
+      rawRows = matched.slice(offset, offset + limit)
+    } else {
+      const [fetchedRows, countRow] = await Promise.all([
+        db.all<Record<string, unknown>>(
+          paged ? `${baseSelect} ORDER BY d.last_seen_at DESC, d.id ASC LIMIT ${String(limit)} OFFSET ${String(offset)}` : `${baseSelect} ORDER BY d.last_seen_at DESC`,
+          params,
+        ),
+        paged ? db.get<{ n: number }>('SELECT COUNT(*) AS n FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE ' + whereSql, params) : Promise.resolve(undefined),
+      ])
+      rawRows = fetchedRows
+      totalCount = paged ? Number(countRow?.n ?? 0) : fetchedRows.length
+    }
+    const computeRolloutSummary = async () => {
+      const activeRows = await db.all<{
+        id: string; user_id: string; mode: string | null; protocol: number | null; applied_result: string | null; applied_fingerprint: string | null; last_seen_at: number
+      }>(
+        "SELECT id, user_id, mode, protocol, applied_result, applied_fingerprint, last_seen_at FROM devices WHERE tenant_id = $1 AND status = 'active'",
+        [store.tenantId],
+      )
+      const summary = { current: 0, pending: 0, attention: 0, offline: 0, personal: 0 }
+      const onlineCandidates: Array<{ id: string; user_id: string; protocol: number | null; applied_result: string | null; applied_fingerprint: string | null }> = []
+      for (const row of activeRows) {
+        if (row.mode === 'personal') { summary.personal += 1; continue }
+        if (row.applied_result === 'failed' || row.applied_result === 'partial') { summary.attention += 1; continue }
+        if (Number(row.last_seen_at) < offlineCutoff) { summary.offline += 1; continue }
+        onlineCandidates.push(row)
+      }
+      if (onlineCandidates.length > 0) {
+        const expectedMap = await composer.expected(onlineCandidates)
+        for (const row of onlineCandidates) {
+          if (row.applied_result === 'applied' && row.applied_fingerprint !== null && row.applied_fingerprint === expectedMap.get(row.id)) {
+            summary.current += 1
+          } else {
+            summary.pending += 1
+          }
+        }
+      }
+      return summary
+    }
     const fingerprints = rawRows
       .filter(row => row['status'] === 'active')
       .map(row => ({
@@ -2547,15 +2755,22 @@ export async function createApp(options: AppOptions): Promise<App> {
         applied_fingerprint: row['applied_fingerprint'] === null || row['applied_fingerprint'] === undefined ? null : String(row['applied_fingerprint']),
       }))
     const rows = rawRows.map(({ applied_fingerprint: _fp, ...rest }) => rest)
-    const expected = await composer.expected(fingerprints)
-    const inSync = new Map(fingerprints.map(row => [row.id, row.applied_fingerprint !== null && row.applied_fingerprint === expected.get(row.id)]))
-    const [users, allBindings, allDepartments, profileSummaries] = await Promise.all([
-      store.users(),
+    const activeUserIds = [...new Set(
+      rows
+        .filter(r => r['status'] === 'active' && r['mode'] !== 'personal')
+        .map(r => String(r['user_id'] ?? ''))
+        .filter(Boolean),
+    )]
+    const [expected, users, allBindings, allDepartments, profileSummaries, rolloutSummary] = await Promise.all([
+      precomputedExpected !== undefined ? Promise.resolve(precomputedExpected) : composer.expected(fingerprints),
+      paged ? (activeUserIds.length === 0 ? Promise.resolve([]) : store.usersByIds(activeUserIds)) : store.users(),
       store.bindings(),
       store.departments(),
       db.all<{ id: string; name: string; current_version: number }>(
         'SELECT id, name, current_version FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL', [store.tenantId]),
+      paged && includeSummary ? computeRolloutSummary() : Promise.resolve(undefined),
     ])
+    const inSync = new Map(fingerprints.map(row => [row.id, row.applied_fingerprint !== null && row.applied_fingerprint === expected.get(row.id)]))
     const userById = new Map(users.map(u => [u.id, u]))
     const departmentById = new Map(allDepartments.map(d => [d.id, d]))
     const profileById = new Map(profileSummaries.map(p => [p.id, { id: p.id, name: p.name, version: p.current_version }]))
@@ -2574,12 +2789,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
     }
     const profilesByUser = new Map<string, Array<{ id: string; name: string; version: number }>>()
-    for (const userId of new Set(
-      rows
-        .filter(r => r['status'] === 'active' && r['mode'] !== 'personal')
-        .map(r => String(r['user_id'] ?? ''))
-        .filter(Boolean),
-    )) {
+    for (const userId of activeUserIds) {
       const person = userById.get(userId)
       if (!person) continue
       const chain: string[] = []
@@ -2604,16 +2814,25 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       profilesByUser.set(userId, resolved)
     }
-    sendJson(ctx.res, 200, rows.map(row => ({
+    const formatted = rows.map(row => ({
       ...row,
       applied_problems: typeof row['applied_problems'] === 'string' ? JSON.parse(row['applied_problems']) as unknown : [],
       agent_runtime: typeof row['agent_runtime'] === 'string' ? JSON.parse(row['agent_runtime']) as unknown : null,
-      // Whether the device holds what its person should have now: per device, not the organisation-wide revision.
       in_sync: inSync.get(String(row['id'])) === true,
       profiles: row['status'] === 'active' && row['mode'] !== 'personal' && typeof row['user_id'] === 'string'
         ? (profilesByUser.get(row['user_id']) ?? [])
         : [],
-    })))
+    }))
+    if (paged) {
+      sendJson(ctx.res, 200, {
+        items: formatted,
+        total: totalCount,
+        hasMore: offset + formatted.length < totalCount,
+        ...(rolloutSummary !== undefined ? { rolloutSummary } : {}),
+      })
+      return
+    }
+    sendJson(ctx.res, 200, formatted)
   })
   router.post('/admin/api/devices/:id/revoke', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
@@ -2624,6 +2843,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await composer.revokeDeviceKey(id)
     await knowledgeStore.revokeDeviceToken(id)
     await market.revokeSkillDeviceToken(id)
+    revisionNotifier.notify('device_revoked')
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'device.revoked', target: id })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -2662,53 +2882,106 @@ export async function createApp(options: AppOptions): Promise<App> {
     const format = q.get('format') === 'json' ? 'json' : 'csv'
     const baseFilter = parseAuditFilter(q)
     const maxRows = 10_000
-    const allEvents: Array<Record<string, unknown>> = []
-    let beforeSeq: number | undefined = baseFilter.beforeSeq
-    while (allEvents.length < maxRows) {
-      const page = await queryAudit(db, store.tenantId, { ...baseFilter, limit: Math.min(1_000, maxRows - allEvents.length), ...beforeSeq !== undefined && { beforeSeq } })
-      if (page.length === 0) break
-      allEvents.push(...page)
-      const lastSeq = Number(page.at(-1)?.['seq'])
-      if (page.length < 1_000 || !Number.isFinite(lastSeq)) break
-      beforeSeq = lastSeq
-    }
-    const [users, tenant, integrity] = await Promise.all([
-      store.users(),
-      store.tenant(),
-      format === 'json' ? verifyAudit(db, store.tenantId) : Promise.resolve(undefined),
-    ])
-    const people = new Map(users.map(u => [u.id, u.name]))
+    const pageSize = 1_000
     const dayTag = localDay(Date.now(), config.timeZone)
-    await store.audit({
-      actorType: 'admin',
-      actorId: me.id,
-      action: 'audit.exported',
-      detail: { format, rows: allEvents.length },
-    })
+    const writeChunk = async (chunk: string): Promise<boolean> => {
+      if (ctx.res.closed || ctx.res.destroyed || ctx.res.writableEnded) return false
+      if (ctx.res.write(chunk)) return true
+      let failed = false
+      await new Promise<void>((resolve) => {
+        const onDrain = (): void => { cleanup(); resolve() }
+        const onClose = (): void => { cleanup(); resolve() }
+        const onError = (): void => { failed = true; cleanup(); resolve() }
+        const cleanup = (): void => {
+          ctx.res.off('drain', onDrain)
+          ctx.res.off('close', onClose)
+          ctx.res.off('error', onError)
+        }
+        ctx.res.once('drain', onDrain)
+        ctx.res.once('close', onClose)
+        ctx.res.once('error', onError)
+      })
+      return !failed && !ctx.res.closed && !ctx.res.destroyed && !ctx.res.writableEnded
+    }
+    let writtenRows = 0
+    let beforeSeq: number | undefined = baseFilter.beforeSeq
+
     if (format === 'json') {
+      const [tenant, integrity] = await Promise.all([
+        store.tenant(),
+        verifyAudit(db, store.tenantId),
+      ])
       const file = 'dsmatrix-audit-' + dayTag + '.json'
-      const body = JSON.stringify({
-        exportedAt: new Date().toISOString(),
-        organization: { id: tenant.id, name: tenant.name },
-        integrity,
-        count: allEvents.length,
-        events: allEvents,
-      }, undefined, 2) + '\n'
       ctx.res.writeHead(200, {
         'content-type': 'application/json; charset=utf-8',
         'content-disposition': 'attachment; filename="' + file + '"',
       })
-      ctx.res.end(body)
+      const prefix = '{"exportedAt":' + JSON.stringify(new Date().toISOString())
+        + ',"organization":' + JSON.stringify({ id: tenant.id, name: tenant.name })
+        + ',"integrity":' + JSON.stringify(integrity)
+        + ',"events":['
+      let ok = await writeChunk(prefix)
+      while (ok && writtenRows < maxRows) {
+        const page = await queryAudit(db, store.tenantId, {
+          ...baseFilter,
+          limit: Math.min(pageSize, maxRows - writtenRows),
+          ...beforeSeq !== undefined && { beforeSeq },
+        })
+        if (page.length === 0) break
+        let buf = ''
+        for (const ev of page) {
+          buf += (writtenRows === 0 ? '' : ',') + JSON.stringify(ev)
+          writtenRows += 1
+        }
+        ok = await writeChunk(buf)
+        const lastSeq = Number(page.at(-1)?.['seq'])
+        if (page.length < pageSize || !Number.isFinite(lastSeq)) break
+        beforeSeq = lastSeq
+      }
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'audit.exported',
+        detail: { format, rows: writtenRows },
+      })
+      if (ok && !ctx.res.closed && !ctx.res.destroyed) {
+        ctx.res.end('],"count":' + String(writtenRows) + '}\n')
+      }
       return
     }
+
     const file = 'dsmatrix-audit-' + dayTag + '.csv'
     const header = ['seq', 'time', 'actor_type', 'actor_id', 'actor_name', 'action', 'target', 'source', 'detail', 'hash']
-    const lines = [
-      '\ufeff' + header.join(','),
-      ...allEvents.map((ev) => {
+    ctx.res.writeHead(200, {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': 'attachment; filename="' + file + '"',
+    })
+    const people = new Map<string, string>()
+    let ok = await writeChunk('\ufeff' + header.join(',') + '\r\n')
+    while (ok && writtenRows < maxRows) {
+      const page = await queryAudit(db, store.tenantId, {
+        ...baseFilter,
+        limit: Math.min(pageSize, maxRows - writtenRows),
+        ...beforeSeq !== undefined && { beforeSeq },
+      })
+      if (page.length === 0) break
+      const missingIds = [...new Set(
+        page
+          .map(ev => (typeof ev['actorId'] === 'string' ? ev['actorId'] : ''))
+          .filter(id => id !== '' && id !== 'bootstrap' && !people.has(id)),
+      )]
+      if (missingIds.length > 0) {
+        const foundUsers = await store.usersByIds(missingIds)
+        for (const u of foundUsers) people.set(u.id, u.name)
+        for (const id of missingIds) {
+          if (!people.has(id)) people.set(id, '')
+        }
+      }
+      let buf = ''
+      for (const ev of page) {
         const actorId = typeof ev['actorId'] === 'string' ? ev['actorId'] : ''
         const actorName = actorId === 'bootstrap' ? 'bootstrap' : (people.get(actorId) ?? '')
-        return [
+        buf += [
           ev['seq'],
           new Date(Number(ev['at'])).toISOString(),
           ev['actorType'] ?? '',
@@ -2719,14 +2992,23 @@ export async function createApp(options: AppOptions): Promise<App> {
           ev['source'] ?? 'server',
           ev['detail'] === undefined ? '' : JSON.stringify(ev['detail']),
           ev['hash'] ?? '',
-        ].map(csvCell).join(',')
-      }),
-    ]
-    ctx.res.writeHead(200, {
-      'content-type': 'text/csv; charset=utf-8',
-      'content-disposition': 'attachment; filename="' + file + '"',
+        ].map(csvCell).join(',') + '\r\n'
+        writtenRows += 1
+      }
+      ok = await writeChunk(buf)
+      const lastSeq = Number(page.at(-1)?.['seq'])
+      if (page.length < pageSize || !Number.isFinite(lastSeq)) break
+      beforeSeq = lastSeq
+    }
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'audit.exported',
+      detail: { format, rows: writtenRows },
     })
-    ctx.res.end(lines.join('\r\n') + '\r\n')
+    if (ok && !ctx.res.closed && !ctx.res.destroyed) {
+      ctx.res.end()
+    }
   })
   router.get('/admin/api/audit/verify', async (ctx) => { await requireAuditRead(ctx); sendJson(ctx.res, 200, await verifyAudit(db, store.tenantId)) })
 
@@ -3187,7 +3469,8 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/usage/summary', async (ctx) => {
     await admin(ctx, false)
-    sendJson(ctx.res, 200, await metering.summary(await usageFilter(ctx)))
+    const topN = parseBoundedInt(ctx.url.searchParams.get('topN'), 50, 1, 200)
+    sendJson(ctx.res, 200, await metering.summary(await usageFilter(ctx), topN))
   })
   function usageCursor(url: URL): { at: number; id: string } | undefined {
     const raw = url.searchParams.get('cursor') ?? ''
@@ -3203,7 +3486,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
   router.get('/admin/api/usage/requests', async (ctx) => {
     await admin(ctx, false)
-    sendJson(ctx.res, 200, await metering.requests(await usageFilter(ctx), Number(ctx.url.searchParams.get('limit') ?? 50) || 50, legacyBefore(ctx.url), usageCursor(ctx.url)))
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 500)
+    sendJson(ctx.res, 200, await metering.requests(await usageFilter(ctx), limit, legacyBefore(ctx.url), usageCursor(ctx.url)))
   })
   async function mcpUsageFilter(ctx: Context): Promise<Parameters<Metering['mcpSummary']>[0]> {
     const query = ctx.url.searchParams
@@ -3220,11 +3504,13 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
   router.get('/admin/api/usage/mcp/summary', async (ctx) => {
     await admin(ctx, false)
-    sendJson(ctx.res, 200, await metering.mcpSummary(await mcpUsageFilter(ctx)))
+    const topN = parseBoundedInt(ctx.url.searchParams.get('topN'), 50, 1, 200)
+    sendJson(ctx.res, 200, await metering.mcpSummary(await mcpUsageFilter(ctx), topN))
   })
   router.get('/admin/api/usage/mcp/requests', async (ctx) => {
     await admin(ctx, false)
-    sendJson(ctx.res, 200, await metering.mcpRequests(await mcpUsageFilter(ctx), Number(ctx.url.searchParams.get('limit') ?? 50) || 50, legacyBefore(ctx.url), usageCursor(ctx.url)))
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 500)
+    sendJson(ctx.res, 200, await metering.mcpRequests(await mcpUsageFilter(ctx), limit, legacyBefore(ctx.url), usageCursor(ctx.url)))
   })
   /** Every request in the selected range, with only metadata. */
   async function exportUsage(ctx: Context, mcp: boolean): Promise<void> {
@@ -3529,6 +3815,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     return { person: dev.person, deviceId: dev.deviceId, body: dev.body, channel: 'workbench' }
   }
 
+  router.get(API.skillBundles + '/:sha256', async (ctx) => {
+    const { person } = await device(ctx)
+    const digest = ctx.params['sha256'] ?? ''
+    if (!/^[0-9a-f]{64}$/.test(digest)) throw new HttpError(400, 'invalid_digest')
+    const files = await composer.skillBundleFor(person, digest)
+    if (files === undefined) throw new HttpError(404, 'skill_bundle_not_found')
+    ctx.res.setHeader('cache-control', 'private, max-age=31536000, immutable')
+    await sendJsonCompressed(ctx.req, ctx.res, 200, { sha256: digest, files })
+  })
   router.get(API.skills, async (ctx) => {
     const { person } = await authenticateSkillAccess(ctx)
     sendJson(ctx.res, 200, { skills: await market.skillsForClient(person.id, await profileSkillsForPerson(person)) } satisfies SkillListResponse)
@@ -4234,15 +4529,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
-  let skillsListCache: { revision: number; list: Promise<LibrarySkill[]> } | undefined
-  async function cachedSkills(): Promise<LibrarySkill[]> {
+  let skillMetasCache: { revision: number; list: Promise<SkillMeta[]> } | undefined
+  async function cachedSkills(): Promise<SkillMeta[]> {
     const revision = (await store.tenant()).config_revision
-    const cached = skillsListCache
+    const cached = skillMetasCache
     if (cached !== undefined && cached.revision === revision) return cached.list
-    const list = market.skills()
-    skillsListCache = { revision, list }
+    const list = market.skillMetas()
+    skillMetasCache = { revision, list }
     list.catch(() => {
-      if (skillsListCache?.revision === revision && skillsListCache.list === list) skillsListCache = undefined
+      if (skillMetasCache?.revision === revision && skillMetasCache.list === list) skillMetasCache = undefined
     })
     return list
   }
@@ -4382,7 +4677,7 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/skills', async (ctx) => {
     await admin(ctx, false)
-    sendJson(ctx.res, 200, (await cachedSkills()).map(({ files, ...item }) => ({ ...item, files: Object.keys(files) })))
+    sendJson(ctx.res, 200, (await cachedSkills()).map(({ fileNames, filesSha256: _sha, ...item }) => ({ ...item, files: fileNames })))
   })
   router.post('/admin/api/skills/batch', async (ctx) => {
     const me = await admin(ctx)
@@ -4445,13 +4740,49 @@ export async function createApp(options: AppOptions): Promise<App> {
     const status: SkillSubmissionStatus | undefined = rawStatus !== null && (SKILL_SUBMISSION_STATUSES as readonly string[]).includes(rawStatus)
       ? rawStatus as SkillSubmissionStatus
       : undefined
-    const [items, users] = await Promise.all([market.listSkillSubmissions(status), store.users()])
-    const userNames = new Map(users.map(u => [u.id, u.name]))
+    const items = await market.listSkillSubmissionSummaries(status)
+    const userIds = new Set<string>()
+    for (const item of items) {
+      userIds.add(item.userId)
+      if (item.reviewedBy !== null && item.reviewedBy !== 'bootstrap') userIds.add(item.reviewedBy)
+    }
+    const userNames = new Map<string, string>()
+    if (userIds.size > 0) {
+      const ids = [...userIds]
+      const placeholders = ids.map((_, idx) => '$' + String(idx + 2)).join(', ')
+      const rows = await db.all<{ id: string; name: string }>(
+        `SELECT id, name FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
+        [store.tenantId, ...ids],
+      )
+      for (const row of rows) userNames.set(row.id, row.name)
+    }
     sendJson(ctx.res, 200, items.map(item => ({
       ...item,
       userName: userNames.get(item.userId) ?? item.userId,
       reviewerName: item.reviewedBy === null ? null : (item.reviewedBy === 'bootstrap' ? 'bootstrap' : (userNames.get(item.reviewedBy) ?? item.reviewedBy)),
     })))
+  })
+
+  router.get('/admin/api/skill-submissions/:id', async (ctx) => {
+    await admin(ctx, false)
+    const id = ctx.params['id'] ?? ''
+    const item = await market.skillSubmission(id)
+    if (item === undefined) throw new HttpError(404, 'submission_not_found')
+    const userIds = [item.userId]
+    if (item.reviewedBy !== null && item.reviewedBy !== 'bootstrap' && item.reviewedBy !== item.userId) {
+      userIds.push(item.reviewedBy)
+    }
+    const placeholders = userIds.map((_, idx) => '$' + String(idx + 2)).join(', ')
+    const rows = await db.all<{ id: string; name: string }>(
+      `SELECT id, name FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
+      [store.tenantId, ...userIds],
+    )
+    const userNames = new Map(rows.map(row => [row.id, row.name]))
+    sendJson(ctx.res, 200, {
+      ...item,
+      userName: userNames.get(item.userId) ?? item.userId,
+      reviewerName: item.reviewedBy === null ? null : (item.reviewedBy === 'bootstrap' ? 'bootstrap' : (userNames.get(item.reviewedBy) ?? item.reviewedBy)),
+    })
   })
 
   router.post('/admin/api/skill-submissions/:id/approve', async (ctx) => {
@@ -4533,8 +4864,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
-  installProxy(router, store, config, fetchImpl, metering, auth)
-  installMcpProxy(router, store, config, fetchImpl, metering, market, auth)
+  const sharedGatewayBudget = createSharedGatewayBudget(config.gateway)
+  installProxy(router, store, config, fetchImpl, metering, auth, sharedGatewayBudget)
+  installMcpProxy(router, store, config, fetchImpl, metering, market, auth, sharedGatewayBudget)
 
   // ---------- enterprise knowledge base API (client + console) ----------
 
@@ -4672,15 +5004,28 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get(API.knowledgeSpaces + '/:spaceId/manifest', async (ctx) => {
     const { person } = await authenticateKnowledgeToken(ctx, false)
     const spaceId = ctx.params['spaceId'] ?? ''
+    let access: Awaited<ReturnType<typeof knowledgeStore.requireSpaceAccess>>
     try {
-      await knowledgeStore.requireSpaceAccess(person, spaceId, 'read')
+      access = await knowledgeStore.requireSpaceAccess(person, spaceId, 'read')
     } catch (error) {
       await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'manifest_forbidden' } })
       throw error
     }
+    const ifNoneMatch = ctx.req.headers['if-none-match']
+    if (ifNoneMatch !== undefined && access.readPrefixes?.length === 1 && access.readPrefixes[0] === '') {
+      const space = await knowledgeStore.getSpaceRow(spaceId)
+      if (space !== undefined && space.archived_at === null) {
+        const fastEtag = `W/"${space.manifest_hash}"`
+        if (matchesIfNoneMatch(ifNoneMatch, fastEtag)) {
+          ctx.res.writeHead(304, { etag: fastEtag, 'cache-control': 'no-store' })
+          ctx.res.end()
+          return
+        }
+      }
+    }
     const manifest = await knowledgeStore.buildManifest(spaceId, person)
     const etag = `W/"${manifest.manifestHash}"`
-    if (matchesIfNoneMatch(ctx.req.headers['if-none-match'], etag)) {
+    if (matchesIfNoneMatch(ifNoneMatch, etag)) {
       ctx.res.writeHead(304, { etag, 'cache-control': 'no-store' })
       ctx.res.end()
       return
@@ -5051,16 +5396,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     const all = await knowledgeStore.listSpacesAdmin(true, new Set([spaceId]))
     const space = all[0]
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
-    const [permissions, docs, allDepts] = await Promise.all([
+    const [permissions, allDepts] = await Promise.all([
       knowledgeStore.listPermissions(spaceId),
-      knowledgeStore.listDocuments(spaceId),
       store.departments(),
     ])
+    const activeDocPaths = await knowledgeStore.existingDocPaths(spaceId, permissions.map(p => normalizeFolderPrefix(p.path_prefix ?? '')))
     const userIds = [...new Set(permissions.filter(p => p.target_type === 'user').map(p => p.target_id))]
     const users = userIds.length === 0 ? [] : await store.usersByIds(userIds)
     const userById = new Map(users.map(u => [u.id, u]))
     const deptById = new Map(allDepts.map(d => [d.id, d]))
-    const activeDocPaths = new Set(docs.map(d => d.rel_path_lower))
     const isAuditor = me.role === 'auditor'
     sendJson(ctx.res, 200, {
       ...space,
@@ -5068,7 +5412,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       canManagePermissions: !isAuditor && (caps.canManageSecurity || isSpaceManager),
       canDelegateManagers: !isAuditor && caps.canManageSecurity,
       permissions: permissions.map((p) => {
-        const pathPrefix = p.path_prefix ?? ''
+        const pathPrefix = normalizeFolderPrefix(p.path_prefix ?? '')
         const pathKind: 'space' | 'folder' | 'file' = pathPrefix === ''
           ? 'space'
           : (activeDocPaths.has(pathPrefix.toLowerCase()) ? 'file' : 'folder')
@@ -5221,7 +5565,22 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
     }
     const search = ctx.url.searchParams.get('q') ?? undefined
-    const docs = await knowledgeStore.listDocuments(spaceId, search !== undefined ? { search } : undefined)
+    const prefix = ctx.url.searchParams.get('prefix') ?? undefined
+    if (ctx.url.searchParams.get('paged') === '1') {
+      const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 500)
+      const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 1_000_000)
+      const baseQuery = { ...(search !== undefined ? { search } : {}), ...(prefix !== undefined ? { prefix } : {}) }
+      const [total, docs] = await Promise.all([
+        knowledgeStore.countDocuments(spaceId, baseQuery),
+        knowledgeStore.listDocuments(spaceId, { ...baseQuery, limit, offset }),
+      ])
+      sendJson(ctx.res, 200, { items: docs.map(formatDocAdmin), total, hasMore: offset + docs.length < total })
+      return
+    }
+    const docs = await knowledgeStore.listDocuments(spaceId, {
+      ...(search !== undefined ? { search } : {}),
+      ...(prefix !== undefined ? { prefix } : {}),
+    })
     sendJson(ctx.res, 200, docs.map(formatDocAdmin))
   })
 
@@ -5541,7 +5900,14 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (found === 'method') { sendJson(res, 405, { error: 'method_not_allowed' }); return }
     if (crossSiteWrite(req, url.pathname) || crossSiteDownload(req, url.pathname)) { sendJson(res, 403, { error: 'cross_site_request' }); return }
     Promise.resolve(found.handler({ req, res, url, params: found.params, method })).catch(async (error: unknown) => {
-      if (res.headersSent) { res.end(); return }
+      if (res.headersSent) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (!res.destroyed && !res.closed && code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+          console.error('[server]', error)
+        }
+        if (!res.writableEnded && !res.destroyed) res.destroy()
+        return
+      }
       if (error instanceof HttpError) {
         // Browser-facing sign-in steps answer with a page; APIs answer with JSON.
         const browserStep = (method === 'GET' && (url.pathname.startsWith('/v1/auth/') || url.pathname === '/admin/login'))
@@ -5577,12 +5943,25 @@ export async function createApp(options: AppOptions): Promise<App> {
           }
           sendHtml(res, error.status, messagePage(lang, zh ? '登录没有完成' : 'Sign-in did not complete', reason, host(), actions))
         }
-        else sendJson(res, error.status, { error: error.code, message: error.message, ...error.detail })
+        else {
+          if (error.status === 413) {
+            res.setHeader('connection', 'close')
+            res.once('finish', () => { req.destroy() })
+          }
+          sendJson(res, error.status, { error: error.code, message: error.message, ...error.detail })
+        }
         return
       }
       console.error('[server]', error)
-      sendJson(res, 500, { error: 'internal' })
-    }).catch(() => { if (!res.headersSent) sendJson(res, 500, { error: 'internal' }) })
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: 'internal' })
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy()
+      }
+    }).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { error: 'internal' })
+      else if (!res.writableEnded && !res.destroyed) res.destroy()
+    })
   })
   // Keep idle HTTP/1.1 sockets open longer than client/proxy reuse windows
   // (e.g. Docker Desktop port forwarding), avoiding 5s FIN races.
@@ -5620,6 +5999,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       shuttingDown = true
       for (const wake of [...activeWatchWakers]) wake()
       clearInterval(usedProofsTimer)
+      await revisionNotifier.close()
       await stopRetention()
       await directory?.stop()
       const closing = new Promise<void>(resolve => { server.close(() => { resolve() }) })

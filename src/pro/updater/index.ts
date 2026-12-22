@@ -20,6 +20,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
 import { verifyClientUpdateFeed, type PublicKeyRecord } from '@dsmatrix/protocol'
+import { readJsonCapped, readTextCapped } from '../enterprise/bounded-fetch.ts'
 import {
   DEFAULT_ALLOWED_UPDATE_HOSTS,
   buildMacInstallScript,
@@ -584,7 +585,7 @@ export class ProUpdater {
       },
     )
     if (res.ok) {
-      const rawBody = await res.json() as unknown
+      const rawBody = await readJsonCapped(res, 2 * 1024 * 1024, 'update feed') as unknown
       if (rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
         const body = rawBody as { version?: string; notes?: string; pubDate?: string; platforms?: Record<string, { url?: string; sha256?: string }>; signature?: unknown }
         const feedOrigin = new URL(finalUrl).origin
@@ -659,7 +660,7 @@ export class ProUpdater {
           }
           return {
             version: body.version.replace(/^v/iu, ''),
-            notes: body.notes,
+            notes: typeof body.notes === 'string' ? body.notes.slice(0, 65_536) : undefined,
             pubDate: body.pubDate,
             platforms,
             verifiedByOrgSignature,
@@ -685,19 +686,19 @@ export class ProUpdater {
       await ghRes.body?.cancel().catch(() => undefined)
       throw new Error(`GitHub Releases API HTTP ${String(ghRes.status)}`)
     }
-    const gh = await ghRes.json() as {
+    const gh = await readJsonCapped<{
       tag_name?: string
       body?: string
       published_at?: string
       assets?: Array<{ name?: string; browser_download_url?: string }>
-    }
+    }>(ghRes, 2 * 1024 * 1024, 'GitHub Releases API')
     const version = (gh.tag_name ?? '').replace(/^v/iu, '')
     if (!version) throw new Error('missing tag_name in GitHub release')
     const key = platformFeedKey(process.platform, process.arch, this.options.resourcesPath)
     const assetName = fallbackReleaseAssetName(version, process.platform, process.arch, this.options.resourcesPath)
     const asset = (gh.assets ?? []).find((item) => item.name === assetName)
     if (!asset?.browser_download_url) {
-      return { version, notes: gh.body, pubDate: gh.published_at, platforms: {}, verifiedByOrgSignature: false }
+      return { version, notes: typeof gh.body === 'string' ? gh.body.slice(0, 65_536) : undefined, pubDate: gh.published_at, platforms: {}, verifiedByOrgSignature: false }
     }
     let sha256: string | undefined
     const sumsAsset = (gh.assets ?? []).find((item) => item.name === 'SHA256SUMS.txt')
@@ -716,7 +717,7 @@ export class ProUpdater {
           },
         )
         if (sumsRes.ok) {
-          sha256 = parseSha256Sums(await sumsRes.text(), assetName)
+          sha256 = parseSha256Sums(await readTextCapped(sumsRes, 512 * 1024, 'SHA256SUMS.txt'), assetName)
         } else {
           await sumsRes.body?.cancel().catch(() => undefined)
         }
@@ -726,7 +727,7 @@ export class ProUpdater {
     }
     return {
       version,
-      notes: gh.body,
+      notes: typeof gh.body === 'string' ? gh.body.slice(0, 65_536) : undefined,
       pubDate: gh.published_at,
       platforms: { [key]: { url: asset.browser_download_url, ...(sha256 ? { sha256 } : {}) } },
       verifiedByOrgSignature: false,

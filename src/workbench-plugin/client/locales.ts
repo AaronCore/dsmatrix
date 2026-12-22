@@ -136,6 +136,9 @@ export const zh: Record<string, string> = {
   'wb.skills.pkgSkipped': '已跳过 {n} 个不支持/超限/二进制文件',
   'wb.skills.pkgSecretErr': '检测到敏感文件或硬编码密钥，已阻断提交：{items}',
   'wb.skills.pkgParseErr': '解析 Skill 包失败：{reason}',
+  'wb.skills.zipTooLarge': 'ZIP 文件超过 {max} MB 上限',
+  'wb.skills.folderEmpty': '所选目录未包含可用的 Skill 文件',
+  'wb.skills.folderTruncated': '目录文件数超过 {max} 个上限，已截断扫描',
   'wb.skills.pkgReadOnly': '（脚本/附件只读预览，如需修改请更新本地文件后重新导入）',
   'wb.skills.pkgFileBadge': '{files} 个文件',
   'wb.skills.pkgScriptBadge': '{scripts} 个脚本',
@@ -463,6 +466,9 @@ export const zh: Record<string, string> = {
   'wb.kb.previewTooLarge': '文件体积过大，暂不支持在线预览。',
   'wb.kb.previewUnsupported': '当前格式暂不支持在线预览。',
   'wb.kb.csvTruncated': '仅展示前 {max} 行记录',
+  'wb.kb.csvColsTruncated': '已截断：最多展示 {maxCols} 列 / {maxCells} 个单元格',
+  'wb.kb.textTruncated': '内容较长，仅预览前 {max} 行',
+  'wb.kb.showMore': '显示更多（当前 {shown} / {total}）',
   'wb.kb.close': '关闭',
 }
 
@@ -604,6 +610,9 @@ export const en: Record<string, string> = {
   'wb.skills.pkgSkipped': 'Skipped {n} unsupported/oversized/binary file(s)',
   'wb.skills.pkgSecretErr': 'Sensitive file or potential credential detected; submission blocked: {items}',
   'wb.skills.pkgParseErr': 'Failed to parse Skill package: {reason}',
+  'wb.skills.zipTooLarge': 'ZIP file exceeds the {max} MB limit',
+  'wb.skills.folderEmpty': 'No usable Skill files found in the selected folder',
+  'wb.skills.folderTruncated': 'Folder exceeded the {max}-file scan limit and was truncated',
   'wb.skills.pkgReadOnly': '(Read-only preview; re-import after editing local files)',
   'wb.skills.pkgFileBadge': '{files} files',
   'wb.skills.pkgScriptBadge': '{scripts} scripts',
@@ -931,5 +940,8 @@ export const en: Record<string, string> = {
   'wb.kb.previewTooLarge': 'This file is too large for online preview.',
   'wb.kb.previewUnsupported': 'Online preview is not supported for this file type.',
   'wb.kb.csvTruncated': 'Showing the first {max} rows only',
+  'wb.kb.csvColsTruncated': 'Truncated: showing up to {maxCols} columns / {maxCells} cells',
+  'wb.kb.textTruncated': 'Long file: previewing the first {max} lines only',
+  'wb.kb.showMore': 'Show more ({shown} / {total})',
   'wb.kb.close': 'Close',
 }

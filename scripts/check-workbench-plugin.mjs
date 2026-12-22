@@ -1463,9 +1463,9 @@ try {
     globalThis.__kbStateIdx = 0
     globalThis.__kbStatePresets = {
       1: sampleDocs,
-      11: previewOpen,
-      14: previewOpen ? { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 42, text: '# Hi' } : null,
-      15: previewOpen ? 'kbs_1' : null,
+      13: previewOpen,
+      16: previewOpen ? { kind: 'markdown', fileName: 'secret.md', relPath: 'secret.md', mimeType: 'text/markdown', sizeBytes: 42, text: '# Hi' } : null,
+      17: previewOpen ? 'kbs_1' : null,
     }
     try {
       return JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({

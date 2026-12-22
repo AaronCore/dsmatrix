@@ -47,25 +47,39 @@ function resolveAllowedRoots(options: { cwd?: string; dshHome?: string }): strin
 function collectDirEntries(rootDir: string): { entries: SkillPackageEntry[]; truncated: boolean } {
   const entries: SkillPackageEntry[] = []
   let truncated = false
-  const stack: string[] = [rootDir]
+  const MAX_SCAN_DEPTH = 12
+  const MAX_ENTRIES_PER_DIR = 2_000
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }]
   const visitedDirs = new Set<string>([process.platform === 'win32' ? rootDir.toLowerCase() : rootDir])
   const maxWalkEntries = MAX_SKILL_FILES * 4
 
   while (stack.length > 0) {
-    const current = stack.pop()
-    if (current === undefined) break
+    const frame = stack.pop()
+    if (frame === undefined) break
+    const { dir: current, depth } = frame
     let dirItems
     try {
       dirItems = readdirSync(current, { withFileTypes: true })
     } catch {
       continue
     }
+    let dirCount = 0
+    let walkCapHit = false
     for (const item of dirItems) {
+      dirCount += 1
+      if (dirCount > MAX_ENTRIES_PER_DIR) {
+        truncated = true
+        break
+      }
       if (item.isSymbolicLink()) continue
       const fullPath = join(current, item.name)
       const rel = relative(rootDir, fullPath).split(sep).join('/')
       if (rel === '' || isIgnoredSkillPath(rel)) continue
       if (item.isDirectory()) {
+        if (depth >= MAX_SCAN_DEPTH) {
+          truncated = true
+          continue
+        }
         let realSubDir: string
         try {
           realSubDir = realpathSync(fullPath)
@@ -78,12 +92,13 @@ function collectDirEntries(rootDir: string): { entries: SkillPackageEntry[]; tru
         const visitKey = process.platform === 'win32' ? realSubDir.toLowerCase() : realSubDir
         if (visitedDirs.has(visitKey)) continue
         visitedDirs.add(visitKey)
-        stack.push(realSubDir)
+        stack.push({ dir: realSubDir, depth: depth + 1 })
         continue
       }
       if (!item.isFile()) continue
       if (entries.length >= maxWalkEntries) {
         truncated = true
+        walkCapHit = true
         break
       }
       let size = 0
@@ -109,7 +124,7 @@ function collectDirEntries(rootDir: string): { entries: SkillPackageEntry[]; tru
         },
       })
     }
-    if (truncated) break
+    if (walkCapHit) break
   }
 
   return { entries, truncated }

@@ -1,8 +1,13 @@
 // Safe DOM Markdown renderer shared by the console (zero innerHTML, zero inline styles).
 import { h, safeHttpUrl } from './ui.js'
 
+const MAX_MARKDOWN_CHARS = 256 * 1024
+const MAX_MARKDOWN_BLOCKS = 2_000
+const MAX_INLINE_CHARS = 8_192
+const MAX_INLINE_DEPTH = 6
+
 const INLINE_PATTERN = new RegExp(
-  '(`+)([^`]+?)\\1'
+  '``((?:[^`]|`(?!`))+)``|`([^`]+)`'
   + '|\\[([^\\]]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)'
   + '|\\*\\*((?:[^*]|\\*(?!\\*))+?)\\*\\*|__((?:[^_]|_(?!_))+?)__'
   + '|~~([^~]+)~~'
@@ -43,15 +48,18 @@ function startsOtherBlock(line) {
     || QUOTE_RE.test(line) || BULLET_RE.test(line) || ORDERED_RE.test(line)
 }
 
-export function parseMarkdownInline(text) {
+export function parseMarkdownInline(text, depth = 0) {
   const input = String(text ?? '')
+  if (input.length > MAX_INLINE_CHARS || depth >= MAX_INLINE_DEPTH) {
+    return input === '' ? [] : [{ type: 'text', value: input }]
+  }
   const nodes = []
   let last = 0
   for (const match of input.matchAll(INLINE_PATTERN)) {
     const index = match.index ?? 0
     if (index > last) nodes.push({ type: 'text', value: input.slice(last, index) })
     last = index + match[0].length
-    const code = match[2]
+    const code = match[1] ?? match[2]
     const linkText = match[3]
     const linkHref = match[4]
     const strong = match[5] ?? match[6]
@@ -62,18 +70,18 @@ export function parseMarkdownInline(text) {
     } else if (linkHref !== undefined) {
       const safe = safeHttpUrl(linkHref)
       const hasLabel = linkText !== undefined && linkText !== ''
-      const children = hasLabel ? parseMarkdownInline(linkText) : [{ type: 'text', value: linkHref.trim() }]
+      const children = hasLabel ? parseMarkdownInline(linkText, depth + 1) : [{ type: 'text', value: linkHref.trim() }]
       if (safe !== undefined) {
         nodes.push({ type: 'link', href: safe, children })
       } else {
         nodes.push(...children)
       }
     } else if (strong !== undefined) {
-      nodes.push({ type: 'strong', children: parseMarkdownInline(strong) })
+      nodes.push({ type: 'strong', children: parseMarkdownInline(strong, depth + 1) })
     } else if (strike !== undefined) {
-      nodes.push({ type: 'del', children: parseMarkdownInline(strike) })
+      nodes.push({ type: 'del', children: parseMarkdownInline(strike, depth + 1) })
     } else if (emphasis !== undefined) {
-      nodes.push({ type: 'em', children: parseMarkdownInline(emphasis) })
+      nodes.push({ type: 'em', children: parseMarkdownInline(emphasis, depth + 1) })
     }
   }
   if (last < input.length) nodes.push({ type: 'text', value: input.slice(last) })
@@ -81,7 +89,8 @@ export function parseMarkdownInline(text) {
 }
 
 export function parseMarkdownBlocks(markdown) {
-  const source = String(markdown ?? '').replace(/\r\n/g, '\n').trim()
+  const raw = String(markdown ?? '')
+  const source = (raw.length > MAX_MARKDOWN_CHARS ? raw.slice(0, MAX_MARKDOWN_CHARS) : raw).replace(/\r\n/g, '\n').trim()
   if (source === '') return []
   const blocks = []
   const lines = source.split('\n')
@@ -95,9 +104,11 @@ export function parseMarkdownBlocks(markdown) {
       buffer = []
       return
     }
-    if (open === 'p') blocks.push({ type: 'paragraph', lines: buffer })
-    else if (open === 'blockquote') blocks.push({ type: 'blockquote', lines: buffer })
-    else blocks.push({ type: 'list', ordered: open === 'ol', items: buffer })
+    if (blocks.length < MAX_MARKDOWN_BLOCKS) {
+      if (open === 'p') blocks.push({ type: 'paragraph', lines: buffer })
+      else if (open === 'blockquote') blocks.push({ type: 'blockquote', lines: buffer })
+      else blocks.push({ type: 'list', ordered: open === 'ol', items: buffer })
+    }
     open = null
     buffer = []
   }
@@ -109,6 +120,7 @@ export function parseMarkdownBlocks(markdown) {
   }
 
   for (let cursor = 0; cursor < lines.length; cursor += 1) {
+    if (blocks.length >= MAX_MARKDOWN_BLOCKS) break
     const line = lines[cursor] ?? ''
     if (fenced !== null) {
       if (isClosingFence(line, fenced)) {

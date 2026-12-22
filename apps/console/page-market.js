@@ -44,7 +44,8 @@ function sourceText(version) {
 }
 
 export async function render(ctx, section = 'approved') {
-  const [market, users, profiles] = await Promise.all([api('GET', '/admin/api/market'), api('GET', '/admin/api/users'), api('GET', '/admin/api/profiles')])
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const [market, users, profiles] = await Promise.all([api('GET', '/admin/api/market', undefined, reqOpts), api('GET', '/admin/api/users', undefined, reqOpts), api('GET', '/admin/api/profiles', undefined, reqOpts)])
   const writable = ctx.canManageSystem()
   const secWritable = ctx.canManageSecurity()
   const people = new Map(users.map(user => [user.id, user.name]))
@@ -540,16 +541,18 @@ function sourceDialog(ctx) {
 /** Search a source and pick a version to approve; `focus` opens one plugin directly. */
 function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
   const state = { sourceId, query: focus ?? '', offset: 0, entries: [], total: 0, seq: 0 }
-  return openDialog({
+  let timer = null
+  const dialogPromise = openDialog({
     title: t('从来源挑选插件'),
     wide: true,
     build: (close) => {
       const list = h('div', { class: 'pick-list' })
       const more = h('div', { class: 'panel-more' })
       const load = async (append) => {
+        if (!list.isConnected) return
         const seq = ++state.seq
         const page = await api('GET', '/admin/api/market/sources/' + encodeURIComponent(state.sourceId) + '/plugins?q=' + encodeURIComponent(state.query) + '&offset=' + String(state.offset))
-        if (seq !== state.seq) return
+        if (seq !== state.seq || !list.isConnected) return
         state.entries = append ? [...state.entries, ...page.entries] : page.entries
         state.total = page.total
         draw()
@@ -580,15 +583,27 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
             } })))
       }
       const sources = market.sources.length > 1 && select(market.sources.map(source => [source.id, loc(source.title) || source.url]), state.sourceId, (value) => { state.sourceId = value; state.offset = 0; void busy(null, () => load(false)) }, t('来源'))
-      let timer
       const search = searchBox(t('搜索名称、介绍、作者或关键词'), (value) => {
         clearTimeout(timer)
-        timer = setTimeout(() => { state.query = value; state.offset = 0; void busy(null, () => load(false)) }, 250)
+        timer = setTimeout(() => {
+          timer = null
+          if (!list.isConnected) return
+          state.query = value
+          state.offset = 0
+          void busy(null, () => load(false))
+        }, 250)
       }, state.query)
       void busy(null, () => load(false))
       return { body: [h('div', { class: 'filters' }, search, sources), list, more], actions: [button(t('关闭'), { onclick: () => close() })] }
     },
   })
+  dialogPromise.finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  })
+  return dialogPromise
 }
 
 function approveDialog(ctx, { sourceId, entry, version }) {

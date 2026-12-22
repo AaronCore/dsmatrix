@@ -73,8 +73,9 @@ export function resetText(reset, timeZone) {
 }
 
 export async function render(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [overview, users, departments, catalog, mcps] = await Promise.all([
-    api('GET', '/admin/api/quotas'), api('GET', '/admin/api/users'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/catalog'), api('GET', '/admin/api/mcps'),
+    api('GET', '/admin/api/quotas', undefined, reqOpts), api('GET', '/admin/api/users', undefined, reqOpts), api('GET', '/admin/api/departments', undefined, reqOpts), api('GET', '/admin/api/catalog', undefined, reqOpts), api('GET', '/admin/api/mcps', undefined, reqOpts),
   ])
   const people = new Map(users.map(user => [user.id, user]))
   const deptName = new Map(departments.map(dep => [dep.id, dep.name]))

@@ -32,10 +32,15 @@ const SUBMISSION_USER_PENDING_MAX = 10
 const SUBMISSION_USER_PENDING_BYTES_MAX = 500 * 1024 * 1024
 const SUBMISSION_TENANT_PENDING_MAX = 100
 const MAX_ACTIVE_SPACES = 200
+const MAX_DOCUMENTS_PER_SPACE = 50_000
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*(?:\..*)?)?$/i
 const WINDOWS_INVALID_CHARS_RE = /[<>:"|?*]/
 const SHA256_RE = /^[0-9a-f]{64}$/
 const RESERVED_SLUGS = new Set(['objects', 'ledger', 'attachments', 'desired-spaces'])
+
+function escapeLike(value: string): string {
+  return value.replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')
+}
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -1316,10 +1321,48 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
               )
             : Promise.resolve([]),
           prefixFilteredSpaceIds.length > 0
-            ? db.all<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'rel_path_lower' | 'title' | 'sha256' | 'size_bytes' | 'current_version' | 'tags' | 'summary'>>(
-                `SELECT id, space_id, rel_path, rel_path_lower, title, sha256, size_bytes, current_version, tags, summary FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${prefixFilteredSpaceIds.map((_, index) => '$' + String(index + 2)).join(', ')})`,
-                [tenantId, ...prefixFilteredSpaceIds],
-              )
+            ? (async () => {
+                type FilteredDocRow = Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'rel_path_lower' | 'title' | 'sha256' | 'size_bytes' | 'current_version' | 'tags' | 'summary'>
+                const outDocs: FilteredDocRow[] = []
+                let clauses: string[] = []
+                let params: Param[] = [tenantId]
+                const flush = async (): Promise<void> => {
+                  if (clauses.length === 0) return
+                  const batch = await db.all<FilteredDocRow>(
+                    `SELECT id, space_id, rel_path, rel_path_lower, title, sha256, size_bytes, current_version, tags, summary FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND (${clauses.join(' OR ')})`,
+                    params,
+                  )
+                  outDocs.push(...batch)
+                  clauses = []
+                  params = [tenantId]
+                }
+                for (const spaceId of prefixFilteredSpaceIds) {
+                  const access = accessBySpace.get(spaceId)
+                  const prefixes = (access?.readPrefixes ?? []).map(p => p.toLowerCase()).filter(Boolean)
+                  if (prefixes.length === 0) continue
+                  const MAX_BATCH_PARAMS = 180
+                  for (let i = 0; i < prefixes.length; ) {
+                    if (params.length >= MAX_BATCH_PARAMS - 3) await flush()
+                    params.push(spaceId)
+                    const sidParam = '$' + String(params.length)
+                    const pChecks: string[] = []
+                    while (i < prefixes.length && params.length < MAX_BATCH_PARAMS - 2) {
+                      const prefix = prefixes[i] as string
+                      i += 1
+                      params.push(prefix)
+                      const exactParam = '$' + String(params.length)
+                      params.push(escapeLike(prefix) + '/%')
+                      const likeParam = '$' + String(params.length)
+                      pChecks.push(`(rel_path_lower = ${exactParam} OR rel_path_lower LIKE ${likeParam} ESCAPE '!')`)
+                    }
+                    if (pChecks.length > 0) {
+                      clauses.push(`(space_id = ${sidParam} AND (${pChecks.join(' OR ')}))`)
+                    }
+                  }
+                }
+                await flush()
+                return outDocs
+              })()
             : Promise.resolve([]),
         ])
       : [[], []]
@@ -2205,16 +2248,30 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return result
   }
 
+  async function existingDocPaths(spaceId: string, candidates: readonly string[]): Promise<Set<string>> {
+    const unique = [...new Set(candidates.map(c => normalizeFolderPrefix(c).toLowerCase()).filter(Boolean))]
+    const found = new Set<string>()
+    for (let offset = 0; offset < unique.length; offset += 200) {
+      const slice = unique.slice(offset, offset + 200)
+      const placeholders = slice.map((_, idx) => '$' + String(idx + 3)).join(', ')
+      const rows = await db.all<{ rel_path_lower: string }>(
+        `SELECT rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND rel_path_lower IN (${placeholders})`,
+        [tenantId, spaceId, ...slice],
+      )
+      for (const row of rows) found.add(row.rel_path_lower)
+    }
+    return found
+  }
+
   async function effectiveAccess(person: User, spaceId: string): Promise<KnowledgeAccess> {
-    const [perms, profileRefs, space, profileMap, docPaths] = await Promise.all([
+    const [perms, profileRefs, space, profileMap] = await Promise.all([
       db.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId]),
       profileKnowledgeForUser(person),
       getSpaceRow(spaceId),
       activeProfileKnowledgeMap(),
-      db.all<{ rel_path_lower: string }>('SELECT rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL', [tenantId, spaceId]),
     ])
     if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
-    const activeDocPathSet = new Set(docPaths.map(row => row.rel_path_lower))
+    const activeDocPathSet = await existingDocPaths(spaceId, perms.map(rule => normalizeFolderPrefix(rule.path_prefix ?? '')))
     const chain = new Set(await store.departmentChain(person.department_id))
     const read: string[] = []
     const maintain: string[] = []
@@ -2272,14 +2329,42 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return requireSpaceAccess(person, spaceId, 'read')
   }
 
-  async function listDocuments(spaceId: string, query?: { search?: string }): Promise<KbDocumentRow[]> {
-    const rows = await db.all<KbDocumentRow>(
-      'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY rel_path_lower ASC',
-      [tenantId, spaceId],
-    )
+  function buildDocumentWhere(spaceId: string, query?: { search?: string; prefix?: string }): { sql: string; params: Param[] } {
+    const params: Param[] = [tenantId, spaceId]
+    let sql = 'tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL'
+    const prefix = query?.prefix?.trim().replace(/^\/+|\/+$/g, '').toLowerCase() ?? ''
+    if (prefix !== '') {
+      params.push(prefix)
+      const exactParam = '$' + String(params.length)
+      params.push(escapeLike(prefix) + '/%')
+      const likeParam = '$' + String(params.length)
+      sql += ` AND (rel_path_lower = ${exactParam} OR rel_path_lower LIKE ${likeParam} ESCAPE '!')`
+    }
     const search = query?.search?.trim().toLowerCase() ?? ''
-    if (search === '') return rows
-    return rows.filter(row => row.rel_path_lower.includes(search) || row.title.toLowerCase().includes(search))
+    if (search !== '') {
+      params.push('%' + escapeLike(search) + '%')
+      const p = '$' + String(params.length)
+      sql += ` AND (rel_path_lower LIKE ${p} ESCAPE '!' OR LOWER(title) LIKE ${p} ESCAPE '!')`
+    }
+    return { sql, params }
+  }
+
+  async function listDocuments(spaceId: string, query?: { search?: string; prefix?: string; limit?: number; offset?: number }): Promise<KbDocumentRow[]> {
+    const where = buildDocumentWhere(spaceId, query)
+    let tail = ' ORDER BY rel_path_lower ASC'
+    if (query?.limit !== undefined) {
+      const lim = Number.isFinite(query.limit) ? Math.max(1, Math.min(Math.floor(query.limit), 500)) : 100
+      const rawOff = query.offset ?? 0
+      const off = Number.isFinite(rawOff) ? Math.max(0, Math.floor(rawOff)) : 0
+      tail += ` LIMIT ${String(lim)} OFFSET ${String(off)}`
+    }
+    return db.all<KbDocumentRow>('SELECT * FROM kb_documents WHERE ' + where.sql + tail, where.params)
+  }
+
+  async function countDocuments(spaceId: string, query?: { search?: string; prefix?: string }): Promise<number> {
+    const where = buildDocumentWhere(spaceId, query)
+    const row = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM kb_documents WHERE ' + where.sql, where.params)
+    return Number(row?.n ?? 0)
   }
 
   async function getDocument(docId: string): Promise<{ document: KbDocumentRow; versions: KbDocumentVersionRow[] } | undefined> {
@@ -2357,6 +2442,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
     if (input.expectedVersion !== undefined && input.expectedVersion !== 0) {
       throw new HttpError(409, 'kb_version_conflict', 'document does not exist at expectedVersion', { currentVersion: 0 })
+    }
+    const countRow = await tx.get<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+      [tenantId, input.spaceId],
+    )
+    if (Number(countRow?.n ?? 0) >= MAX_DOCUMENTS_PER_SPACE) {
+      throw new HttpError(400, 'kb_space_doc_limit', `knowledge space reached maximum document limit (${String(MAX_DOCUMENTS_PER_SPACE)})`)
     }
     if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
       const usage = await tx.get<{ total: number }>(
@@ -3107,6 +3199,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function runRetention(now = Date.now(), options?: { blobGraceMs?: number; tmpMaxAgeMs?: number }): Promise<{ expiredDocs: number; trashedDocs: number; removedTmp: number; removedBlobs: number }> {
+    const chunkItems = <T>(items: readonly T[], size = 200): T[][] => {
+      const out: T[][] = []
+      for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size))
+      return out
+    }
+    const EXPIRE_BATCH = 500
+    const TRASH_BATCH = 500
+    const BLOB_GC_BATCH = 200
+
     let expiredDocs = 0
     const expiringSpaces = await db.all<{ id: string; retention_days: number }>(
       'SELECT id, retention_days FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL AND retention_days IS NOT NULL AND retention_days > 0',
@@ -3115,42 +3216,54 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const space of expiringSpaces) {
       const retentionDays = Number(space.retention_days)
       const expireCutoff = now - retentionDays * DAY_MS
-      const outcome = await db.transaction(async (tx) => {
-        await lockSpace(tx, tenantId, space.id)
-        const expiring = await tx.all<{ id: string; rel_path_lower: string }>(
-          'SELECT id, rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND updated_at < $3',
-          [tenantId, space.id, expireCutoff],
-        )
-        if (expiring.length === 0) return { removed: 0, removedPerms: 0 }
-        const removed = await tx.run(
-          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1 WHERE tenant_id = $2 AND space_id = $3 AND deleted_at IS NULL AND updated_at < $4',
-          [now, tenantId, space.id, expireCutoff],
-        )
-        let removedPerms = 0
-        const expiredPaths = [...new Set(expiring.map(doc => doc.rel_path_lower))]
-        if (expiredPaths.length > 0) {
-          const placeholders = expiredPaths.map((_, i) => '$' + String(i + 3)).join(', ')
-          removedPerms = await tx.run(
-            `DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower IN (${placeholders})`,
-            [tenantId, space.id, ...expiredPaths],
+      let spaceRemoved = 0
+      let spaceRemovedPerms = 0
+      for (;;) {
+        const batch = await db.transaction(async (tx) => {
+          await lockSpace(tx, tenantId, space.id)
+          const expiring = await tx.all<{ id: string; rel_path_lower: string }>(
+            `SELECT id, rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND updated_at < $3 ORDER BY id ASC LIMIT ${String(EXPIRE_BATCH)}`,
+            [tenantId, space.id, expireCutoff],
           )
-        }
-        if (removed > 0) {
+          if (expiring.length === 0) return { removed: 0, removedPerms: 0 }
+          let removed = 0
+          for (const idChunk of chunkItems(expiring.map(doc => doc.id))) {
+            const placeholders = idChunk.map((_, i) => '$' + String(i + 4)).join(', ')
+            removed += await tx.run(
+              `UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1 WHERE tenant_id = $2 AND space_id = $3 AND deleted_at IS NULL AND id IN (${placeholders})`,
+              [now, tenantId, space.id, ...idChunk],
+            )
+          }
+          let removedPerms = 0
+          const expiredPaths = [...new Set(expiring.map(doc => doc.rel_path_lower))]
+          for (const pathChunk of chunkItems(expiredPaths)) {
+            const placeholders = pathChunk.map((_, i) => '$' + String(i + 3)).join(', ')
+            removedPerms += await tx.run(
+              `DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower IN (${placeholders})`,
+              [tenantId, space.id, ...pathChunk],
+            )
+          }
+          return { removed, removedPerms }
+        }, { isolation: 'read_committed' })
+        spaceRemoved += batch.removed
+        spaceRemovedPerms += batch.removedPerms
+        if (batch.removed === 0) break
+      }
+      if (spaceRemoved > 0) {
+        await db.transaction(async (tx) => {
+          await lockSpace(tx, tenantId, space.id)
           await recomputeSpaceManifest(tx, space.id, now)
-          if (removedPerms > 0) await store.bumpConfigAndKbRevision(tx)
+          if (spaceRemovedPerms > 0) await store.bumpConfigAndKbRevision(tx)
           else await store.bumpKbRevision(tx)
-        }
-        return { removed, removedPerms }
-      }, { isolation: 'read_committed' })
-      if (outcome.removed > 0) {
-        expiredDocs += outcome.removed
-        if (outcome.removedPerms > 0) store.invalidateCache()
+        }, { isolation: 'read_committed' })
+        expiredDocs += spaceRemoved
+        if (spaceRemovedPerms > 0) store.invalidateCache()
         else store.invalidateTenantCache()
         await store.audit({
           actorType: 'system',
           action: 'kb.document.expired',
           target: space.id,
-          detail: { spaceId: space.id, count: outcome.removed, retentionDays },
+          detail: { spaceId: space.id, count: spaceRemoved, retentionDays },
         })
       }
     }
@@ -3158,17 +3271,29 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     let trashedDocs = 0
     if (config.knowledgeTrashRetentionDays > 0) {
       const cutoff = now - config.knowledgeTrashRetentionDays * DAY_MS
-      trashedDocs = await db.transaction(async (tx) => {
-        const expired = await tx.all<{ id: string }>(
-          'SELECT id FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND deleted_at < $2',
-          [tenantId, cutoff],
-        )
-        for (const doc of expired) {
-          await tx.run('DELETE FROM kb_document_versions WHERE tenant_id = $1 AND document_id = $2', [tenantId, doc.id])
-          await tx.run('DELETE FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, doc.id])
-        }
-        return expired.length
-      }, { isolation: 'read_committed' })
+      for (;;) {
+        const removed = await db.transaction(async (tx) => {
+          const expired = await tx.all<{ id: string }>(
+            `SELECT id FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND deleted_at < $2 ORDER BY id ASC LIMIT ${String(TRASH_BATCH)}`,
+            [tenantId, cutoff],
+          )
+          if (expired.length === 0) return 0
+          for (const idChunk of chunkItems(expired.map(doc => doc.id))) {
+            const placeholders = idChunk.map((_, i) => '$' + String(i + 2)).join(', ')
+            await tx.run(
+              `DELETE FROM kb_document_versions WHERE tenant_id = $1 AND document_id IN (${placeholders})`,
+              [tenantId, ...idChunk],
+            )
+            await tx.run(
+              `DELETE FROM kb_documents WHERE tenant_id = $1 AND id IN (${placeholders})`,
+              [tenantId, ...idChunk],
+            )
+          }
+          return expired.length
+        }, { isolation: 'read_committed' })
+        trashedDocs += removed
+        if (removed < TRASH_BATCH) break
+      }
     }
 
     let removedTmp = 0
@@ -3191,47 +3316,90 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const graceMs = options?.blobGraceMs ?? BLOB_GC_GRACE_MS
     const refCutoff = now - graceMs
     const gcDigests: string[] = []
-    const candidates = await db.all<{ sha256: string }>(
-      `SELECT b.sha256 FROM kb_blobs b
-       WHERE b.tenant_id = $1 AND b.last_referenced_at < $2
-         AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
-         AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
-         AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')`,
-      [tenantId, refCutoff],
-    )
-    for (const row of candidates) {
-      const deleted = await db.transaction(async (tx) => {
-        await lockQuota(tx, tenantId)
-        const stillEligible = await tx.get<{ sha256: string }>(
-          `SELECT b.sha256 FROM kb_blobs b
-           WHERE b.tenant_id = $1 AND b.sha256 = $2 AND b.last_referenced_at < $3
-             AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
-             AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
-             AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')`,
-          [tenantId, row.sha256, refCutoff],
-        )
-        if (stillEligible === undefined) return false
-        await tx.run('DELETE FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2', [tenantId, row.sha256])
-        await rm(blobPath(row.sha256), { force: true }).catch(() => undefined)
-        return true
-      }, { isolation: 'read_committed' })
-      if (deleted) gcDigests.push(row.sha256)
+    let lastSha = ''
+    for (;;) {
+      const candidates = await db.all<{ sha256: string }>(
+        `SELECT b.sha256 FROM kb_blobs b
+         WHERE b.tenant_id = $1 AND b.last_referenced_at < $2 AND b.sha256 > $3
+           AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')
+         ORDER BY b.sha256 ASC
+         LIMIT ${String(BLOB_GC_BATCH)}`,
+        [tenantId, refCutoff, lastSha],
+      )
+      if (candidates.length === 0) break
+      for (const row of candidates) {
+        lastSha = row.sha256
+        const originalPath = blobPath(row.sha256)
+        const tombstonePath = join(tenantRoot, '.tmp-gc-' + randomBytes(6).toString('hex'))
+        let movedInTx = false
+        let result: { deleted: boolean; moved: boolean }
+        try {
+          result = await db.transaction(async (tx) => {
+            await lockQuota(tx, tenantId)
+            const stillEligible = await tx.get<{ sha256: string }>(
+              `SELECT b.sha256 FROM kb_blobs b
+               WHERE b.tenant_id = $1 AND b.sha256 = $2 AND b.last_referenced_at < $3
+                 AND NOT EXISTS (SELECT 1 FROM kb_documents d WHERE d.tenant_id = b.tenant_id AND d.sha256 = b.sha256)
+                 AND NOT EXISTS (SELECT 1 FROM kb_document_versions v WHERE v.tenant_id = b.tenant_id AND v.sha256 = b.sha256)
+                 AND NOT EXISTS (SELECT 1 FROM kb_submissions s WHERE s.tenant_id = b.tenant_id AND s.sha256 = b.sha256 AND s.status = 'pending')`,
+              [tenantId, row.sha256, refCutoff],
+            )
+            if (stillEligible === undefined) return { deleted: false, moved: false }
+            await tx.run('DELETE FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2', [tenantId, row.sha256])
+            let moved = false
+            try {
+              await rename(originalPath, tombstonePath)
+              moved = true
+              movedInTx = true
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+            }
+            return { deleted: true, moved }
+          }, { isolation: 'read_committed' })
+        } catch (err) {
+          if (movedInTx) {
+            try {
+              await stat(originalPath)
+              await rm(tombstonePath, { force: true }).catch(() => undefined)
+            } catch {
+              await rename(tombstonePath, originalPath).catch(() => undefined)
+            }
+          }
+          throw err
+        }
+        if (result.moved) {
+          await rm(tombstonePath, { force: true }).catch(() => undefined)
+        }
+        if (result.deleted) {
+          gcDigests.push(row.sha256)
+        }
+      }
+      if (candidates.length < BLOB_GC_BATCH) break
     }
     let removedOrphans = 0
-    const knownBlobs = new Set((await db.all<{ sha256: string }>('SELECT sha256 FROM kb_blobs WHERE tenant_id = $1', [tenantId])).map(row => row.sha256))
     try {
       const shardNames = await readdir(tenantRoot)
       for (const shard of shardNames) {
         if (!/^[0-9a-f]{2}$/i.test(shard)) continue
         const shardPath = join(tenantRoot, shard)
         const names = await readdir(shardPath).catch(() => [])
+        if (names.length === 0) continue
+        const shardKnown = new Set(
+          (await db.all<{ sha256: string }>(
+            'SELECT sha256 FROM kb_blobs WHERE tenant_id = $1 AND sha256 LIKE $2',
+            [tenantId, shard.toLowerCase() + '%'],
+          )).map(row => row.sha256),
+        )
         for (const name of names) {
           const digest = name.endsWith('.bin') ? name.slice(0, -4).toLowerCase() : ''
-          if (!SHA256_RE.test(digest) || knownBlobs.has(digest)) continue
+          if (!SHA256_RE.test(digest) || shardKnown.has(digest)) continue
           const full = join(shardPath, name)
           const info = await stat(full).catch(() => undefined)
           if (info === undefined || !info.isFile() || now - info.mtimeMs <= graceMs) continue
-          const deleted = await db.transaction(async (tx) => {
+          const tombstonePath = join(tenantRoot, '.tmp-gc-' + randomBytes(6).toString('hex'))
+          const moved = await db.transaction(async (tx) => {
             await lockQuota(tx, tenantId)
             const live = await tx.get<{ sha256: string }>(
               'SELECT sha256 FROM kb_blobs WHERE tenant_id = $1 AND sha256 = $2',
@@ -3240,10 +3408,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             if (live !== undefined) return false
             const fresh = await stat(full).catch(() => undefined)
             if (fresh === undefined || !fresh.isFile() || Date.now() - fresh.mtimeMs <= graceMs) return false
-            await rm(full, { force: true })
-            return true
+            try {
+              await rename(full, tombstonePath)
+              return true
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false
+              throw err
+            }
           }, { isolation: 'read_committed' })
-          if (deleted) removedOrphans += 1
+          if (!moved) continue
+          await rm(tombstonePath, { force: true }).catch(() => undefined)
+          removedOrphans += 1
         }
       }
     } catch {
@@ -3281,6 +3456,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     renameFolder,
     setSubscription,
     listDocuments,
+    countDocuments,
+    existingDocPaths,
     getDocument,
     saveUploadedDocument,
     updateDocument,

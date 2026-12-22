@@ -48,6 +48,7 @@ const config = loadConfig({
   DSMATRIX_DEV_LOGIN: '1',
   DSMATRIX_BOOTSTRAP_TOKEN: 'boot-sec-token',
   DSMATRIX_GATEWAY: 'direct',
+  DSMATRIX_WATCH_POLL_INTERVAL_MS: '500',
   DSMATRIX_UPSTREAM_URL: upstreamUrl,
   DSMATRIX_UPSTREAM_KEY: 'sk-upstream-test',
   DSMATRIX_ACCESS_TOKEN_SECONDS: '2',

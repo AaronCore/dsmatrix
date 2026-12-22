@@ -196,7 +196,7 @@ export async function render(ctx) {
     api('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
     api('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
     api('GET', '/admin/api/kb/spaces?includeArchived=1', undefined, reqOpts).catch(() => []),
-    isDirect ? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(ctx.me.today, -29), to: ctx.me.today }), undefined, reqOpts).catch(() => null) : Promise.resolve(null),
+    isDirect ? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(ctx.me.today, -29), to: ctx.me.today, topN: '20' }), undefined, reqOpts).catch(() => null) : Promise.resolve(null),
     isDirect ? api('GET', '/admin/api/quotas', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
   ])
 

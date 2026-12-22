@@ -13,7 +13,7 @@
  * @module @dsmatrix/server/identity/feishu
  */
 
-import { cachedToken, callJson, IdentityError, mapWithConcurrency, type DirectoryConnector, type DirectorySnapshot, type DirectoryUser, type SignInConnector } from './types.ts'
+import { cachedToken, callJson, IdentityError, mapWithConcurrency, MAX_DIRECTORY_DEPARTMENTS, MAX_DIRECTORY_USERS, type DirectoryConnector, type DirectorySnapshot, type DirectoryUser, type SignInConnector } from './types.ts'
 
 export interface FeishuConfig {
   appId: string
@@ -55,14 +55,13 @@ export function createFeishu(config: FeishuConfig, fetchImpl: typeof fetch = fet
     return ok(what, await callJson<FeishuEnvelope<T>>(fetchImpl, url.href, { what, headers: { authorization: 'Bearer ' + await tenantToken() } }))
   }
 
-  /** Every page of a paged contact v3 list. */
-  async function all<T>(path: string, query: Record<string, string>, what: string): Promise<T[]> {
-    const items: T[] = []
+  /** Walk every page of a paged contact v3 list without buffering all pages. */
+  async function forEachPage<T>(path: string, query: Record<string, string>, what: string, onItems: (items: T[]) => void): Promise<void> {
     let pageToken = ''
     for (let page = 0; page < 10_000; page += 1) {
       const data = await get<{ items?: T[]; has_more?: boolean; page_token?: string }>(path, { ...query, page_size: '50', ...pageToken !== '' && { page_token: pageToken } }, what)
-      items.push(...data.items ?? [])
-      if (data.has_more !== true || data.page_token === undefined || data.page_token === '') return items
+      onItems(data.items ?? [])
+      if (data.has_more !== true || data.page_token === undefined || data.page_token === '') return
       pageToken = data.page_token
     }
     throw new IdentityError('idp_error', what + ' did not stop paging', 502)
@@ -110,31 +109,46 @@ export function createFeishu(config: FeishuConfig, fetchImpl: typeof fetch = fet
   }
 
   async function fetchDirectory(): Promise<DirectorySnapshot> {
-    const departments = await all<{ open_department_id?: string; name?: string; parent_department_id?: string; status?: { is_deleted?: boolean } }>(
-      '/open-apis/contact/v3/departments/0/children', { fetch_child: 'true', department_id_type: 'open_department_id' }, 'Feishu departments')
-    const live = departments.filter(dep => typeof dep.open_department_id === 'string' && dep.status?.is_deleted !== true)
+    const live: Array<{ open_department_id: string; name?: string; parent_department_id?: string }> = []
+    await forEachPage<{ open_department_id?: string; name?: string; parent_department_id?: string; status?: { is_deleted?: boolean } }>(
+      '/open-apis/contact/v3/departments/0/children', { fetch_child: 'true', department_id_type: 'open_department_id' }, 'Feishu departments',
+      (items) => {
+        for (const dep of items) {
+          if (typeof dep.open_department_id !== 'string' || dep.status?.is_deleted === true) continue
+          if (live.length >= MAX_DIRECTORY_DEPARTMENTS) {
+            throw new IdentityError('directory_too_large', `Feishu directory exceeded maximum department count (${String(MAX_DIRECTORY_DEPARTMENTS)})`, 422)
+          }
+          live.push({ open_department_id: dep.open_department_id, name: dep.name, parent_department_id: dep.parent_department_id })
+        }
+      },
+    )
     const users = new Map<string, DirectoryUser>()
     // The root (0) holds people outside any department; each department lists its direct members.
-    const departmentIds = ['0', ...live.map(dep => dep.open_department_id as string)]
-    const memberLists = await mapWithConcurrency(departmentIds, 4, departmentId =>
-      all<{ union_id?: string; name?: string; email?: string; enterprise_email?: string; department_ids?: string[]; status?: { is_resigned?: boolean; is_frozen?: boolean; is_exited?: boolean } }>(
-        '/open-apis/contact/v3/users/find_by_department', { department_id: departmentId, department_id_type: 'open_department_id', user_id_type: 'union_id' }, 'Feishu department members'))
-    for (const members of memberLists) {
-      for (const member of members) {
-        if (typeof member.union_id !== 'string' || users.has(member.union_id)) continue
-        users.set(member.union_id, {
-          externalId: member.union_id,
-          name: member.name ?? member.union_id,
-          email: (member.enterprise_email || member.email || '').toLowerCase() || null,
-          active: member.status?.is_resigned !== true && member.status?.is_frozen !== true && member.status?.is_exited !== true,
-          departmentExternalId: member.department_ids?.find(id => id !== '0') ?? null,
-        })
-      }
-    }
+    const departmentIds = ['0', ...live.map(dep => dep.open_department_id)]
+    await mapWithConcurrency(departmentIds, 4, async (departmentId) => {
+      await forEachPage<{ union_id?: string; name?: string; email?: string; enterprise_email?: string; department_ids?: string[]; status?: { is_resigned?: boolean; is_frozen?: boolean; is_exited?: boolean } }>(
+        '/open-apis/contact/v3/users/find_by_department', { department_id: departmentId, department_id_type: 'open_department_id', user_id_type: 'union_id' }, 'Feishu department members',
+        (members) => {
+          for (const member of members) {
+            if (typeof member.union_id !== 'string' || users.has(member.union_id)) continue
+            if (users.size >= MAX_DIRECTORY_USERS) {
+              throw new IdentityError('directory_too_large', `Feishu directory exceeded maximum user count (${String(MAX_DIRECTORY_USERS)})`, 422)
+            }
+            users.set(member.union_id, {
+              externalId: member.union_id,
+              name: member.name ?? member.union_id,
+              email: (member.enterprise_email || member.email || '').toLowerCase() || null,
+              active: member.status?.is_resigned !== true && member.status?.is_frozen !== true && member.status?.is_exited !== true,
+              departmentExternalId: member.department_ids?.find(id => id !== '0') ?? null,
+            })
+          }
+        },
+      )
+    })
     return {
       departments: live.map(dep => ({
-        externalId: dep.open_department_id as string,
-        name: dep.name ?? (dep.open_department_id as string),
+        externalId: dep.open_department_id,
+        name: dep.name ?? dep.open_department_id,
         parentExternalId: dep.parent_department_id === undefined || dep.parent_department_id === '0' ? null : dep.parent_department_id,
       })),
       users: [...users.values()],

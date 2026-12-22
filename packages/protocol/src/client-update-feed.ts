@@ -71,8 +71,7 @@ function parseFeedPayload(raw: Record<string, unknown>): ClientUpdateFeedPayload
   const result: ClientUpdateFeedPayload = { version, platforms }
   if (raw['pubDate'] !== undefined) result.pubDate = string(raw['pubDate'], '$.pubDate', { max: 64 })
   if (raw['notes'] !== undefined) {
-    if (typeof raw['notes'] !== 'string') fail('$.notes', 'must be a string')
-    result.notes = raw['notes']
+    result.notes = string(raw['notes'], '$.notes', { max: 65_536 })
   }
   if (raw['server'] !== undefined) {
     const serverUrl = httpUrl(raw['server'], '$.server')

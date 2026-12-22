@@ -121,6 +121,8 @@ function errorSummary(body: unknown, text: string): string {
 }
 
 const DEFAULT_JSON_MAX_BYTES = 16 * 1024 * 1024
+export const MAX_DIRECTORY_DEPARTMENTS = 50_000
+export const MAX_DIRECTORY_USERS = 200_000
 
 /** Run async work across items with a bounded worker pool, preserving input order. */
 export async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number, work: (item: T, index: number) => Promise<R>): Promise<R[]> {

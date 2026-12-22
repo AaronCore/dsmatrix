@@ -158,7 +158,23 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     const gen = ++updateGeneration
     try {
       const next = await bridge.update.getStatus()
-      if (!disposed && gen === updateGeneration) store.patch({ update: next })
+      if (disposed) return
+      if (gen === updateGeneration) {
+        store.patch({ update: next })
+        return
+      }
+      const current = store.getSnapshot().update
+      if (
+        current !== null
+        && current.info !== null
+        && current.info.notes === undefined
+        && next?.info !== null
+        && next?.info !== undefined
+        && current.info.availableVersion === next.info.availableVersion
+        && next.info.notes !== undefined
+      ) {
+        store.patch({ update: { ...current, info: { ...current.info, notes: next.info.notes } } })
+      }
     } catch {
       /* Update status stays optional; button remains clickable for manual check. */
     }
@@ -392,6 +408,19 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   const unsubUpdate = bridge.update.subscribe?.((next) => {
     if (disposed) return
     ++updateGeneration
+    const prev = store.getSnapshot().update
+    if (
+      next !== null
+      && next.info !== null
+      && next.info.notes === undefined
+      && prev?.info !== null
+      && prev?.info !== undefined
+      && prev.info.availableVersion === next.info.availableVersion
+      && prev.info.notes !== undefined
+    ) {
+      store.patch({ update: { ...next, info: { ...next.info, notes: prev.info.notes } } })
+      return
+    }
     store.patch({ update: next })
   })
 

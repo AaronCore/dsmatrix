@@ -145,14 +145,15 @@ function adjustTargetsDialog(ctx, pack, departments, users, current) {
 
 export async function render(ctx) {
   const isDirect = ctx.me.gateway === 'direct'
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [profiles, departments, users, office, presetCatalog, identity, catalog] = await Promise.all([
-    api('GET', '/admin/api/profiles'),
-    api('GET', '/admin/api/departments').catch(() => []),
-    api('GET', '/admin/api/users').catch(() => []),
-    api('GET', '/admin/api/office-skills').catch(() => null),
-    api('GET', '/admin/api/preset-skills').catch(() => ({ skills: [] })),
-    api('GET', '/admin/api/identity').catch(() => null),
-    isDirect ? api('GET', '/admin/api/catalog').catch(() => ({ upstreams: [], models: [] })) : Promise.resolve({ upstreams: [], models: [] }),
+    api('GET', '/admin/api/profiles', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/users', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/office-skills', undefined, reqOpts).catch(() => null),
+    api('GET', '/admin/api/preset-skills', undefined, reqOpts).catch(() => ({ skills: [] })),
+    api('GET', '/admin/api/identity', undefined, reqOpts).catch(() => null),
+    isDirect ? api('GET', '/admin/api/catalog', undefined, reqOpts).catch(() => ({ upstreams: [], models: [] })) : Promise.resolve({ upstreams: [], models: [] }),
   ])
   const writable = ctx.canWrite()
   const deptById = new Map(departments.map(dep => [dep.id, dep]))

@@ -95,6 +95,13 @@ export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
   for (const key of PROFILE_KEYS) {
     if (checked.value[key] !== undefined) (spec as Record<string, unknown>)[key] = checked.value[key]
   }
+  if (spec.skills !== undefined) {
+    for (let i = 0; i < spec.skills.length; i += 1) {
+      if (spec.skills[i]?.bundle !== undefined) {
+        return { ok: false, path: '$.skills[' + String(i) + '].bundle', reason: 'is not allowed in profile specs' }
+      }
+    }
+  }
   if (skillLibrary !== undefined) {
     const ids = asResult(() => array(skillLibrary, '$.skillLibrary', 200).map((id, i) => string(id, '$.skillLibrary[' + i + ']', { pattern: SKILL_NAME })))
     if (!ids.ok) return ids

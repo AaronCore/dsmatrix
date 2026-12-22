@@ -11,8 +11,12 @@ function slugId(raw) {
  *   - { "servers": { ... } }
  *   - Single server object { "url": "..." } or { "command": "..." }
  */
+const MAX_MCP_JSON_CHARS = 256 * 1024
+
 export function parseMcpJson(text) {
-  const cleaned = String(text ?? '').trim()
+  const raw = String(text ?? '')
+  if (raw.length > MAX_MCP_JSON_CHARS) return null
+  const cleaned = raw.trim()
   if (cleaned === '') return null
   let json = null
   const candidates = [cleaned, '{' + cleaned + '}']

@@ -11,7 +11,8 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateProfileSpec } from '@dsmatrix/protocol'
+import { canonicalJson, validateProfileSpec } from '@dsmatrix/protocol'
+import { sha256 } from './crypto.ts'
 
 export const OFFICE_SKILLS_SOURCE = {
   repository: 'https://github.com/anthropics/skills',
@@ -100,13 +101,22 @@ function sameFiles(a: Record<string, string>, b: Record<string, string>): boolea
   return aKeys.length === bKeys.length && aKeys.every((key, index) => key === bKeys[index] && a[key] === b[key])
 }
 
+const OFFICE_SKILL_SHA256 = new Map(
+  OFFICE_STARTER_SKILLS.map(item => [item.id, sha256(canonicalJson(item.files))]),
+)
+
 /** Catalog entries plus what already exists in the tenant's skill library. No file contents are exposed here. */
-export function officeCatalogEntries(existing: ReadonlyArray<{ id: string; title: string; description: string | null; distribution: string; version: number; files: Record<string, string> }>): OfficeSkillCatalogEntry[] {
+export function officeCatalogEntries(existing: ReadonlyArray<{ id: string; title: string; description: string | null; distribution: string; version: number; files?: Record<string, string>; filesSha256?: string }>): OfficeSkillCatalogEntry[] {
   const byId = new Map(existing.map(item => [item.id, item]))
   return OFFICE_STARTER_SKILLS.map((item) => {
     const found = byId.get(item.id)
+    const filesMatch = found === undefined
+      ? false
+      : found.filesSha256 !== undefined
+        ? found.filesSha256 === OFFICE_SKILL_SHA256.get(item.id)
+        : found.files !== undefined && sameFiles(found.files, item.files)
     const unchanged = found !== undefined
-      && sameFiles(found.files, item.files)
+      && filesMatch
       && found.distribution === item.distribution
       && found.title === item.title
       && found.description === item.description

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { validateDesiredState } from '@dsmatrix/protocol'
 import { applyDesiredState, cleanupPendingKnowledgeWipe } from './reconcile.ts'
 
@@ -22,6 +23,7 @@ export function prepareManagedDesktopProfile(request: ManagedBootRequest): { cha
   if (!state.ok) throw new Error('cached desired state ' + state.path + ' ' + state.reason)
   return applyDesiredState(state.value, {
     dshHome: request.home,
+    skillBlobsDir: join(dirname(request.statePath), 'skill-blobs'),
     ...request.lockedOverlayPath !== undefined && { lockedOverlayPath: request.lockedOverlayPath },
     ...request.serverUrl !== undefined && { serverUrl: request.serverUrl },
     policyPluginAvailable: true,

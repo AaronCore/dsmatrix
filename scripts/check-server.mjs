@@ -59,6 +59,7 @@ const config = loadConfig({
   DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
   DSMATRIX_GATEWAY: 'litellm', LITELLM_URL: 'http://127.0.0.1:' + String(gateway.address().port), LITELLM_MASTER_KEY: 'sk-master',
   DSMATRIX_ACCESS_TOKEN_SECONDS: '1',
+  DSMATRIX_WATCH_POLL_INTERVAL_MS: '500',
   DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
   DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
 })

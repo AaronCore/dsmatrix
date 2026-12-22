@@ -56,6 +56,7 @@ const CLIENT_TASKS = [
 const SERVER_TASKS = [
   nodeTask('check:protocol', 'scripts/check-protocol.mjs'),
   nodeTask('check:server', 'scripts/check-server.mjs'),
+  nodeTask('check:scale-guards', 'scripts/check-scale-guards.mjs'),
   nodeTask('check:gateway', 'scripts/check-gateway.mjs'),
   nodeTask('check:mcp-gateway', 'scripts/check-mcp-gateway.mjs'),
   nodeTask('check:market', 'scripts/check-market.mjs'),

@@ -18,7 +18,7 @@
  */
 
 import { createHmac } from 'node:crypto'
-import { detectSecretFindings, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
+import { canonicalJson, detectSecretFindings, isScriptPath, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
 import { parseStoredIdentityHeaders, validateIdentityHeaders, type McpIdentityHeader } from './attributes.ts'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256, type Sealer } from './crypto.ts'
@@ -125,6 +125,20 @@ export interface LibrarySkill {
   updatedAt: number
 }
 
+export interface SkillMeta {
+  id: string
+  title: string
+  description: string | null
+  distribution: SkillDistribution
+  version: number
+  fileNames: string[]
+  filesSha256: string
+  subscribers: number
+  createdBy: string | null
+  createdAt: number
+  updatedAt: number
+}
+
 export const SKILL_SUBMISSION_STATUSES = ['pending', 'approved', 'rejected'] as const
 export type SkillSubmissionStatus = typeof SKILL_SUBMISSION_STATUSES[number]
 
@@ -135,6 +149,23 @@ export interface SkillSubmissionRecord {
   title: string
   description: string | null
   files: Record<string, string>
+  note: string | null
+  status: SkillSubmissionStatus
+  reviewNote: string | null
+  reviewedBy: string | null
+  createdAt: number
+  reviewedAt: number | null
+}
+
+export interface SkillSubmissionSummary {
+  id: string
+  userId: string
+  skillId: string
+  title: string
+  description: string | null
+  fileCount: number
+  scriptCount: number
+  fileNames: string[]
   note: string | null
   status: SkillSubmissionStatus
   reviewNote: string | null
@@ -168,7 +199,7 @@ const COMMIT = /^[0-9a-f]{40}$/
 const DIRECTORY = /^[\w.@+-]+(?:\/[\w.@+-]+)*$/
 const ICON_DATA = /^data:image\/(?:svg\+xml|png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/
-const MAX_SOURCE_BYTES = 64 * 1024 * 1024
+const MAX_SOURCE_BYTES = 16 * 1024 * 1024
 const COMPANY_LABEL = 'recommended'
 
 // ---------- reading index documents ----------
@@ -340,6 +371,13 @@ interface PluginRow {
 
 interface SkillRow {
   id: string; title: string; description: string | null; distribution: string; files: string; version: number
+  files_sha256?: string | null; file_names?: string | null
+  created_by: string | null; created_at: number; updated_at: number
+}
+
+interface SkillMetaRow {
+  id: string; title: string; description: string | null; distribution: string; version: number
+  files_sha256: string | null; file_names: string | null
   created_by: string | null; created_at: number; updated_at: number
 }
 
@@ -427,7 +465,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
         bytes += chunk.byteLength
         if (bytes > MAX_SOURCE_BYTES) {
           await cancelResponseBody(response)
-          throw new HttpError(422, 'invalid_index', 'larger than 64 MB')
+          throw new HttpError(422, 'invalid_index', 'larger than 16 MB')
         }
         chunks.push(Buffer.from(chunk))
       }
@@ -901,6 +939,58 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return rows.map(row => toSkill(row, counts.get(row.id) ?? 0))
   }
 
+  async function skillMetas(): Promise<SkillMeta[]> {
+    const [rows, countRows] = await Promise.all([
+      db.all<SkillMetaRow>(
+        'SELECT id, title, description, distribution, version, files_sha256, file_names, created_by, created_at, updated_at FROM market_skills WHERE tenant_id = $1 ORDER BY title',
+        [tenantId],
+      ),
+      db.all<{ skill_id: string; n: number }>(
+        'SELECT skill_id, COUNT(*) AS n FROM skill_subscriptions WHERE tenant_id = $1 GROUP BY skill_id',
+        [tenantId],
+      ),
+    ])
+    const counts = new Map(countRows.map(row => [row.skill_id, Number(row.n)]))
+    const missing = rows.filter(row => row.files_sha256 === null || row.file_names === null).map(row => row.id)
+    const backfilled = new Map<string, { filesSha256: string; fileNames: string[] }>()
+    if (missing.length > 0) {
+      for (const id of missing) {
+        const raw = await db.get<{ files: string }>('SELECT files FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+        if (raw === undefined) continue
+        const parsed = JSON.parse(raw.files) as Record<string, string>
+        const fileNames = Object.keys(parsed).sort()
+        const filesSha256 = sha256(canonicalJson(parsed))
+        backfilled.set(id, { filesSha256, fileNames })
+        await db.run(
+          'UPDATE market_skills SET files_sha256 = $1, file_names = $2 WHERE tenant_id = $3 AND id = $4 AND (files_sha256 IS NULL OR file_names IS NULL)',
+          [filesSha256, JSON.stringify(fileNames), tenantId, id],
+        )
+      }
+    }
+    return rows.map((row) => {
+      const distribution: SkillDistribution = row.distribution === 'optional' ? 'optional' : row.distribution === 'profile' ? 'profile' : 'everyone'
+      const bf = backfilled.get(row.id)
+      let fileNames: string[] = []
+      if (bf !== undefined) fileNames = bf.fileNames
+      else if (row.file_names !== null) {
+        try { fileNames = JSON.parse(row.file_names) as string[] } catch { fileNames = [] }
+      }
+      return {
+        id: row.id,
+        title: row.title,
+        description: row.description,
+        distribution,
+        version: row.version,
+        fileNames,
+        filesSha256: bf?.filesSha256 ?? row.files_sha256 ?? '',
+        subscribers: counts.get(row.id) ?? 0,
+        createdBy: row.created_by,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }
+    })
+  }
+
   async function skill(id: string): Promise<LibrarySkill | undefined> {
     const [row, countRow] = await Promise.all([
       db.get<SkillRow>('SELECT * FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id]),
@@ -927,8 +1017,10 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   async function createSkill(id: string, input: Record<string, unknown>, actor: string): Promise<boolean> {
     const values = skillValues(id, input)
     const now = Date.now()
-    const inserted = await db.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8) ON CONFLICT (tenant_id, id) DO NOTHING',
-      [tenantId, id, values.title, values.description, values.distribution, JSON.stringify(values.files), actor, now])
+    const filesSha256 = sha256(canonicalJson(values.files))
+    const fileNames = JSON.stringify(Object.keys(values.files).sort())
+    const inserted = await db.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, files_sha256, file_names, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10) ON CONFLICT (tenant_id, id) DO NOTHING',
+      [tenantId, id, values.title, values.description, values.distribution, JSON.stringify(values.files), filesSha256, fileNames, actor, now])
     return inserted > 0
   }
 
@@ -940,14 +1032,16 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     now: number,
   ): Promise<{ created: boolean; filesChanged: boolean }> {
     const serialised = JSON.stringify(values.files)
+    const filesSha256 = sha256(canonicalJson(values.files))
+    const fileNames = JSON.stringify(Object.keys(values.files).sort())
     const current = await tx.get<SkillRow>('SELECT * FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     const changed = current === undefined || current.files !== serialised
     if (current === undefined) {
-      await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8)',
-        [tenantId, id, values.title, values.description, values.distribution, serialised, actor, now])
+      await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, files_sha256, file_names, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10)',
+        [tenantId, id, values.title, values.description, values.distribution, serialised, filesSha256, fileNames, actor, now])
     } else {
-      await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, version = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
-        [values.title, values.description, values.distribution, serialised, current.version + (changed ? 1 : 0), now, tenantId, id])
+      await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, files_sha256 = $5, file_names = $6, version = $7, updated_at = $8 WHERE tenant_id = $9 AND id = $10',
+        [values.title, values.description, values.distribution, serialised, filesSha256, fileNames, current.version + (changed ? 1 : 0), now, tenantId, id])
       if (!(current.distribution === 'optional' && values.distribution === 'optional')) {
         await tx.run('DELETE FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, id])
       }
@@ -1065,8 +1159,8 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
 
   /** What the client's skill list shows one person, including profile-bound skills they actually receive. */
   async function skillsForClient(userId: string, profileSkills?: Map<string, string[]>) {
-    const mine = await subscribed(userId)
-    return (await skills())
+    const [mine, metas] = await Promise.all([subscribed(userId), skillMetas()])
+    return metas
       .filter(item => item.distribution !== 'profile' || (profileSkills?.has(item.id) ?? false))
       .map(item => {
         const sourceProfiles = profileSkills?.get(item.id)
@@ -1238,11 +1332,46 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return rows.map(toSubmission)
   }
 
+  function toSubmissionSummary(row: SubmissionRow): SkillSubmissionSummary {
+    const status: SkillSubmissionStatus = row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending'
+    let fileNames: string[] = []
+    try {
+      const parsed = JSON.parse(row.files) as Record<string, unknown>
+      fileNames = Object.keys(parsed).sort((a, b) => a.localeCompare(b))
+    } catch {
+      fileNames = []
+    }
+    const scriptCount = fileNames.filter(name => isScriptPath(name)).length
+    return {
+      id: row.id,
+      userId: row.user_id,
+      skillId: row.skill_id,
+      title: row.title,
+      description: row.description,
+      fileCount: fileNames.length,
+      scriptCount,
+      fileNames,
+      note: row.note,
+      status,
+      reviewNote: row.review_note,
+      reviewedBy: row.reviewed_by,
+      createdAt: Number(row.created_at),
+      reviewedAt: row.reviewed_at === null ? null : Number(row.reviewed_at),
+    }
+  }
+
   async function listSkillSubmissions(status?: SkillSubmissionStatus): Promise<SkillSubmissionRecord[]> {
     const rows = status === undefined
       ? await db.all<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200', [tenantId])
       : await db.all<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 AND status = $2 ORDER BY created_at DESC LIMIT 200', [tenantId, status])
     return rows.map(toSubmission)
+  }
+
+  async function listSkillSubmissionSummaries(status?: SkillSubmissionStatus): Promise<SkillSubmissionSummary[]> {
+    const rows = status === undefined
+      ? await db.all<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200', [tenantId])
+      : await db.all<SubmissionRow>('SELECT * FROM skill_submissions WHERE tenant_id = $1 AND status = $2 ORDER BY created_at DESC LIMIT 200', [tenantId, status])
+    return rows.map(toSubmissionSummary)
   }
 
   async function approveSkillSubmission(
@@ -1261,6 +1390,8 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const reviewNote = optionalText(options.reviewNote, 'reviewNote', 500)
     const values = skillValues(current.skillId, { title, description, distribution, files: current.files })
     const serialised = JSON.stringify(values.files)
+    const filesSha256 = sha256(canonicalJson(values.files))
+    const fileNames = JSON.stringify(Object.keys(values.files).sort())
     const now = Date.now()
     await retryTransaction(db, async (tx) => {
       const updated = await tx.run(
@@ -1273,12 +1404,12 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
         throw new HttpError(409, 'skill_already_exists', 'A skill with this ID already exists; confirm overwrite to replace it.')
       }
       if (existing === undefined) {
-        await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8)',
-          [tenantId, current.skillId, values.title, values.description, values.distribution, serialised, actor, now])
+        await tx.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, files_sha256, file_names, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10)',
+          [tenantId, current.skillId, values.title, values.description, values.distribution, serialised, filesSha256, fileNames, actor, now])
       } else {
         const changed = existing.files !== serialised
-        await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, version = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
-          [values.title, values.description, values.distribution, serialised, existing.version + (changed ? 1 : 0), now, tenantId, current.skillId])
+        await tx.run('UPDATE market_skills SET title = $1, description = $2, distribution = $3, files = $4, files_sha256 = $5, file_names = $6, version = $7, updated_at = $8 WHERE tenant_id = $9 AND id = $10',
+          [values.title, values.description, values.distribution, serialised, filesSha256, fileNames, existing.version + (changed ? 1 : 0), now, tenantId, current.skillId])
         if (!(existing.distribution === 'optional' && values.distribution === 'optional')) {
           await tx.run('DELETE FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, current.skillId])
         }
@@ -1602,8 +1733,8 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     sources, addSource, refreshSource, deleteSource, browse,
     plugins, plugin, pluginCatalog, hostedVersions, approve, update, block, remove, uploadPackage, packument, tarballMeta, tarballBlob,
     tokenBucket, tokenUser, indexUrl, registryUrl, index,
-    skills, skill, createSkill, saveSkill, validateSkillBatch, importSkillBatchInTx, deleteSkill, skillsForClient, subscribe, subscribers,
-    submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, approveSkillSubmission, rejectSkillSubmission,
+    skills, skillMetas, skill, createSkill, saveSkill, validateSkillBatch, importSkillBatchInTx, deleteSkill, skillsForClient, subscribe, subscribers,
+    submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, listSkillSubmissionSummaries, approveSkillSubmission, rejectSkillSubmission,
     ensureSkillDeviceToken, authenticateSkillToken, revokeSkillDeviceToken, revokeUserSkillTokens, revokeOtherUserSkillTokens,
     mcps, mcp, mcpForProxy, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
     forPerson,

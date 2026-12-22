@@ -27,6 +27,7 @@ export interface KnowledgeSpaceState {
   syncedFiles: number
   lastError?: string
   lockedFiles?: string[]
+  lockedFilesCount?: number
 }
 
 export interface KnowledgeSnapshot {

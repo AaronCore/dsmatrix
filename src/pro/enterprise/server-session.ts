@@ -14,16 +14,17 @@
  * @module dsmatrix/enterprise/server-session
  */
 
-import { createPrivateKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
+import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { hostTokensCss } from '../shell-pages/tokens.ts'
+import { readJsonCapped, readTextCapped, ResponseTooLargeError } from './bounded-fetch.ts'
 import {
-  API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION,
-  validateDesiredState, validateEnrollment, verifyDocument,
+  API, canonicalJson, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, MAX_SKILL_BUNDLE_BYTES, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  validateDesiredState, validateEnrollment, validateSkillFiles, verifyDocument,
   type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PluginInstallPolicy, type QuotaListResponse, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type WatchResponse,
 } from '@dsmatrix/protocol'
 
@@ -40,12 +41,35 @@ export const LOCAL_SESSION_FILE = 'session.json'
 
 export type SessionErrorKind = 'sign-in-required' | 'device-revoked' | 'network' | 'invalid-response' | 'cancelled'
 
+export interface SessionErrorOptions extends ErrorOptions {
+  httpStatus?: number
+  retryAfterMs?: number
+}
+
 export class SessionError extends Error {
   readonly kind: SessionErrorKind
-  constructor(kind: SessionErrorKind, message: string, options?: ErrorOptions) {
+  readonly httpStatus: number | undefined
+  readonly retryAfterMs: number | undefined
+  constructor(kind: SessionErrorKind, message: string, options?: SessionErrorOptions) {
     super(message, options)
     this.kind = kind
+    this.httpStatus = options?.httpStatus
+    this.retryAfterMs = options?.retryAfterMs
   }
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (header === null) return undefined
+  const trimmed = header.trim()
+  if (trimmed === '') return undefined
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed)
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(300_000, seconds * 1_000)
+    return undefined
+  }
+  const at = Date.parse(trimmed)
+  if (!Number.isFinite(at)) return undefined
+  return Math.min(300_000, Math.max(0, at - Date.now()))
 }
 
 type ChinesePreference = (() => boolean) | undefined
@@ -252,7 +276,7 @@ function callbackFinishScript(ok: boolean, title: string, detail: string): strin
 }
 
 async function skillList(response: Response, chinese?: () => boolean): Promise<CompanySkill[]> {
-  const body = await response.json().catch(() => undefined) as { skills?: unknown } | undefined
+  const body = await readJsonCapped<{ skills?: unknown }>(response, 4 * 1024 * 1024, 'skill list').catch(() => undefined)
   if (!Array.isArray(body?.skills)) throw new SessionError('invalid-response', malformedServerMessage(chinese, 'the skill list is malformed'))
   return body.skills.filter((item): item is CompanySkill => item !== null && typeof item === 'object'
     && typeof (item as CompanySkill).id === 'string' && typeof (item as CompanySkill).title === 'string' && typeof (item as CompanySkill).installed === 'boolean')
@@ -272,7 +296,7 @@ async function skillList(response: Response, chinese?: () => boolean): Promise<C
 
 /** Validate the employee-facing MCP list before the settings UI trusts it. */
 async function mcpList(response: Response, chinese?: () => boolean): Promise<CompanyMcpServer[]> {
-  const body = await response.json().catch(() => undefined) as { mcps?: unknown } | undefined
+  const body = await readJsonCapped<{ mcps?: unknown }>(response, 4 * 1024 * 1024, 'MCP list').catch(() => undefined)
   if (!Array.isArray(body?.mcps)) throw new SessionError('invalid-response', malformedServerMessage(chinese, 'the MCP list is malformed'))
   return body.mcps.filter((item): item is CompanyMcpServer => item !== null && typeof item === 'object'
     && typeof (item as CompanyMcpServer).id === 'string' && typeof (item as CompanyMcpServer).title === 'string' && typeof (item as CompanyMcpServer).installed === 'boolean')
@@ -292,7 +316,7 @@ async function mcpList(response: Response, chinese?: () => boolean): Promise<Com
 }
 
 async function pluginList(response: Response, chinese?: () => boolean): Promise<CompanyPluginItem[]> {
-  const body = await response.json().catch(() => undefined) as { plugins?: unknown } | undefined
+  const body = await readJsonCapped<{ plugins?: unknown }>(response, 4 * 1024 * 1024, 'plugin list').catch(() => undefined)
   if (!Array.isArray(body?.plugins)) throw new SessionError('invalid-response', malformedServerMessage(chinese, 'the plugin list is malformed'))
   const allowedDist = new Set<string>([...PLUGIN_INSTALL_POLICIES, 'optional'])
   return body.plugins.filter((item): item is CompanyPluginItem => item !== null && typeof item === 'object'
@@ -341,17 +365,17 @@ export async function discoverServer(server: string, fetchImpl: typeof fetch = f
       '这个地址不是 DSMatrix 企业服务器。请向管理员/IT 索取完整的加入地址。',
       'This address is not a DSMatrix organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSMatrix management server (HTTP ' + String(response.status) + ')'))
   }
-  const body = await response.json().catch(() => undefined) as Partial<DiscoveryResponse> | undefined
+  const body = await readJsonCapped<Partial<DiscoveryResponse>>(response, 256 * 1024, 'discovery').catch(() => undefined)
   const organization = body?.organization
   if (typeof body?.protocol !== 'number' || typeof organization?.id !== 'string' || typeof organization.name !== 'string') {
     throw new SessionError('invalid-response', withDetail(zh(chinese,
       '这个地址不是 DSMatrix 企业服务器。请向管理员/IT 索取完整的加入地址。',
       'This address is not a DSMatrix organisation server. Ask your administrator/IT for the complete join address.'), server + ' is not a DSMatrix management server'))
   }
-  if (body.protocol !== PROTOCOL_VERSION) {
+  if (!Number.isInteger(body.protocol) || body.protocol < 9 || body.protocol > PROTOCOL_VERSION) {
     throw new SessionError('invalid-response', withDetail(zh(chinese,
       '企业服务器版本与这个客户端不兼容。请联系管理员/IT 检查服务器和客户端版本。',
-      'The organisation server version is not compatible with this client. Contact your administrator/IT to check the server and client versions.'), 'protocol ' + String(body.protocol) + ' is not supported by this client (expects ' + String(PROTOCOL_VERSION) + ')'))
+      'The organisation server version is not compatible with this client. Contact your administrator/IT to check the server and client versions.'), 'protocol ' + String(body.protocol) + ' is not supported by this client (expects 9..' + String(PROTOCOL_VERSION) + ')'))
   }
   return {
     protocol: body.protocol,
@@ -611,7 +635,7 @@ export class ServerSession {
       throw new SessionError('network', unreachableMessage(this.options.chinese, 'cannot reach ' + this.server + ': ' + errorDetail(error)))
     }
     if (response.status === 401 || response.status === 403) {
-      const reason = await response.json().catch(() => ({})) as { error?: string }
+      const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
       if (reason.error === 'user_disabled' || reason.error === 'device_revoked') throw new SessionError('device-revoked', retiredMessage(this.options.chinese, reason.error))
       if (reason.error === 'session_idle_expired') throw new SessionError('sign-in-required', idleExpiredMessage(this.options.chinese, reason.error))
       if (reason.error === 'device_evicted') throw new SessionError('sign-in-required', deviceEvictedMessage(this.options.chinese, reason.error))
@@ -625,7 +649,7 @@ export class ServerSession {
       await drainResponse(response)
       throw new SessionError('network', serverUnavailableMessage(this.options.chinese, 'token endpoint answered HTTP ' + String(response.status)))
     }
-    const token = await response.json().catch(() => undefined) as Partial<TokenResponse> | undefined
+    const token = await readJsonCapped<Partial<TokenResponse>>(response, 256 * 1024, 'token response').catch(() => undefined)
     if (token === undefined || typeof token.access_token !== 'string' || typeof token.refresh_token !== 'string' || typeof token.user?.id !== 'string') {
       throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the token response is incomplete'))
     }
@@ -697,7 +721,7 @@ export class ServerSession {
       await drainResponse(response)
       throw new SessionError('network', serverUnavailableMessage(this.options.chinese, 'POST ' + API.devices + ' answered HTTP ' + String(response.status)))
     }
-    const enrolled = await response.json().catch(() => undefined) as Partial<EnrollResponse> | undefined
+    const enrolled = await readJsonCapped<Partial<EnrollResponse>>(response, 256 * 1024, 'enrollment response').catch(() => undefined)
     if (enrolled === undefined || typeof enrolled.deviceId !== 'string') throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'enrollment returned no device id'))
     if (enrolled.deviceId !== record.deviceId) {
       writePrivate(this.deviceFile, JSON.stringify({ ...record, deviceId: enrolled.deviceId }, undefined, 2) + '\n')
@@ -749,7 +773,7 @@ export class ServerSession {
         throw new SessionError('network', unreachableMessage(this.options.chinese, 'cannot reach ' + this.server + ': ' + errorDetail(error)))
       }
       if (response.status === 401) {
-        const reason = await response.json().catch(() => ({})) as { error?: string }
+        const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
         if (reason.error === 'session_idle_expired') {
           this.forgetSession()
           throw new SessionError('sign-in-required', idleExpiredMessage(this.options.chinese, reason.error))
@@ -767,7 +791,7 @@ export class ServerSession {
         throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'the session is no longer valid'))
       }
       if (response.status === 403) {
-        const reason = await response.json().catch(() => ({})) as { error?: string }
+        const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
         if (reason.error === 'device_revoked' || reason.error === 'user_disabled') throw new SessionError('device-revoked', retiredMessage(this.options.chinese, reason.error))
         if (reason.error === 'device_limit_reached') {
           this.forgetSession()
@@ -779,8 +803,12 @@ export class ServerSession {
         if (options.returnClientError === true && response.status >= 400 && response.status < 500) {
           return response
         }
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
         await drainResponse(response)
-        throw new SessionError('network', serverUnavailableMessage(this.options.chinese, method + ' ' + path + ' answered HTTP ' + String(response.status)))
+        throw new SessionError('network', serverUnavailableMessage(this.options.chinese, method + ' ' + path + ' answered HTTP ' + String(response.status)), {
+          httpStatus: response.status,
+          ...retryAfterMs !== undefined && { retryAfterMs },
+        })
       }
       return response
     }
@@ -793,12 +821,40 @@ export class ServerSession {
    */
   async fetchEnrollment(): Promise<Enrollment> {
     const response = await this.call('GET', API.enrollment)
-    const enrollment = validateEnrollment(await response.json().catch(() => undefined))
+    const enrollment = validateEnrollment(await readJsonCapped(response, 256 * 1024, 'enrollment').catch(() => undefined))
     if (!enrollment.ok) throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'enrollment ' + enrollment.path + ' ' + enrollment.reason))
     if (enrollment.value.server !== new URL(this.server).origin) throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the enrollment names another server'))
     if (enrollment.value.organization.id !== this.options.enrollment.organization.id) throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the enrollment is for another organisation'))
     Reflect.deleteProperty(enrollment.value, 'allowPersonal')
     return enrollment.value
+  }
+
+  /** Fetch a content-addressed skill bundle (protocol >= 10) and verify its SHA-256 digest and file rules. */
+  async fetchSkillBundle(sha256Hex: string): Promise<Record<string, string>> {
+    if (!/^[0-9a-f]{64}$/.test(sha256Hex)) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'invalid skill bundle digest'))
+    }
+    const response = await this.call('GET', API.skillBundles + '/' + sha256Hex)
+    let body: { sha256?: unknown; files?: unknown }
+    try {
+      body = await readJsonCapped<{ sha256?: unknown; files?: unknown }>(response, MAX_SKILL_BUNDLE_BYTES + 2 * 1024 * 1024, 'skill bundle')
+    } catch (error) {
+      const detail = error instanceof ResponseTooLargeError ? 'skill bundle exceeds size limit' : 'skill bundle payload is invalid JSON'
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, detail))
+    }
+    if (body === null || typeof body !== 'object') {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'skill bundle payload is malformed'))
+    }
+    const checked = validateSkillFiles(body.files, '$.files')
+    if (!checked.ok) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'skill bundle failed validation: ' + checked.path + ' ' + checked.reason))
+    }
+    const files = checked.value
+    const actual = createHash('sha256').update(canonicalJson(files)).digest('hex')
+    if (actual !== sha256Hex) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'skill bundle digest mismatch'))
+    }
+    return files
   }
 
   /** The current signed document, verified against the pinned keys. */
@@ -808,8 +864,11 @@ export class ServerSession {
       const response = await this.call('GET', API.desiredState)
       let text: string
       try {
-        text = await response.text()
+        text = await readTextCapped(response, 32 * 1024 * 1024, 'desired state')
       } catch (error) {
+        if (error instanceof ResponseTooLargeError) {
+          throw new SessionError('invalid-response', desiredStateRejectedMessage(this.options.chinese, error.message))
+        }
         if (attempt === 0) continue
         throw new SessionError('network', unreachableMessage(this.options.chinese, 'interrupted while reading desired state: ' + errorDetail(error)))
       }
@@ -844,7 +903,16 @@ export class ServerSession {
   /** Wait (about a minute at most) for the server to say the document may have changed. */
   async watch(revision: number, signal?: AbortSignal): Promise<WatchResponse> {
     const response = await this.call('GET', API.watch, undefined, { query: '?revision=' + String(revision), timeoutMs: 90_000, signal })
-    const body = await response.json().catch(() => ({})) as Partial<WatchResponse>
+    let raw: unknown
+    try {
+      raw = await readJsonCapped(response, 64 * 1024, 'watch response')
+    } catch (error) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'watch response is invalid: ' + errorDetail(error)))
+    }
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || typeof (raw as Record<string, unknown>)['changed'] !== 'boolean') {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'watch response is malformed'))
+    }
+    const body = raw as Partial<WatchResponse>
     return { revision: typeof body.revision === 'number' ? body.revision : revision, changed: body.changed === true }
   }
 
@@ -921,7 +989,7 @@ export class ServerSession {
   /** Usage limits applying to this person, with spent amount and reset time. */
   async listQuotas(): Promise<QuotaListResponse> {
     const response = await this.call('GET', API.quotas)
-    const body = await response.json().catch(() => undefined) as Partial<QuotaListResponse> | undefined
+    const body = await readJsonCapped<Partial<QuotaListResponse>>(response, 4 * 1024 * 1024, 'quota list').catch(() => undefined)
     if (typeof body?.timeZone !== 'string' || !Array.isArray(body.quotas)) {
       throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the quota list is malformed'))
     }
@@ -931,7 +999,7 @@ export class ServerSession {
   /** Account overview: effective profiles, active devices, password status. */
   async getAccount(): Promise<ClientAccountOverview> {
     const response = await this.call('GET', API.account)
-    const body = await response.json().catch(() => undefined) as Partial<ClientAccountOverview> | undefined
+    const body = await readJsonCapped<Partial<ClientAccountOverview>>(response, 256 * 1024, 'account overview').catch(() => undefined)
     if (body?.user === undefined || !Array.isArray(body.profiles) || !Array.isArray(body.devices)) {
       throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the account overview is malformed'))
     }
@@ -945,7 +1013,7 @@ export class ServerSession {
     }
     const response = await this.call('POST', API.devices + '/' + id + '/revoke', undefined, { returnClientError: true })
     if (!response.ok) {
-      const err = await response.json().catch(() => ({})) as { error?: string; message?: string }
+      const err = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; message?: string }))
       if (err.error === 'cannot_revoke_current_device') {
         throw new Error(zh(this.options.chinese, '当前设备不能在这里移除，请使用下方的「退出企业账号」或「离开组织」。', 'You cannot remove the current device here; use Sign out or Leave organisation below.'))
       }
@@ -961,7 +1029,7 @@ export class ServerSession {
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
     const response = await this.call('POST', API.changePassword, { currentPassword, newPassword }, { returnClientError: true })
     if (!response.ok) {
-      const err = await response.json().catch(() => ({})) as { error?: string; message?: string }
+      const err = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; message?: string }))
       const map: Record<string, [string, string]> = {
         invalid_current_password: ['当前密码不正确，请重新输入。', 'Current password is incorrect.'],
         password_not_set: ['当前账号未设置本地密码，请联系管理员。', 'No local password is set for this account.'],
@@ -980,7 +1048,7 @@ export class ServerSession {
   /** List skill submissions sent by the current employee. */
   async listSkillSubmissions(): Promise<ClientSkillSubmission[]> {
     const response = await this.call('GET', API.skillSubmissions)
-    const body = await response.json().catch(() => undefined) as Partial<SkillSubmissionListResponse> | undefined
+    const body = await readJsonCapped<Partial<SkillSubmissionListResponse>>(response, 4 * 1024 * 1024, 'submission list').catch(() => undefined)
     if (!Array.isArray(body?.submissions)) {
       throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the submission list is malformed'))
     }
@@ -991,7 +1059,7 @@ export class ServerSession {
   async submitSkill(input: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<ClientSkillSubmission> {
     const response = await this.call('POST', API.skillSubmissions, input, { returnClientError: true })
     if (!response.ok) {
-      const err = await response.json().catch(() => ({})) as { error?: string; message?: string }
+      const err = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; message?: string }))
       const map: Record<string, [string, string]> = {
         invalid_skill: ['Skill 标识或内容格式有误：标识须以小写字母或数字开头，仅含小写字母、数字和 . _ -，并包含有效的 SKILL.md。', 'Invalid skill ID or content: ID must start with a lowercase letter/digit (only a-z, 0-9, ., _, -) and include a valid SKILL.md.'],
         invalid_title: ['请填写有效的 Skill 名称（1–120 个字符）。', 'Please enter a valid skill title (1–120 characters).'],
@@ -1002,7 +1070,7 @@ export class ServerSession {
       const mapped = err.error !== undefined ? map[err.error] : undefined
       throw new Error(mapped !== undefined ? zh(this.options.chinese, mapped[0], mapped[1]) : (err.message ?? err.error ?? zh(this.options.chinese, '提交 Skill 审核失败，请检查填写内容。', 'Could not submit skill for review.')))
     }
-    const body = await response.json().catch(() => undefined) as { submission?: ClientSkillSubmission } | undefined
+    const body = await readJsonCapped<{ submission?: ClientSkillSubmission }>(response, 4 * 1024 * 1024, 'submit skill response').catch(() => undefined)
     if (body?.submission === undefined) {
       throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the submitted skill response is malformed'))
     }

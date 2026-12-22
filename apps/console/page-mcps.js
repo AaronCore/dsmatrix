@@ -86,10 +86,11 @@ function textToKv(text) {
 }
 
 export async function render(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [list, profiles, attributeKeys] = await Promise.all([
-    api('GET', '/admin/api/mcps'),
-    api('GET', '/admin/api/profiles'),
-    api('GET', '/admin/api/attribute-keys').catch(() => []),
+    api('GET', '/admin/api/mcps', undefined, reqOpts),
+    api('GET', '/admin/api/profiles', undefined, reqOpts),
+    api('GET', '/admin/api/attribute-keys', undefined, reqOpts).catch(() => []),
   ])
   const existingIds = new Set(list.map(item => item.id))
   const writable = ctx.canWrite()

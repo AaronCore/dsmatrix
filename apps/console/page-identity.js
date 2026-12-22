@@ -486,7 +486,8 @@ export function oidcConfigDialog(ctx, info) {
 }
 
 export async function render(ctx) {
-  const info = await api('GET', '/admin/api/identity')
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const info = await api('GET', '/admin/api/identity', undefined, reqOpts)
   const writable = ctx.canManageSystem()
   const secWritable = ctx.canManageSecurity()
   const directory = info.directory

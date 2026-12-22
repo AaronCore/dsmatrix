@@ -28,6 +28,8 @@ export interface Db {
   run(sql: string, params?: Param[]): Promise<number>
   /** SQLite serializes transactions. PostgreSQL defaults to serializable isolation. */
   transaction<T>(work: (db: Db) => Promise<T>, options?: TransactionOptions): Promise<T>
+  /** Register a callback invoked after the enclosing transaction commits (discarded on rollback). */
+  onCommit?(callback: () => void): void
   close(): Promise<void>
 }
 
@@ -119,15 +121,24 @@ async function openSqlite(file: string): Promise<Db> {
     get: <T extends object>(sql: string, params: Param[] = []) => enqueue(() => inner.get<T>(sql, params)),
     run: (sql, params) => enqueue(() => inner.run(sql, params)),
     transaction: work => enqueue(async () => {
+      const commitCallbacks: Array<() => void> = []
+      const txDb: Db = {
+        ...inner,
+        onCommit(callback) { commitCallbacks.push(callback) },
+      }
       database.exec('BEGIN IMMEDIATE')
+      let result: Awaited<ReturnType<typeof work>>
       try {
-        const result = await work(inner)
+        result = await work(txDb)
         database.exec('COMMIT')
-        return result
       } catch (error) {
         database.exec('ROLLBACK')
         throw error
       }
+      for (const callback of commitCallbacks) {
+        try { callback() } catch { /* post-commit callbacks must not fail committed transaction */ }
+      }
+      return result
     }),
     close: () => enqueue(() => inner.close()),
   }
@@ -181,22 +192,31 @@ async function openPostgres(url: string, options?: { poolMax?: number }): Promis
     ...wrap((sql, params) => pool.query(sql, params)),
     async transaction<T>(work: (inner: Db) => Promise<T>, txOptions?: TransactionOptions): Promise<T> {
       const client = await pool.connect()
+      const commitCallbacks: Array<() => void> = []
+      let committed = false
       try {
         await client.query(txOptions?.isolation === 'read_committed' ? 'BEGIN' : 'BEGIN ISOLATION LEVEL SERIALIZABLE')
         const inner: Db = {
           engine: 'postgres',
           ...wrap((sql, params) => client.query(sql, params)),
           transaction: () => Promise.reject(new Error('nested transactions are not supported')),
+          onCommit(callback) { commitCallbacks.push(callback) },
           close: () => Promise.resolve(),
         }
         const result = await work(inner)
         await client.query('COMMIT')
+        committed = true
         return result
       } catch (error) {
-        await client.query('ROLLBACK').catch(() => undefined)
+        if (!committed) await client.query('ROLLBACK').catch(() => undefined)
         throw error
       } finally {
         client.release()
+        if (committed) {
+          for (const callback of commitCallbacks) {
+            try { callback() } catch { /* post-commit callbacks must not fail committed transaction */ }
+          }
+        }
       }
     },
     close: () => pool.end(),
@@ -208,4 +228,144 @@ export function openDb(url: string, options?: { poolMax?: number }): Promise<Db>
   if (url.startsWith('sqlite:')) return openSqlite(url.slice('sqlite:'.length) || ':memory:')
   if (url.startsWith('postgres://') || url.startsWith('postgresql://')) return openPostgres(url, options)
   throw new Error('DATABASE_URL must start with sqlite: or postgres://')
+}
+
+export interface RevisionNotifier {
+  subscribe(listener: () => void): () => void
+  notify(reason?: string, options?: { localOnly?: boolean }): void
+  close(): Promise<void>
+}
+
+const REVISION_CHANNEL = 'dsmatrix_rev'
+
+/**
+ * Portable revision change broadcaster: in-process listeners on SQLite, plus
+ * a single dedicated LISTEN/NOTIFY connection on PostgreSQL with reconnect backoff.
+ */
+export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNotifier {
+  const listeners = new Set<() => void>()
+  let closed = false
+  let emitScheduled = false
+
+  const emitLocal = (): void => {
+    if (closed || emitScheduled) return
+    emitScheduled = true
+    queueMicrotask(() => {
+      emitScheduled = false
+      if (closed) return
+      for (const listener of [...listeners]) {
+        try { listener() } catch { /* listener errors must not break other waiters */ }
+      }
+    })
+  }
+
+  if (db.engine !== 'postgres') {
+    return {
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      notify() {
+        emitLocal()
+      },
+      close() {
+        closed = true
+        listeners.clear()
+        return Promise.resolve()
+      },
+    }
+  }
+
+  let activeClient: { end(): Promise<void>; removeAllListeners(): void } | undefined
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let reconnectDelayMs = 500
+  let started = false
+
+  const scheduleReconnect = (): void => {
+    if (closed || reconnectTimer !== undefined) return
+    const delay = reconnectDelayMs
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000)
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined
+      void connect()
+    }, delay)
+    reconnectTimer.unref()
+  }
+
+  const connect = async (): Promise<void> => {
+    if (closed || activeClient !== undefined) return
+    try {
+      const pg = await import('pg')
+      if (closed) return
+      const client = new pg.default.Client({ connectionString: databaseUrl, connectionTimeoutMillis: 10_000 })
+      activeClient = client
+      const onDrop = (): void => {
+        if (activeClient !== client) return
+        activeClient = undefined
+        client.removeAllListeners()
+        client.end().catch(() => undefined)
+        scheduleReconnect()
+      }
+      client.on('error', onDrop)
+      client.on('end', onDrop)
+      client.on('notification', (msg: { channel?: string }) => {
+        if (msg.channel === REVISION_CHANNEL) emitLocal()
+      })
+      await client.connect()
+      if (closed) {
+        client.removeAllListeners()
+        await client.end().catch(() => undefined)
+        activeClient = undefined
+        return
+      }
+      await client.query('LISTEN ' + REVISION_CHANNEL)
+      if (closed) {
+        client.removeAllListeners()
+        await client.end().catch(() => undefined)
+        activeClient = undefined
+        return
+      }
+      reconnectDelayMs = 500
+      // Wake waiters after reconnect so no notification emitted while disconnected is lost.
+      emitLocal()
+    } catch {
+      if (activeClient !== undefined) {
+        const stale = activeClient
+        activeClient = undefined
+        stale.removeAllListeners()
+        stale.end().catch(() => undefined)
+      }
+      scheduleReconnect()
+    }
+  }
+
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      if (!started && !closed) {
+        started = true
+        void connect()
+      }
+      return () => { listeners.delete(listener) }
+    },
+    notify(reason = 'change', options?: { localOnly?: boolean }) {
+      emitLocal()
+      if (closed || options?.localOnly === true) return
+      void db.run('SELECT pg_notify($1, $2)', [REVISION_CHANNEL, reason.slice(0, 64)]).catch(() => undefined)
+    },
+    async close() {
+      closed = true
+      listeners.clear()
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = undefined
+      }
+      const client = activeClient
+      activeClient = undefined
+      if (client !== undefined) {
+        client.removeAllListeners()
+        await client.end().catch(() => undefined)
+      }
+    },
+  }
 }

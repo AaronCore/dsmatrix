@@ -4,6 +4,7 @@ import { eventTargetText } from './page-overview.js'
 import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, tableRow, timeCell } from './ui.js'
 
 const PAGE = 100
+const MAX_AUDIT_EVENTS = 2_000
 
 export async function render(ctx) {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
@@ -147,13 +148,18 @@ export async function render(ctx) {
     try {
       const older = await api('GET', query(events.at(-1)?.seq), undefined, { signal: controller.signal })
       if (version !== filterVersion || controller.signal.aborted || ctx.signal?.aborted) return
-      events.push(...older)
-      hasMore = older.length === PAGE
-      if (tbody && older.length > 0) {
+      const room = Math.max(0, MAX_AUDIT_EVENTS - events.length)
+      const accepted = older.slice(0, room)
+      events.push(...accepted)
+      hasMore = older.length === PAGE && events.length < MAX_AUDIT_EVENTS
+      if (tbody && accepted.length > 0) {
         const frag = document.createDocumentFragment()
-        for (const event of older) frag.append(tableRow(columns, event, { onRow }))
+        for (const event of accepted) frag.append(tableRow(columns, event, { onRow }))
         tbody.append(frag)
-        result.textContent = tf('{n} 条', { n: events.length })
+        const capped = events.length >= MAX_AUDIT_EVENTS && (older.length > room || older.length === PAGE)
+        result.textContent = capped
+          ? tf('{n} 条（已达页面上限，请缩小时间范围或导出 CSV）', { n: events.length })
+          : tf('{n} 条', { n: events.length })
         more.classList.toggle('hidden', !hasMore)
       } else if (tbody) {
         more.classList.toggle('hidden', !hasMore)

@@ -92,15 +92,21 @@ function formatBytes(value: number): string {
 }
 
 const CSV_PREVIEW_MAX_ROWS = 500
+const CSV_PREVIEW_MAX_COLS = 50
+const CSV_PREVIEW_MAX_CELLS = 10_000
+const MARKDOWN_PREVIEW_MAX_LINES = 1_500
+const TEXT_PREVIEW_MAX_LINES = 2_000
+const LIST_PAGE_SIZE = 200
 const MODAL_FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
-function parseCsvRows(rawText: string, delimiter: string): { rows: string[][]; truncated: boolean } {
+function parseCsvRows(rawText: string, delimiter: string): { rows: string[][]; truncated: boolean; colsTruncated: boolean } {
   const text = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText
   const rows: string[][] = []
   let row: string[] = []
   let cell = ''
   let inQuotes = false
   let truncated = false
+  let colsTruncated = false
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]
     if (inQuotes) {
@@ -115,10 +121,16 @@ function parseCsvRows(rawText: string, delimiter: string): { rows: string[][]; t
       continue
     }
     if (ch === '"' && cell === '') { inQuotes = true; continue }
-    if (ch === delimiter) { row.push(cell); cell = ''; continue }
+    if (ch === delimiter) {
+      if (row.length < CSV_PREVIEW_MAX_COLS) row.push(cell)
+      else colsTruncated = true
+      cell = ''
+      continue
+    }
     if (ch === '\r') continue
     if (ch === '\n') {
-      row.push(cell)
+      if (row.length < CSV_PREVIEW_MAX_COLS) row.push(cell)
+      else colsTruncated = true
       rows.push(row)
       row = []
       cell = ''
@@ -134,7 +146,8 @@ function parseCsvRows(rawText: string, delimiter: string): { rows: string[][]; t
     if (rows.length > CSV_PREVIEW_MAX_ROWS) {
       truncated = true
     } else {
-      row.push(cell)
+      if (row.length < CSV_PREVIEW_MAX_COLS) row.push(cell)
+      else colsTruncated = true
       rows.push(row)
     }
   }
@@ -142,7 +155,7 @@ function parseCsvRows(rawText: string, delimiter: string): { rows: string[][]; t
     truncated = true
     rows.length = CSV_PREVIEW_MAX_ROWS + 1
   }
-  return { rows, truncated }
+  return { rows, truncated, colsTruncated }
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {
@@ -203,9 +216,11 @@ function renderInlineMarkdown(line: string, keyPrefix: string): ReactNode[] {
   return out
 }
 
-function MarkdownPreview({ text }: { text: string }) {
+function MarkdownPreview({ text, truncatedNotice }: { text: string; truncatedNotice?: string }) {
   const blocks: ReactNode[] = []
-  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  const allLines = text.replace(/\r\n/g, '\n').split('\n')
+  const truncated = allLines.length > MARKDOWN_PREVIEW_MAX_LINES
+  const lines = truncated ? allLines.slice(0, MARKDOWN_PREVIEW_MAX_LINES) : allLines
   let inCode = false
   let codeLines: string[] = []
   let listItems: ReactNode[] = []
@@ -259,7 +274,14 @@ function MarkdownPreview({ text }: { text: string }) {
   if (inCode && codeLines.length > 0) {
     blocks.push(<pre key="pre-end" className="dsh_wb_kb_code"><code>{codeLines.join('\n')}</code></pre>)
   }
-  return <div className="dsh_wb_kb_markdown">{blocks}</div>
+  return (
+    <div className="dsh_wb_kb_markdown">
+      {blocks}
+      {truncated && truncatedNotice !== undefined && (
+        <div className="dsh_wb_kb_csvNote">{truncatedNotice}</div>
+      )}
+    </div>
+  )
 }
 
 function FolderGlyph({ open }: { open?: boolean }) {
@@ -338,7 +360,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
   const [docsError, setDocsError] = useState<string | null>(null)
   const [selectedFolder, setSelectedFolder] = useState('')
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['']))
+  const [searchInput, setSearchInput] = useState('')
   const [search, setSearch] = useState('')
+  const [visibleCount, setVisibleCount] = useState(LIST_PAGE_SIZE)
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
   const [busyDownloadPath, setBusyDownloadPath] = useState<string | null>(null)
   const [busySubSpaceId, setBusySubSpaceId] = useState<string | null>(null)
@@ -354,22 +378,46 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
   const mountedRef = useRef(true)
   const previewRequestIdRef = useRef(0)
   const prevActiveSpaceIdRef = useRef<string | null>(null)
+  const loadedSpaceKeyRef = useRef<string>('')
+  const pdfBlobUrlRef = useRef<string | null>(null)
+  const shouldInitExpandRef = useRef(true)
   const modalRef = useRef<HTMLDivElement | null>(null)
   const treeRef = useRef<HTMLDivElement | null>(null)
+
+  const revokePdfBlob = () => {
+    if (pdfBlobUrlRef.current !== null) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current)
+      pdfBlobUrlRef.current = null
+    }
+    setPdfBlobUrl(null)
+  }
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       previewRequestIdRef.current = (previewRequestIdRef.current ?? 0) + 1
+      if (pdfBlobUrlRef.current !== null) {
+        URL.revokeObjectURL(pdfBlobUrlRef.current)
+        pdfBlobUrlRef.current = null
+      }
     }
   }, [])
 
+  useEffect(() => {
+    const timer = setTimeout(() => { setSearch(searchInput) }, 200)
+    return () => { clearTimeout(timer) }
+  }, [searchInput])
+
   const activeSpace = spaces.find(s => s.id === selectedSpaceId) ?? spaces[0] ?? null
   const activeSpaceId = activeSpace?.id ?? null
+  const activeSpaceContentKey = activeSpace === null || activeSpace.status === 'syncing'
+    ? ''
+    : `${String(activeSpace.manifestRevision ?? '')}|${activeSpace.manifestHash ?? ''}|${String(activeSpace.fileCount ?? 0)}`
 
   const closePreview = () => {
     previewRequestIdRef.current = (previewRequestIdRef.current ?? 0) + 1
+    revokePdfBlob()
     setPreviewOpen(false)
     setPreviewLoading(false)
     setPreviewError(null)
@@ -379,72 +427,79 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
 
   useEffect(() => {
     if (prevActiveSpaceIdRef.current !== null && prevActiveSpaceIdRef.current !== activeSpaceId) {
+      loadedSpaceKeyRef.current = ''
+      setDocs([])
+      setDocsError(null)
+      setDocsLoading(false)
       setSelectedFolder('')
+      setSearchInput('')
       setSearch('')
+      setVisibleCount(LIST_PAGE_SIZE)
+      shouldInitExpandRef.current = true
       closePreview()
     }
     prevActiveSpaceIdRef.current = activeSpaceId
   }, [activeSpaceId])
 
   useEffect(() => {
+    setVisibleCount(LIST_PAGE_SIZE)
+  }, [activeSpaceId, selectedFolder, search])
+
+  useEffect(() => {
     if (activeSpaceId === null || actions === undefined) {
+      loadedSpaceKeyRef.current = ''
       setDocs([])
       setDocsError(null)
+      setDocsLoading(false)
       return
     }
+    if (activeSpaceContentKey === '') {
+      // Skip refetching while the already-loaded active space is syncing; keep spinner cleared.
+      setDocsLoading(false)
+      return
+    }
+    const fetchKey = `${activeSpaceId}|${activeSpaceContentKey}|${String(syncEpoch)}`
+    if (loadedSpaceKeyRef.current === fetchKey) return
     let alive = true
     setDocsLoading(true)
     setDocsError(null)
     void actions.listSpaceDocuments(activeSpaceId).then((res) => {
       if (!alive) return
       if (res.ok) {
-        const list = res.documents ?? []
-        setDocs(list)
-        const nextTree = buildWorkbenchKbTree(list)
-        const initExpanded = new Set<string>([''])
-        if (nextTree.nodesByPath.size <= 30) {
-          for (const child of nextTree.root.children) initExpanded.add(child.path)
-        }
-        setExpanded(initExpanded)
+        loadedSpaceKeyRef.current = fetchKey
+        shouldInitExpandRef.current = true
+        setDocs(res.documents ?? [])
       } else {
+        loadedSpaceKeyRef.current = ''
         setDocs([])
         setDocsError(res.error ?? t('wb.kb.loadDocsFail'))
       }
     }).catch((err: unknown) => {
       if (!alive) return
+      loadedSpaceKeyRef.current = ''
       setDocs([])
       setDocsError(err instanceof Error ? err.message : String(err))
     }).finally(() => {
       if (alive) setDocsLoading(false)
     })
     return () => { alive = false }
-  }, [
-    activeSpaceId,
-    activeSpace?.manifestRevision,
-    activeSpace?.manifestHash,
-    activeSpace?.syncedFiles,
-    activeSpace?.fileCount,
-    activeSpace?.status,
-    syncEpoch,
-    actions,
-    t,
-  ])
+  }, [activeSpaceId, activeSpaceContentKey, syncEpoch, actions, t])
 
   useEffect(() => {
     if (previewData?.kind === 'pdf' && previewData.dataUrl !== undefined) {
       const url = dataUrlToBlobUrl(previewData.dataUrl)
       if (url === null) {
-        setPdfBlobUrl(null)
+        revokePdfBlob()
         setPreviewError(t('wb.kb.previewFail'))
-        return undefined
+        return
       }
+      if (pdfBlobUrlRef.current !== null) URL.revokeObjectURL(pdfBlobUrlRef.current)
+      pdfBlobUrlRef.current = url
       setPdfBlobUrl(url)
-      return () => {
-        URL.revokeObjectURL(url)
-      }
+      setPreviewData(prev => (prev !== null && prev.kind === 'pdf' && prev.dataUrl !== undefined ? { ...prev, dataUrl: undefined } : prev))
+    } else if (previewData?.kind !== 'pdf') {
+      revokePdfBlob()
     }
-    setPdfBlobUrl(null)
-    return undefined
   }, [previewData, t])
 
   useEffect(() => {
@@ -497,6 +552,16 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
   }, [previewOpen])
 
   const tree = useMemo(() => buildWorkbenchKbTree(docs), [docs])
+
+  useEffect(() => {
+    if (!shouldInitExpandRef.current) return
+    shouldInitExpandRef.current = false
+    const initExpanded = new Set<string>([''])
+    if (tree.nodesByPath.size <= 30) {
+      for (const child of tree.root.children) initExpanded.add(child.path)
+    }
+    setExpanded(initExpanded)
+  }, [tree])
 
   useEffect(() => {
     if (!docsLoading && selectedFolder !== '' && !tree.nodesByPath.has(selectedFolder)) {
@@ -812,10 +877,10 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
               <input
                 type="search"
                 className="dsh_wb_input has-icon"
-                value={search}
+                value={searchInput}
                 placeholder={t('wb.kb.searchPlaceholder')}
                 aria-label={t('wb.kb.searchPlaceholder')}
-                onChange={(e) => { setSearch(e.target.value) }}
+                onChange={(e) => { setSearchInput(e.target.value) }}
               />
             </div>
           </div>
@@ -846,7 +911,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                   </button>
                 </div>
               ))}
-              {visibleEntries.files.map(doc => (
+              {visibleEntries.files.slice(0, visibleCount).map(doc => (
                 <div key={`row-doc:${doc.id}:${doc.relPath}`} className="dsh_wb_kb_row">
                   <button
                     type="button"
@@ -880,6 +945,17 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                   </div>
                 </div>
               ))}
+              {visibleEntries.files.length > visibleCount && (
+                <div className="dsh_wb_kb_row">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    onClick={() => { setVisibleCount(prev => prev + LIST_PAGE_SIZE) }}
+                  >
+                    {t('wb.kb.showMore', { shown: visibleCount, total: visibleEntries.files.length })}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -919,13 +995,19 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                 <div className="dsh_wb_notice is-err" role="alert">{previewError}</div>
               )}
               {!previewLoading && previewData !== null && previewData.kind === 'markdown' && (
-                <MarkdownPreview text={previewData.text ?? ''} />
+                <MarkdownPreview
+                  text={previewData.text ?? ''}
+                  truncatedNotice={t('wb.kb.textTruncated', { max: MARKDOWN_PREVIEW_MAX_LINES })}
+                />
               )}
               {!previewLoading && previewData !== null && previewData.kind === 'csv' && (() => {
-                const { rows, truncated } = parseCsvRows(previewData.text ?? '', previewData.relPath.toLowerCase().endsWith('.tsv') ? '\t' : ',')
+                const { rows, truncated, colsTruncated } = parseCsvRows(previewData.text ?? '', previewData.relPath.toLowerCase().endsWith('.tsv') ? '\t' : ',')
                 const header = rows[0] ?? []
-                const body = rows.slice(1, CSV_PREVIEW_MAX_ROWS + 1)
-                const colCount = Math.max(header.length, ...body.map(r => r.length), 0)
+                const rawBody = rows.slice(1, CSV_PREVIEW_MAX_ROWS + 1)
+                const colCount = Math.min(CSV_PREVIEW_MAX_COLS, Math.max(header.length, ...rawBody.map(r => r.length), 0))
+                const maxBodyRows = colCount > 0 ? Math.max(1, Math.floor(CSV_PREVIEW_MAX_CELLS / colCount)) : CSV_PREVIEW_MAX_ROWS
+                const body = rawBody.slice(0, maxBodyRows)
+                const cellsTruncated = colsTruncated || rawBody.length > maxBodyRows
                 return (
                   <>
                     <div className="dsh_wb_kb_tableWrap">
@@ -940,20 +1022,32 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, t
                         </tbody>
                       </table>
                     </div>
-                    {truncated && (
+                    {cellsTruncated ? (
+                      <div className="dsh_wb_kb_csvNote">{t('wb.kb.csvColsTruncated', { maxCols: CSV_PREVIEW_MAX_COLS, maxCells: CSV_PREVIEW_MAX_CELLS })}</div>
+                    ) : truncated ? (
                       <div className="dsh_wb_kb_csvNote">{t('wb.kb.csvTruncated', { max: CSV_PREVIEW_MAX_ROWS })}</div>
+                    ) : null}
+                  </>
+                )
+              })()}
+              {!previewLoading && previewData !== null && previewData.kind === 'text' && (() => {
+                const allLines = (previewData.text ?? '').replace(/\r\n/g, '\n').split('\n')
+                const truncated = allLines.length > TEXT_PREVIEW_MAX_LINES
+                const shownLines = truncated ? allLines.slice(0, TEXT_PREVIEW_MAX_LINES) : allLines
+                return (
+                  <>
+                    <div className="dsh_wb_kb_sourceWrap">
+                      <pre className="dsh_wb_kb_sourceLines">
+                        {shownLines.map((_, i) => String(i + 1)).join('\n')}
+                      </pre>
+                      <pre className="dsh_wb_kb_sourceCode">{shownLines.join('\n')}</pre>
+                    </div>
+                    {truncated && (
+                      <div className="dsh_wb_kb_csvNote">{t('wb.kb.textTruncated', { max: TEXT_PREVIEW_MAX_LINES })}</div>
                     )}
                   </>
                 )
               })()}
-              {!previewLoading && previewData !== null && previewData.kind === 'text' && (
-                <div className="dsh_wb_kb_sourceWrap">
-                  <pre className="dsh_wb_kb_sourceLines">
-                    {(previewData.text ?? '').replace(/\r\n/g, '\n').split('\n').map((_, i) => String(i + 1)).join('\n')}
-                  </pre>
-                  <pre className="dsh_wb_kb_sourceCode">{previewData.text ?? ''}</pre>
-                </div>
-              )}
               {!previewLoading && previewData !== null && previewData.kind === 'image' && previewData.dataUrl !== undefined && (
                 <div className="dsh_wb_kb_imageWrap">
                   <img

@@ -134,7 +134,8 @@ function releaseStatusBadge(status) {
 }
 
 export async function render(ctx) {
-  const data = await api('GET', '/admin/api/client-updates')
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const data = await api('GET', '/admin/api/client-updates', undefined, reqOpts)
   const writable = ctx.canWrite()
   const published = data.releases.find(item => item.status === 'published') ?? null
   const feedTransport = hostedFeedTransportState(data.hostedFeedUrl)

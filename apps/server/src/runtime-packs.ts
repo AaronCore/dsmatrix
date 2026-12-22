@@ -28,9 +28,9 @@ import { HttpError } from './http.ts'
 
 const inflateRawAsync = promisify(inflateRaw)
 
-const MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 const MAX_TOTAL_ENTRIES = 50_000
-const MAX_CD_BYTES = 64 * 1024 * 1024
+const MAX_CD_BYTES = 16 * 1024 * 1024
 const EOCD_SIG = 0x06054b50
 const ZIP64_EOCD_LOCATOR_SIG = 0x07064b50
 const ZIP64_EOCD_SIG = 0x06064b50
@@ -106,6 +106,85 @@ function parseZip64Extra(extra: Buffer, needUncomp: boolean, needComp: boolean, 
   return {}
 }
 
+interface ZipManifestEntry {
+  method: number
+  crc32: number
+  compressedSize: number
+  uncompressedSize: number
+  localHeaderOffset: number
+}
+
+async function findManifestInCentralDirectory(
+  fh: Awaited<ReturnType<typeof open>>,
+  cdOffset: number,
+  cdSize: number,
+  totalEntries: number,
+  totalSize: number,
+): Promise<ZipManifestEntry | undefined> {
+  const cdBuf = await readExact(fh, cdSize, cdOffset, totalSize)
+  let pos = 0
+  let manifestEntry: ZipManifestEntry | undefined
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (pos + 46 > cdBuf.length) {
+      throw new HttpError(400, 'invalid_runtime_pack', 'truncated central directory header')
+    }
+    if (cdBuf.readUInt32LE(pos) !== CD_SIG) {
+      throw new HttpError(400, 'invalid_runtime_pack', 'corrupt central directory header')
+    }
+    const flags = cdBuf.readUInt16LE(pos + 8)
+    const method = cdBuf.readUInt16LE(pos + 10)
+    const entryCrc = cdBuf.readUInt32LE(pos + 16)
+    let compSize = cdBuf.readUInt32LE(pos + 20)
+    let uncompSize = cdBuf.readUInt32LE(pos + 24)
+    const nameLen = cdBuf.readUInt16LE(pos + 28)
+    const extraLen = cdBuf.readUInt16LE(pos + 30)
+    const commentLen = cdBuf.readUInt16LE(pos + 32)
+    let lfhOff = cdBuf.readUInt32LE(pos + 42)
+    const headerEnd = pos + 46 + nameLen + extraLen + commentLen
+    if (headerEnd > cdBuf.length) {
+      throw new HttpError(400, 'invalid_runtime_pack', 'truncated central directory entry fields')
+    }
+    if ((flags & 0x0001) !== 0) {
+      throw new HttpError(400, 'invalid_runtime_pack', 'encrypted zip entries are not allowed')
+    }
+    const nameBuf = cdBuf.subarray(pos + 46, pos + 46 + nameLen)
+    const name = (flags & 0x0800) !== 0 ? nameBuf.toString('utf8') : nameBuf.toString('latin1')
+    if (name.toLowerCase() === 'runtime.json') {
+      if (name !== 'runtime.json' || manifestEntry !== undefined) {
+        throw new HttpError(400, 'invalid_runtime_pack', 'duplicate or case-mismatched runtime.json entry')
+      }
+      if (compSize === 0xffffffff || uncompSize === 0xffffffff || lfhOff === 0xffffffff) {
+        const z64Extra = parseZip64Extra(
+          cdBuf.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen),
+          uncompSize === 0xffffffff,
+          compSize === 0xffffffff,
+          lfhOff === 0xffffffff,
+        )
+        if (uncompSize === 0xffffffff && z64Extra.uncompressedSize === undefined) {
+          throw new HttpError(400, 'invalid_runtime_pack', 'missing zip64 uncompressed size')
+        }
+        if (compSize === 0xffffffff && z64Extra.compressedSize === undefined) {
+          throw new HttpError(400, 'invalid_runtime_pack', 'missing zip64 compressed size')
+        }
+        if (lfhOff === 0xffffffff && z64Extra.localHeaderOffset === undefined) {
+          throw new HttpError(400, 'invalid_runtime_pack', 'missing zip64 local header offset')
+        }
+        uncompSize = z64Extra.uncompressedSize ?? uncompSize
+        compSize = z64Extra.compressedSize ?? compSize
+        lfhOff = z64Extra.localHeaderOffset ?? lfhOff
+      }
+      if (method === 0 && compSize !== uncompSize) {
+        throw new HttpError(400, 'invalid_runtime_pack', 'stored runtime.json size mismatch')
+      }
+      manifestEntry = { method, crc32: entryCrc, compressedSize: compSize, uncompressedSize: uncompSize, localHeaderOffset: lfhOff }
+    }
+    pos = headerEnd
+  }
+
+  return manifestEntry
+}
+
 /** Extract and validate `runtime.json` from a ZIP file using bounded tail/header reads. */
 export async function readRuntimeManifestPayloadFromZip(zipPath: string): Promise<{
   payload: Record<string, unknown>
@@ -162,73 +241,7 @@ export async function readRuntimeManifestPayloadFromZip(zipPath: string): Promis
       throw new HttpError(400, 'invalid_runtime_pack', 'zip central directory bounds exceeded')
     }
 
-    const cdBuf = await readExact(fh, cdSize, cdOffset, totalSize)
-
-    let pos = 0
-    let manifestEntry: {
-      method: number
-      crc32: number
-      compressedSize: number
-      uncompressedSize: number
-      localHeaderOffset: number
-    } | undefined
-
-    for (let idx = 0; idx < totalEntries; idx++) {
-      if (pos + 46 > cdBuf.length) {
-        throw new HttpError(400, 'invalid_runtime_pack', 'truncated central directory header')
-      }
-      if (cdBuf.readUInt32LE(pos) !== CD_SIG) {
-        throw new HttpError(400, 'invalid_runtime_pack', 'corrupt central directory header')
-      }
-      const flags = cdBuf.readUInt16LE(pos + 8)
-      const method = cdBuf.readUInt16LE(pos + 10)
-      const entryCrc = cdBuf.readUInt32LE(pos + 16)
-      let compSize = cdBuf.readUInt32LE(pos + 20)
-      let uncompSize = cdBuf.readUInt32LE(pos + 24)
-      const nameLen = cdBuf.readUInt16LE(pos + 28)
-      const extraLen = cdBuf.readUInt16LE(pos + 30)
-      const commentLen = cdBuf.readUInt16LE(pos + 32)
-      let lfhOff = cdBuf.readUInt32LE(pos + 42)
-      const headerEnd = pos + 46 + nameLen + extraLen + commentLen
-      if (headerEnd > cdBuf.length) {
-        throw new HttpError(400, 'invalid_runtime_pack', 'truncated central directory entry fields')
-      }
-      if ((flags & 0x0001) !== 0) {
-        throw new HttpError(400, 'invalid_runtime_pack', 'encrypted zip entries are not allowed')
-      }
-      const nameBuf = cdBuf.subarray(pos + 46, pos + 46 + nameLen)
-      const name = (flags & 0x0800) !== 0 ? nameBuf.toString('utf8') : nameBuf.toString('latin1')
-      if (name.toLowerCase() === 'runtime.json') {
-        if (name !== 'runtime.json' || manifestEntry !== undefined) {
-          throw new HttpError(400, 'invalid_runtime_pack', 'duplicate or case-mismatched runtime.json entry')
-        }
-        if (compSize === 0xffffffff || uncompSize === 0xffffffff || lfhOff === 0xffffffff) {
-          const z64Extra = parseZip64Extra(
-            cdBuf.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen),
-            uncompSize === 0xffffffff,
-            compSize === 0xffffffff,
-            lfhOff === 0xffffffff,
-          )
-          if (uncompSize === 0xffffffff && z64Extra.uncompressedSize === undefined) {
-            throw new HttpError(400, 'invalid_runtime_pack', 'missing zip64 uncompressed size')
-          }
-          if (compSize === 0xffffffff && z64Extra.compressedSize === undefined) {
-            throw new HttpError(400, 'invalid_runtime_pack', 'missing zip64 compressed size')
-          }
-          if (lfhOff === 0xffffffff && z64Extra.localHeaderOffset === undefined) {
-            throw new HttpError(400, 'invalid_runtime_pack', 'missing zip64 local header offset')
-          }
-          uncompSize = z64Extra.uncompressedSize ?? uncompSize
-          compSize = z64Extra.compressedSize ?? compSize
-          lfhOff = z64Extra.localHeaderOffset ?? lfhOff
-        }
-        if (method === 0 && compSize !== uncompSize) {
-          throw new HttpError(400, 'invalid_runtime_pack', 'stored runtime.json size mismatch')
-        }
-        manifestEntry = { method, crc32: entryCrc, compressedSize: compSize, uncompressedSize: uncompSize, localHeaderOffset: lfhOff }
-      }
-      pos = headerEnd
-    }
+    const manifestEntry = await findManifestInCentralDirectory(fh, cdOffset, cdSize, totalEntries, totalSize)
 
     if (manifestEntry === undefined) throw new HttpError(400, 'invalid_runtime_pack', 'zip is missing runtime.json')
     if (manifestEntry.uncompressedSize > MAX_MANIFEST_BYTES || manifestEntry.compressedSize > MAX_MANIFEST_BYTES) {

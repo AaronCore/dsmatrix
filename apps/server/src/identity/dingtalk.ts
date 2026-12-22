@@ -12,7 +12,7 @@
  * @module @dsmatrix/server/identity/dingtalk
  */
 
-import { cachedToken, callJson, IdentityError, mapWithConcurrency, type DirectoryConnector, type DirectoryDepartment, type DirectoryUser, type SignInConnector } from './types.ts'
+import { cachedToken, callJson, IdentityError, mapWithConcurrency, MAX_DIRECTORY_DEPARTMENTS, MAX_DIRECTORY_USERS, type DirectoryConnector, type DirectoryDepartment, type DirectoryUser, type SignInConnector } from './types.ts'
 
 export interface DingTalkConfig {
   /** The app's Client ID (AppKey). */
@@ -139,6 +139,9 @@ export function createDingTalk(config: DingTalkConfig, fetchImpl: typeof fetch =
               if (seen.has(id)) continue
               seen.add(id)
               nextLevel.push(id)
+              if (departments.length >= MAX_DIRECTORY_DEPARTMENTS) {
+                throw new IdentityError('directory_too_large', `DingTalk directory exceeded maximum department count (${String(MAX_DIRECTORY_DEPARTMENTS)})`, 422)
+              }
               departments.push({ externalId: id, name: child.name ?? id, parentExternalId: parent === ROOT ? null : parent })
             }
           }
@@ -146,33 +149,31 @@ export function createDingTalk(config: DingTalkConfig, fetchImpl: typeof fetch =
         }
         const users = new Map<string, DirectoryUser>()
         const departmentIds = [ROOT, ...departments.map(dep => dep.externalId)]
-        const memberBatches = await mapWithConcurrency(departmentIds, 4, async (departmentId) => {
-          const collected: Array<{ unionid?: string; name?: string; email?: string; org_email?: string; dept_id_list?: number[] }> = []
+        await mapWithConcurrency(departmentIds, 4, async (departmentId) => {
           let cursor = 0
           for (let page = 0; page < 10_000; page += 1) {
             const result = await topapi<{ has_more?: boolean; next_cursor?: number; list?: Array<{ unionid?: string; name?: string; email?: string; org_email?: string; dept_id_list?: number[] }> }>(
               '/topapi/v2/user/list', { dept_id: Number(departmentId), cursor, size: 50 }, 'DingTalk department members')
-            for (const member of result.list ?? []) collected.push(member)
+            for (const member of result.list ?? []) {
+              if (typeof member.unionid !== 'string' || users.has(member.unionid)) continue
+              if (users.size >= MAX_DIRECTORY_USERS) {
+                throw new IdentityError('directory_too_large', `DingTalk directory exceeded maximum user count (${String(MAX_DIRECTORY_USERS)})`, 422)
+              }
+              const primary = member.dept_id_list?.map(String).find(id => id !== ROOT) ?? null
+              users.set(member.unionid, {
+                externalId: member.unionid,
+                name: member.name ?? member.unionid,
+                email: (member.org_email || member.email || '').toLowerCase() || null,
+                // Listed means still in the organisation; leaving removes them from the list.
+                active: true,
+                departmentExternalId: primary,
+              })
+            }
             if (result.has_more !== true) break
             if (result.next_cursor === undefined) throw new IdentityError('idp_error', 'DingTalk department members answered an incomplete page cursor', 502)
             cursor = result.next_cursor
           }
-          return collected
         })
-        for (const members of memberBatches) {
-          for (const member of members) {
-            if (typeof member.unionid !== 'string' || users.has(member.unionid)) continue
-            const primary = member.dept_id_list?.map(String).find(id => id !== ROOT) ?? null
-            users.set(member.unionid, {
-              externalId: member.unionid,
-              name: member.name ?? member.unionid,
-              email: (member.org_email || member.email || '').toLowerCase() || null,
-              // Listed means still in the organisation; leaving removes them from the list.
-              active: true,
-              departmentExternalId: primary,
-            })
-          }
-        }
         return { departments, users: [...users.values()] }
       } catch (error) { throw explainDirectoryError(error) }
     },

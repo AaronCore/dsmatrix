@@ -13,7 +13,8 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateProfileSpec } from '@dsmatrix/protocol'
+import { canonicalJson, validateProfileSpec } from '@dsmatrix/protocol'
+import { sha256 } from './crypto.ts'
 import type { SkillDistribution } from './market.ts'
 
 const ROOT = fileURLToPath(new URL('../preset-skills/', import.meta.url))
@@ -149,15 +150,24 @@ function sameFiles(a: Record<string, string>, b: Record<string, string>): boolea
   return aKeys.length === bKeys.length && aKeys.every((key, index) => key === bKeys[index] && a[key] === b[key])
 }
 
+const PRESET_SKILL_SHA256 = new Map(
+  PRESET_SKILLS.map(item => [item.id, sha256(canonicalJson(item.files))]),
+)
+
 /** Catalog entries plus what already exists in the tenant's skill library. No file contents are exposed here. */
 export function presetCatalogEntries(
-  existing: ReadonlyArray<{ id: string; title: string; description: string | null; distribution: string; version: number; files: Record<string, string> }>,
+  existing: ReadonlyArray<{ id: string; title: string; description: string | null; distribution: string; version: number; files?: Record<string, string>; filesSha256?: string }>,
 ): PresetSkillCatalogEntry[] {
   const byId = new Map(existing.map(item => [item.id, item]))
   return PRESET_SKILLS.map((item) => {
     const found = byId.get(item.id)
+    const filesMatch = found === undefined
+      ? false
+      : found.filesSha256 !== undefined
+        ? found.filesSha256 === PRESET_SKILL_SHA256.get(item.id)
+        : found.files !== undefined && sameFiles(found.files, item.files)
     const unchanged = found !== undefined
-      && sameFiles(found.files, item.files)
+      && filesMatch
       && found.title === item.title
       && found.description === item.description
     return {

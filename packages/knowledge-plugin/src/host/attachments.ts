@@ -4,7 +4,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { normalizePosixPath, type KnowledgeAttachmentRef } from '../shared/types.ts'
 
@@ -17,6 +18,7 @@ interface AttachmentsDocument {
   version: 1
   byWorkspace: Record<string, KnowledgeAttachmentRef[]>
   bySession: Record<string, KnowledgeAttachmentRef[]>
+  sessionOrder?: string[]
 }
 
 interface SessionPromptState {
@@ -56,56 +58,96 @@ export class KnowledgeAttachmentsStore {
   private readonly filePath: string
   private readonly sessionStates = new Map<string, SessionPromptState>()
   private writeChain: Promise<void> = Promise.resolve()
+  private cache: { key: string; doc: AttachmentsDocument } | undefined
 
   constructor(private readonly knowledgeDir: string) {
     this.filePath = join(knowledgeDir, ATTACHMENTS_FILENAME)
   }
 
   private readSync(): AttachmentsDocument {
+    let key: string
+    try {
+      const info = statSync(this.filePath, { bigint: true })
+      key = `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`
+    } catch {
+      this.cache = undefined
+      return emptyDoc()
+    }
+    if (this.cache !== undefined && this.cache.key === key) {
+      return {
+        version: 1,
+        byWorkspace: { ...this.cache.doc.byWorkspace },
+        bySession: { ...this.cache.doc.bySession },
+        ...(this.cache.doc.sessionOrder !== undefined ? { sessionOrder: [...this.cache.doc.sessionOrder] } : {}),
+      }
+    }
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<AttachmentsDocument>
       if (parsed.version !== 1 || typeof parsed.byWorkspace !== 'object' || typeof parsed.bySession !== 'object') {
+        this.cache = undefined
         return emptyDoc()
       }
-      return {
+      const doc: AttachmentsDocument = {
         version: 1,
         byWorkspace: { ...parsed.byWorkspace },
         bySession: { ...parsed.bySession },
+        ...(Array.isArray(parsed.sessionOrder) ? { sessionOrder: parsed.sessionOrder.filter((k): k is string => typeof k === 'string') } : {}),
+      }
+      this.cache = { key, doc }
+      return {
+        version: 1,
+        byWorkspace: { ...doc.byWorkspace },
+        bySession: { ...doc.bySession },
+        ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
       }
     } catch {
+      this.cache = undefined
       return emptyDoc()
     }
   }
 
-  private writeAtomic(doc: AttachmentsDocument): void {
+  private async writeAtomic(doc: AttachmentsDocument): Promise<void> {
     mkdirSync(this.knowledgeDir, { recursive: true })
     const tmp = `${this.filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
-    writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', 'utf8')
+    await writeFile(tmp, JSON.stringify(doc), 'utf8')
     const delays = [40, 120, 280]
     try {
       for (let attempt = 0; attempt <= delays.length; attempt += 1) {
         try {
-          renameSync(tmp, this.filePath)
+          await rename(tmp, this.filePath)
+          try {
+            const info = await stat(this.filePath, { bigint: true })
+            this.cache = {
+              key: `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`,
+              doc: {
+                version: 1,
+                byWorkspace: { ...doc.byWorkspace },
+                bySession: { ...doc.bySession },
+                ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
+              },
+            }
+          } catch {
+            this.cache = undefined
+          }
           return
         } catch (error) {
           const code = (error as { code?: unknown } | null)?.code
           const delay = delays[attempt]
           if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || delay === undefined) throw error
-          const waitBuf = new Int32Array(new SharedArrayBuffer(4))
-          Atomics.wait(waitBuf, 0, 0, delay)
+          await new Promise(resolve => setTimeout(resolve, delay))
         }
       }
     } catch (error) {
-      try { rmSync(tmp, { force: true }) } catch { /* ignore cleanup error */ }
+      await rm(tmp, { force: true }).catch(() => undefined)
       throw error
     }
   }
 
   private mutate(fn: (doc: AttachmentsDocument) => void): Promise<void> {
-    const next = this.writeChain.then(() => {
+    const next = this.writeChain.then(async () => {
       const doc = this.readSync()
       fn(doc)
-      this.writeAtomic(doc)
+      await this.writeAtomic(doc)
     })
     this.writeChain = next.catch(() => undefined)
     return next
@@ -132,6 +174,22 @@ export class KnowledgeAttachmentsStore {
     const cleaned = dedupeAttachments(items)
     await this.mutate((doc) => {
       const bucket = scope === 'workspace' ? doc.byWorkspace : doc.bySession
+      if (scope === 'session') {
+        const existingOrder = doc.sessionOrder ?? Object.keys(bucket)
+        const order = existingOrder.filter(k => k !== normalizedKey && Object.hasOwn(bucket, k))
+        if (cleaned.length === 0) {
+          Reflect.deleteProperty(bucket, normalizedKey)
+        } else {
+          bucket[normalizedKey] = cleaned
+          order.push(normalizedKey)
+          while (order.length > MAX_TRACKED_SESSIONS) {
+            const oldest = order.shift()
+            if (oldest !== undefined) Reflect.deleteProperty(bucket, oldest)
+          }
+        }
+        doc.sessionOrder = order
+        return
+      }
       if (cleaned.length === 0) {
         Reflect.deleteProperty(bucket, normalizedKey)
       } else {

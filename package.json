@@ -55,6 +55,7 @@
     "check:protocol": "node scripts/check-protocol.mjs",
     "check:enterprise": "node scripts/check-enterprise-reconcile.mjs",
     "check:server": "node scripts/check-server.mjs",
+    "check:scale-guards": "node scripts/check-scale-guards.mjs",
     "check:gateway": "node scripts/check-gateway.mjs",
     "check:mcp-gateway": "node scripts/check-mcp-gateway.mjs",
     "check:market": "node scripts/check-market.mjs && node scripts/check-office-catalog.mjs && node scripts/check-preset-catalog.mjs",

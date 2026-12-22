@@ -4,6 +4,7 @@ import { badge, button, h, icon, initials, orgDisplayName, searchBox } from './u
 
 const ROOT_KEY = '__root__'
 const UNASSIGNED_KEY = '__unassigned__'
+const MAX_INLINE_LEAVES = 50
 
 export function targetKey(target) {
   if (!target) return ''
@@ -439,7 +440,15 @@ export function orgTreePicker({
 
       if (hasChildren && isExpanded) {
         for (const child of childDepts) renderDeptRow(child, depth + 1)
-        for (const user of directUsers) renderUserRow(user, depth + 1)
+        const selectedUsers = directUsers.filter(u => isSelected('user', u.id))
+        const unselectedUsers = directUsers.filter(u => !isSelected('user', u.id))
+        const shownUsers = [...selectedUsers, ...unselectedUsers].slice(0, Math.max(MAX_INLINE_LEAVES, selectedUsers.length))
+        for (const user of shownUsers) renderUserRow(user, depth + 1)
+        if (directUsers.length > shownUsers.length) {
+          rows.push(h('div', { class: 'org-picker-row group-only' },
+            makeSpacer(depth + 1),
+            h('span', { class: 'org-picker-label muted' }, tf('另有 {n} 人未展开，请输入更精确关键词', { n: directUsers.length - shownUsers.length }))))
+        }
       }
     }
 
@@ -503,7 +512,15 @@ export function orgTreePicker({
         h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: unassignedVisible.length }))))
 
         if (isExpanded) {
-          for (const user of unassignedVisible) renderUserRow(user, baseDepth + 1)
+          const selectedUnassigned = unassignedVisible.filter(u => isSelected('user', u.id))
+          const unselectedUnassigned = unassignedVisible.filter(u => !isSelected('user', u.id))
+          const shownUnassigned = [...selectedUnassigned, ...unselectedUnassigned].slice(0, Math.max(MAX_INLINE_LEAVES, selectedUnassigned.length))
+          for (const user of shownUnassigned) renderUserRow(user, baseDepth + 1)
+          if (unassignedVisible.length > shownUnassigned.length) {
+            rows.push(h('div', { class: 'org-picker-row group-only' },
+              makeSpacer(baseDepth + 1),
+              h('span', { class: 'org-picker-label muted' }, tf('另有 {n} 人未展开，请输入更精确关键词', { n: unassignedVisible.length - shownUnassigned.length }))))
+          }
         }
       }
     }
@@ -577,8 +594,17 @@ export function orgTreePicker({
   render()
 
   const searchPlaceholderText = searchPlaceholder ?? (allowUser ? t('搜索部门、成员姓名或邮箱') : t('搜索部门名称'))
+  let searchTimer = null
   const searchNode = h('div', { class: 'org-picker-search' },
-    searchBox(searchPlaceholderText, (value) => { query = value; renderTree() }))
+    searchBox(searchPlaceholderText, (value) => {
+      if (searchTimer !== null) clearTimeout(searchTimer)
+      searchTimer = setTimeout(() => {
+        searchTimer = null
+        if (!treeHost.isConnected) return
+        query = value
+        renderTree()
+      }, 200)
+    }))
 
   const leftPane = h('div', { class: 'org-picker-pane' }, searchNode, treeHost)
   const rootClasses = ['org-picker', showSelectedPane ? 'split' : '', compact ? 'compact' : ''].filter(Boolean).join(' ')

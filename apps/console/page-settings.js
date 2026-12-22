@@ -35,12 +35,13 @@ const PLATFORMS = {
 export async function renderDistribution(ctx) {
   const orgAllowPersonal = ctx.me.organization.allowPersonal !== false
   const personal = ctx.query.get('personal') === '1'
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [enrollment, joining, users, identity, bindings] = await Promise.all([
-    api('GET', '/admin/api/enrollment' + (personal ? '?personal=1' : '')),
-    api('GET', '/admin/api/join-address'),
-    api('GET', '/admin/api/users'),
-    api('GET', '/admin/api/identity'),
-    api('GET', '/admin/api/bindings'),
+    api('GET', '/admin/api/enrollment' + (personal ? '?personal=1' : ''), undefined, reqOpts),
+    api('GET', '/admin/api/join-address', undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+    api('GET', '/admin/api/identity', undefined, reqOpts),
+    api('GET', '/admin/api/bindings', undefined, reqOpts),
   ])
   const writable = ctx.canManageSecurity()
   const threeAdminMode = ctx.me.organization.threeAdminMode === true

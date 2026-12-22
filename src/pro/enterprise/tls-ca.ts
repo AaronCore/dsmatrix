@@ -5,7 +5,7 @@
  */
 
 import { X509Certificate } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
@@ -64,6 +64,23 @@ export function readEnterpriseCaPemFile(
   filePath: string,
 ): { ok: true; pem: string; certs: X509Certificate[] } | { ok: false; reason: string } | undefined {
   if (!existsSync(filePath)) return undefined
+  let info
+  try {
+    info = statSync(filePath)
+  } catch (err) {
+    return {
+      ok: false,
+      reason: (err as NodeJS.ErrnoException).code === 'EACCES'
+        ? 'cannot be read (permission denied)'
+        : 'cannot be read',
+    }
+  }
+  if (!info.isFile()) {
+    return { ok: false, reason: 'CA PEM path is not a regular file' }
+  }
+  if (info.size > MAX_TLS_CA_RESPONSE_BYTES) {
+    return { ok: false, reason: 'CA PEM file exceeds size limit' }
+  }
   let raw: string
   try {
     raw = readFileSync(filePath, 'utf8')
@@ -140,6 +157,10 @@ function isWithinNoProxy(hostname: string, rawNoProxy: string | undefined): bool
 }
 
 function readLooseCaBundlePem(filePath: string): string {
+  const info = statSync(filePath)
+  if (!info.isFile() || info.size > MAX_EXISTING_CA_BUNDLE_BYTES) {
+    throw new Error(`existing NODE_EXTRA_CA_CERTS exceeds ${String(MAX_EXISTING_CA_BUNDLE_BYTES)} bytes`)
+  }
   const raw = readFileSync(filePath, 'utf8')
   if (Buffer.byteLength(raw, 'utf8') > MAX_EXISTING_CA_BUNDLE_BYTES) {
     throw new Error(`existing NODE_EXTRA_CA_CERTS exceeds ${String(MAX_EXISTING_CA_BUNDLE_BYTES)} bytes`)
@@ -175,7 +196,11 @@ export function buildNodeCaEnv(
   }
   try {
     const existingRaw = readLooseCaBundlePem(existing)
-    const enterprisePem = parseAndValidateCaPem(readFileSync(enterpriseCaPath, 'utf8')).pem
+    const enterpriseParsed = readEnterpriseCaPemFile(enterpriseCaPath)
+    if (enterpriseParsed === undefined || !enterpriseParsed.ok) {
+      throw new Error(enterpriseParsed?.reason ?? 'enterprise CA file not found')
+    }
+    const enterprisePem = enterpriseParsed.pem
     const merged = existingRaw.trimEnd() + '\n\n' + enterprisePem.trimEnd() + '\n'
     mkdirSync(enterpriseRoot, { recursive: true, mode: 0o700 })
     const mergedPath = join(enterpriseRoot, MERGED_EXTRA_CA_FILE)

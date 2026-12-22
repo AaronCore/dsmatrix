@@ -3,9 +3,11 @@ import {
   analyzeSkillPackage,
   buildSkillPackageFromEntries,
   detectSecretFindings,
+  isIgnoredSkillPath,
   isScriptPath,
   MAX_SKILL_FILE_BYTES,
   MAX_SKILL_TOTAL_CHARS,
+  MAX_SKILL_ZIP_BYTES,
   parseSkillZip,
   sortSkillFilePaths,
   type BuiltSkillPackage,
@@ -215,6 +217,12 @@ export function SkillsTab({
 
   const handleZipSelected = async (file: File | undefined): Promise<void> => {
     if (file === undefined) return
+    if (file.size > MAX_SKILL_ZIP_BYTES) {
+      setPkgFatalError(t('wb.skills.zipTooLarge', {
+        max: String(Math.round(MAX_SKILL_ZIP_BYTES / (1024 * 1024))),
+      }))
+      return
+    }
     try {
       const buffer = await file.arrayBuffer()
       const fallbackName = file.name.replace(/\.zip$/i, '')
@@ -245,16 +253,39 @@ export function SkillsTab({
   }
 
   const handleFolderSelected = async (fileList: FileList | null): Promise<void> => {
-    const list = fileList === null ? [] : [...fileList]
-    if (list.length === 0) return
+    if (fileList === null || fileList.length === 0) return
+    const MAX_FOLDER_SCAN_ENTRIES = 10_000
     try {
-      const entries = list.map(file => ({
-        relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
-        size: file.size,
-        readBytes: async () => new Uint8Array(await file.arrayBuffer()),
-      }))
+      const entries: Array<{ relativePath: string; size: number; readBytes: () => Promise<Uint8Array> }> = []
+      let ignoredSkipped = 0
+      let truncated = false
+      for (let i = 0; i < fileList.length; i += 1) {
+        const file = fileList[i]
+        if (file === undefined) continue
+        const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+        if (isIgnoredSkillPath(relativePath)) {
+          ignoredSkipped += 1
+          continue
+        }
+        entries.push({
+          relativePath,
+          size: file.size,
+          readBytes: async () => new Uint8Array(await file.arrayBuffer()),
+        })
+        if (entries.length >= MAX_FOLDER_SCAN_ENTRIES) {
+          truncated = i + 1 < fileList.length
+          break
+        }
+      }
+      if (entries.length === 0) {
+        setPkgFatalError(t('wb.skills.folderEmpty'))
+        return
+      }
       const built = await buildSkillPackageFromEntries(entries)
-      applyImportedPackage(built)
+      applyImportedPackage(
+        ignoredSkipped > 0 ? { ...built, ignoredCount: built.ignoredCount + ignoredSkipped } : built,
+        truncated ? t('wb.skills.folderTruncated', { max: String(MAX_FOLDER_SCAN_ENTRIES) }) : undefined,
+      )
     } catch (err) {
       setPkgFatalError(t('wb.skills.pkgParseErr', { reason: err instanceof Error ? err.message : String(err) }))
     }

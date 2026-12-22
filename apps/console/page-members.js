@@ -61,12 +61,13 @@ const UNASSIGNED_NODE = '__unassigned__'
 const MAX_INLINE_LEAVES = 50
 
 export async function renderList(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [users, departments, devices, profiles, bindings, quotas, catalog, mcps] = await Promise.all([
-    api('GET', '/admin/api/users'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/devices'),
-    api('GET', '/admin/api/profiles'), api('GET', '/admin/api/bindings'),
-    ctx.me.gateway === 'direct' ? api('GET', '/admin/api/quotas').catch(() => []) : Promise.resolve([]),
-    ctx.me.gateway === 'direct' ? api('GET', '/admin/api/catalog').catch(() => ({ models: [] })) : Promise.resolve({ models: [] }),
-    ctx.me.gateway === 'direct' ? api('GET', '/admin/api/mcps').catch(() => []) : Promise.resolve([]),
+    api('GET', '/admin/api/users', undefined, reqOpts), api('GET', '/admin/api/departments', undefined, reqOpts), api('GET', '/admin/api/devices', undefined, reqOpts),
+    api('GET', '/admin/api/profiles', undefined, reqOpts), api('GET', '/admin/api/bindings', undefined, reqOpts),
+    ctx.me.gateway === 'direct' ? api('GET', '/admin/api/quotas', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
+    ctx.me.gateway === 'direct' ? api('GET', '/admin/api/catalog', undefined, reqOpts).catch(() => ({ models: [] })) : Promise.resolve({ models: [] }),
+    ctx.me.gateway === 'direct' ? api('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
   ])
   const mcpName = new Map(mcps.map(item => [item.id, item.title]))
   const tree = buildOrgTree(departments, users, { onlyActive: false })
@@ -110,7 +111,9 @@ export async function renderList(ctx) {
     lastSeen.set(device.user_id, Math.max(lastSeen.get(device.user_id) ?? 0, device.last_seen_at))
   }
   const resolveProfiles = createProfileResolver(profiles, bindings, departments)
-  const effectiveByUser = new Map(users.map(user => [user.id, resolveProfiles(user)]))
+  const MEMBERS_PAGE_SIZE = 100
+  let memberPage = 0
+  const pagerHost = h('div', { class: 'toolbar' })
 
   const treeHost = h('div', {
     class: 'org-nav-tree',
@@ -142,7 +145,7 @@ export async function renderList(ctx) {
       for (const ancId of tree.ancestorIds(next.id)) expanded.add(ancId)
     }
     drawTree()
-    drawMain()
+    drawMain(true)
   }
 
   const buildSidebarFilter = (q) => {
@@ -403,7 +406,8 @@ export async function renderList(ctx) {
         button(t('新建子部门'), { kind: 'small', iconName: 'plus', onclick: () => departmentDialog(ctx, dep) }))))
   }
 
-  const drawMain = () => {
+  const drawMain = (resetPage = false) => {
+    if (resetPage) memberPage = 0
     drawContextBar()
     const text = filters.text.trim().toLowerCase()
     const scopedDepts = selectedNode.type === 'department' ? tree.descendantIds(selectedNode.id) : null
@@ -414,6 +418,10 @@ export async function renderList(ctx) {
         && (filters.role === '' || user.role === filters.role)
         && (filters.status === '' || user.status === filters.status)
     })
+    const totalPages = Math.max(1, Math.ceil(rows.length / MEMBERS_PAGE_SIZE))
+    if (memberPage >= totalPages) memberPage = totalPages - 1
+    const pageRows = rows.slice(memberPage * MEMBERS_PAGE_SIZE, (memberPage + 1) * MEMBERS_PAGE_SIZE)
+    const effectiveByUser = new Map(pageRows.map(user => [user.id, resolveProfiles(user)]))
     result.textContent = tf('{n} 人', { n: rows.length })
     tableHost.replaceChildren(table([
       { label: t('成员'), className: 'cell-member', cell: user => h('div', { class: 'title-line' }, h('span', { class: 'avatar' }, initials(user.name)),
@@ -434,10 +442,31 @@ export async function renderList(ctx) {
       { label: t('设备'), className: 'right', cell: user => h('span', { class: 'num' }, tf('{n} 台', { n: deviceCount.get(user.id) ?? 0 })) },
       { label: t('最后在线'), cell: user => (lastSeen.has(user.id) ? timeCell(lastSeen.get(user.id)) : h('span', { class: 'faint' }, t('从未'))) },
       { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
-    ], rows, {
+    ], pageRows, {
       onRow: user => { location.hash = '#/members/' + user.id },
       emptyState: empty({ iconName: 'people', title: t('没有符合条件的成员'), text: t('调整筛选条件或导入成员') }),
     }))
+    if (totalPages > 1) {
+      pagerHost.replaceChildren(
+        h('span', { class: 'muted' }, tf('第 {page} / {total} 页（共 {n} 人）', { page: memberPage + 1, total: totalPages, n: rows.length })),
+        h('span', { class: 'spacer' }),
+        button(t('上一页'), { kind: 'small', disabled: memberPage <= 0, onclick: () => { memberPage -= 1; drawMain() } }),
+        button(t('下一页'), { kind: 'small', disabled: memberPage + 1 >= totalPages, onclick: () => { memberPage += 1; drawMain() } }),
+      )
+      pagerHost.classList.remove('hidden')
+    } else {
+      pagerHost.replaceChildren()
+      pagerHost.classList.add('hidden')
+    }
+  }
+
+  let treeSearchTimer = null
+  let memberSearchTimer = null
+  if (ctx.signal) {
+    ctx.signal.addEventListener('abort', () => {
+      if (treeSearchTimer !== null) clearTimeout(treeSearchTimer)
+      if (memberSearchTimer !== null) clearTimeout(memberSearchTimer)
+    }, { once: true })
   }
 
   const sidebar = h('aside', { class: 'org-sidebar' },
@@ -447,17 +476,24 @@ export async function renderList(ctx) {
       writable && h('div', { class: 'org-sidebar-actions' },
         button('', { kind: 'ghost icon-only small', iconName: 'edit', title: t('前往品牌与个性化修改组织名称'), onclick: () => ctx.editOrganization() }))),
     departments.length > 6 && h('div', { class: 'org-sidebar-search' },
-      searchBox(t('搜索部门或成员'), value => { treeQuery = value; drawTree() })),
+      searchBox(t('搜索部门或成员'), value => {
+        if (treeSearchTimer !== null) clearTimeout(treeSearchTimer)
+        treeSearchTimer = setTimeout(() => { treeSearchTimer = null; treeQuery = value; drawTree() }, 200)
+      })),
     treeHost)
 
   const mainPane = h('div', { class: 'org-main' },
     contextHost,
     h('div', { class: 'toolbar' },
-      searchBox(t('按姓名、邮箱或扩展属性搜索'), value => { filters.text = value; drawMain() }),
-      select([['', t('全部角色')], ['member', t('成员')], ['admin', t('管理员')], ['sysadmin', t('系统管理员')], ['secadmin', t('安全保密管理员')], ['auditor', t('安全审计员')]], '', value => { filters.role = value; drawMain() }, t('角色')),
-      select([['active', t('在职')], ['disabled', t('已停用')], ['', t('全部状态')]], 'active', value => { filters.status = value; drawMain() }, t('状态')),
+      searchBox(t('按姓名、邮箱或扩展属性搜索'), value => {
+        if (memberSearchTimer !== null) clearTimeout(memberSearchTimer)
+        memberSearchTimer = setTimeout(() => { memberSearchTimer = null; filters.text = value; drawMain(true) }, 200)
+      }),
+      select([['', t('全部角色')], ['member', t('成员')], ['admin', t('管理员')], ['sysadmin', t('系统管理员')], ['secadmin', t('安全保密管理员')], ['auditor', t('安全审计员')]], '', value => { filters.role = value; drawMain(true) }, t('角色')),
+      select([['active', t('在职')], ['disabled', t('已停用')], ['', t('全部状态')]], 'active', value => { filters.status = value; drawMain(true) }, t('状态')),
       h('span', { class: 'spacer' }), result),
-    tableHost)
+    tableHost,
+    pagerHost)
 
   ctx.render([{ label: t('成员与组织') }], [
     pageHead({
@@ -619,11 +655,25 @@ function memberDialog(ctx, departments, path, person, initialDepartmentId = '', 
 
 // ---------- import ----------
 
+const MAX_CSV_BYTES = 2_000_000
+const MAX_CSV_ROWS = 5_001
+const MAX_CSV_COLS = 50
+
 function parseCsv(text) {
   const rows = []
   let row = []
   let cell = ''
   let quoted = false
+  let truncatedRows = false
+  let truncatedCols = false
+  const pushRow = () => {
+    if (!row.some(value => value.trim() !== '')) return
+    if (rows.length >= MAX_CSV_ROWS) {
+      truncatedRows = true
+      return
+    }
+    rows.push(row)
+  }
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index]
     if (quoted) {
@@ -631,16 +681,27 @@ function parseCsv(text) {
       else if (char === '"') quoted = false
       else cell += char
     } else if (char === '"') quoted = true
-    else if (char === ',') { row.push(cell); cell = '' }
-    else if (char === '\n' || char === '\r') {
+    else if (char === ',') {
+      if (row.length < MAX_CSV_COLS) row.push(cell)
+      else truncatedCols = true
+      cell = ''
+    } else if (char === '\n' || char === '\r') {
       if (char === '\r' && text[index + 1] === '\n') index += 1
-      row.push(cell); cell = ''
-      if (row.some(value => value.trim() !== '')) rows.push(row)
+      if (row.length < MAX_CSV_COLS) row.push(cell)
+      else truncatedCols = true
+      cell = ''
+      pushRow()
+      if (truncatedRows) { row = []; break }
       row = []
     } else cell += char
   }
-  row.push(cell)
-  if (row.some(value => value.trim() !== '')) rows.push(row)
+  if (!truncatedRows) {
+    if (row.length < MAX_CSV_COLS) row.push(cell)
+    else truncatedCols = true
+    pushRow()
+  }
+  rows.truncatedRows = truncatedRows
+  rows.truncatedCols = truncatedCols
   return rows
 }
 
@@ -734,12 +795,20 @@ function importDialog(ctx, users = [], deptPath = () => '') {
     }
   }
   let pendingDemotions = []
-  return openDialog({
+  let checkTimer = null
+  const dialogPromise = openDialog({
     title: t('导入成员'),
     wide: true,
     isDirty: () => text.value !== '',
     build: (close) => {
+      let runCheck = () => {}
       const run = button(t('导入'), { kind: 'primary', disabled: true, onclick: async () => {
+        if (checkTimer !== null) {
+          clearTimeout(checkTimer)
+          checkTimer = null
+          runCheck()
+        }
+        if (run.disabled) return
         if (pendingDemotions.length > 0) {
           const names = pendingDemotions.map(item => item.name).join('、')
           const confirmed = await confirmAction({
@@ -769,7 +838,20 @@ function importDialog(ctx, users = [], deptPath = () => '') {
         setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
       const check = () => {
+        pendingDemotions = []
+        if (new Blob([text.value]).size > MAX_CSV_BYTES) {
+          preview.replaceChildren(callout('bad', t('CSV 文件超过 2 MB 上限，请拆分后导入')))
+          run.disabled = true
+          run.textContent = t('导入')
+          return
+        }
         const rows = parseCsv(text.value.replace(/^\uFEFF/, ''))
+        if (rows.truncatedRows) {
+          preview.replaceChildren(callout('bad', t('CSV 超过 5000 行上限，请拆分后导入')))
+          run.disabled = true
+          run.textContent = t('导入')
+          return
+        }
         const rawHeader = (rows[0] ?? []).map(cell => cell.trim())
         const header = rawHeader.map(cell => cell.toLowerCase())
         const col = (name) => header.indexOf(name)
@@ -896,6 +978,7 @@ function importDialog(ctx, users = [], deptPath = () => '') {
         else run.textContent = t('导入')
 
         const children = []
+        if (rows.truncatedCols) children.push(callout('warn', tf('部分行超过 {n} 列上限，超出列已忽略', { n: MAX_CSV_COLS })))
         if (badRows.length > 0) children.push(callout('warn', tf('{n} 行格式有误，将自动跳过', { n: badRows.length })))
         if (pendingDemotions.length > 0) {
           children.push(callout('warn', tf('以下 {n} 位管理员将被调整为非管理员角色：{names}（导入前需确认）', {
@@ -914,7 +997,10 @@ function importDialog(ctx, users = [], deptPath = () => '') {
             { label: t('姓名'), cell: item => item.name || '—' },
             { label: t('邮箱'), cell: item => item.email || '—' },
             { label: t('问题'), cell: item => badge(item.issue, 'bad') },
-          ], badRows))
+          ], badRows.slice(0, 50)))
+          if (badRows.length > 50) {
+            children.push(h('p', { class: 'muted' }, tf('另有 {n} 行异常未展开', { n: badRows.length - 50 })))
+          }
         }
         if (updateRows.length > 0) {
           children.push(h('h4', {}, tf('将更新 {n} 位已有成员', { n: updateRows.length })))
@@ -922,7 +1008,10 @@ function importDialog(ctx, users = [], deptPath = () => '') {
             { label: t('行号'), className: 'num', cell: item => String(item.rowNum) },
             { label: t('成员'), cell: item => h('div', {}, h('div', { class: 'cell-title' }, item.name), h('div', { class: 'cell-sub' }, item.email)) },
             { label: t('变更内容'), className: 'wrap', cell: item => h('div', { class: 'title-line' }, item.changes.join('；'), item.demotesAdmin && badge(t('降级管理员'), 'warn')) },
-          ], updateRows))
+          ], updateRows.slice(0, 50)))
+          if (updateRows.length > 50) {
+            children.push(h('p', { class: 'muted' }, tf('另有 {n} 行更新未展开', { n: updateRows.length - 50 })))
+          }
         }
         if (addRows.length > 0) {
           children.push(h('h4', {}, tf('将新增 {n} 位成员', { n: addRows.length })))
@@ -939,8 +1028,22 @@ function importDialog(ctx, users = [], deptPath = () => '') {
         }
         preview.replaceChildren(...children)
       }
-      text.addEventListener('input', check)
-      file.addEventListener('change', async () => { text.value = await file.files[0].text(); check() })
+      runCheck = check
+      text.addEventListener('input', () => {
+        if (checkTimer !== null) clearTimeout(checkTimer)
+        checkTimer = setTimeout(() => { checkTimer = null; check() }, 250)
+      })
+      file.addEventListener('change', async () => {
+        const chosen = file.files?.[0]
+        if (!chosen) return
+        if (chosen.size > MAX_CSV_BYTES) {
+          toast(t('CSV 文件超过 2 MB 上限，请拆分后导入'), 'bad')
+          file.value = ''
+          return
+        }
+        text.value = await chosen.text()
+        check()
+      })
       return {
         body: [
           h('p', { class: 'muted' }, t('首行需为列名（name、email、department、role，可选 employee_id 或 attr:键名）。部门支持用「/」表示多级并自动创建；已有成员仅更新非空字段，留空保持不变，新成员默认角色为 member')),
@@ -955,6 +1058,13 @@ function importDialog(ctx, users = [], deptPath = () => '') {
       }
     },
   })
+  dialogPromise.finally(() => {
+    if (checkTimer !== null) {
+      clearTimeout(checkTimer)
+      checkTimer = null
+    }
+  })
+  return dialogPromise
 }
 
 // ---------- detail ----------

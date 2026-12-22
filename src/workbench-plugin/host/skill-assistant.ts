@@ -346,6 +346,21 @@ export function createCompanySkillToolDefinition(
           enum: ['zh', 'en'],
           description: 'Preferred language for guidance copy.',
         },
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive filter for list_company_skills (matches id, title, description).',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional pagination offset for list_company_skills (default 0).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Optional page size for list_company_skills (default 100, max 200).',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -400,9 +415,24 @@ export function createCompanySkillToolDefinition(
       switch (action) {
         case 'list_company_skills': {
           const skills = await api.listCompanySkills(exec?.signal)
+          const rawQuery = typeof args['query'] === 'string' ? args['query'].trim().toLowerCase() : ''
+          const filtered = rawQuery === ''
+            ? skills
+            : skills.filter((item) => {
+              const haystack = `${item.id}\n${item.title}\n${item.description ?? ''}`.toLowerCase()
+              return haystack.includes(rawQuery)
+            })
+          const rawOffset = typeof args['offset'] === 'number' && Number.isFinite(args['offset']) ? Math.floor(args['offset']) : 0
+          const offset = Math.max(0, rawOffset)
+          const rawLimit = typeof args['limit'] === 'number' && Number.isFinite(args['limit']) ? Math.floor(args['limit']) : 100
+          const limit = Math.min(200, Math.max(1, rawLimit))
+          const page = filtered.slice(offset, offset + limit)
           return JSON.stringify({
-            total: skills.length,
-            skills: skills.map(item => ({
+            total: filtered.length,
+            offset,
+            limit,
+            hasMore: offset + page.length < filtered.length,
+            skills: page.map(item => ({
               id: sanitizeUntrustedText(item.id, 80),
               title: sanitizeUntrustedText(item.title, 160),
               ...(item.description !== undefined ? { description: sanitizeUntrustedText(item.description, 300) } : {}),
