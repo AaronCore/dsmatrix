@@ -184,7 +184,7 @@ jobs:
         include:
           - os: ubuntu-latest
           - os: windows-latest
-          - os: macos-15
+          - os: macos-26
 
     steps:
       - name: 检出 / Checkout
@@ -318,7 +318,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             arch: arm64
             target: mac-arm64
           # Under Rosetta on arm64 runners, uv falls back to building cryptography from source and fails.

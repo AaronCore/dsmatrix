@@ -10,6 +10,17 @@ on:
         description: "要构建的已有版本 tag，例如 v0.1.1 / Existing release tag"
         required: true
         type: string
+      target:
+        description: "可选：仅构建指定目标平台 / Optional target filter"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - mac-arm64
+          - mac-x64
+          - win-x64
+          - linux-x64
 
 concurrency:
   group: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && 'release-prerelease' || format('release-stable-{0}', github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name) }}
@@ -31,6 +42,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      matrix: ${{ steps.version.outputs.matrix }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
@@ -57,6 +69,8 @@ jobs:
       - name: 校验 tag 并解析版本 / Validate tag and resolve version
         id: version
         shell: bash
+        env:
+          BUILD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'all' }}
         run: |
           set -euo pipefail
 
@@ -73,9 +87,25 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           PRERELEASE=false
           [[ "$VERSION" == *-* ]] && PRERELEASE=true
+          MATRIX_JSON="$(node -e "
+            const all = [
+              { name: 'macOS Apple Silicon', id: 'macos-arm64', target: 'mac-arm64', os: 'macos-26' },
+              { name: 'macOS Intel', id: 'macos-x64', target: 'mac-x64', os: 'macos-26-intel' },
+              { name: 'Windows x64', id: 'windows-x64', target: 'win-x64', os: 'windows-latest' },
+              { name: 'Linux x64', id: 'linux-x64', target: 'linux-x64', os: 'ubuntu-24.04' },
+            ];
+            const wanted = process.env.BUILD_TARGET || 'all';
+            const picked = wanted === 'all' ? all : all.filter(item => item.target === wanted);
+            if (picked.length === 0) {
+              console.error('无效的目标平台 / Invalid target: ' + wanted);
+              process.exit(1);
+            }
+            console.log(JSON.stringify(picked));
+          ")"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
 
       - name: 计算上游子模块缓存指纹 / Compute upstream cache key
         id: upstream-key
@@ -174,24 +204,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS Apple Silicon
-            id: macos-arm64
-            target: mac-arm64
-            os: macos-15
-          - name: macOS Intel
-            id: macos-x64
-            target: mac-x64
-            # Under Rosetta on arm64 runners, uv falls back to building cryptography from source and fails.
-            os: macos-26-intel
-          - name: Windows x64
-            id: windows-x64
-            target: win-x64
-            os: windows-latest
-          - name: Linux x64
-            id: linux-x64
-            target: linux-x64
-            os: ubuntu-24.04
+        include: ${{ fromJSON(needs.validate.outputs.matrix) }}
 
     steps:
       - name: 检出 tag / Checkout tag
