@@ -29,7 +29,6 @@ on:
         options:
           - macos-26
           - macos-15
-          - macos-14
 
 concurrency:
   group: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && 'release-prerelease' || format('release-stable-{0}', github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name) }}
@@ -98,7 +97,7 @@ jobs:
           PRERELEASE=false
           [[ "$VERSION" == *-* ]] && PRERELEASE=true
           MATRIX_JSON="$(node -e "
-            const allowedArm64Runners = new Set(['macos-26', 'macos-15', 'macos-14']);
+            const allowedArm64Runners = new Set(['macos-26', 'macos-15']);
             const arm64Runner = process.env.MAC_ARM64_RUNNER || 'macos-26';
             if (!allowedArm64Runners.has(arm64Runner)) {
               console.error('无效的 macOS arm64 runner / Invalid macOS arm64 runner: ' + arm64Runner);
