@@ -70,7 +70,7 @@ jobs:
       - name: 零依赖静态门禁 / Zero-install static checks
         run: |
           node scripts/check-identity.mjs
-          node scripts/check-architecture-boundaries.mjs
+          node scripts/check-architecture-boundaries.mjs --skip-unbound-methods
           node scripts/check-console-tokens.mjs
           node scripts/check-ci-tooling.mjs
 

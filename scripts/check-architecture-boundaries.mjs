@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
-import ts from 'typescript'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const SOURCE_EXT = /\.(ts|tsx|mts|cts|js|mjs|cjs)$/u
@@ -80,7 +79,8 @@ const ALLOWED_STATIC_DETACHED_METHODS = new Set(['Date.now'])
 
 // Oxlint's `typescript/unbound-method` requires `oxlint-tsgolint`, which is not bundled;
 // enforce the same invariant directly via the workspace TypeScript compiler.
-export function checkUnboundMethods(rootDir = ROOT_DIR) {
+export async function checkUnboundMethods(rootDir = ROOT_DIR) {
+  const { default: ts } = await import('typescript')
   const violations = []
   const seen = new Set()
 
@@ -228,7 +228,7 @@ export function checkUnboundMethods(rootDir = ROOT_DIR) {
   return UNBOUND_METHOD_TSCONFIGS.length
 }
 
-export function checkArchitectureBoundaries() {
+export async function checkArchitectureBoundaries({ skipUnboundMethods = false } = {}) {
   // 1. Pure-Node enterprise core and protocol packages must have zero Electron dependencies.
   const pureNodeFiles = [
     ...collectSourceFiles(join(ROOT_DIR, 'src', 'pro', 'enterprise')),
@@ -344,12 +344,13 @@ export function checkArchitectureBoundaries() {
   const patchCount = validatePatchManifest(join(ROOT_DIR, 'upstream-patches'))
 
   // 7. Type-checked unbound method guard across all workspace tsconfigs.
-  const checkedTsconfigs = checkUnboundMethods(ROOT_DIR)
+  const checkedTsconfigs = skipUnboundMethods ? 0 : await checkUnboundMethods(ROOT_DIR)
   return { pureNodeFiles: pureNodeFiles.length, clientFiles: clientFiles.length, patchCount, checkedTsconfigs }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
-  const summary = checkArchitectureBoundaries()
+  const skipUnboundMethods = process.argv.includes('--skip-unbound-methods')
+  const summary = await checkArchitectureBoundaries({ skipUnboundMethods })
   console.log(
     `✓ architecture boundaries verified (pureNodeFiles=${summary.pureNodeFiles}, clientFiles=${summary.clientFiles}, patches=${summary.patchCount}, unboundMethodTsconfigs=${summary.checkedTsconfigs})`,
   )

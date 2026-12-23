@@ -1570,7 +1570,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
     const runTick = async (forceReconcile = false): Promise<SyncOutcome> => {
       const current = serverSession()
-      if (stopped || retired || current === undefined) return 'unavailable'
+      if (stopped || retired || current === undefined) {
+        if (retiringPromise !== undefined) await retiringPromise
+        return 'unavailable'
+      }
       if (!current.isSignedIn()) {
         await triggerMissingSession()
         return 'unavailable'
@@ -1602,7 +1605,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       }
       try {
         const state = await current.fetchDesiredState()
-        if (stopped || retired) return 'unavailable'
+        if (stopped || retired) {
+          if (retiringPromise !== undefined) await retiringPromise
+          return 'unavailable'
+        }
         backOnline()
         lastCheckedAt = Date.now()
         if (state.wipe === true) {
@@ -1643,7 +1649,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         emitSync(result, { revision: state.revision })
         return result
       } catch (error) {
-        if (stopped || retired) return 'unavailable'
+        if (stopped || retired) {
+          if (retiringPromise !== undefined) await retiringPromise
+          return 'unavailable'
+        }
         if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
           await handleTerminalSessionError(error)
         } else {
@@ -1871,6 +1880,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
     if (source.kind === 'server' && active() && serverSession()?.isSignedIn() !== true) {
       await triggerMissingSession()
+      return 'unavailable'
+    }
+    if (retired) {
+      if (retiringPromise !== undefined) await retiringPromise
       return 'unavailable'
     }
     if (pollTick === undefined) {
