@@ -213,6 +213,15 @@ try {
   rmSync(work, { recursive: true, force: true })
 }
 
+function resolvePython3() {
+  for (const [bin, prefixArgs] of [['python3', []], ['python', []], ['py', ['-3']]]) {
+    const res = spawnSync(bin, [...prefixArgs, '--version'], { encoding: 'utf8' })
+    const output = `${res.stdout ?? ''}${res.stderr ?? ''}`.trim()
+    if (res.status === 0 && output.startsWith('Python 3')) return { bin, prefixArgs }
+  }
+  return null
+}
+
 // Verify publish-r2-release.py stays aligned with release-artifacts.mjs and handles checksum/retention edge cases.
 {
   const expectedSuffixes = RELEASE_TARGETS.map((target) => `${target.os}-${target.arch}.${target.ext}`)
@@ -223,9 +232,14 @@ try {
   const actualSuffixes = [...suffixesMatch[1].matchAll(/'([^']+)'/gu)].map((match) => match[1])
   assert.deepEqual(actualSuffixes, expectedSuffixes, 'publish-r2-release.py DESKTOP_SUFFIXES must match release-artifacts.mjs')
 
+  const python3 = resolvePython3()
+  assert.ok(python3, 'python3 runtime is required to verify publish-r2-release.py')
+
   const pyTest = spawnSync(
-    'python3',
+    python3.bin,
     [
+      ...python3.prefixArgs,
+      '-B',
       '-c',
       `
 import importlib.util, sys
