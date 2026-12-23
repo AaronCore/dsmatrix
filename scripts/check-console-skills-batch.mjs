@@ -53,6 +53,14 @@ try {
   write('.git/HEAD', 'ref: refs/heads/main\n')
   write('node_modules/ignored-pkg/SKILL.md', '# Ignored\n')
 
+  // Prepare a clean folder with no ignored files and no non-skill directories
+  const cleanBundleDir = join(work, 'clean-skill-bundle')
+  mkdirSync(join(cleanBundleDir, 'clean-skill'), { recursive: true })
+  writeFileSync(
+    join(cleanBundleDir, 'clean-skill', 'SKILL.md'),
+    '---\nname: clean-skill\ndescription: Clean folder test\n---\n\n# Clean Skill\n',
+  )
+
   const main = join(work, 'main.cjs')
   writeFileSync(main, `const { app, BrowserWindow } = require('electron');
 app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
@@ -112,6 +120,24 @@ app.whenReady().then(() => {
   assert.match(dialogText, /existing-skill/)
   assert.match(dialogText, /\.git/)
   assert.match(dialogText, /notes/)
+  assert.equal(/\b(?:null|false)\b/u.test(await dialog.locator('.skill-batch-summary').innerText()), false, 'batch summary must not render literal null/false')
+  assert.equal(/\b(?:null|false)\b/u.test(await dialog.locator('.skill-batch-toolbar').innerText()), false, 'batch toolbar must not render literal null/false')
+
+  // Re-pick a clean folder (no ignored files, no non-skill directories, no conflicts) and confirm no literal null/false renders
+  const cleanChooserPromise = page.waitForEvent('filechooser')
+  await dialog.getByRole('button', { name: /重新选择文件夹|Choose another folder/ }).click()
+  const cleanChooser = await cleanChooserPromise
+  await cleanChooser.setFiles(cleanBundleDir)
+  await dialog.getByText('clean-skill', { exact: true }).waitFor()
+  assert.equal(/\b(?:null|false)\b/u.test(await dialog.locator('.skill-batch-summary').innerText()), false, 'clean batch summary must not render literal null/false')
+  assert.equal(/\b(?:null|false)\b/u.test(await dialog.locator('.skill-batch-toolbar').innerText()), false, 'clean batch toolbar must not render literal null/false')
+
+  // Re-pick the main bundle folder to continue the upload verification
+  const repickPromise = page.waitForEvent('filechooser')
+  await dialog.getByRole('button', { name: /重新选择文件夹|Choose another folder/ }).click()
+  const repickChooser = await repickPromise
+  await repickChooser.setFiles(bundleDir)
+  await dialog.getByText('code-review', { exact: true }).waitFor()
 
   // Expand file list of the first item to confirm script is included and .git is excluded
   const firstDetails = dialog.locator('.skill-batch-files').first()
@@ -176,6 +202,12 @@ app.whenReady().then(() => {
   assert.match(reviewText, /网络请求|Network access/)
   await reviewDialog.getByRole('tab', { name: /scripts\/sync\.py/ }).click()
   assert.match(await reviewDialog.locator('pre.submission-code').innerText(), /urllib\.request/)
+  // Switching back to a non-script file must not render literal "null" in the file header.
+  await reviewDialog.getByRole('tab', { name: /^SKILL\.md$/ }).click()
+  const headerText = await reviewDialog.locator('.submission-file-editor .subsection-head').innerText()
+  assert.equal(headerText.trim(), 'SKILL.md', 'non-script file tab header must not render literal null')
+  const dialogBox = await reviewDialog.boundingBox()
+  assert.ok(dialogBox !== null && dialogBox.width >= 900, `wide review dialog should be >= 900px on 1280px viewport, got ${dialogBox?.width}`)
   assert.ok(await reviewDialog.getByRole('button', { name: /下载 \.zip 审计|Download \.zip for audit/ }).isVisible())
   await reviewDialog.getByRole('button', { name: /审核通过并上架|Approve & Publish/ }).click()
   await page.locator('dialog').waitFor({ state: 'detached' })

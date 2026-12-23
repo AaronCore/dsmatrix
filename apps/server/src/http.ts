@@ -169,7 +169,7 @@ async function readBody(req: IncomingMessage, limit: number, options?: ReadBodyO
   }
   const chunks: Buffer[] = []
   let size = 0
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buf.length
     if (size > limit) {
@@ -222,7 +222,7 @@ export async function readBuffer(req: IncomingMessage, limit: number): Promise<B
   }
   const chunks: Buffer[] = []
   let size = 0
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buf.length
     if (size > limit) {

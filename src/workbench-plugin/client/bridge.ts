@@ -225,8 +225,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const loadPlugins = async (): Promise<void> => {
-    const fetchPlugins = bridge.connection.enterprisePlugins
-    if (typeof fetchPlugins !== 'function') {
+    if (typeof bridge.connection.enterprisePlugins !== 'function') {
       store.patch({ plugins: [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
       return
     }
@@ -236,7 +235,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     let task!: Promise<void>
     task = (async (): Promise<void> => {
       try {
-        const res = await fetchPlugins()
+        const res = await bridge.connection.enterprisePlugins?.()
+        if (res === undefined) return
         if (disposed || gen !== pluginsGeneration) return
         if (!res.ok) throw new Error(res.error ?? 'Failed to load company plugins')
         store.patch({ plugins: res.plugins ?? [], pluginsLoading: false, pluginsLoaded: true, pluginsError: null })
@@ -287,15 +287,15 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const loadAccount = async (): Promise<void> => {
-    const fetchAccount = bridge.connection.enterpriseAccount
-    if (typeof fetchAccount !== 'function') return
+    if (typeof bridge.connection.enterpriseAccount !== 'function') return
     if (accountInFlight !== null) return accountInFlight
     const gen = ++accountGeneration
     store.patch({ accountLoading: true, accountError: null })
     let task!: Promise<void>
     task = (async (): Promise<void> => {
       try {
-        const res = await fetchAccount()
+        const res = await bridge.connection.enterpriseAccount?.()
+        if (res === undefined) return
         if (disposed || gen !== accountGeneration) return
         if (!res.ok) throw new Error(res.error ?? 'Failed to load account info')
         store.patch({ account: res.account ?? null, accountLoading: false, accountError: null })
@@ -311,14 +311,14 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const loadSkillSubmissions = async (): Promise<void> => {
-    const fetchSubmissions = bridge.connection.enterpriseSkillSubmissions
-    if (typeof fetchSubmissions !== 'function') return
+    if (typeof bridge.connection.enterpriseSkillSubmissions !== 'function') return
     if (submissionsInFlight !== null) return submissionsInFlight
     const gen = ++submissionsGeneration
     let task!: Promise<void>
     task = (async (): Promise<void> => {
       try {
-        const res = await fetchSubmissions()
+        const res = await bridge.connection.enterpriseSkillSubmissions?.()
+        if (res === undefined) return
         if (disposed || gen !== submissionsGeneration) return
         if (res.ok) {
           store.patch({ skillSubmissions: res.submissions ?? [], skillSubmissionsLoaded: true })

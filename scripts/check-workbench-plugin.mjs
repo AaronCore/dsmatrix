@@ -1552,31 +1552,58 @@ try {
   assert.ok(skillsTabJson.includes('wb.skills.chatSubmitBtn'), 'enterprise server skills tab must render AI chat submit button')
   assert.ok(skillsTabJson.includes('wb.skills.submitBtn'), 'enterprise server skills tab must render manual submit button')
 
-  // Verify stageCompanySkillPrompt matches real upstream sessions.list / workspaces.list snapshot contracts.
+  // Verify stageCompanySkillPrompt matches real upstream sessions.list / workspaces.list snapshot contracts
+  // and preserves `this` receiver binding on class-prototype service methods (e.g. UiWorkspaceService.openWorkspace).
   const chatHandoffMod = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'chat-handoff.ts')).href)
   let openedWs = null
   let stagedPrompt = null
+  class PrototypeUiWorkspace {
+    constructor(sessionId) {
+      this.sessionId = sessionId
+    }
+    async openWorkspace(wsId, onSession) {
+      return this.openWorkspaceSession(wsId, onSession)
+    }
+    async openWorkspaceSession(wsId, onSession) {
+      openedWs = wsId
+      onSession?.(this.sessionId)
+    }
+  }
+  class PrototypeSessions {
+    constructor(byId) {
+      this.list = { getSnapshot: () => ({ phase: 'ready', byId }) }
+      this.tag = 'retained'
+    }
+    binding(sid) {
+      assert.equal(this.tag, 'retained')
+      return { sessionId: sid }
+    }
+  }
+  class PrototypeInput {
+    constructor() {
+      this.tag = 'input'
+    }
+    requestDraftInitialization(_binding, opts) {
+      assert.equal(this.tag, 'input')
+      stagedPrompt = opts.prompt
+      return 'applied'
+    }
+  }
+  class PrototypeWorkspaces {
+    constructor(items, onInitializeDefault) {
+      this.list = { getSnapshot: () => ({ phase: 'ready', items }) }
+      this.onInitializeDefault = onInitializeDefault
+    }
+    async initializeDefault() {
+      return this.onInitializeDefault?.()
+    }
+  }
   const upstreamShapedServices = {
-    sessions: {
-      list: { getSnapshot: () => ({ phase: 'ready', byId: { s1: { id: 's1', updatedAt: 1000, retainedBy: { mainView: 1 } } } }) },
-      binding: (sid) => ({ sessionId: sid }),
-    },
-    workspaces: {
-      list: { getSnapshot: () => ({ phase: 'ready', items: [{ workspaceId: 'ws-main', sessionIds: ['s1'] }] }) },
-    },
-    uiWorkspace: {
-      openWorkspace: async (wsId, onSession) => {
-        openedWs = wsId
-        onSession?.('s1')
-      },
-    },
+    sessions: new PrototypeSessions({ s1: { id: 's1', updatedAt: 1000, retainedBy: { mainView: 1 } } }),
+    workspaces: new PrototypeWorkspaces([{ workspaceId: 'ws-main', sessionIds: ['s1'] }]),
+    uiWorkspace: new PrototypeUiWorkspace('s1'),
     conversation: {
-      input: {
-        requestDraftInitialization: (_binding, opts) => {
-          stagedPrompt = opts.prompt
-          return 'applied'
-        },
-      },
+      input: new PrototypeInput(),
     },
   }
   const handoffOk = await chatHandoffMod.stageCompanySkillPrompt(upstreamShapedServices, '/company-skill demo')
@@ -1587,27 +1614,14 @@ try {
   // Verify initializeDefault fallback when workspaces.list snapshot is empty.
   let initializedDefault = false
   const emptyWsServices = {
-    sessions: {
-      list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) },
-      binding: (sid) => ({ sessionId: sid }),
-    },
-    workspaces: {
-      list: { getSnapshot: () => ({ phase: 'ready', items: [] }) },
-      initializeDefault: async () => {
-        initializedDefault = true
-        return { workspaceId: 'ws-default' }
-      },
-    },
-    uiWorkspace: {
-      openWorkspace: async (wsId, onSession) => {
-        openedWs = wsId
-        onSession?.('s-new')
-      },
-    },
+    sessions: new PrototypeSessions({}),
+    workspaces: new PrototypeWorkspaces([], async () => {
+      initializedDefault = true
+      return { workspaceId: 'ws-default' }
+    }),
+    uiWorkspace: new PrototypeUiWorkspace('s-new'),
     conversation: {
-      input: {
-        requestDraftInitialization: () => 'applied',
-      },
+      input: new PrototypeInput(),
     },
   }
   const handoffDefault = await chatHandoffMod.stageCompanySkillPrompt(emptyWsServices, '/company-skill default')

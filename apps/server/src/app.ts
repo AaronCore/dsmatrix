@@ -6216,11 +6216,48 @@ export async function createApp(options: AppOptions): Promise<App> {
           sendHtml(res, error.status, messagePage(lang, zh ? '登录没有完成' : 'Sign-in did not complete', reason, host(), actions))
         }
         else {
-          if (error.status === 413) {
-            res.setHeader('connection', 'close')
-            res.once('finish', () => { req.destroy() })
+          if (error.status === 413 && !req.complete) {
+            // Drain bounded in-flight bytes before answering 413 so Node's HTTP server
+            // does not tear down an unread socket with TCP RST (notably on Windows loopback).
+            const drained = req.destroyed
+              ? false
+              : await new Promise<boolean>((resolve) => {
+                  let discarded = 0
+                  const maxDrainBytes = 2 * 1024 * 1024
+                  let settled = false
+                  const finish = (ok: boolean): void => {
+                    if (settled) return
+                    settled = true
+                    clearTimeout(timer)
+                    req.off('data', onData)
+                    req.off('end', onEnd)
+                    req.off('close', onClose)
+                    req.off('error', onClose)
+                    if (!ok && !req.destroyed) req.pause()
+                    resolve(ok)
+                  }
+                  const onEnd = (): void => { finish(true) }
+                  const onClose = (): void => { finish(false) }
+                  const onData = (chunk: Buffer): void => {
+                    discarded += chunk.length
+                    if (discarded > maxDrainBytes) finish(false)
+                  }
+                  const timer = setTimeout(() => { finish(false) }, 500)
+                  timer.unref()
+                  req.on('data', onData)
+                  req.once('end', onEnd)
+                  req.once('close', onClose)
+                  req.once('error', onClose)
+                  req.resume()
+                })
+            if (!drained) {
+              res.setHeader('connection', 'close')
+              res.once('finish', () => { if (!req.destroyed) req.destroy() })
+            }
           }
-          sendJson(res, error.status, { error: error.code, message: error.message, ...error.detail })
+          if (!res.headersSent && !res.destroyed) {
+            sendJson(res, error.status, { error: error.code, message: error.message, ...error.detail })
+          }
         }
         return
       }

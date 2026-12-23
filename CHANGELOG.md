@@ -17,6 +17,7 @@
 
 ### 错误修复
 
+- **修复公司 Skill「AI 对话制作并投稿」点击报错**：修复工作台插件调用 `uiWorkspace.openWorkspace` 时因方法脱离实例调用导致 `this` 丢失并抛出 `Cannot read properties of undefined (reading 'openWorkspaceSession')` 的缺陷，恢复点击按钮自动打开会话并预填 `/company-skill` 制作与投稿提示词草稿。
 - **修复工作台知识库鉴权失败空态提示缺失**：知识库无可用空间且处于鉴权异常状态时，同步展示认证失败提示栏与立即重试按钮，避免仅呈现空白空态。
 
 ### 升级兼容性说明

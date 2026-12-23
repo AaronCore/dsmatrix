@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
+import ts from 'typescript'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const SOURCE_EXT = /\.(ts|tsx|mts|cts|js|mjs|cjs)$/u
@@ -66,6 +67,165 @@ export function validatePatchManifest(patchesDir = join(ROOT_DIR, 'upstream-patc
     )
   }
   return manifest.patches.length
+}
+
+const UNBOUND_METHOD_TSCONFIGS = [
+  'tsconfig.json',
+  'tsconfig.workbench-plugin.json',
+  'tsconfig.knowledge-plugin.json',
+]
+
+// Standard static methods that never read `this` and are commonly passed as callbacks.
+const ALLOWED_STATIC_DETACHED_METHODS = new Set(['Date.now'])
+
+// Oxlint's `typescript/unbound-method` requires `oxlint-tsgolint`, which is not bundled;
+// enforce the same invariant directly via the workspace TypeScript compiler.
+export function checkUnboundMethods(rootDir = ROOT_DIR) {
+  const violations = []
+  const seen = new Set()
+
+  const hasMethodDecl = (sym) => {
+    const decls = sym?.getDeclarations() ?? []
+    return decls.some((d) => ts.isMethodDeclaration(d) || ts.isMethodSignature(d))
+  }
+
+  const isBooleanOnlyContext = (expr) => {
+    let cur = expr
+    while (cur.parent) {
+      const parent = cur.parent
+      if (ts.isParenthesizedExpression(parent)) {
+        cur = parent
+        continue
+      }
+      if (
+        ts.isBinaryExpression(parent)
+        && (parent.operatorToken.kind === ts.SyntaxKind.BarBarToken
+          || parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+      ) {
+        cur = parent
+        continue
+      }
+      if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) return true
+      if (ts.isIfStatement(parent) && parent.expression === cur) return true
+      if (ts.isWhileStatement(parent) && parent.expression === cur) return true
+      if (ts.isDoStatement(parent) && parent.expression === cur) return true
+      if (ts.isForStatement(parent) && parent.condition === cur) return true
+      if (ts.isConditionalExpression(parent) && parent.condition === cur) return true
+      return false
+    }
+    return false
+  }
+
+  const getBindingPropertyName = (bindingElement) => {
+    const nameNode = bindingElement.propertyName ?? bindingElement.name
+    if (
+      ts.isIdentifier(nameNode)
+      || ts.isStringLiteral(nameNode)
+      || ts.isNumericLiteral(nameNode)
+      || ts.isNoSubstitutionTemplateLiteral(nameNode)
+    ) {
+      return nameNode.text
+    }
+    return undefined
+  }
+
+  const typeHasMethodProperty = (checker, type, propName, visited = new Set()) => {
+    if (!type || visited.has(type)) return false
+    visited.add(type)
+    const nonNull = checker.getNonNullableType(type)
+    if (nonNull !== type) return typeHasMethodProperty(checker, nonNull, propName, visited)
+    if (type.isUnionOrIntersection()) {
+      return type.types.some((part) => typeHasMethodProperty(checker, part, propName, visited))
+    }
+    return hasMethodDecl(type.getProperty(propName))
+  }
+
+  for (const cfgName of UNBOUND_METHOD_TSCONFIGS) {
+    const cfgPath = join(rootDir, cfgName)
+    assert.ok(existsSync(cfgPath), `missing tsconfig for unbound-method check: ${cfgPath}`)
+    const parsed = ts.readConfigFile(cfgPath, ts.sys.readFile)
+    assert.equal(
+      parsed.error,
+      undefined,
+      `failed to read ${cfgName}: ${parsed.error ? ts.flattenDiagnosticMessageText(parsed.error.messageText, '\n') : ''}`,
+    )
+    const cmd = ts.parseJsonConfigFileContent(parsed.config, ts.sys, rootDir)
+    assert.deepEqual(
+      cmd.errors.map((err) => ts.flattenDiagnosticMessageText(err.messageText, '\n')),
+      [],
+      `failed to parse ${cfgName}`,
+    )
+    const program = ts.createProgram(cmd.fileNames, cmd.options)
+    const checker = program.getTypeChecker()
+
+    for (const sf of program.getSourceFiles()) {
+      if (sf.isDeclarationFile) continue
+      const rel = relative(rootDir, sf.fileName).replace(/\\/g, '/')
+      if (rel.startsWith('..') || rel.startsWith('upstream/') || rel.startsWith('node_modules/')) continue
+
+      const record = (node, exprText) => {
+        const { line, character } = sf.getLineAndCharacterOfPosition(node.getStart(sf))
+        const key = `${rel}:${line + 1}:${character + 1}:${exprText}`
+        if (seen.has(key)) return
+        seen.add(key)
+        violations.push(`${rel}:${line + 1}:${character + 1} detached method reference "${exprText}"`)
+      }
+
+      const visit = (node) => {
+        if (ts.isPropertyAccessExpression(node)) {
+          const parent = node.parent
+          const safeContext = (ts.isCallExpression(parent) && parent.expression === node)
+            || (ts.isTaggedTemplateExpression(parent) && parent.tag === node)
+            || (ts.isNewExpression(parent) && parent.expression === node)
+            || (ts.isPropertyAccessExpression(parent) && parent.expression === node)
+            || ts.isTypeOfExpression(parent)
+            || ts.isDeleteExpression(parent)
+            || isBooleanOnlyContext(node)
+            || (ts.isBinaryExpression(parent) && (
+              parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.left === node
+              || parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken
+              || parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+              || parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken
+              || parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken
+              || (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && parent.left === node)
+            ))
+
+          if (!safeContext) {
+            const exprText = node.getText(sf)
+            if (!ALLOWED_STATIC_DETACHED_METHODS.has(exprText)) {
+              const sym = checker.getSymbolAtLocation(node.name)
+              if (hasMethodDecl(sym)) {
+                const objSym = checker.getSymbolAtLocation(node.expression)
+                const isNamespaceImport = ((objSym?.flags ?? 0) & ts.SymbolFlags.Alias) !== 0
+                  && (objSym?.getDeclarations()?.some((d) => ts.isNamespaceImport(d)) ?? false)
+                if (!isNamespaceImport) {
+                  record(node, exprText)
+                }
+              }
+            }
+          }
+        } else if (ts.isBindingElement(node) && !node.dotDotDotToken && ts.isObjectBindingPattern(node.parent)) {
+          const propName = getBindingPropertyName(node)
+          if (propName !== undefined) {
+            const patternType = checker.getTypeAtLocation(node.parent)
+            if (typeHasMethodProperty(checker, patternType, propName)) {
+              record(node, node.getText(sf))
+            }
+          }
+        }
+        ts.forEachChild(node, visit)
+      }
+
+      visit(sf)
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `unbound method reference(s) detected (preserve receiver or wrap in arrow / .bind):\n  ${violations.join('\n  ')}`,
+  )
+  return UNBOUND_METHOD_TSCONFIGS.length
 }
 
 export function checkArchitectureBoundaries() {
@@ -182,12 +342,15 @@ export function checkArchitectureBoundaries() {
 
   // 6. Upstream patch manifest targets and added-line budgets.
   const patchCount = validatePatchManifest(join(ROOT_DIR, 'upstream-patches'))
-  return { pureNodeFiles: pureNodeFiles.length, clientFiles: clientFiles.length, patchCount }
+
+  // 7. Type-checked unbound method guard across all workspace tsconfigs.
+  const checkedTsconfigs = checkUnboundMethods(ROOT_DIR)
+  return { pureNodeFiles: pureNodeFiles.length, clientFiles: clientFiles.length, patchCount, checkedTsconfigs }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   const summary = checkArchitectureBoundaries()
   console.log(
-    `✓ architecture boundaries verified (pureNodeFiles=${summary.pureNodeFiles}, clientFiles=${summary.clientFiles}, patches=${summary.patchCount})`,
+    `✓ architecture boundaries verified (pureNodeFiles=${summary.pureNodeFiles}, clientFiles=${summary.clientFiles}, patches=${summary.patchCount}, unboundMethodTsconfigs=${summary.checkedTsconfigs})`,
   )
 }

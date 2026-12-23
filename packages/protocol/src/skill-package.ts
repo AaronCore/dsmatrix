@@ -390,7 +390,7 @@ export async function buildSkillPackageFromEntries(
     normalizedEntries.push({
       parts,
       size: Number.isFinite(entry.size) && entry.size >= 0 ? entry.size : 0,
-      readBytes: entry.readBytes,
+      readBytes: () => entry.readBytes(),
     })
   }
 

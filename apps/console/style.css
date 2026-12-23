@@ -505,12 +505,13 @@ dialog .callout { background: var(--dsw-alias-bg-module-platform); border: 0; bo
 .callout.ok svg { color: var(--dsw-alias-state-success-primary); }
 
 /* ---------- dialogs & drawers ---------- */
-dialog { border: 0; padding: 0; border-radius: var(--dsw-radius-panel); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); box-shadow: var(--dsw-elevation-prominent); width: min(580px, calc(100vw - 32px)); max-height: min(86vh, calc(100vh - 48px)); overflow: hidden; }
+dialog { border: 0; padding: 0; border-radius: var(--dsw-radius-panel); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); box-shadow: var(--dsw-elevation-prominent); width: min(740px, calc(100vw - 32px)); max-height: min(90vh, calc(100vh - 36px)); overflow: hidden; }
 dialog[open] { display: flex; flex-direction: column; }
-dialog.compact { width: min(420px, calc(100vw - 32px)); }
-dialog.wide { width: min(780px, calc(100vw - 32px)); }
+dialog.compact { width: min(520px, calc(100vw - 32px)); }
+dialog.wide { width: min(1080px, calc(100vw - 48px)); }
 dialog::backdrop { background: var(--dsw-alias-bg-mask-1); }
-dialog.drawer { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; border-radius: 0; width: min(540px, 100vw); }
+dialog.drawer { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; border-radius: 0; width: min(680px, 100vw); }
+dialog.drawer.wide { width: min(980px, 100vw); }
 .dialog-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 20px 24px 14px; }
 .dialog-head h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; overflow-wrap: anywhere; }
 .dialog-head h2.dialog-title-warn { display: flex; align-items: center; gap: 8px; }
@@ -525,6 +526,11 @@ dialog.drawer .dialog-body { padding: 16px 24px 24px; }
 .dialog-foot .spacer { flex: 1; }
 dialog.compact .dialog-foot { border-top: 0; padding-top: 4px; }
 dialog.drawer .dialog-foot { border-top: 0.5px solid var(--dsw-alias-border-l2); padding: 14px 24px; }
+@media (max-width: 767px) {
+  dialog { width: min(740px, calc(100vw - 24px)); }
+  dialog.compact { width: min(520px, calc(100vw - 24px)); }
+  dialog.wide { width: calc(100vw - 24px); }
+}
 @media (max-width: 480px) {
   dialog :is(.dialog-head, .dialog-body, .dialog-foot),
   dialog.drawer :is(.dialog-head, .dialog-body, .dialog-foot) { padding-inline: 16px; }
@@ -839,7 +845,7 @@ a.kpi { display: block; color: var(--dsw-alias-label-primary); transition: borde
 .pick-actions select { width: 220px; }
 .checks.two { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom: 0; }
 .checks.three { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin-bottom: 0; }
-.file-editor { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; }
+.file-editor { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
 .file-list { display: flex; flex-direction: column; gap: 2px; }
 .file-tab { text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; line-height: 20px; font-family: var(--ds-font-family-code); color: var(--console-ink-secondary); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-tab.active { background: var(--dsw-alias-interactive-bg-active); color: var(--dsw-alias-label-primary); font-weight: 500; }
@@ -1217,7 +1223,7 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .skill-batch-files summary { cursor: pointer; user-select: none; }
 .skill-batch-file-list { margin: 6px 0 0; padding-left: 16px; max-height: 140px; overflow-y: auto; display: grid; gap: 2px; }
 .submission-file-editor { margin: 12px 0; }
-.submission-code { max-height: 360px; overflow: auto; }
+.submission-code { max-height: min(56vh, 560px); overflow: auto; }
 .submission-script-tab { color: var(--dsw-alias-state-warn-primary); }
 
 .nav-warn-count { margin-left: auto; }

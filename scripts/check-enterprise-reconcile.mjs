@@ -1981,6 +1981,7 @@ try {
     const emptyManaged = join(work, 'plugin-ctrl-managed')
     mkdirSync(join(clientRoot, 'enterprise'), { recursive: true })
     mkdirSync(emptyManaged, { recursive: true })
+    let onDesiredStateServed = null
     const mockSrv = createServer((req, res) => {
       const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
       if (path === '/v1/auth/token') {
@@ -2003,6 +2004,9 @@ try {
             ],
           },
         }, org.privateKeyPem)))
+        const notify = onDesiredStateServed
+        onDesiredStateServed = null
+        notify?.()
         return
       }
       if (path === API.watch) {
@@ -2068,7 +2072,7 @@ try {
       policyPluginAvailable: () => true,
       secrets: () => PLAIN_CODEC,
       openBrowser: async () => {},
-      pollIntervalMs: 40,
+      pollIntervalMs: 80,
       pluginRetryBaseMs: 5,
       maxAutoPluginRetries: 3,
       runPluginCommand: async (args) => {
@@ -2111,8 +2115,16 @@ try {
       assert.ok(statusReports.length > 0, 'status report endpoint captured startup partial report')
 
       ctrl.startPolling(() => {})
-      await new Promise(resolve => setTimeout(resolve, 140))
+      await new Promise(resolve => setTimeout(resolve, 200))
       assert.equal(pluginRunCalls, 2, '404 deterministic failure stops periodic background retries')
+
+      // Wait for an in-flight background poll to finish before bumping revision so pollTimer does not race checkNow().
+      await new Promise((resolve) => {
+        onDesiredStateServed = resolve
+        setTimeout(resolve, 160)
+      })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(pluginRunCalls, 2, '404 deterministic failure remains paused right before revision bump')
 
       // Network failure retries up to maxAutoPluginRetries (3) and then pauses until manual sync.
       failMode = 'network'
@@ -2120,7 +2132,7 @@ try {
       await ctrl.checkNow()
       const callsAtRevision2Start = pluginRunCalls
       assert.equal(callsAtRevision2Start, 3, 'new revision resets retry state and runs once')
-      await new Promise(resolve => setTimeout(resolve, 220))
+      await new Promise(resolve => setTimeout(resolve, 360))
       assert.equal(pluginRunCalls, 5, 'network failure retries up to maxAutoPluginRetries (1 + 2 more = 3 total) and stops')
 
       // Workbench plugin API: registry is redacted from view, manual/uninstalled-seed stay actionRequired=false,

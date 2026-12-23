@@ -251,10 +251,10 @@ export interface ServerSessionOptions {
   /** Private directory for this organisation's files, e.g. `<client home>/enterprise`. */
   home: string
   secrets: SecretCodec
-  openBrowser(url: string): void | Promise<void>
+  openBrowser: (url: string) => void | Promise<void>
   clientVersion: string
   /** Employee-facing errors follow the host UI language. */
-  chinese?(): boolean
+  chinese?: () => boolean
   platform?: string
   arch?: string
   fetchImpl?: typeof fetch

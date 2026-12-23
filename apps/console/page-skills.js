@@ -393,7 +393,7 @@ async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
           })
           : null
 
-        summaryHost.replaceChildren(
+        summaryHost.replaceChildren(...[
           h('div', { class: 'title-line' },
             h('span', { class: 'mono' }, scan.rootName || t('已选文件夹')),
             badge(tf('共识别 {n} 个', { n: scan.skills.length }), 'plain'),
@@ -404,7 +404,7 @@ async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
           scan.nonSkillDirs.length > 0 && h('div', { class: 'muted' }, tf('以下子目录不含 SKILL.md，已略过：{dirs}', {
             dirs: scan.nonSkillDirs.slice(0, 5).join('、') + (scan.nonSkillDirs.length > 5 ? '…' : ''),
           })),
-        )
+        ].filter(Boolean))
 
         const notices = []
         if (conflictCount > 0) {
@@ -415,7 +415,7 @@ async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
         }
         noticeHost.replaceChildren(...notices)
 
-        toolbarHost.replaceChildren(
+        toolbarHost.replaceChildren(...[
           newCount > 0 && button(t('全选新增'), {
             kind: 'small',
             onclick: () => {
@@ -459,7 +459,7 @@ async function batchImportSkillsDialog(ctx, initialScan, existingIds) {
               drawAll()
             }),
           }),
-        )
+        ].filter(Boolean))
       }
 
       const drawList = () => {
@@ -594,9 +594,10 @@ function reviewSubmissionDialog(ctx, item, writable, existingSkill) {
             onclick: () => {
               selectedPath = path
               codePre.textContent = typeof filesMap[path] === 'string' ? filesMap[path] : ''
-              fileHeader.replaceChildren(
+              fileHeader.replaceChildren(...[
                 h('span', { class: 'mono' }, path),
-                isScript ? badge(t('脚本文件'), 'warn') : null)
+                isScript ? badge(t('脚本文件'), 'warn') : null,
+              ].filter(Boolean))
               drawFileTabs()
             },
           }, isScript ? `${path} *` : path)

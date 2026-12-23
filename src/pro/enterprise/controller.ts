@@ -80,11 +80,11 @@ export interface EnterpriseOptions {
   clientHome: string
   managedDir: string
   clientVersion: string
-  chinese(): boolean
+  chinese: () => boolean
   /** Whether the unified workbench/policy plugin is present in this build. */
   policyPluginAvailable(): boolean
   secrets(): SecretCodec | Promise<SecretCodec>
-  openBrowser(url: string): Promise<void>
+  openBrowser: (url: string) => Promise<void>
   /** Bring the client back in front once the browser sign-in has finished. */
   focusApp?(): void
   /** Run `dsh <args>` with the runtime that is serving, for plugin installation. */
@@ -2389,7 +2389,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       fingerprint?: string
       check: JoinCheck
       trialCa?: { serverOrigin: string; pem: string; certs: X509Certificate[] }
-      checkCodeMismatch(): string
+      checkCodeMismatch: () => string
     }
     | { ok: false; error: string }
   > {

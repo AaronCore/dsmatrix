@@ -597,7 +597,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   const storage = createLocalBlobStorage(rootBase, tenantRoot)
-  const blobPath = storage.blobPath
+  const blobPath = (digest: string): string => storage.blobPath(digest)
 
   function storageUnwritableError(error: NodeJS.ErrnoException): HttpError {
     if (isStorageFullError(error)) {
@@ -622,7 +622,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return next
   }
 
-  const ensureTenantRoot = storage.ensureRoot
+  const ensureTenantRoot = (): Promise<void> => storage.ensureRoot()
 
   async function tenantLimits(): Promise<{ quotaBytes: number; maxFileBytes: number }> {
     const tenant = await store.tenant()

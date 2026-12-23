@@ -159,9 +159,9 @@ function parseCsvRows(rawText: string, delimiter: string): { rows: string[][]; t
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {
-  const fromBase64 = (Uint8Array as unknown as { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> }).fromBase64
-  if (typeof fromBase64 === 'function') {
-    return new Blob([fromBase64(base64)], { type: mimeType || 'application/octet-stream' })
+  const uint8 = Uint8Array as unknown as { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> }
+  if (typeof uint8.fromBase64 === 'function') {
+    return new Blob([uint8.fromBase64(base64)], { type: mimeType || 'application/octet-stream' })
   }
   const bin = atob(base64)
   const bytes = new Uint8Array(bin.length)

@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -242,6 +243,23 @@ try {
   ])
   assert.equal(envBlocked.ok, false)
   assert.ok(envBlocked.errors.includes('sensitive_skill_file'))
+
+  // Ensure class-instance SkillPackageEntry preserves `this` when readBytes is invoked.
+  class PrototypeSkillEntry {
+    constructor(relativePath, content) {
+      this.relativePath = relativePath
+      this.payload = new TextEncoder().encode(content)
+      this.size = this.payload.byteLength
+    }
+    readBytes() {
+      return this.payload
+    }
+  }
+  const classEntryBuilt = await buildSkillPackageFromEntries([
+    new PrototypeSkillEntry('class-skill/SKILL.md', '---\nname: class-skill\ndescription: prototype entry\n---\n# Class Entry\n'),
+  ])
+  assert.equal(classEntryBuilt.ok, true, 'class-instance SkillPackageEntry must preserve receiver binding')
+  assert.equal(classEntryBuilt.skillId, 'class-skill')
   assert.equal(analyzeSkillPackage({ 'SKILL.md': '# Doc\n' }).scriptFiles.length, 0)
   console.log('✓ shared skill-package ZIP parsing, security blocks, secret scanning, and risk analysis verified')
 
@@ -378,6 +396,112 @@ try {
     }),
   })
   assert.ok(tooBigRes.status === 400 || tooBigRes.status === 413, `expected 400/413 for >2MB skill, got ${tooBigRes.status}`)
+
+  // Streaming chunked 413: verify bounded drain preserves keep-alive reuse, and overflow sets Connection: close
+  const sendChunkedRequest = (agent, path, headers, chunks) => new Promise((resolve, reject) => {
+    const req = httpRequest(new URL(path, base), {
+      method: 'POST',
+      agent,
+      headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked', ...headers },
+    }, (res) => {
+      const bufs = []
+      res.on('data', (c) => bufs.push(c))
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        connection: res.headers.connection,
+        body: Buffer.concat(bufs).toString('utf8'),
+      }))
+    })
+    req.on('error', (err) => {
+      if (req.res) return
+      reject(err)
+    })
+    let i = 0
+    const pump = () => {
+      while (i < chunks.length) {
+        if (req.destroyed) return
+        const ok = req.write(chunks[i++])
+        if (!ok) {
+          req.once('drain', pump)
+          return
+        }
+      }
+      if (!req.destroyed) req.end()
+    }
+    pump()
+  })
+
+  const keepAliveAgent = new HttpAgent({ keepAlive: true, maxSockets: 1 })
+  try {
+    // ~3.0 MB total (> 2.6 MB limit, remainder ~0.4 MB <= 2 MiB drain cap): drains cleanly and keeps socket reusable.
+    const chunk64k = Buffer.alloc(64 * 1024, 0x61)
+    const boundedRes = await sendChunkedRequest(keepAliveAgent, API.skillSubmissions, authHeaders, [
+      Buffer.from('{"skillId":"chunked-413","title":"Chunked","files":{"SKILL.md":"'),
+      ...Array.from({ length: 48 }, () => chunk64k),
+      Buffer.from('"}}'),
+    ])
+    assert.equal(boundedRes.status, 413, 'chunked >2.6MB body must return 413')
+    assert.equal(JSON.parse(boundedRes.body).error, 'body_too_large')
+    assert.notEqual(boundedRes.connection, 'close', 'bounded drained 413 should preserve keep-alive')
+
+    // Reuse the same keep-alive socket immediately after the drained 413.
+    const followUp = await new Promise((resolve, reject) => {
+      const req = httpRequest(new URL(API.desiredState, base), {
+        method: 'GET',
+        agent: keepAliveAgent,
+        headers: authHeaders,
+      }, (res) => {
+        res.resume()
+        res.on('end', () => resolve(res.statusCode))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(followUp, 401, 'follow-up request on reused keep-alive socket must complete cleanly')
+
+    // Stalled chunked body (> 3 MB written, stream never ended): drain times out and sends Connection: close.
+    const stalledRes = await new Promise((resolve, reject) => {
+      let received = false
+      const req = httpRequest(new URL(API.skillSubmissions, base), {
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked', ...authHeaders },
+      }, (res) => {
+        received = true
+        const bufs = []
+        res.on('data', (c) => bufs.push(c))
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          connection: res.headers.connection,
+          body: Buffer.concat(bufs).toString('utf8'),
+        }))
+      })
+      req.on('error', (err) => {
+        if (!received) reject(err)
+      })
+      const stalledChunks = [
+        Buffer.from('{"skillId":"chunked-413-stalled","title":"Stalled","files":{"SKILL.md":"'),
+        ...Array.from({ length: 48 }, () => chunk64k),
+      ]
+      let i = 0
+      const pump = () => {
+        while (i < stalledChunks.length) {
+          if (received || req.destroyed) return
+          const ok = req.write(stalledChunks[i++])
+          if (!ok) {
+            req.once('drain', pump)
+            return
+          }
+        }
+      }
+      pump()
+    })
+    assert.equal(stalledRes.status, 413, 'stalled chunked >3MB body must return 413')
+    assert.equal(JSON.parse(stalledRes.body).error, 'body_too_large')
+    assert.equal(stalledRes.connection, 'close', 'undrained 413 must set Connection: close to prevent keep-alive desync')
+  } finally {
+    keepAliveAgent.destroy()
+  }
 
   // ---- 3. Load real built `.build/workbench-plugin/lib/index.js` and run full chat tool workflow ----
   const hostBundlePath = join(APP_DIR, '.build', 'workbench-plugin', 'lib', 'index.js')

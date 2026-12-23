@@ -76,10 +76,10 @@ export async function stageCompanySkillPrompt(
   services: ChatHandoffServices | undefined,
   prompt: string,
 ): Promise<ChatHandoffOutcome> {
-  const openWorkspace = services?.uiWorkspace?.openWorkspace
+  const uiWorkspace = services?.uiWorkspace
   const input = services?.conversation?.input
   const sessions = services?.sessions
-  if (typeof openWorkspace !== 'function' || input === undefined || sessions === undefined) {
+  if (typeof uiWorkspace?.openWorkspace !== 'function' || input === undefined || sessions === undefined) {
     return { ok: false, reason: 'unavailable' }
   }
   const byId = sessions.list?.getSnapshot().byId ?? {}
@@ -105,7 +105,7 @@ export async function stageCompanySkillPrompt(
   let staged = false
   const draftExists = new Error('draft_exists')
   try {
-    await openWorkspace(workspaceId, (sessionId) => {
+    await uiWorkspace.openWorkspace(workspaceId, (sessionId) => {
       if (typeof input.requestDraftInitialization === 'function' && typeof sessions.binding === 'function') {
         const binding = sessions.binding(sessionId)
         if (binding === undefined) throw new Error('the session did not open')
