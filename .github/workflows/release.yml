@@ -21,6 +21,15 @@ on:
           - mac-x64
           - win-x64
           - linux-x64
+      mac_arm64_runner:
+        description: "可选：macOS Apple Silicon 构建 runner / Optional macOS arm64 runner"
+        required: false
+        default: "macos-26"
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+          - macos-14
 
 concurrency:
   group: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && 'release-prerelease' || format('release-stable-{0}', github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name) }}
@@ -71,6 +80,7 @@ jobs:
         shell: bash
         env:
           BUILD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'all' }}
+          MAC_ARM64_RUNNER: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_arm64_runner || 'macos-26' }}
         run: |
           set -euo pipefail
 
@@ -88,8 +98,14 @@ jobs:
           PRERELEASE=false
           [[ "$VERSION" == *-* ]] && PRERELEASE=true
           MATRIX_JSON="$(node -e "
+            const allowedArm64Runners = new Set(['macos-26', 'macos-15', 'macos-14']);
+            const arm64Runner = process.env.MAC_ARM64_RUNNER || 'macos-26';
+            if (!allowedArm64Runners.has(arm64Runner)) {
+              console.error('无效的 macOS arm64 runner / Invalid macOS arm64 runner: ' + arm64Runner);
+              process.exit(1);
+            }
             const all = [
-              { name: 'macOS Apple Silicon', id: 'macos-arm64', target: 'mac-arm64', os: 'macos-26' },
+              { name: 'macOS Apple Silicon', id: 'macos-arm64', target: 'mac-arm64', os: arm64Runner },
               { name: 'macOS Intel', id: 'macos-x64', target: 'mac-x64', os: 'macos-26-intel' },
               { name: 'Windows x64', id: 'windows-x64', target: 'win-x64', os: 'windows-latest' },
               { name: 'Linux x64', id: 'linux-x64', target: 'linux-x64', os: 'ubuntu-24.04' },
@@ -114,7 +130,7 @@ jobs:
           node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
 
       - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
           key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**') }}
@@ -259,7 +275,7 @@ jobs:
         run: sudo mdutil -a -i off || true
 
       - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/dsmatrix-cache

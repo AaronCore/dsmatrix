@@ -220,7 +220,7 @@ jobs:
           node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
 
       - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
           key: dsmatrix-upstream-host-${{ runner.os }}-${{ runner.os == 'Windows' && steps.upstream-key.outputs.sha || steps.upstream-key-unix.outputs.sha }}-${{ hashFiles('upstream-patches/**') }}
@@ -283,7 +283,7 @@ jobs:
         shell: bash
         run: bash scripts/setup-linux-ci.sh
       - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/dsmatrix-cache
@@ -349,7 +349,7 @@ jobs:
         shell: bash
         run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
       - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/dsmatrix-cache
@@ -414,7 +414,7 @@ jobs:
             }
           }
       - name: 缓存上游运行时与下载 / Cache upstream runtime and downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/dsmatrix-cache
