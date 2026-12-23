@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { createPrivateKey } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -976,6 +976,204 @@ try {
   }
 
   console.log('✓ zero-config bootstrap startup, 3-state password policy, single-page console login, dev-login guard, and anti-lockout verified')
+
+  // ====================================================================
+  // 8. Fine-grained 401 session errors: clock_skew, unknown_device,
+  //    password_reset, email_changed, refresh_reused, and gateway enforcement
+  //    when idle timeout is disabled
+  // ====================================================================
+  assert.equal((await admin('PATCH', '/admin/api/organization', {
+    maxDevicesPerUser: 5,
+    idleTimeoutEnabled: false,
+  })).status, 200)
+
+  const diagHome = join(work, 'alice-diag')
+  const diagSession = new ServerSession({
+    enrollment, home: diagHome, secrets: PLAIN_CODEC, openBrowser: devBrowserFor('alice@sec.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000,
+    chinese: () => true,
+  })
+  await diagSession.signIn()
+  const diagDeviceId = diagSession.deviceId()
+  const diagDeviceFile = join(diagHome, 'device.json')
+  const diagSessionFile = join(diagHome, 'session.json')
+  const diagDeviceRec = JSON.parse(readFileSync(diagDeviceFile, 'utf8'))
+  const diagSessionRec = JSON.parse(readFileSync(diagSessionFile, 'utf8'))
+  const diagPrivKey = createPrivateKey(diagDeviceRec.privateKey)
+
+  // 8a. Valid signature with skewed timestamp -> 401 clock_skew with serverTime; session.json preserved
+  const diagTokRes = await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: diagSessionRec.sealed, client_id: 'dsmatrix' }),
+  })
+  assert.equal(diagTokRes.status, 200)
+  const diagTokBody = await diagTokRes.json()
+  writeFileSync(diagSessionFile, JSON.stringify({ ...diagSessionRec, sealed: diagTokBody.refresh_token }))
+  const skewedRes = await fetch(base + API.desiredState, {
+    headers: {
+      authorization: 'Bearer ' + diagTokBody.access_token,
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+      'x-dsmatrix-device-id': diagDeviceId,
+      'x-dsmatrix-device-proof': createDeviceProof(diagPrivKey, 'GET', API.desiredState, Date.now() - 10 * 60_000, ''),
+    },
+  })
+  assert.equal(skewedRes.status, 401)
+  const skewedBody = await skewedRes.json()
+  assert.equal(skewedBody.error, 'clock_skew')
+  assert.equal(typeof skewedBody.serverTime, 'number')
+
+  // Simulate ServerSession receiving clock_skew: must NOT delete session.json
+  const skewClient = new ServerSession({
+    enrollment, home: diagHome, secrets: PLAIN_CODEC, openBrowser: devBrowserFor('alice@sec.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000,
+    fetchImpl: async (url, init) => {
+      if (String(url).includes(API.desiredState)) {
+        return new Response(JSON.stringify({ error: 'clock_skew', serverTime: Date.now() + 10 * 60_000 }), { status: 401, headers: { 'content-type': 'application/json' } })
+      }
+      return fetch(url, init)
+    },
+  })
+  await assert.rejects(
+    skewClient.fetchDesiredState(),
+    error => error instanceof SessionError && error.kind === 'network' && error.code === 'clock_skew',
+    'clock_skew must surface as network SessionError without destroying session.json',
+  )
+  assert.equal(existsSync(diagSessionFile), true, 'session.json must remain intact on clock_skew')
+
+  // 8b. unknown_device -> ServerSession clears both session.json and device.json and re-enrolls cleanly
+  const savedDeviceJson = readFileSync(diagDeviceFile, 'utf8')
+  writeFileSync(diagDeviceFile, JSON.stringify({ ...diagDeviceRec, deviceId: 'dev_nonexistent_test' }))
+  await assert.rejects(
+    diagSession.fetchDesiredState(),
+    error => error instanceof SessionError && error.kind === 'sign-in-required' && error.code === 'unknown_device',
+    'unknown_device must propagate exact error code',
+  )
+  assert.equal(existsSync(diagSessionFile), false, 'session.json removed on unknown_device')
+  assert.equal(existsSync(diagDeviceFile), false, 'device.json removed on unknown_device')
+  await diagSession.signIn()
+  assert.ok(await diagSession.fetchDesiredState(), 're-sign-in after unknown_device re-enrols cleanly')
+  assert.ok(savedDeviceJson.length > 0)
+
+  // 8c. Idle timeout OFF + session revoked -> gateway key rejected with 401 session_expired immediately
+  //     and idle-timed-out revoked session continues to report session_idle_expired.
+  const aliceAfterDiag = await diagSession.fetchDesiredState()
+  const aliceGwKey = aliceAfterDiag.credentials?.DSMATRIX_ORG_GATEWAY_KEY
+  assert.ok(aliceGwKey, 'expected alice gateway key for gateway session check')
+  const activeGwRow = await db.get("SELECT id FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND kind = 'client' AND revoked = 0", ['sec-org', diagSession.deviceId()])
+  assert.ok(activeGwRow)
+  await db.run("UPDATE sessions SET revoked = 1, revoked_reason = 'password_reset' WHERE id = $1", [activeGwRow.id])
+  const gwRes = await fetch(base + '/llm/v1/chat/completions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + aliceGwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
+  })
+  assert.equal(gwRes.status, 401, 'revoked session must be rejected by gateway even when idle timeout is disabled')
+  const gwBody = await gwRes.json()
+  assert.equal(gwBody.error?.code, 'session_expired')
+
+  // Bug 3: already-revoked idle_timeout session still reports session_idle_expired through gateway
+  await db.run("UPDATE sessions SET revoked = 1, revoked_reason = 'idle_timeout' WHERE id = $1", [activeGwRow.id])
+  const idleGwRes = await fetch(base + '/llm/v1/chat/completions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + aliceGwKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
+  })
+  assert.equal(idleGwRes.status, 401)
+  assert.equal((await idleGwRes.json()).error?.code, 'session_idle_expired', 'already-revoked idle_timeout session must keep reporting session_idle_expired')
+
+  // Bug 2: authenticate() maps revoked_reason=user_disabled to 403 user_disabled while access_tokens row still exists
+  await diagSession.signIn()
+  const diagBeforeDisable = JSON.parse(readFileSync(diagSessionFile, 'utf8'))
+  const disableTok = await (await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: diagBeforeDisable.sealed, client_id: 'dsmatrix' }),
+  })).json()
+  writeFileSync(diagSessionFile, JSON.stringify({ ...diagBeforeDisable, sealed: disableTok.refresh_token }))
+  const disableRow = await db.get("SELECT id FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND kind = 'client' AND revoked = 0", ['sec-org', diagSession.deviceId()])
+  assert.ok(disableRow)
+  await db.run("UPDATE sessions SET revoked = 1, revoked_reason = 'user_disabled' WHERE id = $1", [disableRow.id])
+  const disabledRaceRes = await fetch(base + API.desiredState, {
+    headers: { authorization: 'Bearer ' + disableTok.access_token, [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
+  })
+  assert.equal(disabledRaceRes.status, 403, 'access token backed by user_disabled session must return 403')
+  assert.equal((await disabledRaceRes.json()).error, 'user_disabled')
+
+  // 8d. Admin password reset & email change yield exact revoked_reason and error codes,
+  //     and Bug 1: resetting password does NOT overwrite an already-revoked offline device's device_revoked reason.
+  const diagUser = (await admin('POST', '/admin/api/users', { name: 'Diag User', email: 'diag-user@sec.example', role: 'member' })).body
+  assert.ok(diagUser.id)
+  const diagUserHome = join(work, 'diag-user-main')
+  const diagUserSession = new ServerSession({
+    enrollment, home: diagUserHome, secrets: PLAIN_CODEC, openBrowser: devBrowserFor('diag-user@sec.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000,
+  })
+  await diagUserSession.signIn()
+  const offlineRevokedHome = join(work, 'diag-user-offline-revoked')
+  const offlineRevokedSession = new ServerSession({
+    enrollment, home: offlineRevokedHome, secrets: PLAIN_CODEC, openBrowser: devBrowserFor('diag-user@sec.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000,
+  })
+  await offlineRevokedSession.signIn()
+  const offlineRevokedDeviceId = offlineRevokedSession.deviceId()
+  await admin('POST', '/admin/api/devices/' + offlineRevokedDeviceId + '/revoke')
+
+  const diagUserSessionFile = join(diagUserHome, 'session.json')
+  const diagBeforeReset = JSON.parse(readFileSync(diagUserSessionFile, 'utf8'))
+  const resetTokRes = await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: diagBeforeReset.sealed, client_id: 'dsmatrix' }),
+  })
+  const resetTok = await resetTokRes.json()
+  writeFileSync(diagUserSessionFile, JSON.stringify({ ...diagBeforeReset, sealed: resetTok.refresh_token }))
+  assert.equal((await admin('POST', '/admin/api/users/' + diagUser.id + '/password', { password: 'DiagNewPass123', mustChangePassword: false })).status, 200)
+  await assert.rejects(
+    diagUserSession.fetchDesiredState(),
+    error => error instanceof SessionError && error.kind === 'sign-in-required' && error.code === 'password_reset',
+    'admin password reset must surface password_reset error code',
+  )
+  await assert.rejects(
+    offlineRevokedSession.fetchDesiredState(),
+    error => error instanceof SessionError && error.kind === 'device-revoked' && error.code === 'device_revoked',
+    'password reset must preserve device_revoked on previously revoked offline device',
+  )
+
+  // Email change yields email_changed error code
+  await diagUserSession.signIn()
+  const beforeEmailChange = JSON.parse(readFileSync(diagUserSessionFile, 'utf8'))
+  const emailTok = await (await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: beforeEmailChange.sealed, client_id: 'dsmatrix' }),
+  })).json()
+  writeFileSync(diagUserSessionFile, JSON.stringify({ ...beforeEmailChange, sealed: emailTok.refresh_token }))
+  assert.equal((await admin('PATCH', '/admin/api/users/' + diagUser.id, { email: 'diag-renamed@sec.example' })).status, 200)
+  await assert.rejects(
+    diagUserSession.fetchDesiredState(),
+    error => error instanceof SessionError && error.kind === 'sign-in-required' && error.code === 'email_changed',
+    'admin email change must surface email_changed error code',
+  )
+
+  // 8e. Refresh token reuse revokes device gateway key and returns refresh_reused when the newer refresh token is presented
+  await diagSession.signIn()
+  const preReuse = JSON.parse(readFileSync(diagSessionFile, 'utf8'))
+  const r1 = await (await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: preReuse.sealed, client_id: 'dsmatrix' }),
+  })).json()
+  // Trigger reuse with old refresh token
+  const reuseResp = await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: preReuse.sealed, client_id: 'dsmatrix' }),
+  })
+  assert.equal(reuseResp.status, 400)
+  const reuseSessionRow = await db.get("SELECT revoked, revoked_reason FROM sessions WHERE tenant_id = $1 AND device_id = $2 ORDER BY created_at DESC LIMIT 1", ['sec-org', diagSession.deviceId()])
+  assert.equal(Number(reuseSessionRow.revoked), 1)
+  assert.equal(reuseSessionRow.revoked_reason, 'refresh_reused')
+  const reuseProxyKeyRow = await db.get('SELECT key_hash FROM proxy_keys WHERE tenant_id = $1 AND device_id = $2', ['sec-org', diagSession.deviceId()])
+  assert.equal(reuseProxyKeyRow, undefined, 'refresh token reuse must revoke device gateway key immediately')
+  const postReuseRefresh = await fetch(base + API.token, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: r1.refresh_token, client_id: 'dsmatrix' }),
+  })
+  assert.equal(postReuseRefresh.status, 401)
+  assert.equal((await postReuseRefresh.json()).error, 'refresh_reused', 'presenting surviving refresh token after reuse must return refresh_reused')
+
+  console.log('✓ fine-grained 401/403 classification (clock_skew, unknown_device, user_disabled, device_revoked preservation, password_reset, email_changed, refresh_reused) and gateway session enforcement verified')
   console.log('security-controls: PASS')
 } finally {
   await app.close()

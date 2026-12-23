@@ -127,6 +127,33 @@ app.whenReady().then(() => {
   await page.locator('dialog').waitFor({ state: 'detached' })
   console.log('✓ saving an untested OIDC configuration opens a nested explicit-risk confirmation')
 
+  // Multi-tab auth sync: dispatching a storage event for dsmatrix-console-auth-sync returns an authenticated tab to login.
+  await page.evaluate(() => {
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'dsmatrix-console-auth-sync',
+      newValue: JSON.stringify({ reason: 'logout', at: Date.now() }),
+    }))
+  })
+  await page.locator('main.login').waitFor()
+  await page.getByText(/已在其他标签页退出登录|Signed out in another tab/).waitFor()
+
+  // Re-login and verify password_changed shows self-change wording rather than admin password_reset copy.
+  const reloginForm = page.locator('.login-methods form').first()
+  await reloginForm.waitFor()
+  await reloginForm.locator('input[type="email"]').fill('e2e-admin@example.com')
+  await reloginForm.locator('input[type="password"]').fill('FinalPass123')
+  await reloginForm.getByRole('button', { name: /^登录$|^Sign-in$/i }).click()
+  await page.locator('.shell').waitFor()
+  await page.evaluate(() => {
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'dsmatrix-console-auth-sync',
+      newValue: JSON.stringify({ reason: 'password_changed', at: Date.now() }),
+    }))
+  })
+  await page.locator('main.login').waitFor()
+  await page.getByText(/已在其他标签页修改密码|Password was changed in another tab/).waitFor()
+  console.log('✓ multi-tab storage auth sync (logout and password_changed) returns the console to the login page')
+
   assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-login: PASS')
 } finally {

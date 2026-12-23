@@ -68,7 +68,7 @@ export const MAX_AUTO_PLUGIN_RETRIES = 3
 
 export type Readiness =
   | { kind: 'ready' }
-  | { kind: 'sign-in'; organization: string; server: string; personalAllowed: boolean; reason?: string; reasonKind?: 'retired' | 'sign-in-required' }
+  | { kind: 'sign-in'; organization: string; server: string; personalAllowed: boolean; reason?: string; reasonKind?: 'retired' | 'sign-in-required'; reasonCode?: string }
   | { kind: 'blocked'; title: string; reason: string; personalAllowed?: boolean }
 
 interface CachedState { receivedAt: number; source: 'file' | 'server'; state: DesiredState; contentHash?: string }
@@ -455,8 +455,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return merged
   }
 
+  function isAborted(signal?: AbortSignal): boolean {
+    return signal?.aborted === true
+  }
+
   function errorDetail(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
+  }
+
+  function hasUsableServerCache(now = Date.now()): boolean {
+    const cached = readCache()
+    return cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, now)
   }
 
   /** Session errors are already employee-facing; anything else needs a safe explanation around its technical detail. */
@@ -543,9 +552,96 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     suspended = value
   }
   let stopped = false
+  let onRetiredCallback: ((readiness: Readiness) => void) | undefined
+  let retired = false
+  let retiringPromise: Promise<void> | undefined
   let lastReportedAgentRuntimeJson = ''
   let reportingAgentRuntime = false
   let pendingAgentRuntimeReport = false
+
+  const retireOnce = async (run: () => Promise<void>): Promise<void> => {
+    if (stopped && retiringPromise === undefined) return
+    if (retiringPromise !== undefined) {
+      await retiringPromise
+      return
+    }
+    if (retired) return
+    retiringPromise = (async () => {
+      retired = true
+      try {
+        await run()
+      } catch (error) {
+        retired = false
+        retiringPromise = undefined
+        options.log('[enterprise] retirement handler failed: ' + errorDetail(error))
+      }
+    })()
+    await retiringPromise
+  }
+
+  const triggerTerminalSessionError = (error: SessionError): Promise<void> => {
+    const callback = onRetiredCallback
+    if (callback === undefined || source.kind !== 'server' || !active()) return Promise.resolve()
+    const enrollment = source.enrollment
+    return retireOnce(async () => {
+      if (error.kind === 'device-revoked') {
+        await wipe('the server revoked this device', { reason: error.message, kind: 'retired', ...error.code !== undefined && { code: error.code } })
+        callback({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason: error.message })
+      } else {
+        writeRetiredNotice(error.message, 'sign-in-required', error.code)
+        callback({
+          kind: 'sign-in',
+          organization: organizationName() ?? enrollment.organization.name,
+          server: enrollment.server,
+          personalAllowed: isPersonalAllowed(),
+          reason: error.message,
+          reasonKind: 'sign-in-required',
+          ...error.code !== undefined && { reasonCode: error.code },
+        })
+      }
+    })
+  }
+
+  const triggerMissingSession = (fallbackReason?: string): Promise<void> => {
+    const callback = onRetiredCallback
+    if (callback === undefined || source.kind !== 'server' || !active() || stopped) return Promise.resolve()
+    const enrollment = source.enrollment
+    const notice = readRetiredNotice()
+    const reason = notice?.reason ?? fallbackReason ?? zh('登录状态已失效，请重新登录。', 'Your sign-in is no longer valid. Sign in again.')
+    const reasonCode = notice?.code
+    return retireOnce(async () => {
+      if (notice?.kind === 'retired') {
+        callback({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason })
+        return
+      }
+      callback({
+        kind: 'sign-in',
+        organization: organizationName() ?? enrollment.organization.name,
+        server: enrollment.server,
+        personalAllowed: isPersonalAllowed(),
+        reason,
+        reasonKind: 'sign-in-required',
+        ...reasonCode !== undefined && { reasonCode },
+      })
+    })
+  }
+
+  async function runAuthenticatedSessionCall<T>(notSignedInMessage: string, work: (current: ServerSession) => Promise<T>): Promise<T> {
+    const current = serverSession()
+    if (!active() || current === undefined) throw new Error(notSignedInMessage)
+    if (!current.isSignedIn()) {
+      void triggerMissingSession()
+      throw new Error(notSignedInMessage)
+    }
+    try {
+      return await work(current)
+    } catch (error) {
+      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        void triggerTerminalSessionError(error)
+      }
+      throw error
+    }
+  }
 
   function scheduleOfflineRetry(): void {
     if (stopped || offlineReason === undefined || pollTick === undefined || offlineRetryTimer !== undefined) return
@@ -702,23 +798,24 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return changed ? 'accepted' : 'unchanged'
   }
 
-  interface RetiredNotice { reason: string; kind: 'retired' | 'sign-in-required' }
+  interface RetiredNotice { reason: string; kind: 'retired' | 'sign-in-required'; code?: string }
 
   function readRetiredNotice(): RetiredNotice | undefined {
     try {
       const parsed = JSON.parse(readFileSync(retiredNoticePath, 'utf8')) as Partial<RetiredNotice> | null
       if (typeof parsed?.reason !== 'string' || parsed.reason === '') return undefined
       if (parsed.kind !== 'retired' && parsed.kind !== 'sign-in-required') return undefined
-      return { reason: parsed.reason, kind: parsed.kind }
+      return { reason: parsed.reason, kind: parsed.kind, ...(typeof parsed.code === 'string' && parsed.code !== '' ? { code: parsed.code } : {}) }
     } catch {
       return undefined
     }
   }
 
-  function writeRetiredNotice(reason: string, kind: 'retired' | 'sign-in-required'): void {
+  function writeRetiredNotice(reason: string, kind: 'retired' | 'sign-in-required', code?: string): void {
     mkdirSync(root, { recursive: true, mode: 0o700 })
     const temporary = retiredNoticePath + '.' + String(process.pid) + '.tmp'
-    writeFileSync(temporary, JSON.stringify({ reason, kind } satisfies RetiredNotice) + '\n', { mode: 0o600 })
+    const payload: RetiredNotice = { reason, kind, ...(code !== undefined && code !== '' ? { code } : {}) }
+    writeFileSync(temporary, JSON.stringify(payload) + '\n', { mode: 0o600 })
     renameSync(temporary, retiredNoticePath)
   }
 
@@ -747,7 +844,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       rmSync(skillBlobsDir, { recursive: true, force: true })
       cacheMemo = undefined
       rmSync(join(options.clientHome, 'runtimes', 'custom-agent'), { recursive: true, force: true })
-      if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind)
+      if (notice !== undefined) writeRetiredNotice(notice.reason, notice.kind, notice.code)
       else clearRetiredNotice()
       lastPluginFailures = []
       manualPluginErrors.clear()
@@ -833,7 +930,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   }
 
   /** Decide whether the runtime may start, signing in first when asked to. */
-  async function prepare(interactive: boolean, signal?: AbortSignal): Promise<Readiness> {
+  async function prepare(interactive: boolean, signal?: AbortSignal, prepareOptions?: { retryOnly?: boolean }): Promise<Readiness> {
     cleanupPendingKnowledgeWipe(dshHome())
     localProblems = []
     pluginProblems = []
@@ -863,8 +960,14 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const notice = readRetiredNotice()
     let signInReason = notice?.reason
     let signInReasonKind = notice?.kind
+    let signInReasonCode = notice?.code
     if (!interactive && !existsSync(join(root, LOCAL_SESSION_FILE))) {
-      return { kind: 'sign-in', ...gate, ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind } }
+      return {
+        kind: 'sign-in',
+        ...gate,
+        ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind },
+        ...signInReasonCode !== undefined && { reasonCode: signInReasonCode },
+      }
     }
     const credentialEncryptionReadiness = (error: CredentialEncryptionError): Readiness => (
       interactive
@@ -888,20 +991,35 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       throw error
     }
     if (current === undefined) return { kind: 'ready' }
+    let signedInThisCall = false
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (!current.isSignedIn()) {
-        if (!interactive) {
-          return { kind: 'sign-in', ...gate, ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind } }
+        if (!interactive || prepareOptions?.retryOnly === true) {
+          return {
+            kind: 'sign-in',
+            ...gate,
+            ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind },
+            ...signInReasonCode !== undefined && { reasonCode: signInReasonCode },
+          }
         }
         try {
           await current.signIn(signal)
+          signedInThisCall = true
           options.focusApp?.()
         } catch (error) {
-          return { kind: 'sign-in', ...gate, reason: error instanceof Error ? error.message : String(error) }
+          const reasonCode = error instanceof SessionError
+            ? (error.kind === 'cancelled' ? 'cancelled' : error.code)
+            : undefined
+          return {
+            kind: 'sign-in',
+            ...gate,
+            reason: error instanceof Error ? error.message : String(error),
+            ...reasonCode !== undefined && { reasonCode },
+          }
         }
       }
       try {
-        const state = await current.fetchDesiredState()
+        const state = await current.fetchDesiredState(signal)
         lastCheckedAt = Date.now()
         if (state.wipe === true) {
           const reason = zh('你的账号或这台设备已被管理员停用，请联系 IT。', 'Your account or this device has been disabled by your administrator. Please contact IT.')
@@ -916,13 +1034,48 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       } catch (error) {
         if (error instanceof CredentialEncryptionError) return credentialEncryptionReadiness(error)
         if (!(error instanceof SessionError)) throw error
+        if (error.kind === 'cancelled') {
+          return {
+            kind: 'sign-in',
+            ...gate,
+            reason: error.message,
+            reasonCode: 'cancelled',
+          }
+        }
+        if (error.code === 'clock_skew') {
+          if (!interactive) {
+            const cached = readCache()
+            if (cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+              wentOffline(error)
+              return { kind: 'ready' }
+            }
+          }
+          return {
+            kind: 'sign-in',
+            ...gate,
+            reason: error.message,
+            reasonKind: 'sign-in-required',
+            reasonCode: 'clock_skew',
+          }
+        }
         if (error.kind === 'sign-in-required') {
           signInReason = error.message
           signInReasonKind = 'sign-in-required'
+          signInReasonCode = error.code
+          // Never open the browser automatically when sign-in just completed or the user only asked to retry connectivity.
+          if (signedInThisCall || prepareOptions?.retryOnly === true) {
+            return {
+              kind: 'sign-in',
+              ...gate,
+              reason: signInReason,
+              reasonKind: signInReasonKind,
+              ...signInReasonCode !== undefined && { reasonCode: signInReasonCode },
+            }
+          }
           continue
         }
         if (error.kind === 'device-revoked') {
-          await wipe('the server revoked this device', { reason: error.message, kind: 'retired' })
+          await wipe('the server revoked this device', { reason: error.message, kind: 'retired', ...error.code !== undefined && { code: error.code } })
           return { kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason: error.message }
         }
         const cached = readCache()
@@ -938,7 +1091,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         }
       }
     }
-    return { kind: 'sign-in', ...gate, ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind } }
+    return {
+      kind: 'sign-in',
+      ...gate,
+      ...signInReason !== undefined && { reason: signInReason, reasonKind: signInReasonKind },
+      ...signInReasonCode !== undefined && { reasonCode: signInReasonCode },
+    }
   }
 
   /** The launcher request for a managed spawn, or undefined in personal mode. */
@@ -974,6 +1132,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       await current.reportStatus(statusReport)
       if (agentRuntimeJson !== '') lastReportedAgentRuntimeJson = agentRuntimeJson
     } catch (error) {
+      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        void triggerTerminalSessionError(error)
+      }
       options.log('[enterprise] status report failed: ' + (error instanceof Error ? error.message : String(error)))
     }
   }
@@ -1117,6 +1278,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         try {
           await fetchOneBundle(sha)
         } catch (error) {
+          if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+            void triggerTerminalSessionError(error)
+            break
+          }
           options.log('[enterprise] failed to fetch skill bundle ' + sha.slice(0, 12) + ': ' + (error instanceof Error ? error.message : String(error)))
         }
       }
@@ -1326,6 +1491,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       for (let index = 0; index < events.length; index += 100) await current.sendAudit(events.slice(index, index + 100))
       rmSync(sending, { force: true })
     } catch (error) {
+      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        void triggerTerminalSessionError(error)
+      }
       options.log('[enterprise] denial upload failed: ' + (error instanceof Error ? error.message : String(error)))
       try {
         const prevLines = readTailUtf8(sending).split('\n').filter(Boolean)
@@ -1387,41 +1555,23 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   /** Server mode: look for a newer document now and then. */
   function startPolling(onRetired: (readiness: Readiness) => void): void {
     if (source.kind !== 'server' || !active() || pollTimer !== undefined) return
-    const { enrollment } = source
+    onRetiredCallback = onRetired
+    retired = false
+    retiringPromise = undefined
     let activeTick: Promise<SyncOutcome> | undefined
     let queuedForcedTick: Promise<SyncOutcome> | undefined
     let activeTickForced = false
-    let retired = false
-    let retiringPromise: Promise<void> | undefined
     let reportingActivity = false
 
-    const retireOnce = async (run: () => Promise<void>): Promise<void> => {
-      if (stopped) return
-      if (retiringPromise !== undefined) {
-        await retiringPromise
-        return
-      }
-      if (retired) return
-      retiringPromise = (async () => {
-        retired = true
-        await run()
-      })()
-      await retiringPromise
-    }
-
-    const handleTerminalSessionError = (error: SessionError): Promise<void> => retireOnce(async () => {
-      if (error.kind === 'device-revoked') {
-        await wipe('the server revoked this device', { reason: error.message, kind: 'retired' })
-        onRetired({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason: error.message })
-      } else {
-        writeRetiredNotice(error.message, 'sign-in-required')
-        onRetired({ kind: 'sign-in', organization: organizationName() ?? enrollment.organization.name, server: enrollment.server, personalAllowed: isPersonalAllowed(), reason: error.message, reasonKind: 'sign-in-required' })
-      }
-    })
+    const handleTerminalSessionError = (error: SessionError): Promise<void> => triggerTerminalSessionError(error)
 
     const runTick = async (forceReconcile = false): Promise<SyncOutcome> => {
       const current = serverSession()
-      if (stopped || current === undefined || !current.isSignedIn() || retired) return 'unavailable'
+      if (stopped || retired || current === undefined) return 'unavailable'
+      if (!current.isSignedIn()) {
+        await triggerMissingSession()
+        return 'unavailable'
+      }
       if (forceReconcile) {
         beforeLaunchPluginSnapshot = undefined
         resetPluginRetryBudget()
@@ -1432,16 +1582,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         backOnline()
         lastCheckedAt = Date.now()
         if (state.wipe === true) {
+          const callback = onRetiredCallback
           await retireOnce(async () => {
             const reason = zh('你的账号或这台设备已被管理员停用，请联系 IT。', 'Your account or this device has been disabled by your administrator. Please contact IT.')
             await wipe('the server retired this device', { reason, kind: 'retired' })
-            onRetired({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason })
+            callback?.({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason })
           })
           return 'applied'
         }
         const outcome = accept(state, 'server')
         if (!tlsCaSynced || outcome === 'accepted') {
-          await syncEnterpriseTlsCa(enrollment.server, enrollment.keys)
+          await syncEnterpriseTlsCa(source.kind === 'server' ? source.enrollment.server : '', source.kind === 'server' ? source.enrollment.keys : [])
         }
         if (outcome === 'ignored') return 'unchanged'
         await ensureSkillBundles(state)
@@ -1462,7 +1613,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         return await repairLocalDrift(state, false)
       } catch (error) {
         if (stopped || retired) return 'unavailable'
-        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
           await handleTerminalSessionError(error)
         } else {
           wentOffline(error)
@@ -1511,7 +1662,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       void (async () => {
         if (stopped || retired || screenLocked || suspended || reportingActivity) return
         const current = serverSession()
-        if (current === undefined || !current.isSignedIn()) return
+        if (current === undefined) return
+        if (!current.isSignedIn()) {
+          await triggerMissingSession()
+          return
+        }
         const now = Date.now()
         if (now - lastActivityReportedAt < activityInterval) return
         reportingActivity = true
@@ -1549,7 +1704,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     while (!stopped) {
       const current = serverSession()
       const revision = readCache()?.state.revision
-      if (current === undefined || !current.isSignedIn() || revision === undefined) {
+      if (current !== undefined && !current.isSignedIn()) {
+        await triggerMissingSession()
+        return
+      }
+      if (current === undefined || revision === undefined) {
         await new Promise(resolve => setTimeout(resolve, options.offlineRetryBaseMs ?? 30_000).unref())
         continue
       }
@@ -1608,7 +1767,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         if (stopped || (error instanceof SessionError && error.kind === 'cancelled')) return
         failures += 1
         fastReturns = 0
-        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
           await onTerminalError(error)
           return
         }
@@ -1657,6 +1816,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         if (outcome === 'ignored') return 'unchanged'
         return await applyLive(refreshed.state)
       }
+      return 'unavailable'
+    }
+    if (source.kind === 'server' && active() && serverSession()?.isSignedIn() !== true) {
+      await triggerMissingSession()
       return 'unavailable'
     }
     if (pollTick === undefined) {
@@ -1803,16 +1966,18 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         installed: true,
       }))
     }
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能查看公司 Skill', 'Sign in to your organisation to see company skills'))
-    return current.listSkills()
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看公司 Skill', 'Sign in to your organisation to see company skills'),
+      current => current.listSkills(),
+    )
   }
 
   /** Install or remove one optional skill, then apply the new document right away. */
   async function setCompanySkill(id: string, installed: boolean): Promise<CompanySkillUpdate> {
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能安装公司 Skill', 'Sign in to your organisation to install company skills'))
-    const skills = await current.setSkill(id, installed)
+    const skills = await runAuthenticatedSessionCall(
+      zh('登录企业账号后才能安装公司 Skill', 'Sign in to your organisation to install company skills'),
+      current => current.setSkill(id, installed),
+    )
     const outcome = await checkNow()
     // The server write succeeds before the local sync. The settings UI must not
     // call that "ready": only a clean application of the revision carrying the
@@ -1840,16 +2005,18 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         installed: true,
       }))
     }
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能查看公司 MCP', 'Sign in to your organisation to see company MCP servers'))
-    return current.listMcps()
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看公司 MCP', 'Sign in to your organisation to see company MCP servers'),
+      current => current.listMcps(),
+    )
   }
 
   /** Enable or disable one optional MCP server, then apply the new document right away. */
   async function setCompanyMcp(id: string, installed: boolean): Promise<CompanyMcpUpdate> {
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能安装公司 MCP', 'Sign in to your organisation to install company MCP servers'))
-    const mcps = await current.setMcp(id, installed)
+    const mcps = await runAuthenticatedSessionCall(
+      zh('登录企业账号后才能安装公司 MCP', 'Sign in to your organisation to install company MCP servers'),
+      current => current.setMcp(id, installed),
+    )
     const outcome = await checkNow()
     // As with skills, the server write is not enough: the signed revision must
     // reach the managed profile before a new conversation can use the server.
@@ -1918,9 +2085,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (currentSource.kind === 'file' && active()) {
       return fallbackPluginItems(readCache()?.state ?? currentSource.state)
     }
+    const notSignedInMsg = zh('登录企业账号后才能查看公司插件', 'Sign in to your organisation to see company plugins')
     const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) {
-      throw new Error(zh('登录企业账号后才能查看公司插件', 'Sign in to your organisation to see company plugins'))
+    if (!active() || current === undefined) throw new Error(notSignedInMsg)
+    if (!current.isSignedIn()) {
+      void triggerMissingSession()
+      throw new Error(notSignedInMsg)
     }
     try {
       const remote = await current.listPlugins()
@@ -1931,6 +2101,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         : []
     } catch (error) {
       if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        void triggerTerminalSessionError(error)
         throw error
       }
       const cached = readCache()
@@ -2312,11 +2483,20 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    * written. `confirm` is asked between finding the server and opening the
    * browser, with the organisation's name. The caller restarts on success.
    */
-  async function joinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck, organizationId?: string) => Promise<boolean>): Promise<JoinResult> {
+  async function joinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck, organizationId?: string) => Promise<boolean>, signal?: AbortSignal): Promise<JoinResult> {
+    if (isAborted(signal)) {
+      return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
+    }
     const target = await prepareJoinTarget(input)
+    if (isAborted(signal)) {
+      return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
+    }
     if (!target.ok) return { ok: false, error: target.error }
     const { organization, server, fingerprint, check, trialCa, checkCodeMismatch } = target
     if (!await confirm(organization.name, server, check, organization.id)) return { ok: false, cancelled: true }
+    if (isAborted(signal)) {
+      return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
+    }
     let secrets: SecretCodec
     try {
       secrets = await options.secrets()
@@ -2347,9 +2527,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       let wroteEnrollment = false
       let removedPersonalChoice = false
       try {
-        await trial.signIn()
+        await trial.signIn(signal)
         options.focusApp?.()
-        const enrollment = await trial.fetchEnrollment()
+        const enrollment = await trial.fetchEnrollment(signal)
         if (fingerprint !== undefined && keyFingerprint(enrollment.keys) !== fingerprint) {
           throw new SessionError('invalid-response', checkCodeMismatch())
         }
@@ -2486,45 +2666,75 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   /** The usage limits applying to this person (server mode, signed in). */
   async function companyQuotas(): Promise<QuotaListResponse> {
     const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) return { timeZone: 'UTC', quotas: [] }
-    return current.listQuotas()
+    if (!active() || current === undefined) return { timeZone: 'UTC', quotas: [] }
+    if (!current.isSignedIn()) {
+      void triggerMissingSession()
+      return { timeZone: 'UTC', quotas: [] }
+    }
+    try {
+      return await current.listQuotas()
+    } catch (error) {
+      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        void triggerTerminalSessionError(error)
+      }
+      throw error
+    }
   }
 
   /** Account overview: effective profiles, active devices, password status. */
   async function companyAccount(): Promise<ClientAccountOverview> {
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能查看账号与设备信息', 'Sign in to your organisation to view account and device information'))
-    return current.getAccount()
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看账号与设备信息', 'Sign in to your organisation to view account and device information'),
+      current => current.getAccount(),
+    )
   }
 
   /** Self-revoke one of the current user's other devices. */
   async function revokeOwnDevice(id: string): Promise<ClientAccountOverview> {
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能管理设备', 'Sign in to your organisation to manage devices'))
-    await current.revokeDevice(id)
-    return current.getAccount()
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能管理设备', 'Sign in to your organisation to manage devices'),
+      async (current) => {
+        await current.revokeDevice(id)
+        return current.getAccount()
+      },
+    )
   }
 
   /** Change the current user's local password (also signs out other devices). */
   async function changeOwnPassword(currentPassword: string, newPassword: string): Promise<void> {
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能修改密码', 'Sign in to your organisation to change your password'))
-    await current.changePassword(currentPassword, newPassword)
+    await runAuthenticatedSessionCall(
+      zh('登录企业账号后才能修改密码', 'Sign in to your organisation to change your password'),
+      current => current.changePassword(currentPassword, newPassword),
+    )
   }
 
   /** List skill submissions sent by the current employee. */
   async function companySkillSubmissions(): Promise<ClientSkillSubmission[]> {
     const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) return []
-    return current.listSkillSubmissions()
+    if (!active() || current === undefined) return []
+    if (!current.isSignedIn()) {
+      void triggerMissingSession()
+      return []
+    }
+    try {
+      return await current.listSkillSubmissions()
+    } catch (error) {
+      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+        void triggerTerminalSessionError(error)
+      }
+      throw error
+    }
   }
 
   /** Submit a skill proposal to the organisation for administrator review. */
   async function submitCompanySkill(input: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<ClientSkillSubmission[]> {
-    const current = serverSession()
-    if (!active() || current?.isSignedIn() !== true) throw new Error(zh('登录企业账号后才能提交 Skill 审核', 'Sign in to your organisation to submit skills'))
-    await current.submitSkill(input)
-    return current.listSkillSubmissions()
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能提交 Skill 审核', 'Sign in to your organisation to submit skills'),
+      async (current) => {
+        await current.submitSkill(input)
+        return current.listSkillSubmissions()
+      },
+    )
   }
 
   function needsStartupSecrets(): boolean {

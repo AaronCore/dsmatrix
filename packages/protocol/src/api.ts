@@ -356,17 +356,29 @@ export function createDeviceProof(privateKey: KeyObject, method: string, path: s
   return resolvedNonce === '' ? timestamp + '.' + signature : timestamp + '.' + resolvedNonce + '.' + signature
 }
 
-export function checkDeviceProof(publicKey: KeyObject, proof: string, method: string, path: string, now = Date.now(), body = ''): boolean {
+export type DeviceProofCheckResult =
+  | { ok: true }
+  | { ok: false; reason: 'malformed' | 'clock_skew' | 'invalid_signature' }
+
+export function verifyDeviceProof(publicKey: KeyObject, proof: string, method: string, path: string, now = Date.now(), body = ''): DeviceProofCheckResult {
   const withNonce = /^(\d{10,16})\.([A-Za-z0-9_-]{8,64})\.([A-Za-z0-9+/]+={0,2})$/.exec(proof)
   const legacy = withNonce === null ? /^(\d{10,16})\.([A-Za-z0-9+/]+={0,2})$/.exec(proof) : null
-  if (withNonce === null && legacy === null) return false
+  if (withNonce === null && legacy === null) return { ok: false, reason: 'malformed' }
   const timestamp = withNonce !== null ? (withNonce[1] ?? '') : (legacy?.[1] ?? '')
   const nonce = withNonce !== null ? (withNonce[2] ?? '') : ''
   const signature = withNonce !== null ? (withNonce[3] ?? '') : (legacy?.[2] ?? '')
-  if (Math.abs(now - Number(timestamp)) > DEVICE_PROOF_WINDOW_MS) return false
+  let verified = false
   try {
-    return verify(null, proofMessage(method, path, timestamp, body, nonce), publicKey, Buffer.from(signature, 'base64'))
+    verified = verify(null, proofMessage(method, path, timestamp, body, nonce), publicKey, Buffer.from(signature, 'base64'))
   } catch {
-    return false
+    return { ok: false, reason: 'invalid_signature' }
   }
+  if (!verified) return { ok: false, reason: 'invalid_signature' }
+  // Only expose clock skew after verifying the device signature so unauthenticated probes cannot leak server time drift.
+  if (Math.abs(now - Number(timestamp)) > DEVICE_PROOF_WINDOW_MS) return { ok: false, reason: 'clock_skew' }
+  return { ok: true }
+}
+
+export function checkDeviceProof(publicKey: KeyObject, proof: string, method: string, path: string, now = Date.now(), body = ''): boolean {
+  return verifyDeviceProof(publicKey, proof, method, path, now, body).ok
 }

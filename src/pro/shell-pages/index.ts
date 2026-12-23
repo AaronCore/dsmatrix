@@ -17,6 +17,7 @@ export interface ShellEnterpriseLoginPayload extends ShellPageOptions {
   readonly serverUrl?: string
   readonly orgName?: string
   readonly authKind?: string
+  readonly reasonCode?: string
   readonly error?: string
   readonly personalAllowed?: boolean
   readonly lockedServer?: boolean
@@ -105,6 +106,7 @@ function shellModalBaseCss(): string {
     * { box-sizing: border-box; font-family: var(--dsw-font-family); }
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
     main { height: 100vh; display: flex; flex-direction: column; overflow-y: auto; }
+    [hidden] { display: none !important; }
     .header { flex-shrink: 0; padding: 22px 24px 16px; }
     h1 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
     .subtitle { margin: 4px 0 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
@@ -305,18 +307,30 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
 export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): string {
   const zh = opts.chinese
   const lockedServer = opts.lockedServer === true && typeof opts.serverUrl === 'string' && opts.serverUrl !== ''
+  const isClockSkew = lockedServer && opts.reasonCode === 'clock_skew'
   const showPersonal = opts.personalAllowed !== false
   const title = opts.orgName || (zh ? '连接企业工作区' : 'Connect to organisation')
+  const primaryLabel = isClockSkew
+    ? (zh ? '重试连接' : 'Retry connection')
+    : lockedServer
+      ? (zh ? '在浏览器中登录' : 'Sign in in browser')
+      : (zh ? '连接并登录' : 'Connect and sign in')
+  const waitingText = isClockSkew
+    ? (zh ? '正在重新连接企业服务器…' : 'Reconnecting to organisation server…')
+    : (zh ? '已打开系统浏览器，请在浏览器中完成组织账号登录…' : 'System browser opened. Complete sign-in in your browser…')
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${shellModalBaseCss()}
     .body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 24px; display: flex; flex-direction: column; gap: 10px; }
     .server-box { font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border-radius: var(--dsw-radius-md); padding: 9px 12px; word-break: break-all; }
+    .waiting { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border: .5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); padding: 8px 12px; overflow-wrap: anywhere; }
   </style></head><body>
     <main>
       <header class="header">
         <h1>${escapeHtml(title)}</h1>
         <p class="subtitle">${lockedServer
-          ? (zh ? '需要使用组织账号在浏览器中完成登录，以同步企业配置与工作区权限' : 'Sign in with your organisation account in the browser to sync configuration and workspace access.')
+          ? (isClockSkew
+            ? (zh ? '校准本机系统时间后，点击重试连接即可恢复同步' : 'After adjusting your system clock, click retry to resume syncing.')
+            : (zh ? '需要使用组织账号在浏览器中完成登录，以同步企业配置与工作区权限' : 'Sign in with your organisation account in the browser to sync configuration and workspace access.'))
           : (zh ? '输入企业服务端地址或企业加入链接（dsmatrix://join?...）' : 'Enter your organisation server URL or join link (dsmatrix://join?...)')}</p>
       </header>
       <div class="body">
@@ -324,34 +338,50 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
         ${lockedServer
           ? `<div class="server-box">${escapeHtml(opts.serverUrl ?? '')}</div>`
           : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" aria-label="${zh ? '加入地址' : 'Join address'}" />`}
+        <div id="waiting-note" class="waiting" role="status" aria-live="polite" hidden>${escapeHtml(waitingText)}</div>
       </div>
       <footer class="footer">
         <div class="actions">
           ${showPersonal ? `<button type="button" id="personal-btn">${zh ? '切换个人模式' : 'Switch to personal'}</button>` : ''}
-          <button type="button" class="primary" id="connect-btn">${lockedServer ? (zh ? '在浏览器中登录' : 'Sign in in browser') : (zh ? '连接并登录' : 'Connect and sign in')}</button>
+          <button type="button" id="cancel-btn" hidden>${zh ? '取消等待' : 'Cancel'}</button>
+          <button type="button" class="primary" id="connect-btn">${primaryLabel}</button>
         </div>
       </footer>
     </main>
     <script>
       const input = document.getElementById('server-url');
       const connectBtn = document.getElementById('connect-btn');
+      const cancelBtn = document.getElementById('cancel-btn');
       const personalBtn = document.getElementById('personal-btn');
+      const waitingNote = document.getElementById('waiting-note');
       let connecting = false;
+      const setWaiting = (active) => {
+        connecting = active;
+        connectBtn.disabled = active;
+        if (input) input.disabled = active;
+        if (personalBtn) personalBtn.disabled = active;
+        if (waitingNote) waitingNote.hidden = !active;
+        if (cancelBtn) {
+          cancelBtn.hidden = !active
+          cancelBtn.disabled = false
+        }
+      };
       const connect = () => {
         if (connecting || connectBtn.disabled) return;
-        connecting = true;
-        connectBtn.disabled = true;
-        if (input) input.disabled = true;
-        if (personalBtn) personalBtn.disabled = true;
+        setWaiting(true);
         const val = input ? input.value.trim() : ${JSON.stringify(opts.serverUrl ?? '')};
         window.dsmatrixShell.invoke('pro-shell:enterprise-connect', val).finally(() => {
-          connecting = false;
-          connectBtn.disabled = false;
-          if (input) input.disabled = false;
-          if (personalBtn) personalBtn.disabled = false;
+          setWaiting(false);
         });
       };
       connectBtn.addEventListener('click', connect);
+      if (cancelBtn) {
+        cancelBtn.addEventListener('click', () => {
+          if (!connecting) return;
+          cancelBtn.disabled = true;
+          window.dsmatrixShell.invoke('pro-shell:enterprise-cancel');
+        });
+      }
       if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); connect(); } });
       if (personalBtn) personalBtn.addEventListener('click', () => { if (!connecting) window.dsmatrixShell.invoke('pro-shell:enterprise-switch-personal'); });
     </script>

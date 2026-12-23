@@ -654,7 +654,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     setSyncBusy(true)
     setFeedback(null)
     try {
-      if (authError !== null && onRefreshEnterprise !== undefined) {
+      if (hasAuthError && onRefreshEnterprise !== undefined) {
         const entRes = await onRefreshEnterprise().catch((err: unknown) => ({
           ok: false as const,
           error: err instanceof Error ? err.message : String(err),
@@ -830,22 +830,19 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     )
   }
 
-  if (spaces.length === 0) {
-    return (
-      <div className="dsh_wb_empty">
-        <p>{t('wb.kb.emptySpaces')}</p>
-        <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
-          {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
-        </button>
-      </div>
-    )
-  }
-
-  return (
-    <div className="dsh_wb_kb_wrap">
-      {authError !== null && (
-        <div className="dsh_wb_notice is-err" role="alert">
-          {t('wb.kb.authError')}
+  const statusNotices = (
+    <>
+      {hasAuthError && (
+        <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
+          <span>{t('wb.kb.authError')}</span>
+          <button
+            type="button"
+            className="dsh_wb_btn"
+            disabled={syncing || syncBusy}
+            onClick={() => { void handleSync() }}
+          >
+            {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
+          </button>
         </div>
       )}
       {feedback !== null && (
@@ -853,6 +850,26 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
           {feedback.text}
         </div>
       )}
+    </>
+  )
+
+  if (spaces.length === 0) {
+    return (
+      <div className="dsh_wb_kb_wrap">
+        {statusNotices}
+        <div className="dsh_wb_empty">
+          <p>{t('wb.kb.emptySpaces')}</p>
+          <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
+            {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="dsh_wb_kb_wrap">
+      {statusNotices}
 
       <div className="dsh_wb_kb_browser">
         <aside className="dsh_wb_kb_sidebar">

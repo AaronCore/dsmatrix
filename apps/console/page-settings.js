@@ -1,5 +1,5 @@
 import { lang, t, tf } from './i18n.js'
-import { api } from './api.js'
+import { api, apiDownload, guardDownload } from './api.js'
 import { badge, busy, button, callout, confirmAction, copyButton, h, icon, openDialog, pageHead, panel, select, setFieldError, settingRow, switchControl, tabs, toast } from './ui.js'
 
 const PLATFORMS = {
@@ -175,8 +175,28 @@ export async function renderDistribution(ctx) {
       title: t('配置文件 enrollment.json'),
       description: t('按设备归属选择个人模式权限，下载后部署至系统目录'),
       actions: [
-        joining.hasCustomCa === true && h('a', { class: 'btn small', href: '/admin/api/tls-ca.pem', download: 'ca.pem' }, icon('download'), t('下载 ca.pem')),
-        h('a', { class: 'btn primary small', href: '/admin/api/enrollment' + (personal ? '?personal=1' : ''), download: 'enrollment.json' }, icon('download'), t('下载 enrollment.json')),
+        joining.hasCustomCa === true && h('a', {
+          class: 'btn small',
+          href: '/admin/api/tls-ca.pem',
+          download: 'ca.pem',
+          onclick: (event) => {
+            event.preventDefault()
+            void guardDownload(event.currentTarget, () => apiDownload('/admin/api/tls-ca.pem', 'ca.pem')).catch((error) => {
+              if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+            })
+          },
+        }, icon('download'), t('下载 ca.pem')),
+        h('a', {
+          class: 'btn primary small',
+          href: '/admin/api/enrollment' + (personal ? '?personal=1' : ''),
+          download: 'enrollment.json',
+          onclick: (event) => {
+            event.preventDefault()
+            void guardDownload(event.currentTarget, () => apiDownload('/admin/api/enrollment' + (personal ? '?personal=1' : ''), 'enrollment.json')).catch((error) => {
+              if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+            })
+          },
+        }, icon('download'), t('下载 enrollment.json')),
       ].filter(Boolean),
       body: [
         h('div', { class: 'filters' },

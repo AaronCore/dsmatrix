@@ -3928,5 +3928,10 @@ export const EN = {
   '本次同步将停用最后一位管理员。请先指定接任管理员，或由服务端运维人员恢复管理权限。': 'This sync would disable the last active administrator. Assign a replacement administrator first, or ask server operations to restore access.',
   '正在加载': 'Loading',
   '知识空间 / 目录': 'Space / folder',
+  '已在其他标签页退出登录，请重新登录': 'Signed out in another tab. Please sign in again.',
+  '已在其他标签页修改密码，请使用新密码重新登录': 'Password was changed in another tab. Please sign in again with your new password.',
+  '密码已重置，请重新登录': 'Password was reset. Please sign in again.',
+  '导出失败': 'Export failed',
+  '下载失败': 'Download failed',
   '达到设定静默时长后自动失效会话，后台轮询不会续期': 'Expires sessions after the configured idle period; background polling does not renew them',
 }

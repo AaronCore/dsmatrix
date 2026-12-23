@@ -1,6 +1,6 @@
 // Enterprise knowledge base management console: spaces, documents, safe preview, permissions, settings, and submissions.
 import { t, tf } from './i18n.js'
-import { api, apiBinary, handleUnauthorized, mapApiError } from './api.js'
+import { api, apiBinary, guardDownload, handleUnauthorized, mapApiError, verifiedDownload } from './api.js'
 import { bytes, full, meter } from './format.js'
 import { renderMarkdown } from './markdown.js'
 import { orgTreePicker, openFloatingMenu } from './org-tree.js'
@@ -359,7 +359,17 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
       }
       const actions = [button(t('关闭'), { onclick: closeDrawer })]
       if (downloadUrl) {
-        actions.unshift(h('a', { class: 'btn primary', href: downloadUrl, download: fileNameOf(relPath) }, icon('download'), t('下载')))
+        actions.unshift(h('a', {
+          class: 'btn primary',
+          href: downloadUrl,
+          download: fileNameOf(relPath),
+          onclick: (event) => {
+            event.preventDefault()
+            void guardDownload(event.currentTarget, () => verifiedDownload(downloadUrl, fileNameOf(relPath))).catch((error) => {
+              if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+            })
+          },
+        }, icon('download'), t('下载')))
       }
       void (async () => {
         if (ext === '.pdf') {
@@ -1234,10 +1244,9 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           label: t('下载'),
           iconName: 'download',
           onclick: () => {
-            const link = h('a', { href: downloadUrl, download: fileNameOf(doc.relPath), class: 'visually-hidden' })
-            document.body.append(link)
-            link.click()
-            link.remove()
+            void guardDownload(anchor, () => verifiedDownload(downloadUrl, fileNameOf(doc.relPath))).catch((error) => {
+              if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+            })
           },
         },
         {

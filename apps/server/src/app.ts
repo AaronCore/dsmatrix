@@ -10,8 +10,8 @@ import { extname, join, normalize, sep } from 'node:path'
 import { createHash, createPublicKey, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
-  API, checkDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
-  signClientUpdateFeed, signDocument, TLS_CA_SCHEMA,
+  API, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
   validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
 import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
@@ -310,6 +310,14 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (person.role !== 'member') return true
       if (person.can_create_kb_space) return true
       return (await knowledgeStore.managedSpaceIds(person)).size > 0
+    },
+    onRefreshReused: async ({ deviceId }) => {
+      if (deviceId !== null && deviceId !== '') {
+        await composer.revokeDeviceKey(deviceId)
+        await knowledgeStore.revokeDeviceToken(deviceId)
+        await market.revokeSkillDeviceToken(deviceId)
+      }
+      revisionNotifier.notify('refresh_reused')
     },
   })
   const initialTenant = await store.tenant()
@@ -629,7 +637,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   async function signedIn(ctx: Context): Promise<{ person: User; sessionId: string; deviceId: string | null; lastActiveAt: number | null }> {
     const found = await auth.authenticate(bearer(ctx.req))
     if (found.status === 'invalid') {
-      if (found.code === 'device_revoked') throw new HttpError(403, 'device_revoked')
+      if (found.code === 'device_revoked' || found.code === 'user_disabled') throw new HttpError(403, found.code)
       throw new HttpError(401, found.code)
     }
     if (found.person.status !== 'active') throw new HttpError(403, 'user_disabled')
@@ -685,11 +693,17 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (row === undefined || row.user_id !== person.id) throw new HttpError(401, 'unknown_device')
     if (row.status === 'evicted') throw new HttpError(401, 'device_evicted', 'This device was signed out because the account signed in on another device.')
     if (row.status !== 'active') throw new HttpError(403, 'device_revoked')
-    if (sessionDeviceId !== null && sessionDeviceId !== deviceId) throw new HttpError(401, 'unauthorized')
+    if (sessionDeviceId !== null && sessionDeviceId !== deviceId) throw new HttpError(401, 'session_device_mismatch')
     const key = getDevicePublicKey(deviceId, row.public_key)
     const proof = String(ctx.req.headers[DEVICE_PROOF_HEADER] ?? '')
     const now = Date.now()
-    if (!checkDeviceProof(key, proof, ctx.method, ctx.url.pathname, now, raw)) throw new HttpError(401, 'invalid_device_proof')
+    const verified = verifyDeviceProof(key, proof, ctx.method, ctx.url.pathname, now, raw)
+    if (!verified.ok) {
+      if (verified.reason === 'clock_skew') {
+        throw new HttpError(401, 'clock_skew', 'Device clock differs from server time by more than 5 minutes.', { serverTime: now })
+      }
+      throw new HttpError(401, 'invalid_device_proof')
+    }
     const proofHash = createHash('sha256').update(proof).digest('base64url')
     pruneUsedProofs(now)
     if ((usedProofs.get(proofHash) ?? 0) > now) throw new HttpError(401, 'replayed_device_proof')
@@ -2150,10 +2164,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (!strength.ok) throw new HttpError(400, 'password_too_weak', 'Password must be 8–128 characters and include both letters and numbers.')
     const mustChange = body.mustChangePassword !== false
     await store.setUserPassword(id, await hashPassword(strength.value), mustChange)
-    await auth.revokeUserSessions(id)
+    await auth.revokeUserSessions(id, 'password_reset')
     await composer.revokeGatewayKey(id)
     await knowledgeStore.revokeUserTokens(id)
     await market.revokeUserSkillTokens(id)
+    revisionNotifier.notify('password_reset')
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'user.password_reset', target: id, detail: { mustChangePassword: mustChange } })
     sendJson(ctx.res, 200, (await store.user(id)) ?? person)
   })
@@ -2237,9 +2252,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const person = mutatesAdminAccess ? await mutateIdentity(applyUserPatch) : await applyUserPatch()
     if (emailChanged) {
-      await auth.revokeUserSessions(person.id)
+      await auth.revokeUserSessions(person.id, 'email_changed')
       await knowledgeStore.revokeUserTokens(person.id)
       await market.revokeUserSkillTokens(person.id)
+      revisionNotifier.notify('email_changed')
     }
     if (patch.departmentId !== undefined && patch.departmentId !== before.department_id) {
       await knowledgeStore.pruneUnauthorizedSubscriptions(undefined, { userId: person.id })
@@ -2263,12 +2279,13 @@ export async function createApp(options: AppOptions): Promise<App> {
    * told to remove the organisation's configuration.
    */
   async function offboard(userId: string): Promise<void> {
-    await auth.revokeUserSessions(userId)
+    await auth.revokeUserSessions(userId, 'user_disabled')
     await composer.revokeGatewayKey(userId)
     await knowledgeStore.revokeUserTokens(userId)
     await market.revokeUserSkillTokens(userId)
     await db.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
     await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'", [store.tenantId, userId])
+    revisionNotifier.notify('user_disabled')
   }
 
   /** CSV columns: name,email,department[,role][,employee_id][,attr:<key>] — department as a path like Finance/Payables. */

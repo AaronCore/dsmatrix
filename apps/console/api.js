@@ -133,6 +133,68 @@ export async function apiBinary(method, path, body, contentType = 'application/g
   return data
 }
 
+function parseContentDispositionFilename(header) {
+  if (typeof header !== 'string' || header === '') return ''
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\s]+)/i.exec(header)
+  if (utf8Match?.[1]) {
+    try { return decodeURIComponent(utf8Match[1]) } catch { /* fallback below */ }
+  }
+  const plainMatch = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(header)
+  return (plainMatch?.[1] ?? plainMatch?.[2] ?? '').trim()
+}
+
+function triggerAnchorDownload(href, filename) {
+  const link = document.createElement('a')
+  link.href = href
+  if (filename) link.download = filename
+  link.className = 'visually-hidden'
+  document.body.append(link)
+  link.click()
+  link.remove()
+}
+
+/** Fetch small/medium exports through 401 handling before triggering a Blob download. */
+export async function apiDownload(path, fallbackFilename = '') {
+  const response = await fetch(path, { credentials: 'same-origin' })
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    if (response.status === 401) handleUnauthorized(path, data?.error)
+    throw mapApiError(data, response.status)
+  }
+  const filename = parseContentDispositionFilename(response.headers.get('content-disposition')) || fallbackFilename
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  triggerAnchorDownload(url, filename)
+  setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
+}
+
+const activeDownloadTriggers = new WeakSet()
+
+/** Prevent duplicate concurrent downloads triggered by repeated clicks on an anchor or menu action. */
+export async function guardDownload(triggerEl, task) {
+  if (triggerEl && activeDownloadTriggers.has(triggerEl)) return
+  if (triggerEl) {
+    activeDownloadTriggers.add(triggerEl)
+    triggerEl.setAttribute?.('aria-busy', 'true')
+    if (triggerEl.dataset) triggerEl.dataset.downloading = '1'
+  }
+  try {
+    return await task()
+  } finally {
+    if (triggerEl) {
+      activeDownloadTriggers.delete(triggerEl)
+      triggerEl.removeAttribute?.('aria-busy')
+      if (triggerEl.dataset) delete triggerEl.dataset.downloading
+    }
+  }
+}
+
+/** Verify the console session before starting a native streaming download for large files. */
+export async function verifiedDownload(path, filename = '') {
+  await api('GET', '/admin/api/me')
+  triggerAnchorDownload(path, filename)
+}
+
 const KNOWN_ERRORS = {
   invalid_token: t('初始令牌不正确，请核对服务端环境变量 DSMATRIX_BOOTSTRAP_TOKEN'),
   skill_id_taken: t('此 Skill ID 已存在，请换一个 ID 或打开已有 Skill 编辑'),

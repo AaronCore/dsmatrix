@@ -52,9 +52,22 @@ export interface Flow {
   pending_user_id: string | null
 }
 
+export type AuthFailureCode =
+  | 'unauthorized'
+  | 'user_disabled'
+  | 'session_idle_expired'
+  | 'device_evicted'
+  | 'device_revoked'
+  | 'session_expired'
+  | 'password_reset'
+  | 'password_changed'
+  | 'email_changed'
+  | 'refresh_reused'
+  | 'session_revoked'
+
 export type AuthResult =
   | { status: 'ok'; person: User; sessionId: string; deviceId: string | null; lastActiveAt: number | null }
-  | { status: 'invalid'; code: 'unauthorized' | 'session_idle_expired' | 'device_evicted' | 'device_revoked' }
+  | { status: 'invalid'; code: AuthFailureCode }
 
 export type ConsoleAuthResult =
   | { status: 'ok'; person: User; sessionId: string }
@@ -98,6 +111,8 @@ export interface AuthHooks {
   identityVerified?(provider: string, userId: string, configFingerprint: string): Promise<void>
   /** Determines whether a user (including delegated KB managers) may open the console. */
   canOpenConsole?(person: User): Promise<boolean>
+  /** Called when a rotated refresh token is replayed so device keys and tokens can be revoked immediately. */
+  onRefreshReused?(info: { userId: string; deviceId: string | null; sessionId: string }): Promise<void>
 }
 
 export function createAuth(store: Store, config: ServerConfig, initialConnectors: readonly SignInConnector[], hooks: AuthHooks = {}) {
@@ -216,13 +231,14 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   /** Verify active client session unconditionally; apply idle expiry and touch only when idle policy is enabled. */
   async function verifyAndTouchDeviceSession(deviceId: string, userId: string, now = Date.now()): Promise<'ok' | 'idle_expired' | 'no_session'> {
-    const row = await store.db.get<{ id: string; user_id: string; created_at: number; last_active_at: number | null; expires_at: number; revoked: number }>(
-      "SELECT id, user_id, created_at, last_active_at, expires_at, revoked FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND user_id = $3 AND kind = 'client' ORDER BY created_at DESC LIMIT 1",
+    const row = await store.db.get<{ id: string; user_id: string; created_at: number; last_active_at: number | null; expires_at: number; revoked: number; revoked_reason: string | null }>(
+      "SELECT id, user_id, created_at, last_active_at, expires_at, revoked, revoked_reason FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND user_id = $3 AND kind = 'client' ORDER BY created_at DESC LIMIT 1",
       [store.tenantId, deviceId, userId],
     )
     const policy = await readIdlePolicy()
     if (row !== undefined) {
-      if (Number(row.revoked) !== 0 || Number(row.expires_at) < now) return 'no_session'
+      if (Number(row.revoked) !== 0) return row.revoked_reason === 'idle_timeout' ? 'idle_expired' : 'no_session'
+      if (Number(row.expires_at) < now) return 'no_session'
       if (policy.enabled && isSessionIdleExpired(row.last_active_at, row.created_at, now, policy)) {
         await expireIdleSession(row.id, row.user_id, 'client')
         return 'idle_expired'
@@ -610,8 +626,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         const reused = await store.db.get<{ id: string; user_id: string; device_id: string | null }>(
           "SELECT id, user_id, device_id FROM sessions WHERE prev_refresh_hash = $1 AND tenant_id = $2 AND kind = 'client' AND revoked = 0", [presented, store.tenantId])
         if (reused !== undefined) {
-          await revokeSession(reused.id)
-          if (reused.device_id !== null && reused.device_id !== '') {
+          await revokeSession(reused.id, 'refresh_reused')
+          if (hooks.onRefreshReused !== undefined) {
+            await hooks.onRefreshReused({ userId: reused.user_id, deviceId: reused.device_id, sessionId: reused.id })
+          } else if (reused.device_id !== null && reused.device_id !== '') {
             await store.db.run('DELETE FROM kb_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
             await store.db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
           }
@@ -627,10 +645,14 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         if (session.revoked_reason === 'device_evicted') throw new HttpError(401, 'device_evicted', 'This device was signed out because the account signed in on another device.')
         if (session.revoked_reason === 'idle_timeout') throw new HttpError(401, 'session_idle_expired', 'Your session expired due to inactivity.')
         if (session.revoked_reason === 'device_revoked') throw new HttpError(403, 'device_revoked', 'This device was revoked.')
-        throw new HttpError(400, 'invalid_grant')
+        if (session.revoked_reason === 'password_reset') throw new HttpError(401, 'password_reset', 'Your password was reset by an administrator.')
+        if (session.revoked_reason === 'password_changed') throw new HttpError(401, 'password_changed', 'Your password was changed on another device.')
+        if (session.revoked_reason === 'email_changed') throw new HttpError(401, 'email_changed', 'Your account email was changed by an administrator.')
+        if (session.revoked_reason === 'refresh_reused') throw new HttpError(401, 'refresh_reused', 'Your session was terminated because a rotated refresh token was reused.')
+        throw new HttpError(401, 'session_revoked', 'Your session was revoked. Sign in again.')
       }
       const now = Date.now()
-      if (Number(session.expires_at) < now) throw new HttpError(400, 'invalid_grant')
+      if (Number(session.expires_at) < now) throw new HttpError(401, 'session_expired', 'Your session expired. Sign in again.')
       if (isSessionIdleExpired(session.last_active_at, session.created_at, now, await readIdlePolicy())) {
         await expireIdleSession(session.id, session.user_id, 'client')
         throw new HttpError(401, 'session_idle_expired', 'Your session expired due to inactivity.')
@@ -688,14 +710,14 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     }
   }
 
-  async function revokeOtherUserSessions(userId: string, keepSessionId: string): Promise<string[]> {
+  async function revokeOtherUserSessions(userId: string, keepSessionId: string, reason = 'password_changed'): Promise<string[]> {
     const rows = await store.db.all<{ id: string; device_id: string | null }>(
       'SELECT id, device_id FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND id <> $3 AND revoked = 0',
       [store.tenantId, userId, keepSessionId],
     )
     await store.db.run(
-      'UPDATE sessions SET revoked = 1 WHERE tenant_id = $1 AND user_id = $2 AND id <> $3 AND revoked = 0',
-      [store.tenantId, userId, keepSessionId],
+      'UPDATE sessions SET revoked = 1, revoked_reason = $4 WHERE tenant_id = $1 AND user_id = $2 AND id <> $3 AND revoked = 0',
+      [store.tenantId, userId, keepSessionId, reason],
     )
     const deviceIds = new Set<string>()
     for (const row of rows) {
@@ -705,8 +727,12 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     return [...deviceIds]
   }
 
-  async function revokeUserSessions(userId: string): Promise<void> {
-    await store.db.run('UPDATE sessions SET revoked = 1 WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
+  async function revokeUserSessions(userId: string, reason?: string): Promise<void> {
+    if (reason !== undefined) {
+      await store.db.run('UPDATE sessions SET revoked = 1, revoked_reason = $3 WHERE tenant_id = $1 AND user_id = $2 AND revoked = 0', [store.tenantId, userId, reason])
+    } else {
+      await store.db.run('UPDATE sessions SET revoked = 1 WHERE tenant_id = $1 AND user_id = $2 AND revoked = 0', [store.tenantId, userId])
+    }
     await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
   }
 
@@ -721,12 +747,17 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       'SELECT expires_at, revoked, revoked_reason, device_id, created_at, last_active_at FROM sessions WHERE id = $1', [row.session_id])
     if (session === undefined) return { status: 'invalid', code: 'unauthorized' }
     if (Number(session.revoked) !== 0) {
+      if (session.revoked_reason === 'user_disabled') return { status: 'invalid', code: 'user_disabled' }
       if (session.revoked_reason === 'idle_timeout') return { status: 'invalid', code: 'session_idle_expired' }
       if (session.revoked_reason === 'device_evicted') return { status: 'invalid', code: 'device_evicted' }
       if (session.revoked_reason === 'device_revoked') return { status: 'invalid', code: 'device_revoked' }
-      return { status: 'invalid', code: 'unauthorized' }
+      if (session.revoked_reason === 'password_reset') return { status: 'invalid', code: 'password_reset' }
+      if (session.revoked_reason === 'password_changed') return { status: 'invalid', code: 'password_changed' }
+      if (session.revoked_reason === 'email_changed') return { status: 'invalid', code: 'email_changed' }
+      if (session.revoked_reason === 'refresh_reused') return { status: 'invalid', code: 'refresh_reused' }
+      return { status: 'invalid', code: 'session_revoked' }
     }
-    if (Number(session.expires_at) < now) return { status: 'invalid', code: 'unauthorized' }
+    if (Number(session.expires_at) < now) return { status: 'invalid', code: 'session_expired' }
     if (isSessionIdleExpired(session.last_active_at, session.created_at, now, await readIdlePolicy())) {
       await expireIdleSession(row.session_id, row.user_id, 'client')
       return { status: 'invalid', code: 'session_idle_expired' }

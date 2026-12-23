@@ -23,7 +23,7 @@ import type { ServerConfig } from './config.ts'
 import { readText, type Context, type Router } from './http.ts'
 import type { LibraryMcp, Market } from './market.ts'
 import type { McpRequestRecord, Metering } from './metering.ts'
-import { authenticateDeviceKey, clientName, createIdleTimer, createSharedGatewayBudget, PERIOD_TEXT, type SharedGatewayBudget } from './proxy.ts'
+import { authenticateDeviceKeyDetailed, clientName, createIdleTimer, createSharedGatewayBudget, PERIOD_TEXT, type SharedGatewayBudget } from './proxy.ts'
 import type { Store, User } from './store.ts'
 
 export const MCP_PROXY_PREFIX = '/mcp'
@@ -352,9 +352,9 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
 
   async function authorize(ctx: Context, recordRefusal: boolean): Promise<{ person: User; deviceId: string; item: LibraryMcp } | undefined> {
     const startedAt = Date.now()
-    const from = await authenticateDeviceKey(store, ctx, auth)
-    if (from === undefined) {
-      sendJsonError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSMatrix gateway key')
+    const from = await authenticateDeviceKeyDetailed(store, ctx, auth)
+    if (!from.ok) {
+      sendJsonError(ctx.res, 401, from.code, from.message)
       return undefined
     }
     const mcpId = ctx.params['id'] ?? ''

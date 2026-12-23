@@ -1,7 +1,7 @@
 import { t, tf } from './i18n.js'
-import { ACTION_GROUPS, actionLabel, actionTone, api } from './api.js'
+import { ACTION_GROUPS, actionLabel, actionTone, api, apiDownload } from './api.js'
 import { eventTargetText } from './page-overview.js'
-import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, tableRow, timeCell } from './ui.js'
+import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, tableRow, timeCell, toast } from './ui.js'
 
 const PAGE = 100
 const MAX_AUDIT_EVENTS = 2_000
@@ -176,13 +176,20 @@ export async function render(ctx) {
       ? badge(tf('校验通过：共 {n} 条记录，链路完整', { n: res.events }), 'ok')
       : badge(tf('校验失败：第 {n} 条起哈希链异常', { n: res.brokenAt }), 'bad'))
   }) })
+  const runAuditExport = (btn, format, filename) => {
+    void busy(btn, async () => {
+      try {
+        await apiDownload(exportUrl(format), filename)
+      } catch (error) {
+        if (error?.status !== 401) toast(error?.message || t('导出失败'), 'bad')
+      }
+    })
+  }
   const exportCsvBtn = button(t('导出 CSV'), { iconName: 'download', onclick: () => {
-    const link = h('a', { href: exportUrl('csv'), download: 'audit-log.csv' })
-    link.click()
+    runAuditExport(exportCsvBtn, 'csv', 'audit-log.csv')
   } })
   const exportJsonBtn = button(t('导出 JSON（含哈希链）'), { iconName: 'download', onclick: () => {
-    const link = h('a', { href: exportUrl('json'), download: 'audit-log.json' })
-    link.click()
+    runAuditExport(exportJsonBtn, 'json', 'audit-log.json')
   } })
 
   const fromInput = h('input', { type: 'date', 'aria-label': t('开始日期'), onchange: (e) => { filters.from = e.target.value; void load() } })

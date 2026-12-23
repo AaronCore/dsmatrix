@@ -206,7 +206,8 @@ export function createProExtension(): ProExtensionHooks {
   let shellWindowReload: (() => void) | undefined
   let shellWindowSettle: ((value: string | null) => void) | undefined
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
-  let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string; personalAllowed?: boolean; lockedServer?: boolean } = {}
+  let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string; reasonCode?: string; personalAllowed?: boolean; lockedServer?: boolean } = {}
+  let shellEnterpriseAbort: AbortController | undefined
   const managedSessions = new Set<Electron.Session>()
   const pendingJoinConfirmations = new Map<string, {
     input: string
@@ -1311,6 +1312,7 @@ export function createProExtension(): ProExtensionHooks {
         dark,
         serverUrl: activeShellEnterprise.serverUrl,
         orgName: activeShellEnterprise.orgName,
+        reasonCode: activeShellEnterprise.reasonCode,
         error: activeShellEnterprise.error,
         personalAllowed: activeShellEnterprise.personalAllowed,
         lockedServer: activeShellEnterprise.lockedServer,
@@ -1556,7 +1558,7 @@ export function createProExtension(): ProExtensionHooks {
         return { width: 520, height: hasDetail ? 460 : 340 }
       }
       const hasEnterpriseError = Boolean(activeShellEnterprise.error?.trim())
-      return { width: 480, height: hasEnterpriseError ? 340 : 270 }
+      return { width: 480, height: hasEnterpriseError ? 360 : 290 }
     }
     const loadCurrentRoute = (win: BrowserWindow): void => {
       if (win.isDestroyed()) return
@@ -1653,6 +1655,7 @@ export function createProExtension(): ProExtensionHooks {
         PRO_IPC.shellOnboardingJoin,
         PRO_IPC.shellErrorAction,
         PRO_IPC.shellEnterpriseConnect,
+        PRO_IPC.shellEnterpriseCancel,
         PRO_IPC.shellEnterpriseSwitchPersonal,
         PRO_IPC.shellUpdateInstall,
         PRO_IPC.shellUpdateLater,
@@ -1729,16 +1732,24 @@ export function createProExtension(): ProExtensionHooks {
         }
         return false
       })
+      ipcMain.handle(PRO_IPC.shellEnterpriseCancel, (event: IpcMainInvokeEvent) => {
+        assertModalSender(event)
+        shellEnterpriseAbort?.abort()
+        return { ok: true }
+      })
       ipcMain.handle(PRO_IPC.shellEnterpriseConnect, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
         assertModalSender(event)
         if (shellEnterpriseConnecting) {
           return { ok: false }
         }
         shellEnterpriseConnecting = true
+        const ac = new AbortController()
+        shellEnterpriseAbort = ac
         try {
           const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
           if (enterprise.active() && (trimmed === '' || trimmed === activeShellEnterprise.serverUrl)) {
-            const nextReadiness = await enterprise.prepare(true)
+            const retryOnly = activeShellEnterprise.reasonCode === 'clock_skew'
+            const nextReadiness = await enterprise.prepare(true, ac.signal, retryOnly ? { retryOnly: true } : undefined)
             if (nextReadiness.kind === 'ready') {
               settle('enterprise')
               if (!win.isDestroyed()) win.close()
@@ -1747,19 +1758,23 @@ export function createProExtension(): ProExtensionHooks {
               }
               return { ok: true }
             }
+            if (win.isDestroyed() || ac.signal.aborted || (nextReadiness.kind === 'sign-in' && nextReadiness.reasonCode === 'cancelled')) {
+              return { ok: false, cancelled: true }
+            }
             const errMsg = nextReadiness.kind === 'sign-in' || nextReadiness.kind === 'blocked'
               ? (nextReadiness.reason ?? (isChineseLocale() ? '企业认证未完成' : 'Organisation sign-in did not finish'))
               : undefined
-            activeShellEnterprise = { ...activeShellEnterprise, error: errMsg }
+            const nextReasonCode = nextReadiness.kind === 'sign-in' ? nextReadiness.reasonCode : undefined
+            activeShellEnterprise = { ...activeShellEnterprise, error: errMsg, reasonCode: nextReasonCode }
             loadCurrentRoute(win)
             return { ok: false, error: errMsg }
           }
           if (!trimmed) {
-            activeShellEnterprise = { ...activeShellEnterprise, error: isChineseLocale() ? '请输入企业服务地址或加入链接' : 'Enter an organisation server URL or join link' }
+            activeShellEnterprise = { ...activeShellEnterprise, error: isChineseLocale() ? '请输入企业服务地址或加入链接' : 'Enter an organisation server URL or join link', reasonCode: undefined }
             loadCurrentRoute(win)
             return { ok: false }
           }
-          const joined = await handleJoinOrganisation(trimmed, { parentWindow: win })
+          const joined = await handleJoinOrganisation(trimmed, { parentWindow: win, signal: ac.signal })
           if (joined.saved) {
             settingsStore.patchSettings({ onboardingCompleted: true })
             settle('enterprise')
@@ -1769,10 +1784,14 @@ export function createProExtension(): ProExtensionHooks {
             }
             return { ok: true }
           }
-          activeShellEnterprise = { ...activeShellEnterprise, serverUrl: trimmed, error: joined.error }
+          if (joined.cancelled === true) {
+            return { ok: false, cancelled: true }
+          }
+          activeShellEnterprise = { ...activeShellEnterprise, serverUrl: trimmed, error: joined.error, reasonCode: undefined }
           loadCurrentRoute(win)
           return { ok: false, error: joined.error }
         } finally {
+          if (shellEnterpriseAbort === ac) shellEnterpriseAbort = undefined
           shellEnterpriseConnecting = false
         }
       })
@@ -1846,6 +1865,9 @@ export function createProExtension(): ProExtensionHooks {
       })
 
       win.once('closed', () => {
+        if (route === 'enterprise') {
+          shellEnterpriseAbort?.abort()
+        }
         if (shellWindow === win) {
           shellWindow = undefined
           shellWindowRoute = undefined
@@ -1911,6 +1933,7 @@ export function createProExtension(): ProExtensionHooks {
           serverUrl: readiness.server,
           orgName: readiness.organization,
           error: readiness.reason,
+          reasonCode: readiness.reasonCode,
           personalAllowed: readiness.personalAllowed,
           lockedServer: true,
         }
@@ -2029,6 +2052,7 @@ export function createProExtension(): ProExtensionHooks {
     serverInput: string,
     options?: {
       parentWindow?: BrowserWindow
+      signal?: AbortSignal
       confirmedPreview?: {
         server: string
         orgId: string
@@ -2073,7 +2097,7 @@ export function createProExtension(): ProExtensionHooks {
         ...(options?.parentWindow !== undefined ? { parentWindow: options.parentWindow } : {}),
       })
       return response === 1
-    })
+    }, options?.signal)
     if (result.ok) {
       broadcastStatus()
       return { saved: true }
@@ -2876,6 +2900,7 @@ export function createProExtension(): ProExtensionHooks {
             serverUrl: readiness.server,
             orgName: readiness.organization,
             error: readiness.reason,
+            reasonCode: readiness.reasonCode,
             personalAllowed: readiness.personalAllowed,
             lockedServer: true,
           }

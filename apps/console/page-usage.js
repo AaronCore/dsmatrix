@@ -1,8 +1,8 @@
 // Usage: requests, tokens and cost through the built-in gateway, by person, department, model and client.
 import { t, tf } from './i18n.js'
-import { api } from './api.js'
+import { api, apiDownload, guardDownload } from './api.js'
 import { compact, duration, full, percent, shareBar, shiftDay, yuan } from './format.js'
-import { badge, busy, button, empty, h, icon, orgDisplayName, pageHead, panel, select, table, tableRow, tabs, timestampCell } from './ui.js'
+import { badge, busy, button, empty, h, icon, orgDisplayName, pageHead, panel, select, table, tableRow, tabs, timestampCell, toast } from './ui.js'
 import { orgTreePopover } from './org-tree.js'
 
 const RANGES = [['1', t('今天')], ['7', t('7 天')], ['30', t('30 天')], ['90', t('90 天')]]
@@ -179,7 +179,17 @@ export async function render(ctx) {
   ctx.render([{ label: t('用量与额度') }], [
     pageHead({
       title: t('用量与额度'),
-      actions: totals.requests > 0 ? [h('a', { class: 'btn', href: '/admin/api/usage/export?' + params, download: '' }, icon('download'), t('导出 CSV'))] : [],
+      actions: totals.requests > 0 ? [h('a', {
+        class: 'btn',
+        href: '/admin/api/usage/export?' + params,
+        download: 'usage.csv',
+        onclick: (event) => {
+          event.preventDefault()
+          void guardDownload(event.currentTarget, () => apiDownload('/admin/api/usage/export?' + params, 'usage.csv')).catch((error) => {
+            if (error?.status !== 401) toast(error.message || t('导出失败'), 'bad')
+          })
+        },
+      }, icon('download'), t('导出 CSV'))] : [],
     }),
     usageTabs,
     filters,
@@ -457,7 +467,17 @@ export async function renderMcp(ctx) {
   ctx.render([{ label: t('用量与额度') }], [
     pageHead({
       title: t('用量与额度'),
-      actions: totals.calls > 0 ? [h('a', { class: 'btn', href: '/admin/api/usage/mcp/export?' + params, download: '' }, icon('download'), t('导出 CSV'))] : [],
+      actions: totals.calls > 0 ? [h('a', {
+        class: 'btn',
+        href: '/admin/api/usage/mcp/export?' + params,
+        download: 'mcp-usage.csv',
+        onclick: (event) => {
+          event.preventDefault()
+          void guardDownload(event.currentTarget, () => apiDownload('/admin/api/usage/mcp/export?' + params, 'mcp-usage.csv')).catch((error) => {
+            if (error?.status !== 401) toast(error.message || t('导出失败'), 'bad')
+          })
+        },
+      }, icon('download'), t('导出 CSV'))] : [],
     }),
     usageTabs,
     filters,

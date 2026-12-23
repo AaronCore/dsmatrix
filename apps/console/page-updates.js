@@ -1,5 +1,5 @@
 import { t, tf } from './i18n.js'
-import { api, apiBinary } from './api.js'
+import { api, apiBinary, guardDownload, verifiedDownload } from './api.js'
 import { full, percent, shareBar } from './format.js'
 import { renderMarkdown } from './markdown.js'
 import {
@@ -703,6 +703,13 @@ export async function render(ctx) {
                   class: 'btn small ghost',
                   href: '/admin/api/client-updates/releases/' + encodeURIComponent(release.version) + '/assets/' + encodeURIComponent(asset.platform) + '/download',
                   download: asset.filename,
+                  onclick: (event) => {
+                    event.preventDefault()
+                    const url = '/admin/api/client-updates/releases/' + encodeURIComponent(release.version) + '/assets/' + encodeURIComponent(asset.platform) + '/download'
+                    void guardDownload(event.currentTarget, () => verifiedDownload(url, asset.filename)).catch((error) => {
+                      if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+                    })
+                  },
                 }, icon('download'), t('下载')),
                 writable && button(t('删除'), {
                   kind: 'small danger ghost',

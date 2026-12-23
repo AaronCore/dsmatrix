@@ -1942,11 +1942,29 @@ try {
   assert.equal(enterpriseHtml.includes('<div class="card">'), false, 'enterprise login modal must not wrap content in a nested card')
   assert.ok(enterpriseHtml.includes('class="actions"'), 'enterprise login modal must use right-aligned .actions bar')
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseConnect))
+  assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseCancel))
   assert.ok(enterpriseHtml.includes(ipcChannelsMod.PRO_IPC.shellEnterpriseSwitchPersonal))
+  assert.ok(enterpriseHtml.includes('id="waiting-note"') && enterpriseHtml.includes('id="cancel-btn"'), 'enterprise login modal must render waiting status note and cancel button')
+  const clockSkewEnterpriseHtml = shellMod.renderEnterpriseLoginHtml({
+    chinese: true,
+    dark: false,
+    serverUrl: 'https://dsh.acme.example',
+    orgName: 'Acme',
+    lockedServer: true,
+    reasonCode: 'clock_skew',
+    error: '本机系统时间与企业服务器偏差超过 5 分钟',
+  })
+  assert.ok(clockSkewEnterpriseHtml.includes('重试连接'), 'clock_skew locked modal must offer Retry connection button')
+  assert.equal(clockSkewEnterpriseHtml.includes('const isClockSkew ='), false, 'enterprise modal inline script must not declare unused isClockSkew variable')
   const bootSplashHtml = shellMod.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '2.0.1' })
   assert.equal(bootSplashHtml.includes('border: .5px solid var(--dsw-alias-border-l2)'), false, 'boot splash must not add square border on frameless window')
   assert.ok(updateHtml.includes('overflow-y: auto;'), 'shell modal main container must allow vertical scroll fallback on compact heights')
   const extSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8')
+  assert.match(
+    extSource,
+    /PRO_IPC\.shellEnterpriseConnect[\s\S]{0,1200}nextReadiness\.reasonCode === 'cancelled'[\s\S]{0,200}return \{ ok: false, cancelled: true \}/,
+    'cancelling locked-server prepare() must preserve prior reasonCode (e.g. clock_skew) without reloading modal',
+  )
   assert.ok(extSource.includes('useContentSize: true') && extSource.includes('win.setContentSize('), 'shell modals must use content sizing and resize on route reload')
   assert.ok(
     extSource.includes('resolveShellModalWindowPolicy(')

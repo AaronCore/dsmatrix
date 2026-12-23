@@ -77,6 +77,13 @@ const ROUTES = [
 ]
 
 const RETURN_HASH_KEY = 'dsmatrix-console-return-hash'
+const AUTH_SYNC_KEY = 'dsmatrix-console-auth-sync'
+
+function broadcastAuthInvalid(reason) {
+  try {
+    localStorage.setItem(AUTH_SYNC_KEY, JSON.stringify({ reason, at: Date.now() }))
+  } catch { /* storage unavailable */ }
+}
 
 function rememberReturnHash() {
   try {
@@ -134,7 +141,7 @@ function shell(crumbs, content) {
       me.hasPassword === true && h('button', { role: 'menuitem', onclick: () => { dismissMenu(false); changeOwnPasswordDialog() } }, icon('key'), t('修改密码')),
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer', role: 'menuitem', onclick: () => dismissMenu(false) }, icon('book'), t('部署指南')),
       h('button', { role: 'menuitem', onclick: () => { dismissMenu(true); void aboutDialog() } }, icon('info'), t('关于 DSMatrix')),
-      h('button', { role: 'menuitem', onclick: async () => { clearReturnHash(); await api('POST', '/admin/api/logout'); history.replaceState(null, '', location.pathname); location.reload() } }, icon('logout'), t('退出登录')))
+      h('button', { role: 'menuitem', onclick: async () => { clearReturnHash(); await api('POST', '/admin/api/logout'); broadcastAuthInvalid('logout'); history.replaceState(null, '', location.pathname); location.reload() } }, icon('logout'), t('退出登录')))
     menuHost.replaceChildren(menu)
     triggerBtn?.setAttribute('aria-expanded', 'true')
     const onAway = (click) => {
@@ -370,6 +377,7 @@ const ctx = {
   async signOut(nextHref = location.pathname) {
     clearReturnHash()
     await api('POST', '/admin/api/logout')
+    broadcastAuthInvalid('logout')
     if (nextHref === location.pathname) {
       history.replaceState(null, '', location.pathname)
       location.reload()
@@ -387,6 +395,7 @@ const ctx = {
     closeActiveShellMenu?.(false)
     closeFloatingOverlays()
     clearReturnHash()
+    broadcastAuthInvalid('password_changed')
     toast(t('密码已设置，请使用新密码重新登录'))
     void login()
   },
@@ -911,7 +920,7 @@ async function login(prefetchedInfo) {
 }
 
 document.title = t('DSMatrix 控制台')
-setUnauthorizedHandler((_, code) => {
+function handleSessionLost(code, shouldBroadcast) {
   if (me === null) return
   me = null
   dirty = false
@@ -921,8 +930,30 @@ setUnauthorizedHandler((_, code) => {
   routeAbortController = null
   closeActiveShellMenu?.(false)
   closeFloatingOverlays()
-  toast(code === 'session_idle_expired' ? t('长时间未活跃，登录状态已自动退出，请重新登录') : t('登录状态已过期，请重新登录'), 'bad')
+  if (shouldBroadcast) broadcastAuthInvalid(code || 'unauthorized')
+  toast(code === 'session_idle_expired'
+    ? t('长时间未活跃，登录状态已自动退出，请重新登录')
+    : code === 'password_changed'
+      ? t('已在其他标签页修改密码，请使用新密码重新登录')
+      : code === 'password_reset'
+        ? t('密码已重置，请重新登录')
+        : code === 'logout'
+          ? t('已在其他标签页退出登录，请重新登录')
+          : t('登录状态已过期，请重新登录'), 'bad')
   void login()
+}
+
+setUnauthorizedHandler((_, code) => {
+  handleSessionLost(code, true)
+})
+window.addEventListener('storage', (event) => {
+  if (event.key !== AUTH_SYNC_KEY || !event.newValue) return
+  let reason = 'unauthorized'
+  try {
+    const parsed = JSON.parse(event.newValue)
+    if (typeof parsed?.reason === 'string' && parsed.reason !== '') reason = parsed.reason
+  } catch { /* ignore malformed payload */ }
+  handleSessionLost(reason, false)
 })
 let initialBootstrap = null
 try { initialBootstrap = await api('GET', '/admin/api/bootstrap') } catch { initialBootstrap = null }

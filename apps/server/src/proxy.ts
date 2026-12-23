@@ -110,10 +110,16 @@ function formatResetZh(resetMs: number, timeZone: string): string {
 
 const USER_JOIN_COLUMNS = USER_COLUMNS.split(', ').map(col => 'u.' + col).join(', ')
 
-/** The person behind a device gateway key; undefined when the key, the device, the person or its idle session is no longer active. */
-export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: Auth): Promise<{ person: User; deviceId: string } | undefined> {
+export type DeviceKeyAuthResult =
+  | { ok: true; person: User; deviceId: string }
+  | { ok: false; code: 'invalid_api_key' | 'session_idle_expired' | 'session_expired'; message: string }
+
+/** Detailed gateway-key check that enforces active client sessions even when idle timeout is disabled. */
+export async function authenticateDeviceKeyDetailed(store: Store, ctx: Context, auth?: Auth): Promise<DeviceKeyAuthResult> {
   const key = bearer(ctx.req) ?? String(ctx.req.headers['x-api-key'] ?? '')
-  if (!key.startsWith('sk-dsmatrix-')) return undefined
+  if (!key.startsWith('sk-dsmatrix-')) {
+    return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
+  }
   const row = await store.db.get<UserRow & { user_id: string; device_id: string | null; device_status: string | null }>(
     'SELECT k.user_id AS user_id, k.device_id AS device_id, d.status AS device_status, ' + USER_JOIN_COLUMNS
       + ' FROM proxy_keys k'
@@ -121,11 +127,29 @@ export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: A
       + ' LEFT JOIN users u ON u.id = k.user_id AND u.tenant_id = k.tenant_id'
       + ' WHERE k.key_hash = $1 AND k.tenant_id = $2',
     [sha256(key), store.tenantId])
-  if (row === undefined || row.device_id === null || row.device_status !== 'active' || row.id === null || row.id === undefined) return undefined
+  if (row === undefined || row.device_id === null || row.device_status !== 'active' || row.id === null || row.id === undefined) {
+    return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
+  }
   const found = toUser(row)
-  if (found.status !== 'active') return undefined
-  if (auth !== undefined && await auth.touchDeviceSession(row.device_id, row.user_id) !== 'ok') return undefined
-  return { person: found, deviceId: row.device_id }
+  if (found.status !== 'active') {
+    return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
+  }
+  if (auth !== undefined) {
+    const status = await auth.verifyAndTouchDeviceSession(row.device_id, row.user_id)
+    if (status === 'idle_expired') {
+      return { ok: false, code: 'session_idle_expired', message: 'Your session expired due to inactivity. Sign in again in DSMatrix.' }
+    }
+    if (status !== 'ok') {
+      return { ok: false, code: 'session_expired', message: 'Your session is no longer active. Sign in again in DSMatrix.' }
+    }
+  }
+  return { ok: true, person: found, deviceId: row.device_id }
+}
+
+/** The person behind a device gateway key; undefined when the key, the device, the person or its session is no longer active. */
+export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: Auth): Promise<{ person: User; deviceId: string } | undefined> {
+  const result = await authenticateDeviceKeyDetailed(store, ctx, auth)
+  return result.ok ? { person: result.person, deviceId: result.deviceId } : undefined
 }
 
 export interface SharedGatewayBudget {
@@ -149,7 +173,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
   if (gateway.kind !== 'direct') return
 
   /** The person behind a device key; nobody when the key, the device or the person is no longer good. */
-  const caller = (ctx: Context) => authenticateDeviceKey(store, ctx, auth)
+  const caller = (ctx: Context) => authenticateDeviceKeyDetailed(store, ctx, auth)
 
   /** Requests each person has in flight, plus shared process-wide concurrency and buffer budgets. */
   const inFlight = new Map<string, number>()
@@ -197,8 +221,9 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
   }
 
   router.get(PROXY_PREFIX + '/models', async (ctx) => {
-    const found = (await caller(ctx))?.person
-    if (found === undefined) { openAiError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSMatrix gateway key'); return }
+    const authRes = await caller(ctx)
+    if (!authRes.ok) { openAiError(ctx.res, 401, authRes.code, authRes.message); return }
+    const found = authRes.person
     const catalog = new Map((await metering.models()).map(model => [model.id, model]))
     const models = (await allowedModelsSnapshot(found)).list.filter(id => catalog.get(id)?.enabled === true)
     ctx.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
@@ -209,7 +234,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
     router.post(PROXY_PREFIX + '/' + path, async (ctx) => {
       const startedAt = Date.now()
       const from = await caller(ctx)
-      if (from === undefined) { openAiError(ctx.res, 401, 'invalid_api_key', 'Invalid or revoked DSMatrix gateway key'); return }
+      if (!from.ok) { openAiError(ctx.res, 401, from.code, from.message); return }
       const found = from.person
       const running = inFlight.get(found.id) ?? 0
       if (running >= gateway.maxConcurrent) {

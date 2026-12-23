@@ -44,17 +44,23 @@ export type SessionErrorKind = 'sign-in-required' | 'device-revoked' | 'network'
 export interface SessionErrorOptions extends ErrorOptions {
   httpStatus?: number
   retryAfterMs?: number
+  code?: string
+  serverTime?: number
 }
 
 export class SessionError extends Error {
   readonly kind: SessionErrorKind
   readonly httpStatus: number | undefined
   readonly retryAfterMs: number | undefined
+  readonly code: string | undefined
+  readonly serverTime: number | undefined
   constructor(kind: SessionErrorKind, message: string, options?: SessionErrorOptions) {
     super(message, options)
     this.kind = kind
     this.httpStatus = options?.httpStatus
     this.retryAfterMs = options?.retryAfterMs
+    this.code = options?.code
+    this.serverTime = options?.serverTime
   }
 }
 
@@ -76,6 +82,10 @@ type ChinesePreference = (() => boolean) | undefined
 
 function zh(chinese: ChinesePreference, chineseText: string, englishText: string): string {
   return chinese?.() === true ? chineseText : englishText
+}
+
+function isAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true
 }
 
 function errorDetail(error: unknown): string {
@@ -156,6 +166,75 @@ function deviceLimitMessage(chinese: ChinesePreference, detail: string): string 
   return withDetail(zh(chinese,
     '已达到企业允许的最大同时在线设备数限制。请先在旧设备退出登录，或联系管理员/IT 在控制台解绑设备后重试。',
     'You have reached the maximum number of active devices allowed by your organisation. Sign out from an older device or ask your administrator/IT to revoke a device.'), detail)
+}
+
+function clockSkewMessage(chinese: ChinesePreference, serverTime?: number): string {
+  const diffMin = typeof serverTime === 'number' && Number.isFinite(serverTime)
+    ? Math.max(1, Math.round(Math.abs(Date.now() - serverTime) / 60_000))
+    : undefined
+  const detail = diffMin !== undefined ? `clock_skew (~${String(diffMin)} min)` : 'clock_skew'
+  return withDetail(zh(chinese,
+    '本机系统时间与企业服务器偏差超过 5 分钟，安全校验无法通过。请校准本机系统时间后重试。',
+    'This device clock differs from the organisation server by more than 5 minutes. Correct your system clock and try again.'), detail)
+}
+
+function passwordResetMessage(chinese: ChinesePreference, detail: string): string {
+  return withDetail(zh(chinese,
+    '你的账号密码已被重置，当前登录已失效。请重新登录。',
+    'Your password was reset by an administrator. Sign in again.'), detail)
+}
+
+function passwordChangedMessage(chinese: ChinesePreference, detail: string): string {
+  return withDetail(zh(chinese,
+    '你的账号密码已在其他设备修改，当前设备已下线。请重新登录。',
+    'Your password was changed on another device, so this device was signed out. Sign in again.'), detail)
+}
+
+function emailChangedMessage(chinese: ChinesePreference, detail: string): string {
+  return withDetail(zh(chinese,
+    '管理员已变更你的账号邮箱，当前登录已失效。请重新登录。',
+    'Your account email was changed by an administrator. Sign in again.'), detail)
+}
+
+function refreshReusedMessage(chinese: ChinesePreference, detail: string): string {
+  return withDetail(zh(chinese,
+    '检测到登录凭据异常重复使用，会话已自动保护性终止。请重新登录；如频繁出现请联系管理员/IT。',
+    'A rotated sign-in credential was reused, so this session was ended for safety. Sign in again; if this keeps happening, contact your administrator/IT.'), detail)
+}
+
+function sessionExpiredMessage(chinese: ChinesePreference, detail: string): string {
+  return withDetail(zh(chinese,
+    '登录有效期已届满，请重新登录。',
+    'Your sign-in has expired. Sign in again.'), detail)
+}
+
+function deviceMismatchMessage(chinese: ChinesePreference, detail: string): string {
+  return withDetail(zh(chinese,
+    '当前设备登记状态与企业服务器不一致，需要重新登录并重新登记设备。',
+    'This device registration no longer matches the organisation server. Sign in again to re-enrol this device.'), detail)
+}
+
+const TERMINAL_SESSION_ERROR_CODES = new Set([
+  'session_idle_expired',
+  'device_evicted',
+  'password_reset',
+  'password_changed',
+  'email_changed',
+  'refresh_reused',
+  'session_expired',
+  'session_revoked',
+])
+
+function terminalSessionError(chinese: ChinesePreference, code: string, httpStatus: number): SessionError {
+  const options: SessionErrorOptions = { httpStatus, code }
+  if (code === 'session_idle_expired') return new SessionError('sign-in-required', idleExpiredMessage(chinese, code), options)
+  if (code === 'device_evicted') return new SessionError('sign-in-required', deviceEvictedMessage(chinese, code), options)
+  if (code === 'password_reset') return new SessionError('sign-in-required', passwordResetMessage(chinese, code), options)
+  if (code === 'password_changed') return new SessionError('sign-in-required', passwordChangedMessage(chinese, code), options)
+  if (code === 'email_changed') return new SessionError('sign-in-required', emailChangedMessage(chinese, code), options)
+  if (code === 'refresh_reused') return new SessionError('sign-in-required', refreshReusedMessage(chinese, code), options)
+  if (code === 'session_expired') return new SessionError('sign-in-required', sessionExpiredMessage(chinese, code), options)
+  return new SessionError('sign-in-required', signInAgainMessage(chinese, code), options)
 }
 
 function desiredStateRejectedMessage(chinese: ChinesePreference, detail: string): string {
@@ -527,19 +606,33 @@ export class ServerSession {
       }
       callbackResponses.clear()
     }
+    if (signal?.aborted === true) {
+      throw new SessionError('cancelled', withDetail(zh(this.options.chinese,
+        '登录没有完成。请回到客户端重新登录。',
+        'Sign-in did not complete. Return to the client and sign in again.'), 'sign-in cancelled'))
+    }
     try {
       const code = await new Promise<{ code: string; redirectUri: string }>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          reject(new SessionError('cancelled', withDetail(zh(this.options.chinese,
-            '等待浏览器登录超时。请回到客户端重新登录；如果企业登录页无法打开，请检查网络或公司 VPN。',
-            'Waiting for browser sign-in timed out. Return to the client and sign in again; if the organisation sign-in page did not open, check your network or company VPN.'), 'sign-in timed out')))
-        }, this.options.signInTimeoutMs ?? 5 * 60_000)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const cleanup = (): void => {
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          signal?.removeEventListener('abort', abort)
+        }
         const abort = (): void => {
-          clearTimeout(timer)
+          cleanup()
           reject(new SessionError('cancelled', withDetail(zh(this.options.chinese,
             '登录没有完成。请回到客户端重新登录。',
             'Sign-in did not complete. Return to the client and sign in again.'), 'sign-in cancelled')))
         }
+        timer = setTimeout(() => {
+          cleanup()
+          reject(new SessionError('cancelled', withDetail(zh(this.options.chinese,
+            '等待浏览器登录超时。请回到客户端重新登录；如果企业登录页无法打开，请检查网络或公司 VPN。',
+            'Waiting for browser sign-in timed out. Return to the client and sign in again; if the organisation sign-in page did not open, check your network or company VPN.'), 'sign-in timed out')))
+        }, this.options.signInTimeoutMs ?? 5 * 60_000)
         signal?.addEventListener('abort', abort, { once: true })
         server = createServer((req, res) => {
           const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -559,8 +652,7 @@ export class ServerSession {
                   : signInRefusedMessage(this.options.chinese, errorCode)
             res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
             res.end(CALLBACK_HTML(false, copy.failed, detail, copy.lang))
-            clearTimeout(timer)
-            signal?.removeEventListener('abort', abort)
+            cleanup()
             reject(new SessionError(errorCode === 'user_disabled' ? 'device-revoked' : 'sign-in-required', detail))
             return
           }
@@ -577,13 +669,12 @@ export class ServerSession {
           res.write(CALLBACK_PROGRESS_HTML(copy.working ?? 'Finishing sign-in…', copy.workingDetail ?? '', copy.lang))
           callbackResponses.add(res)
           res.on('close', () => { callbackResponses.delete(res) })
-          clearTimeout(timer)
-          signal?.removeEventListener('abort', abort)
+          cleanup()
           const address = server?.address()
           resolve({ code: url.searchParams.get('code') ?? '', redirectUri: 'http://127.0.0.1:' + String(typeof address === 'object' && address !== null ? address.port : 0) + '/callback' })
         })
         server.on('error', (error) => {
-          clearTimeout(timer)
+          cleanup()
           reject(new SessionError('network', withDetail(zh(this.options.chinese,
             '无法在本机接收浏览器登录结果。请检查安全软件、代理或浏览器设置后重试；如果仍然失败，请联系管理员/IT。',
             'The browser sign-in result could not be received on this computer. Check security software, proxy or browser settings and try again; if it still fails, contact your administrator/IT.'), 'loopback listener failed: ' + error.message)))
@@ -599,7 +690,7 @@ export class ServerSession {
           authorize.searchParams.set('code_challenge_method', 'S256')
           authorize.searchParams.set('state', state)
           Promise.resolve(this.options.openBrowser(authorize.href)).catch((error: unknown) => {
-            clearTimeout(timer)
+            cleanup()
             reject(new SessionError('network', withDetail(zh(this.options.chinese,
               '无法打开浏览器完成登录。请检查默认浏览器设置后重试；如果仍然失败，请联系管理员/IT。',
               'The browser could not be opened for sign-in. Check the default browser setting and try again; if it still fails, contact your administrator/IT.'), 'could not open the browser: ' + errorDetail(error))))
@@ -608,9 +699,9 @@ export class ServerSession {
       })
       const token = await this.tokenRequest({
         grant_type: 'authorization_code', code: code.code, code_verifier: verifier, redirect_uri: code.redirectUri, client_id: OAUTH_CLIENT_ID,
-      })
+      }, signal)
       this.acceptToken(token)
-      await this.ensureEnrolled()
+      await this.ensureEnrolled(signal)
       finishCallback(true)
     } catch (error) {
       // A timeout or cancellation after the browser already received the
@@ -622,28 +713,44 @@ export class ServerSession {
     }
   }
 
-  private async tokenRequest(body: Record<string, string>): Promise<TokenResponse> {
+  private async tokenRequest(body: Record<string, string>, signal?: AbortSignal): Promise<TokenResponse> {
+    if (signal?.aborted === true) {
+      throw new SessionError('cancelled', withDetail(zh(this.options.chinese,
+        '登录没有完成。请回到客户端重新登录。',
+        'Sign-in did not complete. Return to the client and sign in again.'), 'sign-in cancelled'))
+    }
+    const timeoutSignal = AbortSignal.timeout(20_000)
+    const requestSignal = signal !== undefined ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
     let response: Response
     try {
       response = await this.fetch(new URL(API.token, this.server), {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded', [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
         body: new URLSearchParams(body).toString(),
-        signal: AbortSignal.timeout(20_000),
+        signal: requestSignal,
       })
     } catch (error) {
+      if (isAborted(signal)) {
+        throw new SessionError('cancelled', withDetail(zh(this.options.chinese,
+          '登录没有完成。请回到客户端重新登录。',
+          'Sign-in did not complete. Return to the client and sign in again.'), 'sign-in cancelled'))
+      }
       throw new SessionError('network', unreachableMessage(this.options.chinese, 'cannot reach ' + this.server + ': ' + errorDetail(error)))
     }
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
       const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
-      if (reason.error === 'user_disabled' || reason.error === 'device_revoked') throw new SessionError('device-revoked', retiredMessage(this.options.chinese, reason.error))
-      if (reason.error === 'session_idle_expired') throw new SessionError('sign-in-required', idleExpiredMessage(this.options.chinese, reason.error))
-      if (reason.error === 'device_evicted') throw new SessionError('sign-in-required', deviceEvictedMessage(this.options.chinese, reason.error))
-      throw new SessionError('sign-in-required', signInRefusedMessage(this.options.chinese, 'the server refused the sign-in (HTTP ' + String(response.status) + ')'))
-    }
-    if (response.status === 400) {
-      await drainResponse(response)
-      throw new SessionError('sign-in-required', signInRefusedMessage(this.options.chinese, 'the server refused the sign-in (HTTP 400)'))
+      const code = reason.error
+      if (code === 'user_disabled' || code === 'device_revoked') {
+        throw new SessionError('device-revoked', retiredMessage(this.options.chinese, code), { httpStatus: response.status, code })
+      }
+      if (code !== undefined && TERMINAL_SESSION_ERROR_CODES.has(code)) {
+        throw terminalSessionError(this.options.chinese, code, response.status)
+      }
+      if (body['grant_type'] === 'refresh_token' && code === 'invalid_grant') {
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, code), { httpStatus: response.status, code })
+      }
+      const detail = code !== undefined && code !== '' ? code : 'the server refused the sign-in (HTTP ' + String(response.status) + ')'
+      throw new SessionError('sign-in-required', signInRefusedMessage(this.options.chinese, detail), { httpStatus: response.status, ...code !== undefined && { code } })
     }
     if (!response.ok) {
       await drainResponse(response)
@@ -696,12 +803,12 @@ export class ServerSession {
 
   private enrolling: Promise<void> | undefined
 
-  private async ensureEnrolled(): Promise<void> {
-    this.enrolling ??= this.runEnsureEnrolled().finally(() => { this.enrolling = undefined })
+  private async ensureEnrolled(signal?: AbortSignal): Promise<void> {
+    this.enrolling ??= this.runEnsureEnrolled(signal).finally(() => { this.enrolling = undefined })
     await this.enrolling
   }
 
-  private async runEnsureEnrolled(): Promise<void> {
+  private async runEnsureEnrolled(signal?: AbortSignal): Promise<void> {
     const { record } = this.device()
     const body = {
       publicKey: record.publicKey,
@@ -711,7 +818,7 @@ export class ServerSession {
       clientVersion: this.options.clientVersion,
       hostname: osHostname().slice(0, 200),
     }
-    const response = await this.call('POST', API.devices, body, { proof: false, returnClientError: true })
+    const response = await this.call('POST', API.devices, body, { proof: false, returnClientError: true, signal })
     if (response.status === 409) {
       await drainResponse(response)
       this.forgetSession()
@@ -736,8 +843,9 @@ export class ServerSession {
       if (options.signal?.aborted === true) {
         throw new SessionError('cancelled', 'request aborted')
       }
+      const usedToken = await this.bearer()
       const headers: Record<string, string> = {
-        authorization: 'Bearer ' + await this.bearer(),
+        authorization: 'Bearer ' + usedToken,
         [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
       }
       if (body !== undefined) headers['content-type'] = 'application/json'
@@ -773,31 +881,57 @@ export class ServerSession {
         throw new SessionError('network', unreachableMessage(this.options.chinese, 'cannot reach ' + this.server + ': ' + errorDetail(error)))
       }
       if (response.status === 401) {
-        const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
-        if (reason.error === 'session_idle_expired') {
-          this.forgetSession()
-          throw new SessionError('sign-in-required', idleExpiredMessage(this.options.chinese, reason.error))
+        const reason = await readJsonCapped<{ error?: string; serverTime?: number }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; serverTime?: number }))
+        const code = typeof reason.error === 'string' && reason.error !== '' ? reason.error : undefined
+        if (code === 'clock_skew') {
+          const serverTime = typeof reason.serverTime === 'number' && Number.isFinite(reason.serverTime) ? reason.serverTime : undefined
+          throw new SessionError('network', clockSkewMessage(this.options.chinese, serverTime), {
+            httpStatus: 401,
+            code: 'clock_skew',
+            ...serverTime !== undefined && { serverTime },
+          })
         }
-        if (reason.error === 'device_evicted') {
+        if (code === 'replayed_device_proof') {
+          if (attempt === 0) continue
+          throw new SessionError('network', serverUnavailableMessage(this.options.chinese, 'replayed_device_proof'), { httpStatus: 401, code: 'replayed_device_proof' })
+        }
+        if (code === 'unknown_device' || code === 'session_device_mismatch') {
+          this.forgetDevice()
+          throw new SessionError('sign-in-required', deviceMismatchMessage(this.options.chinese, code), { httpStatus: 401, code })
+        }
+        if (code === 'invalid_device_proof') {
+          if (attempt === 0) continue
+          // Keep device.json so transient or proxy-induced proof failures do not mint extra active devices against maxDevicesPerUser.
           this.forgetSession()
-          throw new SessionError('sign-in-required', deviceEvictedMessage(this.options.chinese, reason.error))
+          throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, code), { httpStatus: 401, code })
+        }
+        if (code !== undefined && TERMINAL_SESSION_ERROR_CODES.has(code)) {
+          this.forgetSession()
+          throw terminalSessionError(this.options.chinese, code, 401)
         }
         if (attempt === 0) {
-          this.accessToken = undefined
-          this.accessExpiresAt = 0
+          // Only clear the cached access token if this request actually used it; concurrent requests may have already refreshed.
+          if (this.accessToken === usedToken) {
+            this.accessToken = undefined
+            this.accessExpiresAt = 0
+          }
           continue
         }
         this.forgetSession()
-        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'the session is no longer valid'))
+        const detail = code ?? 'the session is no longer valid'
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, detail), { httpStatus: 401, code: code ?? 'unauthorized' })
       }
       if (response.status === 403) {
         const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
-        if (reason.error === 'device_revoked' || reason.error === 'user_disabled') throw new SessionError('device-revoked', retiredMessage(this.options.chinese, reason.error))
-        if (reason.error === 'device_limit_reached') {
-          this.forgetSession()
-          throw new SessionError('sign-in-required', deviceLimitMessage(this.options.chinese, reason.error))
+        const code = typeof reason.error === 'string' && reason.error !== '' ? reason.error : undefined
+        if (code === 'device_revoked' || code === 'user_disabled') {
+          throw new SessionError('device-revoked', retiredMessage(this.options.chinese, code), { httpStatus: 403, code })
         }
-        throw new SessionError('sign-in-required', accessRefusedMessage(this.options.chinese, 'forbidden: ' + String(reason.error ?? 'unknown')))
+        if (code === 'device_limit_reached') {
+          this.forgetSession()
+          throw new SessionError('sign-in-required', deviceLimitMessage(this.options.chinese, code), { httpStatus: 403, code })
+        }
+        throw new SessionError('sign-in-required', accessRefusedMessage(this.options.chinese, 'forbidden: ' + String(code ?? 'unknown')), { httpStatus: 403, ...code !== undefined && { code } })
       }
       if (!response.ok) {
         if (options.returnClientError === true && response.status >= 400 && response.status < 500) {
@@ -819,8 +953,8 @@ export class ServerSession {
    * The organisation's enrollment, for a person joining from the client. It
    * must name this server and the organisation the person agreed to join.
    */
-  async fetchEnrollment(): Promise<Enrollment> {
-    const response = await this.call('GET', API.enrollment)
+  async fetchEnrollment(signal?: AbortSignal): Promise<Enrollment> {
+    const response = await this.call('GET', API.enrollment, undefined, { signal })
     const enrollment = validateEnrollment(await readJsonCapped(response, 256 * 1024, 'enrollment').catch(() => undefined))
     if (!enrollment.ok) throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'enrollment ' + enrollment.path + ' ' + enrollment.reason))
     if (enrollment.value.server !== new URL(this.server).origin) throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the enrollment names another server'))
@@ -858,10 +992,10 @@ export class ServerSession {
   }
 
   /** The current signed document, verified against the pinned keys. */
-  async fetchDesiredState(): Promise<DesiredState> {
+  async fetchDesiredState(signal?: AbortSignal): Promise<DesiredState> {
     let raw: unknown
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const response = await this.call('GET', API.desiredState)
+      const response = await this.call('GET', API.desiredState, undefined, { signal })
       let text: string
       try {
         text = await readTextCapped(response, 32 * 1024 * 1024, 'desired state')

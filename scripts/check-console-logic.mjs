@@ -32,7 +32,7 @@ const {
   ALLOWED_SVG_ATTRS: CONSOLE_SVG_ATTRS, ALLOWED_SVG_ELEMENTS: CONSOLE_SVG_ELEMENTS, MAX_SVG_DEPTH: CONSOLE_MAX_SVG_DEPTH,
 } = await import('../apps/console/page-branding.js')
 const { isAllowedOidcIssuer } = await import('../apps/console/page-identity.js')
-const { actionTone, createRequestSignal, deviceState } = await import('../apps/console/api.js')
+const { actionTone, apiDownload, createRequestSignal, deviceState, setUnauthorizedHandler, verifiedDownload } = await import('../apps/console/api.js')
 const { resetText } = await import('../apps/console/page-quotas.js')
 const {
   chunkSkillBatch, deriveSkillId, discoverSkillFolders, isIgnoredSkillPath, normalizeSkillId, parseSkillFrontmatter,
@@ -1165,6 +1165,47 @@ console.log('✓ usage detail status filters include success and are validated b
 
   assert.deepEqual(missingEnKeys, [], 'console Chinese UI keys must have EN translations:\n' + missingEnKeys.join('\n'))
   console.log('✓ console design-guide static guard verified (colors, static tokens, theme selectors, weights, radii, corner-shape, 0.5px borders, hover guard, select, native title, copyButton, EN keys)')
+}
+
+{
+  // apiDownload and verifiedDownload must trigger unauthorizedHandler on 401 without navigating to raw JSON.
+  const origFetch = globalThis.fetch
+  const unauthorizedCalls = []
+  setUnauthorizedHandler((path, code) => { unauthorizedCalls.push({ path, code }) })
+  globalThis.fetch = async (url) => {
+    const href = String(url)
+    if (href.includes('/admin/api/audit/export')) {
+      return new Response(JSON.stringify({ error: 'session_idle_expired' }), { status: 401, headers: { 'content-type': 'application/json' } })
+    }
+    if (href.includes('/admin/api/me')) {
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error('unexpected fetch: ' + href)
+  }
+  try {
+    await assert.rejects(() => apiDownload('/admin/api/audit/export?format=csv', 'audit.csv'), error => error.status === 401 && error.code === 'session_idle_expired')
+    await assert.rejects(() => verifiedDownload('/admin/api/kb/documents/doc1/download', 'doc.pdf'), error => error.status === 401 && error.code === 'unauthorized')
+    assert.deepEqual(unauthorizedCalls, [
+      { path: '/admin/api/audit/export?format=csv', code: 'session_idle_expired' },
+      { path: '/admin/api/me', code: 'unauthorized' },
+    ])
+  } finally {
+    globalThis.fetch = origFetch
+    setUnauthorizedHandler(null)
+  }
+  console.log('✓ console apiDownload and verifiedDownload route 401 through unauthorizedHandler')
+}
+
+{
+  // Audit export must handle 401 inside busy() rather than chaining .catch() onto busy() (which swallows errors and toasts).
+  const { readFileSync } = await import('node:fs')
+  const consoleDir = new URL('../apps/console/', import.meta.url)
+  const auditSource = readFileSync(new URL('page-audit.js', consoleDir), 'utf8')
+  assert.doesNotMatch(auditSource, /busy\([\s\S]{0,120}apiDownload[\s\S]{0,120}\)\.catch\(/, 'audit export must not chain .catch() on busy(), which double-toasts 401')
+  assert.match(auditSource, /catch \(error\) \{\s*if \(error\?\.status !== 401\)/, 'audit export must skip toast on 401 inside busy() callback')
+  const appSource = readFileSync(new URL('app.js', consoleDir), 'utf8')
+  assert.match(appSource, /handleSelfPasswordReset\(\)[\s\S]{0,400}broadcastAuthInvalid\('password_changed'\)/, 'self password reset must broadcast password_changed rather than password_reset')
+  console.log('✓ audit export 401 suppression and self-password-change broadcast verified')
 }
 
 console.log('console-logic: PASS')

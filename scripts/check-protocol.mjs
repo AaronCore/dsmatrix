@@ -4,7 +4,7 @@ import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import {
   canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
   OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
-  validateSafeLogoSvg, verifyClientUpdateFeed, verifyDocument, verifyEnterpriseTlsCaBundle,
+  validateSafeLogoSvg, verifyClientUpdateFeed, verifyDeviceProof, verifyDocument, verifyEnterpriseTlsCaBundle,
 } from '@dsmatrix/protocol'
 import { generateTestCaAndLeaf } from './lib/test-x509.mjs'
 
@@ -458,4 +458,25 @@ console.log('✓ knowledge desired-state config and ProfileSpec.knowledgeLibrary
   assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: '0000-0000-0000-0000-0000-0000-0000-0000' }).ok, false, 'wrong fingerprint rejected')
   assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://other.example:8443', expectedFingerprint: fp }).ok, false, 'server origin mismatch rejected')
   console.log('✓ signed client update feed and enterprise TLS CA bundle verification passed')
+}
+
+{
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const now = 1_800_000_000_000
+  const validProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', now, '')
+  assert.deepEqual(verifyDeviceProof(publicKey, validProof, 'GET', '/v1/desired-state', now, ''), { ok: true })
+  assert.deepEqual(verifyDeviceProof(publicKey, 'not-a-proof', 'GET', '/v1/desired-state', now, ''), { ok: false, reason: 'malformed' })
+
+  const skewedProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', now - 10 * 60_000, '')
+  assert.deepEqual(verifyDeviceProof(publicKey, skewedProof, 'GET', '/v1/desired-state', now, ''), { ok: false, reason: 'clock_skew' })
+  assert.equal(checkDeviceProof(publicKey, skewedProof, 'GET', '/v1/desired-state', now, ''), false)
+
+  const parts = skewedProof.split('.')
+  const tamperedSig = parts[0] + '.' + parts[1] + '.' + Buffer.from('tampered-signature').toString('base64')
+  assert.deepEqual(
+    verifyDeviceProof(publicKey, tamperedSig, 'GET', '/v1/desired-state', now, ''),
+    { ok: false, reason: 'invalid_signature' },
+    'invalid signature must fail before disclosing clock_skew',
+  )
+  console.log('✓ verifyDeviceProof distinguishes ok, malformed, clock_skew and invalid_signature')
 }
