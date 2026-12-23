@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { classifyChangedFiles } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
+import { RELEASE_TARGETS } from './release-artifacts.mjs'
 import { assertMachOArch, readAsarHeader, readAsarText, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
 import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
+
+const ROOT_DIR = resolve(import.meta.dirname, '..')
 
 assert.deepEqual(
   classifyChangedFiles(['docs/roadmap.md', 'AGENTS.md', 'README.md']),
@@ -207,6 +211,81 @@ try {
   }
 } finally {
   rmSync(work, { recursive: true, force: true })
+}
+
+// Verify publish-r2-release.py stays aligned with release-artifacts.mjs and handles checksum/retention edge cases.
+{
+  const expectedSuffixes = RELEASE_TARGETS.map((target) => `${target.os}-${target.arch}.${target.ext}`)
+  const r2ScriptPath = join(ROOT_DIR, 'scripts', 'publish-r2-release.py')
+  const r2ScriptSrc = readFileSync(r2ScriptPath, 'utf8')
+  const suffixesMatch = /DESKTOP_SUFFIXES\s*=\s*\(([^)]+)\)/u.exec(r2ScriptSrc)
+  assert.ok(suffixesMatch, 'publish-r2-release.py must define DESKTOP_SUFFIXES')
+  const actualSuffixes = [...suffixesMatch[1].matchAll(/'([^']+)'/gu)].map((match) => match[1])
+  assert.deepEqual(actualSuffixes, expectedSuffixes, 'publish-r2-release.py DESKTOP_SUFFIXES must match release-artifacts.mjs')
+
+  const pyTest = spawnSync(
+    'python3',
+    [
+      '-c',
+      `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('publish_r2_release', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+sums = mod.parse_sha256sums('\\n' + 'A'*64 + ' *./dsmatrix-2.0.9-mac-arm64.dmg\\n' + 'b'*64 + '  dsmatrix-2.0.9-win-x64.exe\\n\\n')
+assert sums == {
+    'dsmatrix-2.0.9-mac-arm64.dmg': 'a'*64,
+    'dsmatrix-2.0.9-win-x64.exe': 'b'*64,
+}, sums
+
+assert mod.parse_release_key('desktop', 'desktop/v2.0.9/0123456789abcdef/a.dmg') == ('v2.0.9', (2, 0, 9), '0123456789abcdef')
+assert mod.parse_release_key('desktop', 'desktop/v2.0.9-rc.1/0123456789abcdef/a.dmg') is None
+assert mod.parse_release_key('desktop', 'desktop/manual-notes.txt') is None
+assert mod.parse_release_key('server', 'server/console-v2.0.9/abcdef0123456789/pkg.tar.gz') == ('console-v2.0.9', (2, 0, 9), 'abcdef0123456789')
+assert mod.extract_active_ref('desktop', {'checksumsUrl': 'https://downloads.dsmatrix.app/desktop/v2.0.8/0123456789abcdef/SHA256SUMS.txt'}) == ('v2.0.8', '0123456789abcdef')
+assert mod.extract_active_ref('server', {'url': 'https://downloads.dsmatrix.app/server/console-v2.0.8/abcdef0123456789/pkg.tar.gz'}) == ('console-v2.0.8', 'abcdef0123456789')
+
+objs = [
+    {'Key': 'desktop/dsmatrix-latest.json', 'LastModified': '2026-12-22T10:00:00Z'},
+    {'Key': 'desktop/v2.0.6-rc.1/0000000000000001/ignored.dmg', 'LastModified': '2026-12-20T00:00:00Z'},
+    {'Key': 'desktop/v2.0.7/aaaaaaaaaaaaaaaa/old.dmg', 'LastModified': '2026-12-20T10:00:00Z'},
+    {'Key': 'desktop/v2.0.8/bbbbbbbbbbbbbbbb/prev-old.dmg', 'LastModified': '2026-12-21T08:00:00Z'},
+    {'Key': 'desktop/v2.0.8/cccccccccccccccc/prev-new.dmg', 'LastModified': '2026-12-21T12:00:00Z'},
+    {'Key': 'desktop/v2.0.9/dddddddddddddddd/cur-old.dmg', 'LastModified': '2026-12-22T08:00:00Z'},
+]
+pre_del = mod.select_keys_to_delete('desktop', objs, 'v2.0.9', 'eeeeeeeeeeeeeeee', current_active=('v2.0.8', 'bbbbbbbbbbbbbbbb'))
+assert pre_del == [
+    'desktop/v2.0.7/aaaaaaaaaaaaaaaa/old.dmg',
+    'desktop/v2.0.8/cccccccccccccccc/prev-new.dmg',
+    'desktop/v2.0.9/dddddddddddddddd/cur-old.dmg',
+], pre_del
+
+objs_after = objs + [{'Key': 'desktop/v2.0.9/eeeeeeeeeeeeeeee/cur-new.dmg', 'LastModified': '2026-12-22T14:00:00Z'}]
+post_del = mod.select_keys_to_delete('desktop', objs_after, 'v2.0.9', 'eeeeeeeeeeeeeeee', current_active=('v2.0.9', 'eeeeeeeeeeeeeeee'))
+assert post_del == [
+    'desktop/v2.0.7/aaaaaaaaaaaaaaaa/old.dmg',
+    'desktop/v2.0.8/bbbbbbbbbbbbbbbb/prev-old.dmg',
+    'desktop/v2.0.9/dddddddddddddddd/cur-old.dmg',
+], post_del
+
+# Backfilling an older version below the top 2 must delete it after skipping promotion.
+backfill_objs = [
+    {'Key': 'desktop/v2.0.9/eeeeeeeeeeeeeeee/v209.dmg', 'LastModified': '2026-12-22T14:00:00Z'},
+    {'Key': 'desktop/v2.0.8/cccccccccccccccc/v208.dmg', 'LastModified': '2026-12-21T12:00:00Z'},
+    {'Key': 'desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg', 'LastModified': '2026-12-22T15:00:00Z'},
+]
+backfill_del = mod.select_keys_to_delete(
+    'desktop', backfill_objs, 'v2.0.7', 'aaaaaaaaaaaaaaaa',
+    current_active=('v2.0.9', 'eeeeeeeeeeeeeeee'), protect_target=False,
+)
+assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_del
+`,
+      r2ScriptPath,
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(pyTest.status, 0, `publish-r2-release.py checks failed:\n${pyTest.stdout}\n${pyTest.stderr}`)
 }
 
 console.log('✓ check-ci-tooling passed')

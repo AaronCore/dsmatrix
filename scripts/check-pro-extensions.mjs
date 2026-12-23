@@ -1130,6 +1130,201 @@ try {
         await new Promise((resolve) => server.close(resolve))
       }
 
+      // Default source mirror-first, stale/error GitHub fallback, installer fallback, and managed-feed isolation.
+      {
+        const mirrorInstallerBytes = Buffer.from('MZ-default-mirror-installer-2.0.10')
+        const mirrorInstallerSha = createHash('sha256').update(mirrorInstallerBytes).digest('hex')
+        const assetName = `dsmatrix-2.0.10-default.bin`
+        let mirrorFeedStatus = 200
+        let mirrorFeedVersion = '2.0.10'
+        let mirrorFeedIncludePlatform = true
+        let mirrorDownloadStatus = 200
+        let mirrorFeedHits = 0
+        let mirrorDownloadHits = 0
+        let ghFeedStatus = 200
+        let ghFeedVersion = '2.0.10'
+        let ghFeedHits = 0
+        let ghDownloadHits = 0
+
+        const mirrorServer = createHttpServer((req, res) => {
+          if (req.url === '/desktop/dsmatrix-latest.json') {
+            mirrorFeedHits += 1
+            if (mirrorFeedStatus !== 200) {
+              res.writeHead(mirrorFeedStatus).end('mirror down')
+              return
+            }
+            const platforms = mirrorFeedIncludePlatform
+              ? {
+                  [platKey]: {
+                    url: `https://downloads.dsmatrix.app/desktop/v${mirrorFeedVersion}/0123456789abcdef/${assetName}`,
+                    sha256: mirrorInstallerSha,
+                  },
+                }
+              : {}
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ version: mirrorFeedVersion, platforms }))
+            return
+          }
+          if (req.url?.endsWith(`/${assetName}`)) {
+            mirrorDownloadHits += 1
+            if (mirrorDownloadStatus !== 200) {
+              res.writeHead(mirrorDownloadStatus).end('missing')
+              return
+            }
+            res.writeHead(200, { 'content-length': String(mirrorInstallerBytes.length) })
+            res.end(mirrorInstallerBytes)
+            return
+          }
+          res.writeHead(404).end()
+        })
+        const ghServer = createHttpServer((req, res) => {
+          if (req.url === '/bruc3van/dsmatrix/releases/latest/download/dsmatrix-latest.json') {
+            ghFeedHits += 1
+            if (ghFeedStatus !== 200) {
+              res.writeHead(ghFeedStatus).end('gh down')
+              return
+            }
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({
+              version: ghFeedVersion,
+              platforms: {
+                [platKey]: {
+                  url: `https://github.com/bruc3van/dsmatrix/releases/download/v${ghFeedVersion}/${assetName}`,
+                  sha256: mirrorInstallerSha,
+                },
+              },
+            }))
+            return
+          }
+          if (req.url?.endsWith(`/${assetName}`)) {
+            ghDownloadHits += 1
+            res.writeHead(200, { 'content-length': String(mirrorInstallerBytes.length) })
+            res.end(mirrorInstallerBytes)
+            return
+          }
+          res.writeHead(404).end()
+        })
+        await new Promise((resolve) => mirrorServer.listen(0, '127.0.0.1', resolve))
+        await new Promise((resolve) => ghServer.listen(0, '127.0.0.1', resolve))
+        const mirrorOrigin = `http://127.0.0.1:${String(mirrorServer.address().port)}`
+        const ghOrigin = `http://127.0.0.1:${String(ghServer.address().port)}`
+        const routedFetch = async (input, init) => {
+          const parsedUrl = new URL(String(input))
+          if (parsedUrl.hostname === 'downloads.dsmatrix.app') {
+            return fetch(`${mirrorOrigin}${parsedUrl.pathname}${parsedUrl.search}`, init)
+          }
+          if (parsedUrl.hostname === 'github.com' || parsedUrl.hostname === 'api.github.com') {
+            return fetch(`${ghOrigin}${parsedUrl.pathname}${parsedUrl.search}`, init)
+          }
+          return fetch(input, init)
+        }
+        try {
+          const resetCounters = () => {
+            mirrorFeedHits = 0
+            mirrorDownloadHits = 0
+            ghFeedHits = 0
+            ghDownloadHits = 0
+          }
+
+          // 1. Mirror healthy with newer version: GitHub must not be queried; installer downloads from mirror.
+          resetCounters()
+          const mirrorPrimary = makeTestUpdater('default-mirror-primary', undefined, undefined, routedFetch)
+          const mirrorCheck = await mirrorPrimary.checkForUpdates(true)
+          assert.equal(mirrorCheck.phase, 'available')
+          assert.equal(mirrorCheck.info?.downloadUrl, `https://downloads.dsmatrix.app/desktop/v2.0.10/0123456789abcdef/${assetName}`)
+          assert.equal(mirrorCheck.info?.fallbackDownloadUrl, `https://github.com/bruc3van/dsmatrix/releases/download/v2.0.10/${assetName}`)
+          assert.equal(mirrorFeedHits, 1)
+          assert.equal(ghFeedHits, 0)
+          await mirrorPrimary.downloadInstaller()
+          assert.equal(mirrorPrimary.getState().phase, 'downloaded')
+          assert.equal(mirrorDownloadHits, 1)
+          assert.equal(ghDownloadHits, 0)
+
+          // 2. Mirror returns HTTP 500: falls back to GitHub feed and downloads from GitHub.
+          resetCounters()
+          mirrorFeedStatus = 500
+          const mirrorErrUpdater = makeTestUpdater('default-mirror-500', undefined, undefined, routedFetch)
+          const mirrorErrCheck = await mirrorErrUpdater.checkForUpdates(true)
+          assert.equal(mirrorErrCheck.phase, 'available')
+          assert.equal(mirrorErrCheck.info?.downloadUrl, `https://github.com/bruc3van/dsmatrix/releases/download/v2.0.10/${assetName}`)
+          assert.equal(mirrorErrCheck.info?.fallbackDownloadUrl, undefined)
+          assert.equal(mirrorFeedHits, 1)
+          assert.equal(ghFeedHits, 1)
+          await mirrorErrUpdater.downloadInstaller()
+          assert.equal(mirrorDownloadHits, 0)
+          assert.equal(ghDownloadHits, 1)
+
+          // 3. Mirror returns 200 with stale version (<= currentVersion): falls back to GitHub and sees newer version.
+          resetCounters()
+          mirrorFeedStatus = 200
+          mirrorFeedVersion = '2.0.5'
+          const staleMirrorUpdater = makeTestUpdater('default-mirror-stale', undefined, undefined, routedFetch)
+          const staleMirrorCheck = await staleMirrorUpdater.checkForUpdates(true)
+          assert.equal(staleMirrorCheck.phase, 'available')
+          assert.equal(staleMirrorCheck.info?.availableVersion, '2.0.10')
+          assert.equal(staleMirrorCheck.info?.downloadUrl, `https://github.com/bruc3van/dsmatrix/releases/download/v2.0.10/${assetName}`)
+          assert.equal(mirrorFeedHits, 1)
+          assert.equal(ghFeedHits, 1)
+
+          // 4. Mirror returns 200 with current version and GitHub returns 500: still reports upToDate.
+          resetCounters()
+          ghFeedStatus = 500
+          const mirrorUpToDate = makeTestUpdater('default-mirror-uptodate', undefined, undefined, routedFetch)
+          assert.equal((await mirrorUpToDate.checkForUpdates(true)).phase, 'upToDate')
+          assert.equal(mirrorFeedHits, 1)
+          assert.equal(ghFeedHits, 1)
+
+          // 5. Mirror returns 200 without current platform: falls back to GitHub and sees platform entry.
+          resetCounters()
+          ghFeedStatus = 200
+          mirrorFeedVersion = '2.0.10'
+          mirrorFeedIncludePlatform = false
+          const missingPlatUpdater = makeTestUpdater('default-mirror-no-plat', undefined, undefined, routedFetch)
+          const missingPlatCheck = await missingPlatUpdater.checkForUpdates(true)
+          assert.equal(missingPlatCheck.phase, 'available')
+          assert.equal(missingPlatCheck.info?.downloadUrl, `https://github.com/bruc3van/dsmatrix/releases/download/v2.0.10/${assetName}`)
+          assert.equal(mirrorFeedHits, 1)
+          assert.equal(ghFeedHits, 1)
+
+          // 6. Mirror feed succeeds, mirror installer returns 404: downloadInstaller falls back to GitHub asset.
+          resetCounters()
+          mirrorFeedIncludePlatform = true
+          mirrorDownloadStatus = 404
+          const dlFallbackUpdater = makeTestUpdater('default-mirror-dl-fallback', undefined, undefined, routedFetch)
+          assert.equal((await dlFallbackUpdater.checkForUpdates(true)).phase, 'available')
+          await dlFallbackUpdater.downloadInstaller()
+          assert.equal(dlFallbackUpdater.getState().phase, 'downloaded')
+          assert.equal(mirrorDownloadHits, 1)
+          assert.equal(ghDownloadHits, 1)
+          assert.deepEqual(readFileSync(join(scratch, 'default-mirror-dl-fallback', assetName)), mirrorInstallerBytes)
+
+          // 7. Managed feed must never touch mirror.
+          resetCounters()
+          const managedServer = createHttpServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ version: '2.0.5', platforms: {} }))
+          })
+          await new Promise((resolve) => managedServer.listen(0, '127.0.0.1', resolve))
+          try {
+            const managedOrigin = `http://127.0.0.1:${String(managedServer.address().port)}`
+            const managedOnlyUpdater = makeTestUpdater(
+              'managed-no-mirror',
+              { feedUrl: `${managedOrigin}/v1/client-updates/dsmatrix-latest.json` },
+              { serverOrigin: managedOrigin, keys: [orgKey.record] },
+              routedFetch,
+            )
+            assert.equal((await managedOnlyUpdater.checkForUpdates(true)).phase, 'upToDate')
+            assert.equal(mirrorFeedHits, 0)
+            assert.equal(ghFeedHits, 0)
+          } finally {
+            await new Promise((resolve) => managedServer.close(resolve))
+          }
+        } finally {
+          await new Promise((resolve) => mirrorServer.close(resolve))
+          await new Promise((resolve) => ghServer.close(resolve))
+        }
+      }
+
       // ServerSession must report signed-out when session.json fails decryption and cache negative result per file stamp.
       const { ServerSession } = await bundleAndImport('src/pro/enterprise/server-session.ts', 'server-session-check')
       const badHome = join(scratch, 'bad-session-home')

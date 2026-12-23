@@ -34,6 +34,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
+      # 保留默认分支检出，以便手动 workflow_dispatch 补同步早于镜像脚本引入的历史 tag。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -49,12 +50,19 @@ jobs:
           esac
           echo "kind=$kind" >> "$GITHUB_OUTPUT"
       - if: steps.release.outputs.kind == 'desktop'
+        shell: bash
         run: |
+          set -euo pipefail
           gh release download "$RELEASE_TAG" --dir assets --pattern '*.dmg' --pattern '*.exe' --pattern '*.deb' \
             --pattern '*.AppImage' --pattern 'SHA256SUMS.txt' --pattern 'dsmatrix-latest.json'
       - if: steps.release.outputs.kind == 'server'
-        run: bash scripts/package-offline-server.sh "${RELEASE_TAG#console-v}" assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          bash scripts/package-offline-server.sh "${RELEASE_TAG#console-v}" assets
       - name: 上传并验证镜像 / Upload and verify mirror
+        shell: bash
         env:
           RELEASE_KIND: ${{ steps.release.outputs.kind }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -63,4 +71,6 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           R2_BUCKET: ${{ vars.R2_DOWNLOADS_BUCKET }}
           R2_ENDPOINT: ${{ vars.R2_DOWNLOADS_ENDPOINT }}
-        run: python3 scripts/publish-r2-release.py "$RELEASE_KIND" "$RELEASE_TAG" assets
+        run: |
+          set -euo pipefail
+          python3 scripts/publish-r2-release.py "$RELEASE_KIND" "$RELEASE_TAG" assets

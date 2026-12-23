@@ -65,6 +65,7 @@ export interface UpdateInfo {
   notes?: string
   pubDate?: string
   downloadUrl: string
+  fallbackDownloadUrl?: string
   sha256?: string
   fileName: string
   verifiedByOrgSignature?: boolean
@@ -93,6 +94,8 @@ export interface HostUpdateControl {
 }
 
 const MIRROR_FEED_URL = 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json'
+const MIRROR_FEED_TIMEOUT_MS = 8_000
+const DEFAULT_FEED_TIMEOUT_MS = 20_000
 const DEFAULT_FEED_URL = 'https://github.com/bruc3van/dsmatrix/releases/latest/download/dsmatrix-latest.json'
 const DEFAULT_GITHUB_API_URL = 'https://api.github.com/repos/bruc3van/dsmatrix/releases/latest'
 const RELEASES_PAGE_URL = 'https://github.com/bruc3van/dsmatrix/releases/latest'
@@ -260,16 +263,16 @@ export class ProUpdater {
     const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
     const isManagedFeed = Boolean(policy?.feedUrl)
     const feedUrl = policy?.feedUrl || DEFAULT_FEED_URL
+    const key = platformFeedKey(process.platform, process.arch, this.options.resourcesPath)
     try {
       const validatedFeedUrl = validateUpdateUrl(feedUrl, {
         allowHttpLoopback: isManagedFeed,
         ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
         ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
       })
-      const parsed = isManagedFeed
-        ? await this.fetchFeed(validatedFeedUrl, 'managed', trust)
-        : await this.fetchFeed(MIRROR_FEED_URL, 'mirror')
-          .catch(() => this.fetchFeed(validatedFeedUrl, 'github'))
+      const { parsed, fromMirror } = isManagedFeed
+        ? { parsed: await this.fetchFeed(validatedFeedUrl, 'managed', trust), fromMirror: false }
+        : await this.fetchDefaultFeed(validatedFeedUrl, key)
       const persisted = this.options.loadPersistence()
       this.options.savePersistence({ ...persisted, lastCheckedAt: Date.now() })
 
@@ -279,7 +282,6 @@ export class ProUpdater {
         return this.getState()
       }
 
-      const key = platformFeedKey(process.platform, process.arch, this.options.resourcesPath)
       const platformEntry = parsed.platforms[key]
       if (!platformEntry) {
         this.info = null
@@ -313,12 +315,19 @@ export class ProUpdater {
       }
       const urlName = decodeURIComponent(new URL(validatedDownloadUrl).pathname.split('/').pop() || '')
       const fileName = safeDownloadFileName(urlName || `dsmatrix-${parsed.version}`)
+      const fallbackDownloadUrl = !isManagedFeed && fromMirror
+        ? validateUpdateUrl(
+            `https://github.com/bruc3van/dsmatrix/releases/download/v${parsed.version}/${encodeURIComponent(fileName)}`,
+            { allowHttpLoopback: false, allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS },
+          )
+        : undefined
       this.info = {
         currentVersion: this.options.currentVersion,
         availableVersion: parsed.version,
         notes: parsed.notes,
         pubDate: parsed.pubDate,
         downloadUrl: validatedDownloadUrl,
+        ...(fallbackDownloadUrl !== undefined ? { fallbackDownloadUrl } : {}),
         sha256: isValidSha256(platformEntry.sha256) ? platformEntry.sha256.trim().toLowerCase() : undefined,
         fileName,
         ...(parsed.verifiedByOrgSignature ? { verifiedByOrgSignature: true } : {}),
@@ -553,6 +562,41 @@ export class ProUpdater {
     throw new Error('too many update redirects')
   }
 
+  private async fetchDefaultFeed(
+    validatedGithubFeedUrl: string,
+    platformKey: string,
+  ): Promise<{
+    parsed: Awaited<ReturnType<ProUpdater['fetchFeed']>>
+    fromMirror: boolean
+  }> {
+    let mirrorParsed: Awaited<ReturnType<ProUpdater['fetchFeed']>>
+    try {
+      mirrorParsed = await this.fetchFeed(MIRROR_FEED_URL, 'mirror')
+    } catch {
+      return {
+        parsed: await this.fetchFeed(validatedGithubFeedUrl, 'github'),
+        fromMirror: false,
+      }
+    }
+    const mirrorEntry = mirrorParsed.platforms[platformKey]
+    const mirrorHasUsableUpdate =
+      compareVersions(mirrorParsed.version, this.options.currentVersion) > 0
+      && mirrorEntry !== undefined
+      && isValidSha256(mirrorEntry.sha256)
+    if (mirrorHasUsableUpdate) {
+      return { parsed: mirrorParsed, fromMirror: true }
+    }
+    const ghParsed = await this.fetchFeed(validatedGithubFeedUrl, 'github').catch(() => undefined)
+    if (
+      ghParsed !== undefined
+      && (compareVersions(ghParsed.version, mirrorParsed.version) > 0
+        || (mirrorEntry === undefined && ghParsed.platforms[platformKey] !== undefined))
+    ) {
+      return { parsed: ghParsed, fromMirror: false }
+    }
+    return { parsed: mirrorParsed, fromMirror: true }
+  }
+
   private async fetchFeed(
     feedUrl: string,
     source: 'managed' | 'mirror' | 'github',
@@ -569,6 +613,7 @@ export class ProUpdater {
       accept: 'application/json',
     }
     const isManaged = source === 'managed'
+    const feedTimeoutMs = source === 'mirror' ? MIRROR_FEED_TIMEOUT_MS : DEFAULT_FEED_TIMEOUT_MS
     const policyUsesIntranetHttp = isPlainHttpNonLoopback(feedUrl)
     if (policyUsesIntranetHttp && (trust === undefined || new URL(feedUrl).origin !== trust.serverOrigin)) {
       const chinese = this.options.chinese()
@@ -579,7 +624,7 @@ export class ProUpdater {
     const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
     const { response: res, finalUrl } = await this.fetchWithValidatedRedirects(
       feedUrl,
-      { headers, signal: AbortSignal.timeout(20_000) },
+      { headers, signal: AbortSignal.timeout(feedTimeoutMs) },
       {
         allowHttpLoopback: isManaged,
         ...(isManaged && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
@@ -804,69 +849,35 @@ export class ProUpdater {
       const lockDownloadOrigin = (policyUsesIntranetHttp || isPlainHttpNonLoopback(downloadUrl)) && trust !== undefined
         ? trust.serverOrigin
         : undefined
-      const { response: res, finalUrl: finalDownloadUrl } = await this.fetchWithValidatedRedirects(
-        downloadUrl,
-        { signal: AbortSignal.timeout(600_000) },
-        {
-          allowHttpLoopback: isManagedFeed,
-          ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
-          ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
-          ...(lockDownloadOrigin !== undefined ? { lockOrigin: lockDownloadOrigin } : {}),
-          forbidHttpsDowngrade: true,
-        },
-      )
-      if (isPlainHttpNonLoopback(finalDownloadUrl) && (trust === undefined || new URL(finalDownloadUrl).origin !== trust.serverOrigin)) {
-        await res.body?.cancel().catch(() => undefined)
-        throw new Error(chinese
-          ? '内网 HTTP 安装包重定向至非同源地址，已拒绝下载。'
-          : 'Intranet HTTP installer redirected to a different origin.')
+      const redirectOptions: RedirectValidationOptions = {
+        allowHttpLoopback: isManagedFeed,
+        ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
+        ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
+        ...(lockDownloadOrigin !== undefined ? { lockOrigin: lockDownloadOrigin } : {}),
+        forbidHttpsDowngrade: true,
       }
-      if (!res.ok || !res.body) {
-        await res.body?.cancel().catch(() => undefined)
-        throw new Error(`download failed: HTTP ${String(res.status)}`)
-      }
-      const total = Number(res.headers.get('content-length') ?? '0')
-      const tempFile = `${destination}.${randomUUID().slice(0, 8)}.part`
-      let downloaded = 0
-      let lastEmittedPercent = -1
-      let lastEmittedAt = 0
-      const hasher = createHash('sha256')
-      const meter = new Transform({
-        transform: (chunk: Buffer, _encoding, callback) => {
-          downloaded += chunk.length
-          if (downloaded > MAX_DOWNLOAD_BYTES) {
-            callback(new Error('installer exceeds size limit'))
-            return
-          }
-          hasher.update(chunk)
-          const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0
-          this.progress = { total, downloaded, percent }
-          const now = Date.now()
-          const shouldEmit = total > 0
-            ? (percent !== lastEmittedPercent && (percent === 100 || now - lastEmittedAt >= 150))
-            : (now - lastEmittedAt >= 250)
-          if (shouldEmit) {
-            lastEmittedPercent = percent
-            lastEmittedAt = now
-            this.emit()
-          }
-          callback(null, chunk)
-        },
-      })
-      const reader = Readable.fromWeb(res.body as never)
-      const out = createWriteStream(tempFile)
+      const fallbackUrl = !isManagedFeed && this.info.fallbackDownloadUrl !== undefined
+        ? validateUpdateUrl(this.info.fallbackDownloadUrl, {
+            allowHttpLoopback: false,
+            allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
+          })
+        : undefined
       try {
-        await pipeline(reader, meter, out)
-      } catch (pipeError) {
-        rmSync(tempFile, { force: true })
-        throw pipeError
+        await this.downloadToFile(downloadUrl, destination, expectedSha, redirectOptions, trust)
+      } catch (primaryErr) {
+        if (fallbackUrl === undefined || fallbackUrl === downloadUrl) throw primaryErr
+        await this.downloadToFile(
+          fallbackUrl,
+          destination,
+          expectedSha,
+          {
+            allowHttpLoopback: false,
+            allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
+            forbidHttpsDowngrade: true,
+          },
+          undefined,
+        )
       }
-      const actual = hasher.digest('hex')
-      if (actual !== expectedSha) {
-        rmSync(tempFile, { force: true })
-        throw new Error('installer SHA-256 verification failed')
-      }
-      renameSync(tempFile, destination)
       this.downloadedFile = destination
       this.setPhase('downloaded')
       return destination
@@ -876,6 +887,73 @@ export class ProUpdater {
       this.setPhase('error')
       throw err
     }
+  }
+
+  private async downloadToFile(
+    downloadUrl: string,
+    destination: string,
+    expectedSha: string,
+    redirectOptions: RedirectValidationOptions,
+    trust: ManagedUpdateTrust | undefined,
+  ): Promise<void> {
+    const chinese = this.options.chinese()
+    const { response: res, finalUrl: finalDownloadUrl } = await this.fetchWithValidatedRedirects(
+      downloadUrl,
+      { signal: AbortSignal.timeout(600_000) },
+      redirectOptions,
+    )
+    if (isPlainHttpNonLoopback(finalDownloadUrl) && (trust === undefined || new URL(finalDownloadUrl).origin !== trust.serverOrigin)) {
+      await res.body?.cancel().catch(() => undefined)
+      throw new Error(chinese
+        ? '内网 HTTP 安装包重定向至非同源地址，已拒绝下载。'
+        : 'Intranet HTTP installer redirected to a different origin.')
+    }
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => undefined)
+      throw new Error(`download failed: HTTP ${String(res.status)}`)
+    }
+    const total = Number(res.headers.get('content-length') ?? '0')
+    const tempFile = `${destination}.${randomUUID().slice(0, 8)}.part`
+    let downloaded = 0
+    let lastEmittedPercent = -1
+    let lastEmittedAt = 0
+    const hasher = createHash('sha256')
+    const meter = new Transform({
+      transform: (chunk: Buffer, _encoding, callback) => {
+        downloaded += chunk.length
+        if (downloaded > MAX_DOWNLOAD_BYTES) {
+          callback(new Error('installer exceeds size limit'))
+          return
+        }
+        hasher.update(chunk)
+        const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0
+        this.progress = { total, downloaded, percent }
+        const now = Date.now()
+        const shouldEmit = total > 0
+          ? (percent !== lastEmittedPercent && (percent === 100 || now - lastEmittedAt >= 150))
+          : (now - lastEmittedAt >= 250)
+        if (shouldEmit) {
+          lastEmittedPercent = percent
+          lastEmittedAt = now
+          this.emit()
+        }
+        callback(null, chunk)
+      },
+    })
+    const reader = Readable.fromWeb(res.body as never)
+    const out = createWriteStream(tempFile)
+    try {
+      await pipeline(reader, meter, out)
+    } catch (pipeError) {
+      rmSync(tempFile, { force: true })
+      throw pipeError
+    }
+    const actual = hasher.digest('hex')
+    if (actual !== expectedSha) {
+      rmSync(tempFile, { force: true })
+      throw new Error('installer SHA-256 verification failed')
+    }
+    renameSync(tempFile, destination)
   }
 
   async installDownloaded(): Promise<void> {
