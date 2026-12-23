@@ -272,7 +272,7 @@ export class ProUpdater {
       })
       const { parsed, fromMirror } = isManagedFeed
         ? { parsed: await this.fetchFeed(validatedFeedUrl, 'managed', trust), fromMirror: false }
-        : await this.fetchDefaultFeed(validatedFeedUrl, key)
+        : await this.fetchDefaultFeed(validatedFeedUrl, key, policy?.minVersion)
       const persisted = this.options.loadPersistence()
       this.options.savePersistence({ ...persisted, lastCheckedAt: Date.now() })
 
@@ -565,6 +565,7 @@ export class ProUpdater {
   private async fetchDefaultFeed(
     validatedGithubFeedUrl: string,
     platformKey: string,
+    minVersion?: string,
   ): Promise<{
     parsed: Awaited<ReturnType<ProUpdater['fetchFeed']>>
     fromMirror: boolean
@@ -579,8 +580,10 @@ export class ProUpdater {
       }
     }
     const mirrorEntry = mirrorParsed.platforms[platformKey]
+    const mirrorMeetsMinVersion = minVersion === undefined || compareVersions(mirrorParsed.version, minVersion) >= 0
     const mirrorHasUsableUpdate =
       compareVersions(mirrorParsed.version, this.options.currentVersion) > 0
+      && mirrorMeetsMinVersion
       && mirrorEntry !== undefined
       && isValidSha256(mirrorEntry.sha256)
     if (mirrorHasUsableUpdate) {

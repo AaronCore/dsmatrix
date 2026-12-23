@@ -1319,6 +1319,22 @@ try {
           } finally {
             await new Promise((resolve) => managedServer.close(resolve))
           }
+
+          // 8. Default feed with policy minVersion: mirror lagging below minVersion (even if > currentVersion) falls back to GitHub.
+          resetCounters()
+          mirrorFeedStatus = 200
+          mirrorFeedVersion = '2.0.9'
+          mirrorFeedIncludePlatform = true
+          ghFeedStatus = 200
+          ghFeedVersion = '2.0.10'
+          const minVerUpdater = makeTestUpdater('default-mirror-below-minversion', { minVersion: '2.0.10' }, undefined, routedFetch)
+          const minVerCheck = await minVerUpdater.checkForUpdates(true)
+          assert.equal(minVerCheck.phase, 'available')
+          assert.equal(minVerCheck.info?.availableVersion, '2.0.10')
+          assert.equal(minVerCheck.mandatory, true)
+          assert.equal(minVerCheck.info?.downloadUrl, `https://github.com/bruc3van/dsmatrix/releases/download/v2.0.10/${assetName}`)
+          assert.equal(mirrorFeedHits, 1)
+          assert.equal(ghFeedHits, 1)
         } finally {
           await new Promise((resolve) => mirrorServer.close(resolve))
           await new Promise((resolve) => ghServer.close(resolve))
