@@ -257,6 +257,34 @@ export interface WorkbenchNavigatePayload {
   tab?: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
 }
 
+export type DiagnosticsPrivacyLevelView = 'anonymous' | 'enterprise-it'
+
+export interface DiagnosticsRedactionReportView {
+  privacyLevel: DiagnosticsPrivacyLevelView
+  totalRedactions: number
+  counts: {
+    secret: number
+    path: number
+    identity: number
+    privateHost: number
+    urlParam: number
+    truncated: number
+  }
+  excludedDataNotice: string[]
+}
+
+export interface DiagnosticsProbeSummaryView {
+  total: number
+  ok: number
+  failed: number
+  skipped: number
+}
+
+export interface DiagnosticsRequestOptionsView {
+  privacyLevel?: DiagnosticsPrivacyLevelView
+  includeProbes?: boolean
+}
+
 export interface DesktopBridge {
   platform: string
   versions: { electron: string; chrome: string; node: string }
@@ -301,7 +329,34 @@ export interface DesktopBridge {
     repair(): Promise<{ ok: boolean; error?: string }>
     remove(): Promise<{ ok: boolean; error?: string }>
     cleanupLegacy?(): Promise<{ ok: boolean; removed?: boolean; error?: string }>
-    copyInfo(): Promise<{ ok: boolean; text?: string; error?: string }>
+    copyInfo(): Promise<{ ok: boolean; text?: string; redactionCount?: number; error?: string }>
+  }
+  diagnostics?: {
+    preview(options?: DiagnosticsRequestOptionsView): Promise<{
+      ok: boolean
+      summary: string
+      privacyLevel: DiagnosticsPrivacyLevelView
+      redaction: DiagnosticsRedactionReportView
+      probeSummary: DiagnosticsProbeSummaryView
+      error?: string
+    }>
+    copySummary(options?: DiagnosticsRequestOptionsView): Promise<{
+      ok: boolean
+      text?: string
+      privacyLevel?: DiagnosticsPrivacyLevelView
+      redactionCount?: number
+      probeSummary?: DiagnosticsProbeSummaryView
+      error?: string
+    }>
+    exportBundle(options?: DiagnosticsRequestOptionsView): Promise<{
+      ok: boolean
+      cancelled?: boolean
+      filePath?: string
+      sizeBytes?: number
+      privacyLevel?: DiagnosticsPrivacyLevelView
+      redactionCount?: number
+      error?: string
+    }>
   }
   update: {
     getStatus(): Promise<UpdateState>

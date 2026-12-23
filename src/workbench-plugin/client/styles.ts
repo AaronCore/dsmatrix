@@ -2146,6 +2146,37 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   gap: 6px;
   flex-wrap: wrap;
 }
+.dsh_wb_diagPreview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.dsh_wb_diagPreviewMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh_wb_diagPre {
+  margin: 0;
+  padding: 12px;
+  max-height: 280px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 18px;
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 720px) {
   .dsh_wb_skillFileSplit {
     grid-template-columns: minmax(0, 1fr);

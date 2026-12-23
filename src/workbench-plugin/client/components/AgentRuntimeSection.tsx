@@ -272,6 +272,21 @@ export function AgentRuntimeSection({
   }
 
   const handleCopy = async (): Promise<void> => {
+    if (bridge.diagnostics !== undefined) {
+      try {
+        const res = await bridge.diagnostics.copySummary({ privacyLevel: 'anonymous', includeProbes: false })
+        if (!res.ok) throw new Error(res.error ?? 'Failed')
+        setActionStatus({
+          text: res.redactionCount !== undefined
+            ? t('set.runtime.copiedCount', { n: res.redactionCount })
+            : t('set.runtime.copied'),
+          isError: false,
+        })
+      } catch (err) {
+        fail(err)
+      }
+      return
+    }
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -279,7 +294,12 @@ export function AgentRuntimeSection({
     try {
       const res = await runtimeBridge.copyInfo()
       if (!res.ok) throw new Error(res.error ?? 'Failed')
-      setActionStatus({ text: t('set.runtime.copied'), isError: false })
+      setActionStatus({
+        text: res.redactionCount !== undefined
+          ? t('set.runtime.copiedCount', { n: res.redactionCount })
+          : t('set.runtime.copied'),
+        isError: false,
+      })
     } catch (err) {
       fail(err)
     }

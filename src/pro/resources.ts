@@ -6,7 +6,7 @@ import { BUNDLED_PLUGIN_NAME } from './bundled-market/index.ts'
 
 export { PRO_WELCOME_BRAND_SVG } from './brand-mark.ts'
 
-export function writeAtomicFile(filePath: string, content: string): void {
+export function writeAtomicFile(filePath: string, content: string | Uint8Array): void {
   mkdirSync(dirname(filePath), { recursive: true })
   const temporary = `${filePath}.${String(process.pid)}.tmp`
   writeFileSync(temporary, content, { mode: 0o600 })

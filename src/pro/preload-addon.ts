@@ -58,6 +58,11 @@ export function installProPreload(): void {
       cleanupLegacy: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeCleanupLegacy),
       copyInfo: () => ipcRenderer.invoke(PRO_IPC.agentRuntimeCopyInfo),
     },
+    diagnostics: {
+      preview: (options?: unknown) => ipcRenderer.invoke(PRO_IPC.diagnosticsPreview, options),
+      copySummary: (options?: unknown) => ipcRenderer.invoke(PRO_IPC.diagnosticsCopySummary, options),
+      exportBundle: (options?: unknown) => ipcRenderer.invoke(PRO_IPC.diagnosticsExportBundle, options),
+    },
     update: {
       getStatus: () => ipcRenderer.invoke(PRO_IPC.updateGetStatus),
       check: () => ipcRenderer.invoke(PRO_IPC.updateCheck),

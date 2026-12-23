@@ -32,7 +32,7 @@ export interface WorkbenchPageProps {
   onInstallPlugin?: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
   onRemovePlugin?: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
   onInstallAllPlugins?: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
-  onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<{ ok: boolean; error?: string }>
+  onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>
   knowledgeActions?: WorkbenchKnowledgeActions
   bridge: DesktopBridge
 }
@@ -254,6 +254,10 @@ export function WorkbenchPage({
       }
       const result = await onEnterpriseAction(action)
       if (!mountedRef.current) return
+      if (action === 'diagnostics' && result.cancelled === true) {
+        setBanner(null)
+        return
+      }
       if (!result.ok) {
         setBanner({ text: result.error ?? 'Operation failed', isError: true })
         return

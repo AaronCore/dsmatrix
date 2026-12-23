@@ -7,6 +7,7 @@ import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { ConnectionStatus, DesktopBridge, TranslateFn, UpdateState } from '../types.ts'
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
 import { ConfirmModal } from './ConfirmModal.tsx'
+import { DiagnosticsSection } from './DiagnosticsSection.tsx'
 
 export interface DesktopSettingsTabProps {
   useWorkbench: UseWorkbenchHook
@@ -512,6 +513,8 @@ export function EnterpriseClientSettingsTab({
         )}
 
         <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
+        <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
 
         <div className="dsh_wb_group">
           <div className="dsh_wb_groupCard">
@@ -1117,6 +1120,8 @@ export function PersonalDesktopPage({
               </div>
 
               <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
+              <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
             </>
           )}
 

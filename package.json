@@ -42,6 +42,7 @@
     "check:ci:server": "node scripts/run-ci-checks.mjs --suite server",
     "check:ci:postgres": "node scripts/run-ci-checks.mjs --suite postgres",
     "check:pro": "node scripts/check-pro-extensions.mjs",
+    "check:diagnostics": "node scripts/check-diagnostics.mjs",
     "check:architecture": "node scripts/check-architecture-boundaries.mjs",
     "check:web-to-desktop-migration": "node scripts/check-web-to-desktop-migration.mjs",
     "check:legacy-import": "node scripts/check-legacy-import.mjs",

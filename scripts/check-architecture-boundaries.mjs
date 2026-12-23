@@ -72,6 +72,7 @@ export function checkArchitectureBoundaries() {
   // 1. Pure-Node enterprise core and protocol packages must have zero Electron dependencies.
   const pureNodeFiles = [
     ...collectSourceFiles(join(ROOT_DIR, 'src', 'pro', 'enterprise')),
+    ...collectSourceFiles(join(ROOT_DIR, 'src', 'pro', 'diagnostics')),
     ...collectSourceFiles(join(ROOT_DIR, 'packages')),
   ]
   for (const file of pureNodeFiles) {

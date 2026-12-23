@@ -40,6 +40,7 @@ const STATIC_TASKS = [
 
 const CLIENT_TASKS = [
   nodeTask('check:pro', 'scripts/check-pro-extensions.mjs'),
+  nodeTask('check:diagnostics', 'scripts/check-diagnostics.mjs'),
   nodeTask('check:legacy-import', 'scripts/check-legacy-import.mjs'),
   nodeTask('check:legacy-update-feed', 'scripts/check-legacy-update-feed.mjs'),
   nodeTask('check:web-to-desktop-migration', 'scripts/check-web-to-desktop-migration.mjs'),

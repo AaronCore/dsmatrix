@@ -51,6 +51,17 @@ import {
   withdrawBundledPlugin,
 } from './bundled-market/index.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
+import {
+  DiagnosticsRecorder,
+  buildDiagnosticsZipBundle,
+  collectDiagnostics,
+  type ConnectivityProbeTarget,
+  type DiagnosticsCopyResult,
+  type DiagnosticsExportResult,
+  type DiagnosticsPreviewResult,
+  type DiagnosticsPrivacyLevel,
+  type DiagnosticsRequestOptions,
+} from './diagnostics/index.ts'
 import { resolveClientHome, resolveEffectiveDshHome } from './data-home.ts'
 import { createEnterpriseController, type Readiness } from './enterprise/controller.ts'
 import { systemManagedDir } from './enterprise/managed-source.ts'
@@ -168,6 +179,30 @@ export function createProExtension(): ProExtensionHooks {
   const settingsStore = createClientSettingsStore(clientHome)
   const trayController = new ProTrayAndDockController()
   const desktopVersion = readPackageVersion()
+  const diagnosticsRecorder = new DiagnosticsRecorder({
+    logFilePath: join(clientHome, 'logs', 'diagnostics.jsonl'),
+  })
+
+  const onUncaughtExceptionMonitor = (error: unknown): void => {
+    diagnosticsRecorder.record({
+      category: 'error',
+      level: 'error',
+      code: 'uncaught_exception',
+      message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    })
+    diagnosticsRecorder.flushSync()
+  }
+  const onUnhandledRejection = (reason: unknown): void => {
+    diagnosticsRecorder.record({
+      category: 'error',
+      level: 'error',
+      code: 'unhandled_rejection',
+      message: reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason),
+    })
+    void diagnosticsRecorder.flush()
+  }
+  process.on('uncaughtExceptionMonitor', onUncaughtExceptionMonitor)
+  process.on('unhandledRejection', onUnhandledRejection)
 
   let activeDshHome: string | undefined
   let activeRuntimeAnchor = ''
@@ -192,6 +227,14 @@ export function createProExtension(): ProExtensionHooks {
   const mainRaiseAttached = new WeakSet<BrowserWindow>()
   let resolvedSystemProxy: string | undefined
   let bridgeContext: ProBrandingBridgeContext | undefined
+  const stopHostAndRecord = async (reason: string): Promise<void> => {
+    if (bridgeContext === undefined) return
+    try {
+      await bridgeContext.stopHost()
+    } finally {
+      diagnosticsRecorder.noteHostExit({ code: 0, reason })
+    }
+  }
   let ipcRegistered = false
   let pendingUpdatePresentation: ((presentation: ReturnType<typeof toDesktopUpdatePresentation>) => void) | undefined
   const pendingDeepLinks: string[] = []
@@ -462,12 +505,51 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const electronFetch: typeof fetch = (input, init) => {
-    if (typeof net?.fetch === 'function') {
-      const target = typeof Request !== 'undefined' && input instanceof Request ? input : String(input)
-      return net.fetch(target, init)
+  const electronFetch: typeof fetch = async (input, init) => {
+    const startedAt = performance.now()
+    const rawUrl = typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input)
+    let pathLabel = rawUrl
+    try {
+      const parsed = new URL(rawUrl)
+      pathLabel = parsed.pathname
+    } catch {
+      pathLabel = rawUrl.split('?')[0] ?? rawUrl
     }
-    return fetch(input, init)
+    try {
+      const response = typeof net?.fetch === 'function'
+        ? await net.fetch(typeof Request !== 'undefined' && input instanceof Request ? input : String(input), init)
+        : await fetch(input, init)
+      const requestId = response.headers.get('x-request-id') ?? response.headers.get('x-correlation-id') ?? response.headers.get('cf-ray') ?? undefined
+      if (requestId !== undefined && requestId.trim() !== '') {
+        diagnosticsRecorder.noteRequestId(requestId)
+      }
+      const durationMs = Math.round(performance.now() - startedAt)
+      if (!response.ok || durationMs >= 1_000) {
+        diagnosticsRecorder.record({
+          category: 'network',
+          level: response.ok ? 'info' : response.status >= 500 ? 'error' : 'warn',
+          code: response.ok ? 'enterprise_http_slow' : 'enterprise_http_status',
+          message: `${init?.method ?? 'GET'} ${pathLabel} -> HTTP ${String(response.status)}`,
+          durationMs,
+          httpStatus: response.status,
+          ...(requestId !== undefined ? { requestId } : {}),
+        })
+      }
+      return response
+    } catch (error) {
+      const durationMs = Math.round(performance.now() - startedAt)
+      const errCode = error instanceof Error
+        ? ((error as { code?: string; cause?: { code?: string } }).code ?? (error.cause as { code?: string } | undefined)?.code ?? error.name)
+        : 'fetch_error'
+      diagnosticsRecorder.record({
+        category: 'network',
+        level: 'error',
+        code: 'enterprise_http_error',
+        message: `${init?.method ?? 'GET'} ${pathLabel} failed: ${errCode}`,
+        durationMs,
+      })
+      throw error
+    }
   }
 
   const electronOmitCredsFetch: typeof fetch = (input, init) => {
@@ -621,7 +703,9 @@ export function createProExtension(): ProExtensionHooks {
     clientVersion: desktopVersion,
     chinese: isChineseLocale,
     policyPluginAvailable: () => resolveResourceDirs().workbenchPluginEntry !== undefined,
-    beforeWipe: async () => { await bridgeContext?.stopHost() },
+    beforeWipe: async () => {
+      await stopHostAndRecord('wipe')
+    },
     secrets: () => secretCodec(),
     openBrowser: async (url) => {
       await shell.openExternal(url)
@@ -679,8 +763,17 @@ export function createProExtension(): ProExtensionHooks {
         void checkAndEnforceMandatoryUpdate()
       }
     },
+    onSyncRecord: (record) => {
+      diagnosticsRecorder.recordSync(record)
+    },
     log: (line) => {
       console.info(line)
+      diagnosticsRecorder.record({
+        category: 'sync',
+        level: /fail|error|invalid|denied/iu.test(line) ? 'warn' : 'info',
+        code: 'enterprise_log',
+        message: line,
+      })
     },
   })
 
@@ -807,7 +900,7 @@ export function createProExtension(): ProExtensionHooks {
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.hide()
       }
-      await bridgeContext?.stopHost()
+      await stopHostAndRecord('update')
     },
     quitForUpdate: quitClient,
     chinese: isChineseLocale,
@@ -839,6 +932,14 @@ export function createProExtension(): ProExtensionHooks {
         } else {
           shellWindowReload?.()
         }
+      }
+      if (state.phase === 'error' && prevPhase !== 'error') {
+        diagnosticsRecorder.record({
+          category: 'update',
+          level: 'error',
+          code: `update_${state.failure ?? 'error'}`,
+          message: state.error ?? 'update failed',
+        })
       }
       if (state.phase !== prevPhase || state.info?.availableVersion !== prevVersion) {
         syncTray()
@@ -1140,6 +1241,56 @@ export function createProExtension(): ProExtensionHooks {
     enterprise.noteUserActivity()
   }
 
+  const MAX_RENDERER_ERRORS_PER_SEC = 20
+  const rendererErrorTimestamps: number[] = []
+  let rendererErrorSuppressed = 0
+
+  const flushRendererErrorSuppressed = (): void => {
+    if (rendererErrorSuppressed <= 0) return
+    const count = rendererErrorSuppressed
+    rendererErrorSuppressed = 0
+    diagnosticsRecorder.record({
+      category: 'error',
+      level: 'warn',
+      code: 'renderer_console_error_suppressed',
+      message: `suppressed ${String(count)} error console messages in sliding 1s window`,
+    })
+  }
+
+  const onMainRenderProcessGone = (_event: Electron.Event, details: Electron.RenderProcessGoneDetails): void => {
+    flushRendererErrorSuppressed()
+    diagnosticsRecorder.record({
+      category: 'error',
+      level: 'error',
+      code: 'render_process_gone',
+      message: `reason=${details.reason} exitCode=${String(details.exitCode)}`,
+    })
+    diagnosticsRecorder.flushSync()
+  }
+
+  const onMainConsoleMessage = (details: Electron.Event<Electron.WebContentsConsoleMessageEventParams>, legacyLevel?: unknown, legacyMessage?: unknown): void => {
+    const ev = details as unknown as { level?: unknown; message?: unknown }
+    const level = typeof ev.level === 'string' || typeof ev.level === 'number' ? ev.level : legacyLevel
+    const message = typeof ev.message === 'string' ? ev.message : typeof legacyMessage === 'string' ? legacyMessage : ''
+    if (level !== 3 && level !== 'error') return
+    const now = Date.now()
+    while (rendererErrorTimestamps.length > 0 && now - (rendererErrorTimestamps[0] ?? 0) >= 1_000) {
+      rendererErrorTimestamps.shift()
+    }
+    if (rendererErrorTimestamps.length >= MAX_RENDERER_ERRORS_PER_SEC) {
+      rendererErrorSuppressed += 1
+      return
+    }
+    flushRendererErrorSuppressed()
+    rendererErrorTimestamps.push(now)
+    diagnosticsRecorder.record({
+      category: 'error',
+      level: 'error',
+      code: 'renderer_console_error',
+      message,
+    })
+  }
+
   const syncWindowBranding = (): void => {
     for (const [candidate, guard] of [...titleGuards.entries()]) {
       if (candidate.isDestroyed()) guard.cleanup()
@@ -1153,6 +1304,7 @@ export function createProExtension(): ProExtensionHooks {
       const raiseMain = (): void => {
         if (mainWindowRaised || win.isDestroyed()) return
         mainWindowRaised = true
+        diagnosticsRecorder.markMilestone('main_window_shown')
         closeBootSplash()
         releaseBootKeepAlive()
         bringWindowToFront(win)
@@ -1168,10 +1320,14 @@ export function createProExtension(): ProExtensionHooks {
       brandedWindow?.off('focus', onMainWindowUserActivity)
       if (brandedWindow && !brandedWindow.isDestroyed()) {
         brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)
+        brandedWindow.webContents.off('render-process-gone', onMainRenderProcessGone)
+        brandedWindow.webContents.off('console-message', onMainConsoleMessage)
       }
       brandedWindow = win
       win.on('focus', onMainWindowUserActivity)
       win.webContents.on('before-input-event', onMainWindowUserActivity)
+      win.webContents.on('render-process-gone', onMainRenderProcessGone)
+      win.webContents.on('console-message', onMainConsoleMessage)
     }
   }
 
@@ -1206,15 +1362,217 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const exportEnterpriseDiagnostics = async (): Promise<{ ok: boolean; error?: string }> => {
-    const payload = JSON.stringify(enterprise.diagnostics(), null, 2)
-    const { canceled, filePath } = await dialog.showSaveDialog({
-      defaultPath: `dsmatrix-enterprise-diagnostics-${Date.now()}.json`,
-      filters: [{ name: 'JSON', extensions: ['json'] }],
+  const normalizeDiagnosticsOptions = (raw: unknown): { privacyLevel: DiagnosticsPrivacyLevel; includeProbes: boolean } => {
+    const obj = (raw !== null && typeof raw === 'object' ? raw : {}) as DiagnosticsRequestOptions
+    const requestedLevel = obj.privacyLevel === 'enterprise-it' ? 'enterprise-it' : 'anonymous'
+    const privacyLevel: DiagnosticsPrivacyLevel = enterprise.active() ? requestedLevel : 'anonymous'
+    const includeProbes = obj.includeProbes !== false
+    return { privacyLevel, includeProbes }
+  }
+
+  const diagnosticsCollectInFlight = new Map<string, ReturnType<typeof collectDiagnostics>>()
+  let diagnosticsExportInFlight: Promise<DiagnosticsExportResult> | undefined
+
+  const collectDesktopDiagnostics = async (rawOptions?: unknown) => {
+    const opts = normalizeDiagnosticsOptions(rawOptions)
+    const key = `${opts.privacyLevel}:${String(opts.includeProbes)}`
+    const existing = diagnosticsCollectInFlight.get(key)
+    if (existing !== undefined) return await existing
+
+    const task = (async () => {
+      flushRendererErrorSuppressed()
+      const settings = settingsStore.loadSettings()
+      const status = buildStatusSnapshot()
+      const hostState = bridgeContext?.getHostState() ?? {}
+      const updateState = updater.getState()
+      const entActive = enterprise.active()
+      const entDiag = entActive ? enterprise.diagnostics() : null
+      const enterpriseServerOrigin = enterprise.source.kind === 'server'
+        ? enterprise.source.enrollment.server
+        : undefined
+      const knownUserStrings: string[] = []
+      if (typeof entDiag?.user === 'string' && entDiag.user.trim() !== '') knownUserStrings.push(entDiag.user)
+      const entStatusObj = enterprise.status()
+      if (typeof entStatusObj.user === 'string' && entStatusObj.user.trim() !== '') knownUserStrings.push(entStatusObj.user)
+
+      const probeTargets: ConnectivityProbeTarget[] = []
+      if (typeof hostState.url === 'string' && hostState.url !== '') {
+        probeTargets.push({
+          target: 'local-host',
+          url: hostState.url.replace(/[?#].*$/u, ''),
+          method: 'HEAD',
+          acceptAuthStatus: true,
+        })
+      }
+      if (entActive && enterpriseServerOrigin !== undefined) {
+        try {
+          probeTargets.push({
+            target: 'enterprise-server',
+            url: new URL('/healthz', enterpriseServerOrigin).toString(),
+            fallbackUrl: new URL(API.discovery, enterpriseServerOrigin).toString(),
+            method: 'GET',
+          })
+        } catch {
+          // Ignore malformed enrollment URL.
+        }
+      }
+      const managedUpdates = enterprise.managedUpdates()
+      probeTargets.push({
+        target: 'update-feed',
+        url: managedUpdates?.feedUrl ?? 'https://downloads.dsmatrix.app/desktop/dsmatrix-latest.json',
+        method: 'HEAD',
+      })
+      const registryMode = normalizePluginRegistryMode(settings.pluginRegistryMode)
+      const registryProbeUrl = registryMode === 'official'
+        ? 'https://registry.npmjs.org'
+        : registryMode === 'custom' && settings.pluginRegistryUrl !== undefined
+          ? settings.pluginRegistryUrl
+          : 'https://registry.npmmirror.com'
+      probeTargets.push({ target: 'plugin-registry', url: registryProbeUrl, method: 'HEAD' })
+
+      const activeCa = enterprise.activeEnterpriseCa()
+      let crashLogsDir: string | undefined
+      let pluginOperationsDir: string | undefined
+      try { crashLogsDir = app.getPath('logs') } catch { crashLogsDir = undefined }
+      try { pluginOperationsDir = join(app.getPath('userData'), 'plugin-operations') } catch { pluginOperationsDir = undefined }
+
+      const permissions: Record<string, string> | null = process.platform === 'darwin'
+        ? { platform: 'darwin', folderAccessHintDismissedCount: String((settings.macFolderAccessHintDismissed ?? []).length) }
+        : null
+
+      return await collectDiagnostics({
+        privacyLevel: opts.privacyLevel,
+        includeProbes: opts.includeProbes,
+        desktopVersion,
+        dshVersion: activeBundledDshVersion,
+        electronVersion: process.versions.electron,
+        chromeVersion: process.versions.chrome,
+        packaged: app.isPackaged,
+        locale: app.getLocale() || 'en',
+        mode: entActive ? 'enterprise' : 'personal',
+        clientHome,
+        dshHome: activeDshHome ?? computeEffectiveDshHome(),
+        dshHomeOverridden: readDshEnvOverride() !== undefined,
+        managedDir: (!app.isPackaged ? process.env.DSH_DESKTOP_MANAGED_DIR?.trim() : undefined) || systemManagedDir(),
+        enterpriseServerOrigin,
+        knownUserStrings,
+        hostPid: hostState.pid,
+        hostUrl: hostState.url,
+        enterpriseDiagnostics: entDiag,
+        agentRuntime: (status.agentRuntime && typeof status.agentRuntime === 'object') ? status.agentRuntime as Record<string, unknown> : null,
+        permissions,
+        network: {
+          proxyMode: normalizeDesktopProxyMode(settings.networkProxyMode),
+          proxyUrl: settings.networkProxyUrl,
+          resolvedSystemProxy,
+          proxyRestartRequired: Boolean(status.networkProxyRestartRequired),
+          pluginRegistryMode: registryMode,
+          pluginRegistryUrl: settings.pluginRegistryUrl,
+          pluginRegistryRestartRequired: Boolean(status.pluginRegistryRestartRequired),
+          tlsCaConfigured: activeCa !== undefined,
+          tlsCaSource: activeCa?.source,
+        },
+        updater: {
+          phase: updateState.phase,
+          availableVersion: updateState.info?.availableVersion,
+          failure: updateState.failure,
+          error: updateState.error ?? undefined,
+          mandatory: updateState.mandatory,
+        },
+        probeTargets,
+        fetchImpl: electronOmitCredsFetch,
+        resolveProxy: async (url) => {
+          try {
+            return await session.defaultSession.resolveProxy(url)
+          } catch {
+            return undefined
+          }
+        },
+        getAppMetrics: () => {
+          try {
+            return app.getAppMetrics().map(metric => ({
+              type: metric.type,
+              pid: metric.pid,
+              workingSetKb: metric.memory?.workingSetSize,
+              privateKb: metric.memory?.privateBytes,
+              cpuPercent: metric.cpu?.percentCPUUsage,
+              creationTimeMs: metric.creationTime,
+            }))
+          } catch {
+            return []
+          }
+        },
+        crashLogsDir,
+        pluginOperationsDir,
+        recorder: diagnosticsRecorder,
+      })
+    })().finally(() => {
+      if (diagnosticsCollectInFlight.get(key) === task) {
+        diagnosticsCollectInFlight.delete(key)
+      }
     })
-    if (canceled || !filePath) return { ok: false }
-    writeAtomicFile(filePath, `${payload}\n`)
-    return { ok: true }
+
+    diagnosticsCollectInFlight.set(key, task)
+    return await task
+  }
+
+  const copyDiagnosticsSummary = async (rawOptions?: unknown): Promise<DiagnosticsCopyResult> => {
+    try {
+      const bundle = await collectDesktopDiagnostics(rawOptions)
+      clipboard.writeText(bundle.summaryMarkdown)
+      return {
+        ok: true,
+        text: bundle.summaryMarkdown,
+        privacyLevel: bundle.snapshot.privacyLevel,
+        redactionCount: bundle.snapshot.redaction.totalRedactions,
+        probeSummary: bundle.probeSummary,
+      }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const exportEnterpriseDiagnostics = async (rawOptions?: unknown): Promise<DiagnosticsExportResult> => {
+    if (diagnosticsExportInFlight !== undefined) {
+      return {
+        ok: false,
+        error: isChineseLocale()
+          ? '已有诊断包导出正在进行，请完成后重试'
+          : 'A diagnostics export is already in progress; try again after it finishes',
+      }
+    }
+    const task = (async (): Promise<DiagnosticsExportResult> => {
+      try {
+        const bundle = await collectDesktopDiagnostics(rawOptions)
+        const zipBuffer = buildDiagnosticsZipBundle(bundle)
+        const stamp = new Date().toISOString().replaceAll(/[:.]/gu, '-')
+        const saveTarget = (shellWindow && !shellWindow.isDestroyed() ? shellWindow : bridgeContext?.getMainWindow())
+        const dialogOptions: Electron.SaveDialogOptions = {
+          defaultPath: `dsmatrix-diagnostics-${stamp}.zip`,
+          filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
+        }
+        const { canceled, filePath } = saveTarget && !saveTarget.isDestroyed()
+          ? await dialog.showSaveDialog(saveTarget, dialogOptions)
+          : await dialog.showSaveDialog(dialogOptions)
+        if (canceled || !filePath) return { ok: false, cancelled: true }
+        writeAtomicFile(filePath, zipBuffer)
+        return {
+          ok: true,
+          filePath,
+          sizeBytes: zipBuffer.byteLength,
+          privacyLevel: bundle.snapshot.privacyLevel,
+          redactionCount: bundle.snapshot.redaction.totalRedactions,
+        }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })().finally(() => {
+      if (diagnosticsExportInFlight === task) {
+        diagnosticsExportInFlight = undefined
+      }
+    })
+    diagnosticsExportInFlight = task
+    return await task
   }
 
   const relaunchClient = (): void => {
@@ -1273,7 +1631,7 @@ export function createProExtension(): ProExtensionHooks {
         showWindow: () => { focusAndRaisePrimaryWindow() },
         openSettings: () => { sendNavigate(enterprise.active() ? 'client' : 'connection') },
         checkUpdates: () => { void openUpdatePrompt(true) },
-        ...(enterprise.active() ? { exportDiagnostics: () => { void exportEnterpriseDiagnostics() } } : {}),
+        exportDiagnostics: () => { void exportEnterpriseDiagnostics({ privacyLevel: enterprise.active() ? 'enterprise-it' : 'anonymous', includeProbes: true }) },
         ...(switchMode !== undefined ? { switchMode } : {}),
         ...(signOut !== undefined ? { signOut } : {}),
         restart: () => { relaunchClient() },
@@ -1727,7 +2085,10 @@ export function createProExtension(): ProExtensionHooks {
             }
             if (answer !== 1) return false
           }
-          await exportEnterpriseDiagnostics()
+          await exportEnterpriseDiagnostics({
+            privacyLevel: enterprise.active() ? 'enterprise-it' : 'anonymous',
+            includeProbes: true,
+          })
           return true
         }
         return false
@@ -1904,7 +2265,7 @@ export function createProExtension(): ProExtensionHooks {
           )
         )
       ) {
-        await bridgeContext?.stopHost().catch(() => undefined)
+        await stopHostAndRecord('mandatory_update').catch(() => undefined)
         quitClient()
       }
     } finally {
@@ -1926,7 +2287,7 @@ export function createProExtension(): ProExtensionHooks {
     if (signingOut || readiness.kind === 'ready' || enterpriseRetiring) return
     enterpriseRetiring = true
     try {
-      await bridgeContext?.stopHost().catch(() => undefined)
+      await stopHostAndRecord('retired').catch(() => undefined)
       if (signingOut) return
       if (readiness.kind === 'sign-in') {
         activeShellEnterprise = {
@@ -2148,7 +2509,7 @@ export function createProExtension(): ProExtensionHooks {
     signingOut = true
     try {
       enterprise.stop()
-      await bridgeContext?.stopHost().catch(() => undefined)
+      await stopHostAndRecord('sign_out').catch(() => undefined)
       await enterprise.signOut()
       if (leaving) {
         settingsStore.patchSettings({ onboardingCompleted: false })
@@ -2193,6 +2554,7 @@ export function createProExtension(): ProExtensionHooks {
       resolvedSystemProxy = await applyProxyToAllSessions(next)
       const nextProxySig = networkProxySignature(normalizeDesktopProxyMode(next.networkProxyMode), next.networkProxyUrl, resolvedSystemProxy)
       const restartRequired = activeHostProxySignature !== undefined && nextProxySig !== activeHostProxySignature
+      diagnosticsRecorder.record({ category: 'network', level: 'info', code: 'proxy_changed', message: `mode=${mode} restartRequired=${String(restartRequired)}` })
       broadcastStatus()
       return {
         saved: true,
@@ -2241,6 +2603,7 @@ export function createProExtension(): ProExtensionHooks {
       else removeRuntimeNetworkOverlayPatch(clientHome)
       const nextRegistrySig = pluginRegistrySignature(normalizePluginRegistryMode(next.pluginRegistryMode), next.pluginRegistryUrl)
       const restartRequired = activeHostRegistrySignature !== undefined && nextRegistrySig !== activeHostRegistrySignature
+      diagnosticsRecorder.record({ category: 'plugin', level: 'info', code: 'registry_changed', message: `mode=${mode} restartRequired=${String(restartRequired)}` })
       broadcastStatus()
       return {
         saved: true,
@@ -2402,17 +2765,42 @@ export function createProExtension(): ProExtensionHooks {
       broadcastStatus()
       return { ok: true, removed }
     })
-    ipcMain.handle(PRO_IPC.agentRuntimeCopyInfo, (event) => {
+    ipcMain.handle(PRO_IPC.agentRuntimeCopyInfo, async (event) => {
       assertProductSender(event)
-      const status = buildStatusSnapshot()
-      const text = JSON.stringify({
-        desktopVersion,
-        dshVersion: activeBundledDshVersion,
-        dshHome: activeDshHome,
-        agentRuntime: status.agentRuntime,
-      }, null, 2)
-      clipboard.writeText(text)
-      return { ok: true, text }
+      return await copyDiagnosticsSummary({ privacyLevel: 'anonymous', includeProbes: false })
+    })
+    ipcMain.handle(PRO_IPC.diagnosticsPreview, async (event, rawOptions?: unknown): Promise<DiagnosticsPreviewResult> => {
+      assertProductSender(event)
+      try {
+        const bundle = await collectDesktopDiagnostics(rawOptions)
+        return {
+          ok: true,
+          summary: bundle.summaryMarkdown,
+          privacyLevel: bundle.snapshot.privacyLevel,
+          redaction: bundle.snapshot.redaction,
+          probeSummary: bundle.probeSummary,
+        }
+      } catch (error) {
+        const privacyLevel: DiagnosticsPrivacyLevel = enterprise.active() && rawOptions !== null && typeof rawOptions === 'object' && (rawOptions as { privacyLevel?: unknown }).privacyLevel === 'enterprise-it'
+          ? 'enterprise-it'
+          : 'anonymous'
+        return {
+          ok: false,
+          summary: '',
+          privacyLevel,
+          redaction: { privacyLevel, totalRedactions: 0, counts: { secret: 0, path: 0, identity: 0, privateHost: 0, urlParam: 0, truncated: 0 }, excludedDataNotice: [] },
+          probeSummary: { total: 0, ok: 0, failed: 0, skipped: 0 },
+          error: error instanceof Error ? error.message : String(error),
+        }
+      }
+    })
+    ipcMain.handle(PRO_IPC.diagnosticsCopySummary, async (event, rawOptions?: unknown) => {
+      assertProductSender(event)
+      return await copyDiagnosticsSummary(rawOptions)
+    })
+    ipcMain.handle(PRO_IPC.diagnosticsExportBundle, async (event, rawOptions?: unknown) => {
+      assertProductSender(event)
+      return await exportEnterpriseDiagnostics(rawOptions)
     })
     for (const unsupported of [PRO_IPC.agentRuntimeImportZip, PRO_IPC.agentRuntimeInstallBuiltin, PRO_IPC.agentRuntimeRepair, PRO_IPC.agentRuntimeRemove]) {
       ipcMain.handle(unsupported, (event) => {
@@ -2472,7 +2860,10 @@ export function createProExtension(): ProExtensionHooks {
           }
         }
         if (action === 'diagnostics') {
-          return await exportEnterpriseDiagnostics()
+          return await exportEnterpriseDiagnostics({
+            privacyLevel: enterprise.active() ? 'enterprise-it' : 'anonymous',
+            includeProbes: true,
+          })
         }
         if (action === 'sign-out') {
           return await confirmAndSignOutOrganisation(false)
@@ -2777,6 +3168,7 @@ export function createProExtension(): ProExtensionHooks {
       },
     },
     async beforeBoot(options) {
+      diagnosticsRecorder.markMilestone('before_boot_start')
       activeBundledDshVersion = options.bundledDshVersion
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
       // Always finish any deferred enterprise knowledge wipe before Host starts,
@@ -3059,6 +3451,8 @@ export function createProExtension(): ProExtensionHooks {
       })
     },
     hostLaunchOptions(base) {
+      diagnosticsRecorder.markMilestone('host_launch_options')
+      diagnosticsRecorder.noteHostSpawn()
       const settings = settingsStore.loadSettings()
       const dshHome = activeDshHome ?? computeEffectiveDshHome()
       const profileDir = join(dshHome, 'profiles', 'desktop')
@@ -3294,6 +3688,20 @@ export function createProExtension(): ProExtensionHooks {
       closeBootSplash()
       const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
       const message = error instanceof Error ? error.message : String(error)
+      if (source === 'host') {
+        const errObj = (error !== null && typeof error === 'object' ? error : {}) as { code?: unknown; signal?: unknown }
+        diagnosticsRecorder.noteHostExit({
+          ...(typeof errObj.code === 'number' || errObj.code === null ? { code: errObj.code } : {}),
+          ...(typeof errObj.signal === 'string' || errObj.signal === null ? { signal: errObj.signal } : {}),
+          reason: source,
+        })
+      }
+      diagnosticsRecorder.record({
+        category: 'error',
+        level: 'error',
+        code: `fatal_${source}`,
+        message,
+      })
       activeShellError = { message, detail }
       void openShellModal('error', { replace: true }).finally(() => {
         fatalErrorShowing = false
@@ -3316,8 +3724,14 @@ export function createProExtension(): ProExtensionHooks {
       brandedWindow?.off('focus', onMainWindowUserActivity)
       if (brandedWindow && !brandedWindow.isDestroyed()) {
         brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)
+        brandedWindow.webContents.off('render-process-gone', onMainRenderProcessGone)
+        brandedWindow.webContents.off('console-message', onMainConsoleMessage)
       }
       brandedWindow = undefined
+      process.off('uncaughtExceptionMonitor', onUncaughtExceptionMonitor)
+      process.off('unhandledRejection', onUnhandledRejection)
+      flushRendererErrorSuppressed()
+      diagnosticsRecorder.dispose()
       enterprise.stop()
       macFolderAccess.dispose()
       trayController.dispose()

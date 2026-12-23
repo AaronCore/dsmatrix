@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, usableOffline, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
+import type { DiagnosticsSyncRecord } from '../diagnostics/types.ts'
 import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { readJsonCapped } from './bounded-fetch.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
@@ -117,6 +118,8 @@ export interface EnterpriseOptions {
   onTlsCaChanged?: (state: EnterpriseCaChange | undefined) => void
   /** Temporarily trusts a verified enterprise CA during the self-service join flow. */
   withTrialTlsCa?: <T>(trial: { serverOrigin: string; pem: string; certs: X509Certificate[] }, fn: () => Promise<T>) => Promise<T>
+  /** Optional callback receiving sanitized sync outcome records for diagnostics. */
+  onSyncRecord?(record: DiagnosticsSyncRecord): void
   log(line: string): void
 }
 
@@ -1572,6 +1575,27 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         await triggerMissingSession()
         return 'unavailable'
       }
+      const tickStartedAt = Date.now()
+      const trigger: DiagnosticsSyncRecord['trigger'] = forceReconcile ? 'manual' : 'auto'
+      const emitSync = (
+        outcome: SyncOutcome,
+        extra?: { revision?: number; httpStatus?: number; errorCode?: string },
+      ): void => {
+        try {
+          options.onSyncRecord?.({
+            at: new Date().toISOString(),
+            trigger,
+            outcome,
+            durationMs: Math.max(0, Date.now() - tickStartedAt),
+            problemCount: knownProblems().length,
+            ...(extra?.revision !== undefined ? { revision: extra.revision } : {}),
+            ...(extra?.httpStatus !== undefined ? { httpStatus: extra.httpStatus } : {}),
+            ...(extra?.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
+          })
+        } catch {
+          // Diagnostics reporting must never affect sync control flow.
+        }
+      }
       if (forceReconcile) {
         beforeLaunchPluginSnapshot = undefined
         resetPluginRetryBudget()
@@ -1588,13 +1612,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
             await wipe('the server retired this device', { reason, kind: 'retired' })
             callback?.({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason })
           })
+          emitSync('applied', { revision: state.revision })
           return 'applied'
         }
         const outcome = accept(state, 'server')
         if (!tlsCaSynced || outcome === 'accepted') {
           await syncEnterpriseTlsCa(source.kind === 'server' ? source.enrollment.server : '', source.kind === 'server' ? source.enrollment.keys : [])
         }
-        if (outcome === 'ignored') return 'unchanged'
+        if (outcome === 'ignored') {
+          emitSync('unchanged', { revision: state.revision })
+          return 'unchanged'
+        }
         await ensureSkillBundles(state)
         const changed = outcome === 'accepted'
         if (changed || (lastApplication !== undefined && lastApplication.revision < state.revision)) {
@@ -1604,13 +1632,16 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         // otherwise one unavailable registry or locked file would wait for the next organisational edit.
         // An older revision is a replay or a rollback and is not applied; `changed`
         // still covers a same-revision rewrite.
+        let result: SyncOutcome
         if (changed || lastApplication === undefined || lastApplication.revision < state.revision || (!lastApplication.applied && (localProblems.length > 0 || hasDuePluginRetry(Date.now())))) {
-          return await applyLive(state)
+          result = await applyLive(state)
+        } else if (forceReconcile) {
+          result = await applyLive(state)
+        } else {
+          result = await repairLocalDrift(state, false)
         }
-        if (forceReconcile) {
-          return await applyLive(state)
-        }
-        return await repairLocalDrift(state, false)
+        emitSync(result, { revision: state.revision })
+        return result
       } catch (error) {
         if (stopped || retired) return 'unavailable'
         if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
@@ -1634,6 +1665,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
             }
           }
         }
+        emitSync('failed', {
+          httpStatus: error instanceof SessionError ? error.httpStatus : undefined,
+          errorCode: error instanceof SessionError ? (error.code ?? error.kind) : (error instanceof Error ? error.name : 'error'),
+        })
         return 'failed'
       }
     }
@@ -1792,6 +1827,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   async function checkNow(): Promise<SyncOutcome> {
     if (stopped) return 'unavailable'
     if (source.kind === 'file' && active()) {
+      const startedAt = Date.now()
       beforeLaunchPluginSnapshot = undefined
       resetPluginRetryBudget()
       const refreshed = loadManagedSource(options.managedDir, root)
@@ -1801,6 +1837,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         pluginProblems = []
         syncProblems()
         options.onStatusChanged?.()
+        try {
+          options.onSyncRecord?.({ at: new Date().toISOString(), trigger: 'manual', outcome: 'failed', durationMs: Math.max(0, Date.now() - startedAt), errorCode: 'invalid_managed_source', problemCount: knownProblems().length })
+        } catch { /* ignore */ }
         return 'failed'
       }
       if (refreshed.kind === 'file') {
@@ -1810,11 +1849,23 @@ export function createEnterpriseController(options: EnterpriseOptions) {
             kind: 'retired',
           })
           options.onStatusChanged?.()
+          try {
+            options.onSyncRecord?.({ at: new Date().toISOString(), trigger: 'manual', outcome: 'unavailable', durationMs: Math.max(0, Date.now() - startedAt), revision: refreshed.state.revision, problemCount: knownProblems().length })
+          } catch { /* ignore */ }
           return 'unavailable'
         }
         const outcome = accept(refreshed.state, 'file')
-        if (outcome === 'ignored') return 'unchanged'
-        return await applyLive(refreshed.state)
+        if (outcome === 'ignored') {
+          try {
+            options.onSyncRecord?.({ at: new Date().toISOString(), trigger: 'manual', outcome: 'unchanged', durationMs: Math.max(0, Date.now() - startedAt), revision: refreshed.state.revision, problemCount: knownProblems().length })
+          } catch { /* ignore */ }
+          return 'unchanged'
+        }
+        const applied = await applyLive(refreshed.state)
+        try {
+          options.onSyncRecord?.({ at: new Date().toISOString(), trigger: 'manual', outcome: applied, durationMs: Math.max(0, Date.now() - startedAt), revision: refreshed.state.revision, problemCount: knownProblems().length })
+        } catch { /* ignore */ }
+        return applied
       }
       return 'unavailable'
     }

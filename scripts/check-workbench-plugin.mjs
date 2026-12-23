@@ -1615,7 +1615,53 @@ try {
   assert.equal(initializedDefault, true)
   assert.equal(openedWs, 'ws-default')
 
-  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab & ConfirmModal)')
+  const zhDiagKeys = Object.keys(localeDictionaries.zh).filter(k => k.startsWith('set.diag.')).sort()
+  const enDiagKeys = Object.keys(localeDictionaries.en).filter(k => k.startsWith('set.diag.')).sort()
+  assert.ok(zhDiagKeys.length >= 15, 'expected full diagnostics dictionary keys')
+  assert.deepEqual(zhDiagKeys, enDiagKeys, 'diagnostics zh and en dictionary keys match')
+
+  const diagOut = join(tempDir, 'diagnostics-section.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'DiagnosticsSection.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react-diag',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react-diag' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-diag' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: diagOut,
+    logLevel: 'silent',
+  })
+  const diagMod = await import(pathToFileURL(diagOut).href)
+  const diagBridgeStub = {
+    platform: 'darwin',
+    versions: { electron: '44.7.0', chrome: '132', node: '24' },
+    connection: { enterpriseAction: async () => ({ ok: true }) },
+    diagnostics: {
+      preview: async () => ({ ok: true, summary: '# ok', privacyLevel: 'anonymous', redaction: { privacyLevel: 'anonymous', totalRedactions: 1, counts: { secret: 1, path: 0, identity: 0, privateHost: 0, urlParam: 0, truncated: 0 }, excludedDataNotice: [] }, probeSummary: { total: 1, ok: 1, failed: 0, skipped: 0 } }),
+      copySummary: async () => ({ ok: true, text: '# ok', redactionCount: 1 }),
+      exportBundle: async () => ({ ok: true, sizeBytes: 1024, redactionCount: 1 }),
+    },
+    update: {},
+  }
+  const personalDiagJson = JSON.stringify(renderDeep(diagMod.DiagnosticsSection({ mode: 'local', t: (k) => k, bridge: diagBridgeStub })))
+  assert.ok(personalDiagJson.includes('set.diag.anonOnlyNote') && !personalDiagJson.includes('set.diag.privacyIt'), 'personal mode enforces anonymous-only diagnostics UI')
+  assert.ok(personalDiagJson.includes('role":"switch"') && personalDiagJson.includes('set.diag.copyBtn') && personalDiagJson.includes('set.diag.exportBtn') && personalDiagJson.includes('set.diag.previewBtn'))
+  const enterpriseDiagJson = JSON.stringify(renderDeep(diagMod.DiagnosticsSection({ mode: 'enterprise', t: (k) => k, bridge: diagBridgeStub })))
+  assert.ok(enterpriseDiagJson.includes('set.diag.privacyAnon') && enterpriseDiagJson.includes('set.diag.privacyIt') && enterpriseDiagJson.includes('role":"radiogroup"'), 'enterprise mode exposes privacy level segmented control')
+
+  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab, DiagnosticsSection & ConfirmModal)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })
 }
