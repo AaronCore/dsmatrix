@@ -8,6 +8,7 @@
 !patches
 !dsh-runtime/package.json
 !packages/protocol
+!packages/security-policy
 !apps/server
 !apps/console
 **/node_modules
