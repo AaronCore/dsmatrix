@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { logoToSafeImageUrl } from '../../../packages/protocol/src/svg-sanitize.ts'
-import { PRO_BRAND_MARK_PATH } from '../../pro/brand-mark.ts'
+import { PRO_BRAND_MARK_DOTS, PRO_BRAND_WHALE_PATH } from '../../pro/brand-mark.ts'
 import type { WorkbenchStoreState } from './bridge.ts'
 
 export function PinIcon({ size = 14 }: { size?: number }) {
@@ -151,7 +151,19 @@ export function ProBrandMarkIcon({ size = 24 }: { size?: number }) {
       className="dsh_wb_brandMark"
       aria-hidden="true"
     >
-      <path d={PRO_BRAND_MARK_PATH} fill="currentColor" />
+      {PRO_BRAND_MARK_DOTS.map((dot, index) => (
+        <rect
+          key={index}
+          x={dot.x}
+          y={dot.y}
+          width={dot.size}
+          height={dot.size}
+          rx={dot.rx}
+          fill="currentColor"
+          fillOpacity={dot.opacity < 1 ? dot.opacity : undefined}
+        />
+      ))}
+      <path d={PRO_BRAND_WHALE_PATH} fill="currentColor" fillRule="nonzero" />
     </svg>
   )
 }

@@ -315,7 +315,25 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
      applicationName: 'DeepSeek Harness',
      applicationVersion: app.getVersion(),
      // The release has no separate build number; omit Electron's bundle version.
-@@ -1330,7 +1388,7 @@
+@@ -1320,17 +1378,21 @@
+     { role: 'toggleDevTools', visible: false },
+     devToolsF12Shortcut,
+   ]
++  const filterApplicationMenu = (items: MenuItemConstructorOptions[]): MenuItemConstructorOptions[] =>
++    proHooks?.filterApplicationMenu?.(items, currentDesktopLocale().messages.cliCommandMenu) ?? items
+   const refreshApplicationMenu = (): void => {
+-    Menu.setApplicationMenu(Menu.buildFromTemplate(process.platform === 'win32'
+-      ? windowsDevToolsShortcuts : [{
++    const template = process.platform === 'win32'
++      ? filterApplicationMenu(windowsDevToolsShortcuts)
++      : [{
+         label: darwin ? app.name : currentDesktopLocale().messages.application,
+-        submenu: [...applicationItems(), devToolsF12Shortcut],
+-      }, ...platformMenus()]))
++        submenu: filterApplicationMenu([...applicationItems(), devToolsF12Shortcut]),
++      }, ...platformMenus()]
++    Menu.setApplicationMenu(template.length === 0 ? null : Menu.buildFromTemplate(template))
+     tray?.relabel()
    }
    refreshApplicationMenu()
    const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
@@ -324,7 +342,16 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
      // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
      try {
        tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
-@@ -1411,6 +1469,7 @@
+@@ -1371,7 +1433,7 @@
+           shortcuts.sendEditingKey(keyCode, modifiers)
+         },
+       })
+-      const items: MenuItemConstructorOptions[] = name === 'application' ? applicationItems() : [
++      const items: MenuItemConstructorOptions[] = name === 'application' ? filterApplicationMenu(applicationItems()) : [
+         editItem(currentDesktopLocale().messages.undo, 'Z', ['control'], 'Ctrl+Z'),
+         editItem(currentDesktopLocale().messages.redo, 'Y', ['control'], 'Ctrl+Y'),
+         { type: 'separator' },
+@@ -1411,6 +1473,7 @@
    const createMainWindow = (): BrowserWindow => {
      const window = createWindow(appPreload, false, true)
      mainWindow = window
@@ -332,7 +359,7 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
      browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
      shortcuts.attach(window)
      window.on('focus', automaticCheck)
-@@ -1586,11 +1645,16 @@
+@@ -1586,11 +1649,16 @@
      window.focus()
    }
 
@@ -354,7 +381,7 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
 
    app.on('activate', (_event, hasVisibleWindows) => {
      if (!hasVisibleWindows) focusPrimaryWindow()
-@@ -1606,6 +1670,7 @@
+@@ -1606,6 +1674,7 @@
      quitConfirmation.dispose()
      backgroundNotice?.dispose()
      tray?.dispose()
@@ -362,7 +389,7 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
      stopAccount?.()
      if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.hide()
      if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
-@@ -1629,6 +1694,7 @@
+@@ -1629,6 +1698,7 @@
        backgroundNotice?.dispose()
        updateJournal?.action('quit-requested')
        tray?.dispose()
@@ -370,7 +397,7 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
        updateDialog.dispose()
        mandatoryUI?.dispose()
        // Installation preparation already awaited Platform storage cleanup.
-@@ -1652,7 +1718,7 @@
+@@ -1652,7 +1722,7 @@
    const policyInput: unknown = app.isPackaged
      ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
      : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
@@ -379,7 +406,7 @@ diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
    if (policyConfig !== undefined) {
      if (policyConfig.authentication === 'feishu-test') {
        policyAuth = new DesktopPolicyTestAuth(policyConfig.origin, policyConfig.allowedAuthOrigins, locale,
-@@ -1702,10 +1768,14 @@
+@@ -1702,10 +1772,14 @@
    if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
      window.webContents.openDevTools({ mode: 'detach' })
    }
@@ -414,7 +441,7 @@ diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
  /** Stable desktop installation paths under the shared Harness home. */
  export interface DesktopPaths {
    readonly profile: string
-@@ -20,3 +26,89 @@
+@@ -20,3 +26,93 @@
      lock: join(dshHome, 'profiles', 'desktop', 'lock'),
    }
  }
@@ -473,6 +500,10 @@ diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
 +  }
 +  aboutInfo?(): { readonly productName: string; readonly detail: string }
 +  brandName?(localeId: string): string
++  filterApplicationMenu?<T extends { readonly type?: string; readonly role?: string; readonly label?: string }>(
++    items: readonly T[],
++    cliCommandLabel: string,
++  ): T[]
 +  recoveryArgs?(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
 +  onFatalError?(error: unknown, source: string): boolean
 +  dispose(): void

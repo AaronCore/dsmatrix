@@ -1,4 +1,5 @@
 import type { BrowserWindow } from 'electron'
+import type { ApplicationMenuItemLike } from './application-menu.ts'
 import type { HostUpdateControl, toDesktopUpdatePresentation } from './updater/index.ts'
 
 export interface ProBeforeBootOptions {
@@ -67,6 +68,7 @@ export interface ProExtensionHooks {
   }
   aboutInfo(): { readonly productName: string; readonly detail: string }
   brandName?(localeId: string): string
+  filterApplicationMenu?<T extends ApplicationMenuItemLike>(items: readonly T[], cliCommandLabel: string): T[]
   recoveryArgs(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
   onFatalError?(error: unknown, source: string): boolean
   dispose(): void

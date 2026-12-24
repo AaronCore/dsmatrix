@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
@@ -26,7 +27,7 @@ async function bundleAndImport(relPath, outName, extraOptions = {}) {
 }
 
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, enterpriseIndexMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, enterpriseIndexMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod, appMenuMod, brandMarkMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
@@ -41,6 +42,8 @@ try {
     bundleAndImport('src/pro/ipc-validation.ts', 'ipc-validation'),
     bundleAndImport('src/pro/updater/feed.ts', 'updater'),
     bundleAndImport('src/workbench-plugin/client/shared/agent-runtime-copy.ts', 'agent-runtime-copy'),
+    bundleAndImport('src/pro/application-menu.ts', 'application-menu'),
+    bundleAndImport('src/pro/brand-mark.ts', 'brand-mark'),
   ])
   const { applyProBuilderOverlay } = await import('./pro-builder-overlay.mjs')
 
@@ -99,6 +102,245 @@ try {
   assert.match(extFixSource, /choice !== 'replaced'/, 'C1-3: mandatory update modal must not quit when replaced by fatal error')
   assert.match(extFixSource, /choice !== 'enterprise' && choice !== 'replaced' && !fatalErrorShowing/, 'C1-3: enterprise retired modal must not quit when replaced')
   assert.match(extFixSource, /applied:\s*!restartRequired,\s*restartRequired/, 'C1-1: proxy/registry save must report restartRequired when host env differs')
+  assert.match(extFixSource, /filterApplicationMenu\s*\(/, 'enterprise mode must expose application menu filter hook')
+  assert.match(extFixSource, /createEnterpriseDevToolsGuard\s*\(/, 'enterprise mode must wire web-contents-created DevTools guard')
+  assert.match(extFixSource, /syncEnterprisePreBootControls\s*\(\)/, 'enterprise mode must apply pre-boot menu and DevTools guard before shell modals')
+  assert.equal((extFixSource.match(/devTools:\s*!app\.isPackaged \|\| !enterprise\.active\(\)/g) ?? []).length, 3, 'all three internal shell BrowserWindows must disable webPreferences.devTools in packaged enterprise mode')
+
+  const winPackagedMenu = [
+    { label: '关于 DSMatrix' },
+    { type: 'separator' },
+    { label: '设置…' },
+    { type: 'separator' },
+    { label: '检查更新…' },
+    { label: '管理 dsh 命令…' },
+    { type: 'separator' },
+    { role: 'toggleDevTools', label: '开发者工具' },
+    { type: 'separator' },
+    { role: 'quit', label: '退出' },
+  ]
+  const summarizeMenu = (items) => items.map((item) => item.label ?? item.role ?? item.type)
+  assert.deepEqual(
+    summarizeMenu(appMenuMod.filterApplicationMenuItems(winPackagedMenu, { enterpriseActive: true, cliCommandLabel: '管理 dsh 命令…' })),
+    ['关于 DSMatrix', 'separator', '设置…', 'separator', '检查更新…', 'separator', '退出'],
+    'enterprise Windows application menu must omit Manage dsh Command and Developer Tools without adjacent separators',
+  )
+  assert.deepEqual(
+    summarizeMenu(appMenuMod.filterApplicationMenuItems(winPackagedMenu, { enterpriseActive: false, cliCommandLabel: '管理 dsh 命令…' })),
+    summarizeMenu(winPackagedMenu),
+    'personal Windows application menu must preserve Manage dsh Command and Developer Tools',
+  )
+  assert.deepEqual(
+    appMenuMod.filterApplicationMenuItems([
+      { role: 'toggleDevTools', visible: false },
+      { role: 'toggledevtools', visible: false, accelerator: 'F12' },
+    ], { enterpriseActive: true, cliCommandLabel: '管理 dsh 命令…' }),
+    [],
+    'enterprise mode must strip hidden Windows DevTools shortcuts',
+  )
+  const winDevMenu = [
+    { label: '关于 DSMatrix' },
+    { type: 'separator' },
+    { label: '检查更新…' },
+    { label: '管理 dsh 命令…' },
+    { type: 'separator' },
+    { label: '重新加载页面', role: 'reload' },
+    { label: '重启应用主程序' },
+    { role: 'toggleDevTools', label: '开发者工具' },
+    { type: 'separator' },
+    { role: 'quit', label: '退出' },
+  ]
+  assert.deepEqual(
+    summarizeMenu(appMenuMod.filterApplicationMenuItems(winDevMenu, { enterpriseActive: true, cliCommandLabel: '管理 dsh 命令…' })),
+    ['关于 DSMatrix', 'separator', '检查更新…', 'separator', '重新加载页面', '重启应用主程序', 'separator', '退出'],
+    'enterprise development menu must keep dev reload/restart items with clean separators',
+  )
+  const linuxPackagedMenu = [
+    { label: 'About DSMatrix', role: 'about' },
+    { type: 'separator' },
+    { label: 'Settings…' },
+    { type: 'separator' },
+    { label: 'Check for Updates…' },
+    { type: 'separator' },
+    { role: 'toggleDevTools', label: 'Developer Tools' },
+    { type: 'separator' },
+    { role: 'quit' },
+    { role: 'toggleDevTools', visible: false, accelerator: 'F12' },
+  ]
+  assert.deepEqual(
+    summarizeMenu(appMenuMod.filterApplicationMenuItems(linuxPackagedMenu, { enterpriseActive: true, cliCommandLabel: 'Manage dsh Command…' })),
+    ['About DSMatrix', 'separator', 'Settings…', 'separator', 'Check for Updates…', 'separator', 'quit'],
+    'enterprise Linux application menu must omit Developer Tools and hidden F12 shortcut without duplicate separators',
+  )
+  assert.deepEqual(
+    summarizeMenu(appMenuMod.filterApplicationMenuItems([
+      { type: 'separator' },
+      { label: 'dsh コマンドを管理…' },
+      { type: 'separator' },
+      { type: 'separator' },
+      { label: '設定…' },
+      { type: 'separator' },
+      { role: 'toggleDevTools', label: 'デベロッパー ツール' },
+      { type: 'separator' },
+    ], { enterpriseActive: true, cliCommandLabel: 'dsh コマンドを管理…' })),
+    ['設定…'],
+    'enterprise menu filter must trim leading, trailing, and repeated separators across locales',
+  )
+  const nestedMenu = [
+    {
+      label: 'View',
+      submenu: [
+        { role: 'toggleDevTools', label: 'Toggle Developer Tools' },
+      ],
+    },
+    {
+      label: 'Application',
+      submenu: [
+        { label: 'About DSMatrix', role: 'about' },
+        { type: 'separator' },
+        { label: 'Manage dsh Command…' },
+        { role: 'toggleDevTools', label: 'Developer Tools' },
+        { type: 'separator' },
+        { role: 'quit', label: 'Quit' },
+      ],
+    },
+  ]
+  const filteredNested = appMenuMod.filterApplicationMenuItems(nestedMenu, { enterpriseActive: true, cliCommandLabel: 'Manage dsh Command…' })
+  assert.equal(filteredNested.length, 1, 'empty nested submenu parent must be dropped')
+  assert.deepEqual(
+    summarizeMenu(filteredNested[0].submenu),
+    ['About DSMatrix', 'separator', 'Quit'],
+    'nested submenu must recursively filter blocked items and normalize separators',
+  )
+  const macPackagedMenu = [
+    { label: 'About DSMatrix', role: 'about' },
+    { type: 'separator' },
+    { label: 'Settings…' },
+    { type: 'separator' },
+    { label: 'Check for Updates…' },
+    { label: 'Manage dsh Command…' },
+    { type: 'separator' },
+    { role: 'toggleDevTools', label: 'Developer Tools' },
+    { type: 'separator' },
+    { role: 'hide', label: 'Hide DSMatrix' },
+    { role: 'hideOthers', label: 'Hide Others' },
+    { role: 'unhide', label: 'Show All' },
+    { type: 'separator' },
+    { role: 'quit', label: 'Quit DSMatrix' },
+    { role: 'toggleDevTools', visible: false, accelerator: 'F12' },
+  ]
+  assert.deepEqual(
+    summarizeMenu(appMenuMod.filterApplicationMenuItems(macPackagedMenu, { enterpriseActive: true, cliCommandLabel: 'Manage dsh Command…' })),
+    ['About DSMatrix', 'separator', 'Settings…', 'separator', 'Check for Updates…', 'separator', 'Hide DSMatrix', 'Hide Others', 'Show All', 'separator', 'Quit DSMatrix'],
+    'enterprise macOS application menu must omit Manage dsh Command, Developer Tools, and hidden F12 shortcut',
+  )
+
+  assert.equal(
+    appMenuMod.buildEnterprisePreBootMenuTemplate({ platform: 'win32', appName: 'DSMatrix', chinese: true }),
+    null,
+    'Windows pre-boot enterprise menu must return null to remove default menu bar',
+  )
+  const darwinPreBoot = appMenuMod.buildEnterprisePreBootMenuTemplate({ platform: 'darwin', appName: 'DSMatrix', chinese: true })
+  assert.ok(Array.isArray(darwinPreBoot) && darwinPreBoot.length === 2)
+  assert.equal(JSON.stringify(darwinPreBoot).toLowerCase().includes('toggledevtools'), false)
+  const linuxPreBoot = appMenuMod.buildEnterprisePreBootMenuTemplate({ platform: 'linux', appName: 'DSMatrix', chinese: false })
+  assert.ok(Array.isArray(linuxPreBoot) && linuxPreBoot.length === 2)
+  assert.equal(JSON.stringify(linuxPreBoot).toLowerCase().includes('toggledevtools'), false)
+
+  const createWebContentsNode = ({ type = 'window', opened = false } = {}) => {
+    const emitter = new EventEmitter()
+    let destroyed = false
+    let devToolsOpened = opened
+    let closeCalls = 0
+    return {
+      emitter,
+      get closeCalls() { return closeCalls },
+      isDestroyed: () => destroyed,
+      getType: () => type,
+      isDevToolsOpened: () => devToolsOpened,
+      closeDevTools: () => {
+        if (destroyed) throw new Error('closeDevTools called on destroyed WebContents')
+        closeCalls += 1
+        devToolsOpened = false
+      },
+      on: (event, listener) => {
+        if (destroyed) throw new Error('on called on destroyed WebContents')
+        emitter.on(event, listener)
+      },
+      off: (event, listener) => {
+        if (destroyed) throw new Error('off called on destroyed WebContents')
+        emitter.off(event, listener)
+      },
+      once: (event, listener) => {
+        if (destroyed) throw new Error('once called on destroyed WebContents')
+        emitter.once(event, listener)
+      },
+      openDevTools: () => {
+        devToolsOpened = true
+        emitter.emit('devtools-opened')
+      },
+      destroy: () => {
+        destroyed = true
+        emitter.emit('destroyed')
+      },
+    }
+  }
+  const fakeApp = new EventEmitter()
+  const allContents = []
+  let packagedFlag = true
+  let enterpriseFlag = false
+  const devToolsGuard = appMenuMod.createEnterpriseDevToolsGuard({
+    app: fakeApp,
+    getAllWebContents: () => allContents,
+    isPackaged: () => packagedFlag,
+    isEnterpriseActive: () => enterpriseFlag,
+  })
+  const viewContents = createWebContentsNode({ type: 'window', opened: false })
+  allContents.push(viewContents)
+  fakeApp.emit('web-contents-created', {}, viewContents)
+  viewContents.openDevTools()
+  assert.equal(viewContents.closeCalls, 0, 'personal mode must allow DevTools')
+
+  enterpriseFlag = true
+  devToolsGuard.enforceExisting()
+  assert.equal(viewContents.closeCalls, 1, 'enforceExisting must close already-open DevTools once enterprise becomes active')
+
+  const overlayView = createWebContentsNode({ type: 'browserView', opened: true })
+  allContents.push(overlayView)
+  fakeApp.emit('web-contents-created', {}, overlayView)
+  assert.equal(overlayView.closeCalls, 1, 'newly created WebContentsView with DevTools open must be closed immediately')
+  overlayView.openDevTools()
+  assert.equal(overlayView.closeCalls, 2, 'devtools-opened on WebContentsView must be closed in packaged enterprise mode')
+
+  const devToolsSelf = createWebContentsNode({ type: 'devtools', opened: true })
+  allContents.push(devToolsSelf)
+  fakeApp.emit('web-contents-created', {}, devToolsSelf)
+  assert.equal(devToolsSelf.closeCalls, 0, 'devtools type WebContents must be skipped')
+
+  packagedFlag = false
+  overlayView.openDevTools()
+  assert.equal(overlayView.closeCalls, 2, 'unpackaged development mode must not force-close DevTools')
+
+  packagedFlag = true
+  viewContents.destroy()
+  assert.equal(viewContents.emitter.listenerCount('devtools-opened'), 1)
+  devToolsGuard.dispose()
+  assert.equal(fakeApp.listenerCount('web-contents-created'), 0, 'dispose must detach web-contents-created listener')
+  assert.equal(overlayView.emitter.listenerCount('devtools-opened'), 0, 'dispose must detach active WebContents listeners without touching destroyed ones')
+
+  const assertLayeredDotMatrixSvg = (svgMarkup, label) => {
+    const lowCount = (svgMarkup.match(/fill-opacity="(?:0)?\.38"/g) ?? []).length
+    const midCount = (svgMarkup.match(/fill-opacity="(?:0)?\.72"/g) ?? []).length
+    assert.equal(lowCount, 2, `${label} must render 2 corner dots at 0.38 fill-opacity`)
+    assert.equal(midCount, 4, `${label} must render 4 adjacent dots at 0.72 fill-opacity`)
+  }
+  assert.equal(brandMarkMod.PRO_BRAND_MARK_DOTS.length, 9, 'brand mark must define 9 dot-matrix cells')
+  assertLayeredDotMatrixSvg(brandMarkMod.PRO_WELCOME_BRAND_SVG, 'PRO_WELCOME_BRAND_SVG')
+  assertLayeredDotMatrixSvg(shellMod.renderOnboardingHtml({ chinese: true, dark: false }), 'shell onboarding page')
+  assertLayeredDotMatrixSvg(shellMod.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '2.0.10' }), 'shell boot splash')
+  assertLayeredDotMatrixSvg(readFileSync(join(ROOT_DIR, 'resources/icon.svg'), 'utf8'), 'resources/icon.svg')
+  assertLayeredDotMatrixSvg(readFileSync(join(ROOT_DIR, 'apps/console/logo.svg'), 'utf8'), 'apps/console/logo.svg')
+  assertLayeredDotMatrixSvg(readFileSync(join(ROOT_DIR, 'apps/server/src/pages.ts'), 'utf8'), 'apps/server/src/pages.ts')
 
   const unavailableCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'darwin',

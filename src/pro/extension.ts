@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
   BrowserWindow,
+  Menu,
   app,
   clipboard,
   dialog,
@@ -17,8 +18,10 @@ import {
   safeStorage,
   session,
   shell,
+  webContents,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
+  type MenuItemConstructorOptions,
 } from 'electron'
 import { dump } from 'js-yaml'
 import { API, isValidPluginPackageName } from '@dsmatrix/protocol'
@@ -50,6 +53,11 @@ import {
   seatBundledMarketForDesktop,
   withdrawBundledPlugin,
 } from './bundled-market/index.ts'
+import {
+  buildEnterprisePreBootMenuTemplate,
+  createEnterpriseDevToolsGuard,
+  filterApplicationMenuItems,
+} from './application-menu.ts'
 import { createClientSettingsStore, shouldShowOnboarding, type ClientSettings } from './client-settings.ts'
 import {
   DiagnosticsRecorder,
@@ -1127,6 +1135,7 @@ export function createProExtension(): ProExtensionHooks {
           sandbox: true,
           contextIsolation: true,
           nodeIntegration: false,
+          devTools: !app.isPackaged || !enterprise.active(),
           // Non-persistent in-memory partition avoids touching session.defaultSession before Keychain auth.
           partition: 'dsmatrix-boot-splash',
         },
@@ -1201,6 +1210,30 @@ export function createProExtension(): ProExtensionHooks {
       win.once('closed', cleanup)
     }
     enforceTitle()
+  }
+
+  const devToolsGuard = createEnterpriseDevToolsGuard({
+    app,
+    getAllWebContents: () => webContents.getAllWebContents(),
+    isPackaged: () => app.isPackaged,
+    isEnterpriseActive: () => enterprise.active(),
+  })
+
+  const applyEnterprisePreBootMenu = (): void => {
+    if (!enterprise.active()) return
+    const template = buildEnterprisePreBootMenuTemplate({
+      platform: process.platform,
+      appName: resolveBrandName(),
+      chinese: isChineseLocale(),
+    })
+    Menu.setApplicationMenu(
+      template === null ? null : Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
+    )
+  }
+
+  const syncEnterprisePreBootControls = (): void => {
+    applyEnterprisePreBootMenu()
+    devToolsGuard.enforceExisting()
   }
 
   const onBrowserWindowCreated = (_event: Electron.Event, win: BrowserWindow): void => {
@@ -1775,6 +1808,7 @@ export function createProExtension(): ProExtensionHooks {
             sandbox: true,
             contextIsolation: true,
             nodeIntegration: false,
+            devTools: !app.isPackaged || !enterprise.active(),
           },
         })
       } finally {
@@ -1960,6 +1994,7 @@ export function createProExtension(): ProExtensionHooks {
             sandbox: true,
             contextIsolation: true,
             nodeIntegration: false,
+            devTools: !app.isPackaged || !enterprise.active(),
           },
         })
         shellWindow = win
@@ -3171,6 +3206,7 @@ export function createProExtension(): ProExtensionHooks {
       diagnosticsRecorder.markMilestone('before_boot_start')
       activeBundledDshVersion = options.bundledDshVersion
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
+      syncEnterprisePreBootControls()
       // Always finish any deferred enterprise knowledge wipe before Host starts,
       // even after the user has left the organisation or switched to personal mode.
       cleanupPendingKnowledgeWipe(join(clientHome, 'enterprise', 'dsh'))
@@ -3274,6 +3310,7 @@ export function createProExtension(): ProExtensionHooks {
         } else if (choice === 'enterprise') {
           settingsStore.patchSettings({ onboardingCompleted: true })
           enterprise.reloadManagedSource()
+          syncEnterprisePreBootControls()
           activeEnterpriseCa = enterprise.activeEnterpriseCa()
           applyEnterpriseTlsToAllSessions()
           settings = settingsStore.loadSettings()
@@ -3298,6 +3335,7 @@ export function createProExtension(): ProExtensionHooks {
           }
           const choice = await openShellModal('enterprise')
           enterprise.reloadManagedSource()
+          syncEnterprisePreBootControls()
           activeEnterpriseCa = enterprise.activeEnterpriseCa()
           applyEnterpriseTlsToAllSessions()
           if (enterprise.active()) {
@@ -3652,6 +3690,12 @@ export function createProExtension(): ProExtensionHooks {
       const { productName, detail } = buildAboutInfo()
       return { productName, detail }
     },
+    filterApplicationMenu(items, cliCommandLabel) {
+      return filterApplicationMenuItems(items, {
+        enterpriseActive: enterprise.active(),
+        cliCommandLabel,
+      })
+    },
     recoveryArgs() {
       if (!enterprise.active()) return []
       const dshHome = activeDshHome ?? enterprise.dshHome()
@@ -3721,6 +3765,7 @@ export function createProExtension(): ProExtensionHooks {
       powerMonitor.off('resume', onPowerResume)
       managedSessions.clear()
       for (const guard of [...titleGuards.values()]) guard.cleanup()
+      devToolsGuard.dispose()
       brandedWindow?.off('focus', onMainWindowUserActivity)
       if (brandedWindow && !brandedWindow.isDestroyed()) {
         brandedWindow.webContents.off('before-input-event', onMainWindowUserActivity)

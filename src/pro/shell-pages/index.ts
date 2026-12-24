@@ -1,4 +1,4 @@
-import { PRO_BRAND_MARK_PATH } from '../brand-mark.ts'
+import { renderProBrandMarkSvgContent } from '../brand-mark.ts'
 import { releaseNotesCss, renderReleaseNotes } from '../../workbench-plugin/client/shared/release-notes.ts'
 import { hostTokensCss } from './tokens.ts'
 
@@ -182,7 +182,7 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
   </style></head><body><main><div class="shell">
     <div class="head">
       <div class="mark" aria-hidden="true">
-        <svg width="26" height="26" viewBox="0 0 50 50" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="${PRO_BRAND_MARK_PATH}" fill="currentColor"/></svg>
+        <svg width="26" height="26" viewBox="0 0 50 50" fill="none" xmlns="http://www.w3.org/2000/svg">${renderProBrandMarkSvgContent('currentColor')}</svg>
       </div>
       <h1>${escapeHtml(title)}</h1>
       <p class="lead">${escapeHtml(h('选择使用方式，随时可在桌面设置中切换', 'Choose how to start. Switch any time in Desktop settings.'))}</p>
@@ -560,7 +560,7 @@ export function renderBootSplashHtml(opts: ShellBootSplashPayload): string {
   </style></head><body>
     <div class="mark" aria-hidden="true">
       <svg width="40" height="40" viewBox="0 0 50 50" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <path d="${PRO_BRAND_MARK_PATH}" fill="currentColor"/>
+        ${renderProBrandMarkSvgContent('currentColor')}
       </svg>
     </div>
     <h1 class="title">${escapeHtml(opts.brandName)}</h1>

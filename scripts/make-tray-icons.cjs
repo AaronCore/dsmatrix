@@ -103,13 +103,34 @@ function log(message) {
  * taskbar rather than over a page, so the rule cannot apply and both fills are
  * rasterised explicitly instead (see FILLS).
  */
-function readGlyphPath() {
+function readGlyphArtwork() {
   const svg = readFileSync(SOURCE_SVG, 'utf8')
   const path = /<path\b[^>]*\bd="([^"]+)"/.exec(svg)
   if (path === null) throw new Error('no <path d="…"> found in ' + SOURCE_SVG)
   const viewBox = /viewBox="([^"]+)"/.exec(svg)
   if (viewBox === null) throw new Error('no viewBox found in ' + SOURCE_SVG)
-  return { d: path[1], viewBox: viewBox[1] }
+  const rects = []
+  for (const match of svg.matchAll(/<rect\b([^>]*)\/?>/g)) {
+    const attrs = match[1]
+    const readAttr = (name) => {
+      const found = new RegExp(`\\b${name}="([^"]+)"`).exec(attrs)
+      return found === null ? undefined : found[1]
+    }
+    const x = readAttr('x')
+    const y = readAttr('y')
+    const width = readAttr('width')
+    const height = readAttr('height')
+    if (x === undefined || y === undefined || width === undefined || height === undefined) continue
+    rects.push({
+      x,
+      y,
+      width,
+      height,
+      rx: readAttr('rx'),
+      opacity: readAttr('fill-opacity'),
+    })
+  }
+  return { d: path[1], rects, viewBox: viewBox[1] }
 }
 
 /**
@@ -137,14 +158,25 @@ async function renderSizes(glyph) {
       const strokePx = ${String(STROKE_PX)}
       const NS = 'http://www.w3.org/2000/svg'
 
-      // Measure the drawn extent of the path, not the artboard it sits in.
+      // Measure the drawn extent of all shapes (dot-matrix + whale), not the artboard.
       const probe = document.createElementNS(NS, 'svg')
       probe.setAttribute('viewBox', glyph.viewBox)
+      const group = document.createElementNS(NS, 'g')
+      for (const rect of glyph.rects) {
+        const node = document.createElementNS(NS, 'rect')
+        node.setAttribute('x', rect.x)
+        node.setAttribute('y', rect.y)
+        node.setAttribute('width', rect.width)
+        node.setAttribute('height', rect.height)
+        if (rect.rx !== undefined) node.setAttribute('rx', rect.rx)
+        group.appendChild(node)
+      }
       const probePath = document.createElementNS(NS, 'path')
       probePath.setAttribute('d', glyph.d)
-      probe.appendChild(probePath)
+      group.appendChild(probePath)
+      probe.appendChild(group)
       document.body.appendChild(probe)
-      const box = probePath.getBBox()
+      const box = group.getBBox()
       probe.remove()
       if (!(box.width > 0 && box.height > 0)) throw new Error('empty glyph bounding box')
 
@@ -169,8 +201,13 @@ async function renderSizes(glyph) {
 
       const draw = (job) => new Promise((resolve, reject) => {
         const { strokeWidth, viewBox, width, height } = fit(job)
+        const rectMarkup = glyph.rects.map((rect) => '<rect x="' + rect.x + '" y="' + rect.y + '" width="' + rect.width + '" height="' + rect.height + '"'
+          + (rect.rx !== undefined ? ' rx="' + rect.rx + '"' : '')
+          + ' fill="' + job.fill + '"'
+          + (rect.opacity !== undefined ? ' fill-opacity="' + rect.opacity + '"' : '') + '/>').join('')
         const markup = '<svg xmlns="' + NS + '" width="' + width + '" height="' + height + '"'
-          + ' viewBox="' + viewBox + '" preserveAspectRatio="xMidYMid meet"><path d="' + glyph.d + '" fill="' + job.fill + '" fill-rule="nonzero"'
+          + ' viewBox="' + viewBox + '" preserveAspectRatio="xMidYMid meet">' + rectMarkup
+          + '<path d="' + glyph.d + '" fill="' + job.fill + '" fill-rule="nonzero"'
           + ' stroke="' + job.fill + '" stroke-width="' + strokeWidth + '" stroke-linejoin="round"/></svg>'
         const image = new Image(width, height)
         image.onload = () => {
@@ -206,7 +243,7 @@ const guard = setTimeout(() => {
 
 app.whenReady().then(async () => {
   try {
-    const rendered = await renderSizes(readGlyphPath())
+    const rendered = await renderSizes(readGlyphArtwork())
     for (const { file: name, width, height, data, viewBox } of rendered) {
       const file = join(RESOURCES, name)
       writeFileSync(file, Buffer.from(data.slice(data.indexOf(',') + 1), 'base64'))

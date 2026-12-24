@@ -630,6 +630,10 @@ try {
   const personalBrandMarkJson = JSON.stringify(renderDeep(brandMarkReg.component({ ...brandMarkReg.options.inject(), useWorkbench: usePersonalWorkbench })))
   const personalBrandNameJson = JSON.stringify(renderDeep(brandNameReg.component({ ...brandNameReg.options.inject(), useWorkbench: usePersonalWorkbench })))
   assert.ok(personalBrandMarkJson.includes('dsh_wb_brandMark') && personalBrandMarkJson.includes('<svg') === false && personalBrandMarkJson.includes('"type":"svg"'), 'personal mode should render Pro SVG brand mark')
+  assert.ok(
+    personalBrandMarkJson.includes('"fillOpacity":0.38') && personalBrandMarkJson.includes('"fillOpacity":0.72'),
+    'sidebar brand mark must preserve 3x3 diagonal dot-matrix opacity hierarchy (0.38 / 0.72 / 1)',
+  )
   assert.ok(personalBrandNameJson.includes('DSMatrix'), 'personal mode should render DSMatrix brand name')
   assert.ok(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k }) !== null)
   personalProps.hooks.workbench.patch({ sidebarPinned: false })

@@ -8,7 +8,7 @@ const UPSTREAM_DIR = join(ROOT_DIR, 'upstream', 'deepseek-harness')
 const PATCHES_DIR = join(ROOT_DIR, 'upstream-patches')
 const CONTRACT_FILE = join(PATCHES_DIR, 'desktop-ipc-contract.json')
 const MAIN_TS_REL = 'apps/desktop/src/main.ts'
-const MAX_MAIN_TS_CHANGED_LINES = 180
+const MAX_MAIN_TS_CHANGED_LINES = 190
 
 const REQUIRED_MAIN_HOOKS = [
   'singleInstance',
@@ -18,6 +18,7 @@ const REQUIRED_MAIN_HOOKS = [
   'updater',
   'brandingAndBridge',
   'aboutInfo',
+  'filterApplicationMenu',
   'recoveryArgs',
   'onFatalError',
   'dispose',

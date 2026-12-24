@@ -106,6 +106,8 @@ declare namespace React {
     height?: number | string
     viewBox?: string
     fill?: string
+    fillOpacity?: number | string
+    fillRule?: 'nonzero' | 'evenodd' | 'inherit'
     stroke?: string
     strokeWidth?: number | string
     strokeLinecap?: 'butt' | 'round' | 'square' | 'inherit'
