@@ -31,6 +31,7 @@ export interface ParsedCommandSegment {
   tokens: ShellToken[]
   redirectionTargets: string[]
   inputRedirectionTargets: string[]
+  redirectionSubstitutions: string[]
   operatorAfter?: string
   raw: string
 }
@@ -80,6 +81,7 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
   let tokens: ShellToken[] = []
   let redirectionTargets: string[] = []
   let inputRedirectionTargets: string[] = []
+  let redirectionSubstitutions: string[] = []
   let segStart = 0
 
   let curValue = ''
@@ -101,9 +103,11 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
     }
     if (expectRedirectMode === 'output') {
       redirectionTargets.push(tok.value)
+      if (tok.substitutions.length > 0) redirectionSubstitutions.push(...tok.substitutions)
       expectRedirectMode = 'none'
     } else if (expectRedirectMode === 'input') {
       inputRedirectionTargets.push(tok.value)
+      if (tok.substitutions.length > 0) redirectionSubstitutions.push(...tok.substitutions)
       expectRedirectMode = 'none'
     } else {
       tokens.push(tok)
@@ -118,11 +122,17 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
 
   const flushSegment = (operatorAfter: string | undefined, endIdx: number): void => {
     flushToken()
-    if (tokens.length > 0 || redirectionTargets.length > 0 || inputRedirectionTargets.length > 0) {
+    if (
+      tokens.length > 0
+      || redirectionTargets.length > 0
+      || inputRedirectionTargets.length > 0
+      || redirectionSubstitutions.length > 0
+    ) {
       segments.push({
         tokens,
         redirectionTargets,
         inputRedirectionTargets,
+        redirectionSubstitutions,
         ...(operatorAfter !== undefined ? { operatorAfter } : {}),
         raw: command.slice(segStart, endIdx).trim(),
       })
@@ -130,6 +140,7 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
     tokens = []
     redirectionTargets = []
     inputRedirectionTargets = []
+    redirectionSubstitutions = []
     expectRedirectMode = 'none'
     segStart = endIdx
   }
@@ -305,7 +316,7 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
       continue
     }
 
-    if (ch === '\\' && next !== undefined) {
+    if (ch === '\\' && next !== undefined && /[\s;&|<>()$`"'\\]/u.test(next)) {
       hasToken = true
       hasNonSingle = true
       curValue += next
@@ -371,46 +382,174 @@ function isEnvAssignment(tok: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)
 }
 
-function extractLeadingCommand(tokens: readonly ShellToken[]): { cmd: string; cmdIndex: number; args: ShellToken[] } {
+const ENV_VALUE_FLAGS = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string'])
+const SUDO_VALUE_FLAGS = new Set([
+  '-u', '--user',
+  '-g', '--group',
+  '-C', '--close-from',
+  '-D', '--chdir',
+  '-h', '--host',
+  '-p', '--prompt',
+  '-r', '--role',
+  '-t', '--type',
+  '-T', '--command-timeout',
+  '-U', '--other-user',
+])
+
+interface LeadingCommandInfo {
+  cmd: string
+  cmdIndex: number
+  args: ShellToken[]
+  wrappers: string[]
+  embeddedCommands: string[]
+}
+
+function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCommandInfo {
   let idx = 0
+  const wrappers: string[] = []
+  const embeddedCommands: string[] = []
+
   while (idx < tokens.length) {
-    const current = tokens[idx]
-    if (current === undefined || !isEnvAssignment(current.value)) break
-    idx += 1
-  }
-  const firstToken = tokens[idx]
-  if (firstToken === undefined) return { cmd: '', cmdIndex: idx, args: [] }
-  const first = normalizeCmdName(firstToken.value)
-  if (first === 'env' || first === 'command' || first === 'nohup' || first === 'time') {
-    idx += 1
     while (idx < tokens.length) {
       const current = tokens[idx]
-      if (current === undefined || (!current.value.startsWith('-') && !isEnvAssignment(current.value))) break
+      if (current === undefined || !isEnvAssignment(current.value)) break
       idx += 1
     }
-    const resolved = tokens[idx]
-    if (resolved === undefined) return { cmd: first, cmdIndex: idx - 1, args: [] }
+    const firstToken = tokens[idx]
+    if (firstToken === undefined) {
+      const lastWrapper = wrappers[wrappers.length - 1] ?? ''
+      return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands }
+    }
+    const first = normalizeCmdName(firstToken.value)
+    if (first === 'env') {
+      wrappers.push(first)
+      idx += 1
+      while (idx < tokens.length) {
+        const current = tokens[idx]
+        if (current === undefined) break
+        const val = current.value
+        if (val === '--') {
+          idx += 1
+          break
+        }
+        if (val === '-S' || val === '--split-string') {
+          const splitArg = tokens[idx + 1]?.value
+          if (splitArg !== undefined) embeddedCommands.push(splitArg)
+          idx += 2
+          continue
+        }
+        if (val.startsWith('--split-string=')) {
+          embeddedCommands.push(val.slice('--split-string='.length))
+          idx += 1
+          continue
+        }
+        if (ENV_VALUE_FLAGS.has(val)) {
+          idx += 2
+          continue
+        }
+        if (val.startsWith('-') || isEnvAssignment(val)) {
+          idx += 1
+          continue
+        }
+        break
+      }
+      continue
+    }
+    if (first === 'command' || first === 'nohup' || first === 'time') {
+      wrappers.push(first)
+      idx += 1
+      while (idx < tokens.length) {
+        const current = tokens[idx]
+        if (current === undefined) break
+        if (current.value === '--') {
+          idx += 1
+          break
+        }
+        if (current.value.startsWith('-')) {
+          idx += 1
+          continue
+        }
+        break
+      }
+      continue
+    }
+    if (first === 'sudo') {
+      wrappers.push(first)
+      idx += 1
+      while (idx < tokens.length) {
+        const current = tokens[idx]
+        if (current === undefined) break
+        const val = current.value
+        if (val === '--') {
+          idx += 1
+          break
+        }
+        if (SUDO_VALUE_FLAGS.has(val)) {
+          idx += 2
+          continue
+        }
+        if (val.startsWith('-') || isEnvAssignment(val)) {
+          idx += 1
+          continue
+        }
+        break
+      }
+      continue
+    }
     return {
-      cmd: normalizeCmdName(resolved.value),
+      cmd: first,
       cmdIndex: idx,
       args: tokens.slice(idx + 1),
+      wrappers,
+      embeddedCommands,
     }
   }
-  return {
-    cmd: first,
-    cmdIndex: idx,
-    args: tokens.slice(idx + 1),
-  }
+
+  const lastWrapper = wrappers[wrappers.length - 1] ?? ''
+  return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands }
+}
+
+function isShortFlagContaining(token: string, flagChar: string): boolean {
+  return token.startsWith('-') && !token.startsWith('--') && /^-[a-zA-Z]+$/u.test(token) && token.includes(flagChar)
 }
 
 function extractEmbeddedScripts(cmd: string, args: readonly ShellToken[]): string[] {
   const scripts: string[] = []
   if (cmd === 'sh' || cmd === 'bash' || cmd === 'zsh' || cmd === 'dash') {
+    let sawCFlag = false
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]?.value
-      const scriptArg = args[i + 1]
-      if ((v === '-c' || v === '-lc' || v === '-ec') && scriptArg !== undefined) {
-        scripts.push(scriptArg.value)
+      if (v === undefined) break
+      if (v === '--') {
+        const nextScript = args[i + 1]?.value
+        if (sawCFlag && nextScript !== undefined) scripts.push(nextScript)
+        break
+      }
+      if (v === '-o' || v === '+o') {
+        i += 1
+        continue
+      }
+      if (!sawCFlag && isShortFlagContaining(v, 'c')) {
+        sawCFlag = true
+        continue
+      }
+      if (sawCFlag && !v.startsWith('-') && !v.startsWith('+')) {
+        scripts.push(v)
+        break
+      }
+    }
+  } else if (cmd === 'su') {
+    for (let i = 0; i < args.length; i += 1) {
+      const v = args[i]?.value
+      if (v === undefined) break
+      if (v === '--') break
+      if ((v === '--command' || isShortFlagContaining(v, 'c')) && args[i + 1] !== undefined) {
+        const scriptArg = args[i + 1]
+        if (scriptArg !== undefined) scripts.push(scriptArg.value)
+        break
+      }
+      if (v.startsWith('--command=')) {
+        scripts.push(v.slice('--command='.length))
         break
       }
     }
@@ -442,11 +581,44 @@ function extractEmbeddedScripts(cmd: string, args: readonly ShellToken[]): strin
     if (i < args.length) {
       scripts.push(args.slice(i).map(t => t.value).join(' '))
     }
-  } else if ((cmd === 'python' || cmd === 'python3' || cmd === 'node') && args.length >= 2) {
-    const flag = args[0]?.value
-    const script = args[1]?.value
-    if ((flag === '-c' || flag === '-e') && script !== undefined) {
-      scripts.push(script)
+  } else if (cmd === 'python' || cmd === 'python3') {
+    for (let i = 0; i < args.length; i += 1) {
+      const v = args[i]?.value
+      if (v === undefined || v === '--') break
+      if (v === '-X' || v === '-W') {
+        i += 1
+        continue
+      }
+      if (v === '-c' || (isShortFlagContaining(v, 'c') && v.endsWith('c'))) {
+        const script = args[i + 1]?.value
+        if (script !== undefined) scripts.push(script)
+        break
+      }
+      if (v.startsWith('-c') && v.length > 2) {
+        scripts.push(v.slice(2))
+        break
+      }
+      if (!v.startsWith('-')) break
+    }
+  } else if (cmd === 'node') {
+    const nodeValueFlags = new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file'])
+    for (let i = 0; i < args.length; i += 1) {
+      const v = args[i]?.value
+      if (v === undefined || v === '--') break
+      if (nodeValueFlags.has(v)) {
+        i += 1
+        continue
+      }
+      if (v === '-e' || v === '--eval' || v === '-p' || v === '--print') {
+        const script = args[i + 1]?.value
+        if (script !== undefined) scripts.push(script)
+        break
+      }
+      if (v.startsWith('--eval=') || v.startsWith('--print=')) {
+        scripts.push(v.slice(v.indexOf('=') + 1))
+        break
+      }
+      if (!v.startsWith('-')) break
     }
   }
   return scripts
@@ -479,11 +651,14 @@ function extractPathCandidatesFromToken(rawToken: string): string[] {
   const trimmed = rawToken.trim()
   if (trimmed === '') return candidates
 
-  // Handle `--flag=/path/to/file`, `--from-file=~/.ssh/id_rsa`, `of=/dev/sda`, `-v ~/.ssh:/mnt`
+  // Handle `--flag=/path/to/file`, `--from-file=~/.ssh/id_rsa`, `if=~/.ssh/id_rsa`, `of=/dev/sda`, `-v ~/.ssh:/mnt`
   let body = trimmed
   const eqIdx = trimmed.indexOf('=')
-  if (eqIdx > 0 && trimmed.startsWith('-')) {
-    body = trimmed.slice(eqIdx + 1)
+  if (eqIdx > 0) {
+    const lhs = trimmed.slice(0, eqIdx)
+    if (trimmed.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_.-]*$/u.test(lhs)) {
+      body = trimmed.slice(eqIdx + 1)
+    }
   }
   const volumeMatch = /^([^:]+):(\/[^:]*)(?::(?:ro|rw|z|Z))?$/u.exec(body)
   if (volumeMatch !== null && volumeMatch[1] !== undefined) {
@@ -513,6 +688,7 @@ function isDangerousRmTarget(target: string, cwd: string, context: FileEvaluatio
     || trimmed === '~/'
     || trimmed === '$HOME'
     || trimmed === '${HOME}'
+    || /^%USERPROFILE%[\\/]?$/iu.test(trimmed)
     || trimmed === '.'
     || trimmed === '..'
     || /^[A-Za-z]:[\\/]?$/u.test(trimmed)
@@ -587,20 +763,26 @@ function evaluateSingleLevel(
   for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
     const seg = segments[sIdx]
     if (seg === undefined) continue
-    const { cmd, args } = extractLeadingCommand(seg.tokens)
+    const { cmd, args, wrappers, embeddedCommands } = extractLeadingCommand(seg.tokens)
 
-    // 1. Recurse into any command substitutions $(...) / `...` / <(...)
-    for (const tok of seg.tokens) {
-      for (const sub of tok.substitutions) {
-        const subResult = evaluateSingleLevel(sub, config, fileRules, fileContext, depth + 1, currentCwd)
-        if (subResult !== undefined) worst = stricterResult(worst, subResult)
-        if (
-          SHELL_INTERPRETERS.has(cmd)
-          && /^\s*(?:curl|wget|iwr|invoke-webrequest)\b/iu.test(sub)
-        ) {
-          worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, seg.raw))
-        }
+    // 1. Recurse into any command substitutions $(...) / `...` / <(...) including redirection targets
+    const allSubstitutions: string[] = [
+      ...seg.tokens.flatMap(tok => tok.substitutions),
+      ...seg.redirectionSubstitutions,
+    ]
+    for (const sub of allSubstitutions) {
+      const subResult = evaluateSingleLevel(sub, config, fileRules, fileContext, depth + 1, currentCwd)
+      if (subResult !== undefined) worst = stricterResult(worst, subResult)
+      if (
+        SHELL_INTERPRETERS.has(cmd)
+        && /^\s*(?:curl|wget|iwr|invoke-webrequest)\b/iu.test(sub)
+      ) {
+        worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, seg.raw))
       }
+    }
+    for (const embedded of embeddedCommands) {
+      const nested = evaluateSingleLevel(embedded, config, fileRules, fileContext, depth + 1, currentCwd)
+      if (nested !== undefined) worst = stricterResult(worst, nested)
     }
 
     // 2. Track basic `cd <dir>` across chained segments
@@ -700,8 +882,16 @@ function evaluateSingleLevel(
       }
     }
 
-    // 8. Privilege & system config commands
-    if (cmd === 'sudo' || cmd === 'su' || cmd === 'reg' || cmd === 'sc' || cmd === 'wmic') {
+    // 8. Privilege & system config commands (check both unwrapped command and stripped wrappers such as `sudo`)
+    if (
+      cmd === 'sudo'
+      || cmd === 'su'
+      || wrappers.includes('sudo')
+      || wrappers.includes('su')
+      || cmd === 'reg'
+      || cmd === 'sc'
+      || cmd === 'wmic'
+    ) {
       worst = stricterResult(worst, pickCategoryDecision('privilege-system-config', config, seg.raw))
     } else if (cmd === 'wsl' && config?.optionalHardening?.wsl === true) {
       worst = stricterResult(worst, pickCategoryDecision('privilege-system-config', config, seg.raw))
@@ -716,7 +906,14 @@ function evaluateSingleLevel(
     ]
     for (const candidate of checkPaths) {
       if (candidate === '' || candidate === '-' || candidate.startsWith('--') || /^https?:\/\//iu.test(candidate)) continue
-      const looksLikePath = candidate.includes('/') || candidate.includes('\\') || candidate.startsWith('~') || candidate.startsWith('.env') || candidate.startsWith('<clientHome>')
+      const looksLikePath = candidate.includes('/')
+        || candidate.includes('\\')
+        || candidate.startsWith('~')
+        || candidate.startsWith('$HOME')
+        || candidate.startsWith('${HOME}')
+        || /^%USERPROFILE%/iu.test(candidate)
+        || candidate.startsWith('.env')
+        || candidate.startsWith('<clientHome>')
       if (!looksLikePath) continue
       const fileEval = evaluateFileAccess(
         { rawPath: candidate, action: 'read', toolName: 'bash' },
@@ -764,22 +961,23 @@ function evaluateSingleLevel(
     // 10. Custom command regex rules (skip verified non-executing literal-only invocations)
     for (const custom of config?.customRules ?? []) {
       if (custom.pattern.trim() === '') continue
+      let re: RegExp | undefined
       try {
-        const re = new RegExp(custom.pattern, 'iu')
-        if (re.test(seg.raw)) {
-          worst = stricterResult(worst, {
-            effect: custom.effect,
-            category: 'custom',
-            ruleId: custom.id,
-            ruleNameZh: custom.name || custom.id,
-            ruleNameEn: custom.name || custom.id,
-            matchedSegment: seg.raw,
-            onNonInteractive: custom.onNonInteractive ?? 'deny',
-            allowSessionRemember: custom.effect === 'prompt',
-          })
-        }
-      } catch {
-        // Ignore invalid custom command regex at runtime.
+        re = new RegExp(custom.pattern, 'iu')
+      } catch (_invalidCustomRegex) {
+        // Ignore invalid custom command regex at runtime; validated at policy save time.
+      }
+      if (re !== undefined && re.test(seg.raw)) {
+        worst = stricterResult(worst, {
+          effect: custom.effect,
+          category: 'custom',
+          ruleId: custom.id,
+          ruleNameZh: custom.name || custom.id,
+          ruleNameEn: custom.name || custom.id,
+          matchedSegment: seg.raw,
+          onNonInteractive: custom.onNonInteractive ?? 'deny',
+          allowSessionRemember: custom.effect === 'prompt',
+        })
       }
     }
   }

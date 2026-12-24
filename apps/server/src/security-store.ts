@@ -1,9 +1,11 @@
 import { randomBytes } from 'node:crypto'
 import { DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, validateDesiredState } from '@dsmatrix/protocol'
 import {
+  BUILTIN_DLP_RULES,
   buildEffectiveDlpRules,
   compileDlpEngine,
   DEFAULT_TENANT_SECURITY_POLICY,
+  DLP_CONFIDENCES,
   mergeDesiredSecurityPolicies,
   SECURITY_PROFILE_PRESETS,
   strictestSecurityProfile,
@@ -303,15 +305,25 @@ export function validateSecurityPolicyUpdate(input: Partial<TenantSecurityPolicy
       if (ov === null || typeof ov !== 'object' || Array.isArray(ov)) {
         return 'gatewayDlp.ruleOverrides 必须是对象'
       }
+      const builtinById = new Map(BUILTIN_DLP_RULES.map(r => [r.id, r]))
       for (const [ruleId, ruleCfg] of Object.entries(ov)) {
+        const builtinRule = builtinById.get(ruleId)
+        if (builtinRule === undefined) {
+          return `未知的内置 DLP 规则 ID：${ruleId}`
+        }
         if (ruleCfg === null || typeof ruleCfg !== 'object' || Array.isArray(ruleCfg)) {
           return `gatewayDlp.ruleOverrides.${ruleId} 必须是对象`
         }
         if (ruleCfg.enabled !== undefined && typeof ruleCfg.enabled !== 'boolean') {
           return `gatewayDlp.ruleOverrides.${ruleId}.enabled 必须是布尔值`
         }
-        if (ruleCfg.action !== undefined && (typeof ruleCfg.action !== 'string' || !VALID_DLP_ACTIONS.has(ruleCfg.action))) {
-          return `gatewayDlp.ruleOverrides.${ruleId}.action 无效`
+        if (ruleCfg.action !== undefined) {
+          if (typeof ruleCfg.action !== 'string' || !VALID_DLP_ACTIONS.has(ruleCfg.action)) {
+            return `gatewayDlp.ruleOverrides.${ruleId}.action 无效`
+          }
+          if (!builtinRule.allowedActions.includes(ruleCfg.action as DlpAction)) {
+            return `内置规则「${ruleId}」不允许设置处置动作：${ruleCfg.action}`
+          }
         }
         const ovIgnoreErr = validateIgnorePatternList(ruleCfg.ignorePatterns, `gatewayDlp.ruleOverrides.${ruleId}.ignorePatterns`)
         if (ovIgnoreErr !== undefined) return ovIgnoreErr
@@ -325,21 +337,53 @@ export function validateSecurityPolicyUpdate(input: Partial<TenantSecurityPolicy
     if (!Array.isArray(customRules) || customRules.length > 100) {
       return '自定义 DLP 规则数量不能超过 100 条'
     }
+    const validConfidences = new Set<string>(DLP_CONFIDENCES)
     const seenIds = new Set<string>()
-    for (const rule of customRules) {
-      if (typeof rule.id !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/u.test(rule.id)) {
-        return `无效的自定义规则 ID：${String(rule.id)}`
+    for (let i = 0; i < customRules.length; i += 1) {
+      const rule: unknown = customRules[i]
+      if (rule === null || typeof rule !== 'object' || Array.isArray(rule)) {
+        return `gatewayDlp.customRules[${String(i)}] 必须是对象`
       }
-      if (seenIds.has(rule.id)) {
-        return `重复的自定义规则 ID：${rule.id}`
+      const rec = rule as Record<string, unknown>
+      if (typeof rec['id'] !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/u.test(rec['id'])) {
+        return `无效的自定义规则 ID：${String(rec['id'])}`
       }
-      seenIds.add(rule.id)
-      const action = normalizeDlpAction(rule.action, 'audit')
-      const checked = validateCustomDlpPattern(rule.pattern, action)
+      const ruleId = rec['id']
+      if (seenIds.has(ruleId)) {
+        return `重复的自定义规则 ID：${ruleId}`
+      }
+      seenIds.add(ruleId)
+      if (rec['name'] !== undefined && (typeof rec['name'] !== 'string' || rec['name'].length > 120)) {
+        return `规则「${ruleId}」的名称必须是长度不超过 120 的字符串`
+      }
+      if (typeof rec['enabled'] !== 'boolean') {
+        return `规则「${ruleId}」的 enabled 必须是布尔值`
+      }
+      if (typeof rec['pattern'] !== 'string' || rec['pattern'].trim() === '') {
+        return `规则「${ruleId}」的 pattern 必须是非空字符串`
+      }
+      if (typeof rec['action'] !== 'string' || !VALID_DLP_ACTIONS.has(rec['action'])) {
+        return `规则「${ruleId}」的 action 无效：${String(rec['action'])}`
+      }
+      if (rec['confidence'] !== undefined && (typeof rec['confidence'] !== 'string' || !validConfidences.has(rec['confidence']))) {
+        return `规则「${ruleId}」的 confidence 无效`
+      }
+      if (rec['secretGroup'] !== undefined && (typeof rec['secretGroup'] !== 'number' || !Number.isInteger(rec['secretGroup']) || rec['secretGroup'] < 0 || rec['secretGroup'] > 32)) {
+        return `规则「${ruleId}」的 secretGroup 必须是 0–32 的整数`
+      }
+      if (rec['minLength'] !== undefined && (typeof rec['minLength'] !== 'number' || !Number.isInteger(rec['minLength']) || rec['minLength'] < 1 || rec['minLength'] > 1024)) {
+        return `规则「${ruleId}」的 minLength 必须是 1–1024 的整数`
+      }
+      if (rec['minEntropy'] !== undefined && (typeof rec['minEntropy'] !== 'number' || !Number.isFinite(rec['minEntropy']) || rec['minEntropy'] < 0 || rec['minEntropy'] > 8)) {
+        return `规则「${ruleId}」的 minEntropy 必须是 0–8 的有效数值`
+      }
+      const action = rec['action'] as DlpAction
+      const checked = validateCustomDlpPattern(rec['pattern'], action)
       if (!checked.ok) {
-        return `规则「${rule.name || rule.id}」校验失败：${checked.reason ?? 'invalid pattern'}`
+        const displayName = typeof rec['name'] === 'string' && rec['name'].trim() !== '' ? rec['name'] : ruleId
+        return `规则「${displayName}」校验失败：${checked.reason ?? 'invalid pattern'}`
       }
-      const ruleIgnoreErr = validateIgnorePatternList(rule.ignorePatterns, `gatewayDlp.customRules.${rule.id}.ignorePatterns`)
+      const ruleIgnoreErr = validateIgnorePatternList(rec['ignorePatterns'], `gatewayDlp.customRules.${ruleId}.ignorePatterns`)
       if (ruleIgnoreErr !== undefined) return ruleIgnoreErr
     }
   }

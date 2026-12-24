@@ -3,6 +3,7 @@ import {
   canMaintainKnowledgePath,
   canUploadToKnowledgePrefix,
   defaultKnowledgeUploadPrefix,
+  isSafeDirectOpenExtension,
   KNOWLEDGE_PREVIEW_LIMIT_BYTES,
   sessionFileAddress,
   type KnowledgeAttachmentRef,
@@ -374,8 +375,17 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         setErrorMsg(remoteErrorMessage(staged.error, t('browse.openFail'), t))
         return
       }
-      const opened = await desktopFiles.open({ path: staged.value.path })
-      if (!opened.ok) setErrorMsg(remoteErrorMessage(opened.error, t('browse.openFail'), t))
+      const allowDirectOpen = staged.value.safeDirectOpen && isSafeDirectOpenExtension(staged.value.fileName)
+      const opened = allowDirectOpen
+        ? await desktopFiles.open({ path: staged.value.path })
+        : await desktopFiles.open({ path: staged.value.path, action: 'reveal' })
+      if (!opened.ok) {
+        setErrorMsg(remoteErrorMessage(opened.error, t('browse.openFail'), t))
+        return
+      }
+      if (!allowDirectOpen) {
+        setNotice(t('panel.openSubmissionRevealOnly'))
+      }
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('browse.openFail'))
     }
@@ -1042,7 +1052,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                         className="dsh_kb_btn"
                         onClick={() => void handleOpenSubmission(sub.id)}
                       >
-                        {t('panel.openSubmission')}
+                        {isSafeDirectOpenExtension(sub.relPath) ? t('panel.openSubmission') : t('panel.revealSubmission')}
                       </button>
                     </div>
                     {isPreviewing && (

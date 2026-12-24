@@ -18,6 +18,7 @@ import {
   BUILTIN_DLP_RULES,
   buildEffectiveDlpRules,
   compileDlpEngine,
+  SECURITY_PROFILE_PRESETS,
   TOOL_CAPABILITY_CATALOG,
   TOOL_QUICK_TEMPLATES,
   type DlpPolicyConfig,
@@ -5227,6 +5228,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       })),
       capabilities: TOOL_CAPABILITY_CATALOG,
       templates: TOOL_QUICK_TEMPLATES,
+      profilePresets: SECURITY_PROFILE_PRESETS,
       gatewayKind: config.gateway.kind,
       emergencyBypass: isEmergencyDlpBypassEnabled(),
     })

@@ -122,11 +122,22 @@ app.whenReady().then(() => {
   await page.getByText(/命中 1 处敏感信息/).waitFor()
   await page.getByText(/\[REDACTED:aws-access-key:[0-9a-f]{8}\]/).waitFor()
 
-  // 3. Toggle Gateway DLP on, set mode to 自动脱敏, save and verify persistence across reload
+  // 3. Toggle Gateway DLP on, set mode to 自动脱敏, switch default client profile tier to 严格, save and verify persistence across reload
   const gwEnableSwitch = page.getByRole('switch', { name: '启用服务端网关硬 DLP' })
   assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'false')
   await gwEnableSwitch.click()
   await page.getByRole('group', { name: '默认处置模式' }).getByRole('button', { name: '自动脱敏' }).click()
+  await page.getByRole('group', { name: '默认安全档位' }).getByRole('button', { name: '严格' }).click()
+  assert.equal(
+    await page.getByRole('switch', { name: '禁止完全访问权限预设' }).getAttribute('aria-checked'),
+    'true',
+    'switching profile tier to strict must sync disallowDangerFullAccess switch',
+  )
+  assert.equal(
+    await page.getByRole('group', { name: '端侧 DLP 处置动作' }).getByRole('button', { name: '阻断请求' }).getAttribute('aria-pressed'),
+    'true',
+    'switching profile tier to strict must sync client DLP action to block',
+  )
   await page.locator('.page-head').getByRole('button', { name: '保存安全策略' }).click()
   await page.getByText('安全策略已保存并生效').waitFor()
 
@@ -141,6 +152,21 @@ app.whenReady().then(() => {
     await page.getByRole('group', { name: '默认处置模式' }).getByRole('button', { name: '自动脱敏' }).getAttribute('aria-pressed'),
     'true',
     'Gateway DLP mode must persist across reload',
+  )
+  assert.equal(
+    await page.getByRole('group', { name: '默认安全档位' }).getByRole('button', { name: '严格' }).getAttribute('aria-pressed'),
+    'true',
+    'Default security profile tier must persist across reload',
+  )
+  assert.equal(
+    await page.getByRole('switch', { name: '禁止完全访问权限预设' }).getAttribute('aria-checked'),
+    'true',
+    'Strict tier disallowDangerFullAccess must persist across reload',
+  )
+  assert.equal(
+    await page.getByRole('group', { name: '端侧 DLP 处置动作' }).getByRole('button', { name: '阻断请求' }).getAttribute('aria-pressed'),
+    'true',
+    'Strict tier client DLP action must persist across reload',
   )
 
   // 4. Effective member policy inspector

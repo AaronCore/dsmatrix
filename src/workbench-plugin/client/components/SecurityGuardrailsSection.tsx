@@ -32,6 +32,7 @@ function actionTone(action: SecurityGuardEventView['action']): string {
 function actionLabel(action: SecurityGuardEventView['action'], t: TranslateFn): string {
   if (action === 'security.blocked') return t('sec.events.blocked')
   if (action === 'security.redacted') return t('sec.events.redacted')
+  if (action === 'security.detected') return t('sec.events.detected')
   if (action === 'security.prompted') return t('sec.events.prompted')
   return t('sec.events.dropped')
 }

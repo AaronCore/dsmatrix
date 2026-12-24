@@ -460,6 +460,28 @@ async function main() {
     }, audCookie)
     assert.equal(badSimIgnore.status, 400, 'ReDoS in dlp-test config.ignorePatterns must be rejected')
 
+    // 9c-2. Regression: customRules & ruleOverrides strict input validation (null item, invalid action, unknown builtin ID, disallowed low-confidence action)
+    const nullCustomRule = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'audit', customRules: [null] },
+    }, secCookie)
+    assert.equal(nullCustomRule.status, 400, 'null entry in customRules must return 400 instead of 500')
+    const badCustomAction = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: {
+        enabled: true,
+        action: 'audit',
+        customRules: [{ id: 'bad-act', name: 'bad', enabled: true, action: 'bogus', pattern: '.*' }],
+      },
+    }, secCookie)
+    assert.equal(badCustomAction.status, 400, 'invalid customRules[].action must return 400 instead of falling back to audit')
+    const unknownOverride = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'audit', ruleOverrides: { 'non-existent-rule': { enabled: false } } },
+    }, secCookie)
+    assert.equal(unknownOverride.status, 400, 'unknown builtin ruleId in ruleOverrides must return 400')
+    const lowConfOverride = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'audit', ruleOverrides: { 'kv-secret-heuristic': { enabled: true, action: 'block' } } },
+    }, secCookie)
+    assert.equal(lowConfOverride.status, 400, 'overriding low-confidence rule to disallowed action must return 400')
+
     // 9d. Regression: audit default + single enforcing rule override enforces fail-closed on deep-nested MCP payload (>12 levels)
     const setMixedPolicy = await reqAdmin('PUT', '/admin/api/security/policy', {
       gatewayDlp: {

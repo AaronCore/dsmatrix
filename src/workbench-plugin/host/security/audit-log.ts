@@ -25,92 +25,141 @@ function todayKey(now = new Date()): string {
   return `${String(y)}-${m}-${d}`
 }
 
-function pruneOldAuditFiles(auditDir: string, nowMs = Date.now()): void {
+function safeReaddir(dirPath: string): string[] {
   try {
-    const cutoff = nowMs - RETENTION_DAYS * 24 * 60 * 60 * 1000
-    for (const entry of readdirSync(auditDir)) {
-      if (!entry.endsWith('.jsonl')) continue
-      const full = join(auditDir, entry)
-      try {
-        if (statSync(full).mtimeMs < cutoff) rmSync(full, { force: true })
-      } catch { /* ignore */ }
+    return readdirSync(dirPath)
+  } catch (_readDirErr) {
+    return []
+  }
+}
+
+function safeStat(targetPath: string): ReturnType<typeof statSync> | undefined {
+  try {
+    return statSync(targetPath)
+  } catch (_statErr) {
+    return undefined
+  }
+}
+
+function safeRemoveFile(targetPath: string): boolean {
+  try {
+    rmSync(targetPath, { force: true })
+    return true
+  } catch (_rmErr) {
+    return false
+  }
+}
+
+function pruneOldAuditFiles(auditDir: string, nowMs = Date.now()): void {
+  const cutoff = nowMs - RETENTION_DAYS * 24 * 60 * 60 * 1000
+  for (const entry of safeReaddir(auditDir)) {
+    if (!entry.endsWith('.jsonl')) continue
+    const full = join(auditDir, entry)
+    const st = safeStat(full)
+    if (st !== undefined && st.mtimeMs < cutoff) {
+      safeRemoveFile(full)
     }
-  } catch { /* ignore */ }
+  }
 }
 
 function trimLocalDailyFileIfNeeded(filePath: string): void {
+  const st = safeStat(filePath)
+  if (st === undefined || st.size < MAX_DAILY_LOG_BYTES) return
+  let raw: string
   try {
-    const size = statSync(filePath).size
-    if (size < MAX_DAILY_LOG_BYTES) return
-    const raw = readFileSync(filePath, 'utf8')
-    const lines = raw.split('\n').filter(Boolean)
-    const kept = lines.slice(-1_000).join('\n') + '\n'
-    const tmp = `${filePath}.${String(process.pid)}.tmp`
+    raw = readFileSync(filePath, 'utf8')
+  } catch (_readErr) {
+    return
+  }
+  const lines = raw.split('\n').filter(Boolean)
+  const kept = lines.slice(-1_000).join('\n') + '\n'
+  const tmp = `${filePath}.${String(process.pid)}.tmp`
+  try {
     writeFileSync(tmp, kept, { mode: 0o600 })
+  } catch (_writeTmpErr) {
+    return
+  }
+  try {
     renameSync(tmp, filePath)
-  } catch { /* ignore */ }
+  } catch (_renameErr) {
+    // Keep previous log file if atomic rotation fails on a busy handle.
+  }
+}
+
+function writeEnterpriseQueueEntry(
+  queueFilePath: string,
+  entry: {
+    at: string
+    action: 'security.blocked' | 'security.redacted' | 'security.detected' | 'security.prompted'
+    target: string
+    detail: Record<string, string | number | boolean>
+  },
+): void {
+  let lines: string[] = []
+  if (existsSync(queueFilePath)) {
+    lines = readFileSync(queueFilePath, 'utf8').split('\n').filter(Boolean)
+  }
+  if (lines.length >= MAX_ENTERPRISE_QUEUE_LINES) {
+    const dropCount = lines.length - KEEP_ENTERPRISE_QUEUE_LINES + 1
+    const dropped = lines.slice(0, dropCount)
+    const kept = lines.slice(dropCount)
+    let firstDroppedAt = entry.at
+    let lastDroppedAt = entry.at
+    let existingDroppedCount = 0
+    const parsedKept: string[] = []
+
+    for (const line of dropped) {
+      try {
+        const obj = JSON.parse(line) as { at?: unknown; action?: unknown; detail?: { droppedCount?: unknown; firstDroppedAt?: unknown } }
+        if (obj.action === 'security.queue_dropped' && typeof obj.detail?.droppedCount === 'number') {
+          existingDroppedCount += obj.detail.droppedCount
+          if (typeof obj.detail.firstDroppedAt === 'string') firstDroppedAt = obj.detail.firstDroppedAt
+        } else {
+          existingDroppedCount += 1
+          if (typeof obj.at === 'string') {
+            if (firstDroppedAt === entry.at) firstDroppedAt = obj.at
+            lastDroppedAt = obj.at
+          }
+        }
+      } catch (_corruptLineErr) {
+        existingDroppedCount += 1
+      }
+    }
+    for (const line of kept) parsedKept.push(line)
+
+    const summaryLine = JSON.stringify({
+      at: new Date().toISOString(),
+      action: 'security.queue_dropped',
+      target: 'client-security-queue',
+      detail: {
+        droppedCount: existingDroppedCount,
+        firstDroppedAt,
+        lastDroppedAt,
+      },
+    })
+    const nextContent = [summaryLine, ...parsedKept, JSON.stringify(entry)].join('\n') + '\n'
+    const tmp = `${queueFilePath}.${String(process.pid)}.tmp`
+    writeFileSync(tmp, nextContent, { mode: 0o600 })
+    renameSync(tmp, queueFilePath)
+    return
+  }
+  appendFileSync(queueFilePath, JSON.stringify(entry) + '\n', { mode: 0o600 })
 }
 
 export function appendEnterpriseQueueEvent(
   queueFilePath: string,
   entry: {
     at: string
-    action: 'security.blocked' | 'security.redacted' | 'security.prompted'
+    action: 'security.blocked' | 'security.redacted' | 'security.detected' | 'security.prompted'
     target: string
     detail: Record<string, string | number | boolean>
   },
 ): void {
   try {
-    let lines: string[] = []
-    if (existsSync(queueFilePath)) {
-      lines = readFileSync(queueFilePath, 'utf8').split('\n').filter(Boolean)
-    }
-    if (lines.length >= MAX_ENTERPRISE_QUEUE_LINES) {
-      const dropCount = lines.length - KEEP_ENTERPRISE_QUEUE_LINES + 1
-      const dropped = lines.slice(0, dropCount)
-      const kept = lines.slice(dropCount)
-      let firstDroppedAt = entry.at
-      let lastDroppedAt = entry.at
-      let existingDroppedCount = 0
-      const parsedKept: string[] = []
-
-      for (const line of dropped) {
-        try {
-          const obj = JSON.parse(line) as { at?: unknown; action?: unknown; detail?: { droppedCount?: unknown; firstDroppedAt?: unknown } }
-          if (obj.action === 'security.queue_dropped' && typeof obj.detail?.droppedCount === 'number') {
-            existingDroppedCount += obj.detail.droppedCount
-            if (typeof obj.detail.firstDroppedAt === 'string') firstDroppedAt = obj.detail.firstDroppedAt
-          } else {
-            existingDroppedCount += 1
-            if (typeof obj.at === 'string') {
-              if (firstDroppedAt === entry.at) firstDroppedAt = obj.at
-              lastDroppedAt = obj.at
-            }
-          }
-        } catch {
-          existingDroppedCount += 1
-        }
-      }
-      for (const line of kept) parsedKept.push(line)
-
-      const summaryLine = JSON.stringify({
-        at: new Date().toISOString(),
-        action: 'security.queue_dropped',
-        target: 'client-security-queue',
-        detail: {
-          droppedCount: existingDroppedCount,
-          firstDroppedAt,
-          lastDroppedAt,
-        },
-      })
-      const nextContent = [summaryLine, ...parsedKept, JSON.stringify(entry)].join('\n') + '\n'
-      const tmp = `${queueFilePath}.${String(process.pid)}.tmp`
-      writeFileSync(tmp, nextContent, { mode: 0o600 })
-      renameSync(tmp, queueFilePath)
-      return
-    }
-    appendFileSync(queueFilePath, JSON.stringify(entry) + '\n', { mode: 0o600 })
-  } catch { /* never fail tool guard if disk log is unavailable */ }
+    writeEnterpriseQueueEntry(queueFilePath, entry)
+  } catch (_queueWriteErr) {
+    // Never fail tool guard if disk log is unavailable.
+  }
 }
 
 export function readRecentLocalSecurityEvents(clientHome: string, limit = 50): SecurityEventRecord[] {
@@ -127,12 +176,15 @@ export function readRecentLocalSecurityEvents(clientHome: string, limit = 50): S
       const lines = raw.split('\n').filter(Boolean).reverse()
       for (const line of lines) {
         if (out.length >= limit) break
+        let parsed: SecurityEventRecord | undefined
         try {
-          const parsed = JSON.parse(line) as SecurityEventRecord
-          if (typeof parsed.eventId === 'string' && typeof parsed.ruleId === 'string') {
-            out.push(parsed)
-          }
-        } catch { /* skip malformed line */ }
+          parsed = JSON.parse(line) as SecurityEventRecord
+        } catch (_malformedAuditLine) {
+          // Skip malformed JSONL line while preserving remaining audit entries.
+        }
+        if (parsed !== undefined && typeof parsed.eventId === 'string' && typeof parsed.ruleId === 'string') {
+          out.push(parsed)
+        }
       }
     }
     return out
@@ -145,15 +197,12 @@ export function clearLocalSecurityAuditLogs(clientHome: string): number {
   const auditDir = join(clientHome, SECURITY_AUDIT_DIRNAME)
   if (!existsSync(auditDir)) return 0
   let removed = 0
-  try {
-    for (const entry of readdirSync(auditDir)) {
-      if (!entry.endsWith('.jsonl')) continue
-      try {
-        rmSync(join(auditDir, entry), { force: true })
-        removed += 1
-      } catch { /* ignore */ }
+  for (const entry of safeReaddir(auditDir)) {
+    if (!entry.endsWith('.jsonl')) continue
+    if (safeRemoveFile(join(auditDir, entry))) {
+      removed += 1
     }
-  } catch { /* ignore */ }
+  }
   return removed
 }
 
@@ -170,27 +219,38 @@ export function createLocalSecurityAuditLogger(options: {
   const ring: SecurityEventRecord[] = []
   let lastPruneDay = ''
 
+  const persistLocalAuditEvent = (event: SecurityEventRecord): void => {
+    mkdirSync(auditDir, { recursive: true })
+    const day = todayKey()
+    if (day !== lastPruneDay) {
+      lastPruneDay = day
+      pruneOldAuditFiles(auditDir)
+    }
+    const dailyFile = join(auditDir, `${day}.jsonl`)
+    trimLocalDailyFileIfNeeded(dailyFile)
+    appendFileSync(dailyFile, JSON.stringify(event) + '\n', { mode: 0o600 })
+  }
+
   return {
     record(event: SecurityEventRecord): void {
       ring.unshift(event)
       if (ring.length > 100) ring.length = 100
 
       try {
-        mkdirSync(auditDir, { recursive: true })
-        const day = todayKey()
-        if (day !== lastPruneDay) {
-          lastPruneDay = day
-          pruneOldAuditFiles(auditDir)
-        }
-        const dailyFile = join(auditDir, `${day}.jsonl`)
-        trimLocalDailyFileIfNeeded(dailyFile)
-        appendFileSync(dailyFile, JSON.stringify(event) + '\n', { mode: 0o600 })
-      } catch { /* keep tool execution non-blocking on local log errors */ }
+        persistLocalAuditEvent(event)
+      } catch (_localLogErr) {
+        // Keep tool execution non-blocking on local log errors.
+      }
 
       if (
         options.enterpriseLogPath !== undefined
         && options.enterpriseLogPath !== ''
-        && (event.action === 'security.blocked' || event.action === 'security.redacted' || event.action === 'security.prompted')
+        && (
+          event.action === 'security.blocked'
+          || event.action === 'security.redacted'
+          || event.action === 'security.detected'
+          || event.action === 'security.prompted'
+        )
       ) {
         const detail: Record<string, string | number | boolean> = {
           eventId: event.eventId,

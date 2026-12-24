@@ -66,6 +66,7 @@ export async function render(ctx) {
   let savedPolicy = structuredClone(policyResp.policy)
   let policy = structuredClone(savedPolicy)
   const builtinRules = policyResp.builtinRules ?? []
+  const profilePresets = policyResp.profilePresets ?? {}
   const gatewayKind = policyResp.gatewayKind ?? 'direct'
   const emergencyBypass = policyResp.emergencyBypass === true
   let stats = statsResp
@@ -472,6 +473,45 @@ export async function render(ctx) {
     }))
   }
 
+  const applyProfilePresetToClientGuardrails = (cg, tier) => {
+    cg.profile = tier
+    const preset = profilePresets[tier]
+    if (!preset) return
+    if (preset.disallowDangerFullAccess !== undefined) cg.disallowDangerFullAccess = preset.disallowDangerFullAccess
+    if (preset.disablePtcNodeApi !== undefined) cg.disablePtcNodeApi = preset.disablePtcNodeApi
+    if (preset.files) {
+      cg.files ??= {}
+      if (preset.files.protectSensitiveRead !== undefined) cg.files.protectSensitiveRead = preset.files.protectSensitiveRead
+      if (preset.files.protectEnvFiles !== undefined) cg.files.protectEnvFiles = preset.files.protectEnvFiles
+    }
+    if (preset.commands) {
+      cg.commands ??= { enabled: true, categories: {}, optionalHardening: {} }
+      if (preset.commands.enabled !== undefined) cg.commands.enabled = preset.commands.enabled
+      if (preset.commands.categories) {
+        cg.commands.categories = structuredClone(preset.commands.categories)
+      }
+      if (preset.commands.optionalHardening) {
+        cg.commands.optionalHardening = {
+          ...(cg.commands.optionalHardening ?? {}),
+          ...structuredClone(preset.commands.optionalHardening),
+        }
+      }
+    }
+    if (preset.network?.egress) {
+      cg.network ??= { egress: {} }
+      cg.network.egress ??= {}
+      if (preset.network.egress.allowIntranetHttp !== undefined) cg.network.egress.allowIntranetHttp = preset.network.egress.allowIntranetHttp
+      if (preset.network.egress.remoteHttpEffect !== undefined) cg.network.egress.remoteHttpEffect = preset.network.egress.remoteHttpEffect
+      if (preset.network.egress.onNonInteractive !== undefined) cg.network.egress.onNonInteractive = preset.network.egress.onNonInteractive
+    }
+    if (preset.dlp) {
+      cg.dlp ??= { enabled: true, action: 'redact', excludePublicExamples: true, ignorePatterns: [] }
+      if (preset.dlp.enabled !== undefined) cg.dlp.enabled = preset.dlp.enabled
+      if (preset.dlp.action !== undefined) cg.dlp.action = preset.dlp.action
+      if (preset.dlp.excludePublicExamples !== undefined) cg.dlp.excludePublicExamples = preset.dlp.excludePublicExamples
+    }
+  }
+
   const drawClient = () => {
     const cg = policy.clientGuardrails
     cg.files ??= {}
@@ -511,9 +551,9 @@ export async function render(ctx) {
         }),
         settingRow({
           title: t('默认安全档位'),
-          description: t('供场景包引用的默认基线档位；多场景包叠加时自动取最严档位'),
+          description: t('供场景包引用的默认基线档位；切换档位会同步重置下方对应默认护栏项（保留锁定状态与自定义域名清单）'),
           control: segmentedGroup(PROFILE_TIER_OPTIONS, cg.profile ?? 'standard', !canEdit, (next) => {
-            cg.profile = next
+            applyProfilePresetToClientGuardrails(cg, next)
             markDirty()
             drawClient()
           }, t('默认安全档位')),
@@ -631,6 +671,26 @@ export async function render(ctx) {
         }),
         field(t('允许域名白名单'), allowDomainsInput, t('逗号或换行分隔，支持 *.domain.com 通配')),
         field(t('禁止域名黑名单'), denyDomainsInput, t('显式拒绝优先于白名单')),
+        h('div', { class: 'section-title' }, t('端侧敏感信息防泄漏（本地 DLP）')),
+        settingRow({
+          title: t('启用端侧工具输出与外发参数扫描'),
+          description: t('在桌面端对文件读取、终端输出、代码日志及外发工具参数执行本地敏感凭据检测与脱敏'),
+          control: switchControl({
+            checked: cg.dlp.enabled !== false,
+            label: t('启用端侧本地 DLP'),
+            disabled: !canEdit,
+            onchange: (next, _e, set) => { cg.dlp.enabled = next; set(next); markDirty(); drawClient() },
+          }),
+        }),
+        settingRow({
+          title: t('端侧 DLP 处置动作'),
+          description: t('仅审计仅记录事件；自动脱敏在工具返回前替换明文凭据；阻断请求直接拦截包含凭据的工具输出或外发参数'),
+          control: segmentedGroup(DLP_MODE_OPTIONS, cg.dlp.action ?? 'redact', !canEdit || cg.dlp.enabled === false, (next) => {
+            cg.dlp.action = next
+            markDirty()
+            drawClient()
+          }, t('端侧 DLP 处置动作')),
+        }),
       ],
     }))
   }

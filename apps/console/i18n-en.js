@@ -4178,4 +4178,12 @@ export const EN = {
   '新建了知识库目录': 'Created knowledge base folder',
   '删除了知识库目录': 'Deleted knowledge base folder',
   '撤回了知识库投稿': 'Withdrew knowledge base submission',
+  '端侧安全护栏检测到敏感信息（仅审计）': 'Local guardrail detected sensitive data (audit only)',
+  '供场景包引用的默认基线档位；切换档位会同步重置下方对应默认护栏项（保留锁定状态与自定义域名清单）': 'Default baseline tier for profiles; switching tiers resets the corresponding guardrail defaults below (preserving lock state and custom domain lists)',
+  '端侧敏感信息防泄漏（本地 DLP）': 'Client-side Sensitive Data Protection (Local DLP)',
+  '启用端侧工具输出与外发参数扫描': 'Scan tool outputs and outbound arguments locally',
+  '在桌面端对文件读取、终端输出、代码日志及外发工具参数执行本地敏感凭据检测与脱敏': 'Detect and redact sensitive credentials in file reads, terminal outputs, code logs, and outbound tool arguments on the desktop client',
+  '启用端侧本地 DLP': 'Enable client-side local DLP',
+  '端侧 DLP 处置动作': 'Client DLP action',
+  '仅审计仅记录事件；自动脱敏在工具返回前替换明文凭据；阻断请求直接拦截包含凭据的工具输出或外发参数': 'Observe logs hits only; Redact masks secrets before returning to the model; Block intercepts tool outputs or outbound arguments containing secrets',
 }

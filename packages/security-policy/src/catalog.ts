@@ -667,7 +667,7 @@ export function formatBlockNotice(parts: BlockNoticeParts): { zh: string; en: st
 export interface SecurityEventRecord {
   eventId: string
   at: string
-  action: 'security.blocked' | 'security.redacted' | 'security.prompted' | 'security.queue_dropped'
+  action: 'security.blocked' | 'security.redacted' | 'security.detected' | 'security.prompted' | 'security.queue_dropped'
   source: SecurityControlSource
   ruleId: string
   ruleNameZh: string

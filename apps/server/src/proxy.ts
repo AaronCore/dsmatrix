@@ -647,7 +647,6 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       }
       if (sseDecoder !== undefined) {
         const trailing = sseDecoder.end()
-        responseObserver?.push(trailing)
         sseLineBuf += trailing
         let lineStart = 0
         let nl = sseLineBuf.indexOf('\n', lineStart)

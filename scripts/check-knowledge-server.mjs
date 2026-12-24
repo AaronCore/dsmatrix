@@ -1435,6 +1435,47 @@ try {
     })).json()
     assert.equal(folderPermsAfterKick.permissions.some(p => p.targetId === projMember.id), false, 'removing space member must cascade-revoke folder sharer rows')
 
+    // Regression: legacy department/tenant folder permissions are cascade-revoked when root access is removed
+    const legacyDept = (await adminCall('POST', '/admin/api/departments', { name: 'LegacyFolderDept' })).body
+    const legacySpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: 'LegacyFolderSpace', slug: 'legacy-folder-space', spaceType: 'department' })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${legacySpace.id}/permissions`, {
+      permissions: [
+        { targetType: 'department', targetId: legacyDept.id, permission: 'read' },
+        { targetType: 'tenant', targetId: tenantId, permission: 'read' },
+      ],
+    })).status, 200)
+    await db.run(
+      `INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at)
+       VALUES ($1, $2, $3, 'department', $4, 'maintain', 'legacy-sub', 'legacy-sub', 'migration', $5)`,
+      ['kbp_legacy_dept', tenantId, legacySpace.id, legacyDept.id, Date.now()],
+    )
+    await db.run(
+      `INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at)
+       VALUES ($1, $2, $3, 'tenant', $4, 'maintain', 'legacy-all', 'legacy-all', 'migration', $5)`,
+      ['kbp_legacy_tenant', tenantId, legacySpace.id, tenantId, Date.now()],
+    )
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${legacySpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: projMgr.id, permission: 'manage' }],
+    })).status, 200)
+    const remainingLegacySubPerms = await db.all(
+      "SELECT id FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower <> ''",
+      [tenantId, legacySpace.id],
+    )
+    assert.equal(remainingLegacySubPerms.length, 0, 'legacy department/tenant folder rules must be cascade-revoked when root grants are removed')
+
+    // Regression: safe direct open whitelist blocks executable/script submissions while permitting safe docs
+    const { isSafeDirectOpenExtension } = await import('../packages/knowledge-plugin/src/shared/types.ts')
+    assert.equal(isSafeDirectOpenExtension('guide.pdf'), true)
+    assert.equal(isSafeDirectOpenExtension('report.docx'), true)
+    assert.equal(isSafeDirectOpenExtension('notes.md'), true)
+    assert.equal(isSafeDirectOpenExtension('payload.bat'), false)
+    assert.equal(isSafeDirectOpenExtension('installer.exe'), false)
+    assert.equal(isSafeDirectOpenExtension('run.ps1'), false)
+    assert.equal(isSafeDirectOpenExtension('evil.lnk'), false)
+    assert.equal(isSafeDirectOpenExtension('script.command'), false)
+    assert.equal(isSafeDirectOpenExtension('macro.docm'), false)
+    assert.equal(isSafeDirectOpenExtension('xss.svg'), false)
+
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {
     await app.close()

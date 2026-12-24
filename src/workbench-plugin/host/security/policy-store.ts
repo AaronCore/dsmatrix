@@ -18,7 +18,11 @@ function writeAtomic(filePath: string, content: string): void {
     writeFileSync(tmp, content, { mode: 0o600 })
     renameSync(tmp, filePath)
   } catch (error) {
-    try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    try {
+      rmSync(tmp, { force: true })
+    } catch (_cleanupTmpErr) {
+      // Best-effort cleanup of temp file before rethrowing the primary write error.
+    }
     throw error
   }
 }
@@ -61,18 +65,21 @@ export function writeLocalSecurityGuardrails(clientHome: string, next: Partial<L
 
 export function loadOrCreateDeviceHmacSalt(clientHome: string): string {
   const saltPath = join(clientHome, DEVICE_HMAC_SALT_FILENAME)
-  try {
-    if (existsSync(saltPath)) {
-      const existing = readFileSync(saltPath, 'utf8').trim()
-      if (/^[0-9a-f]{32,128}$/iu.test(existing)) return existing
+  let existingRaw: string | undefined
+  if (existsSync(saltPath)) {
+    try {
+      existingRaw = readFileSync(saltPath, 'utf8').trim()
+    } catch (_saltReadErr) {
+      // Regenerate salt when the persisted salt file cannot be read.
     }
-  } catch {
-    // Regenerate on unreadable file.
+  }
+  if (existingRaw !== undefined && /^[0-9a-f]{32,128}$/iu.test(existingRaw)) {
+    return existingRaw
   }
   const salt = randomBytes(32).toString('hex')
   try {
     writeAtomic(saltPath, salt + '\n')
-  } catch {
+  } catch (_saltWriteErr) {
     // Fall back to in-memory salt for this process if directory is read-only.
   }
   return salt
@@ -116,7 +123,11 @@ export function createHostSecurityPolicyStore(options: {
 
   const notify = (): void => {
     for (const listener of listeners) {
-      try { listener() } catch { /* isolate listener failure */ }
+      try {
+        listener()
+      } catch (_listenerErr) {
+        // Isolate subscriber exceptions so policy refresh reaches remaining listeners.
+      }
     }
   }
 
@@ -184,7 +195,11 @@ export function createHostSecurityPolicyStore(options: {
     },
     dispose(): void {
       if (watcher !== undefined) {
-        try { watcher.close() } catch { /* ignore */ }
+        try {
+          watcher.close()
+        } catch (_watcherCloseErr) {
+          // Ignore watcher close errors during plugin shutdown.
+        }
         watcher = undefined
       }
       if (pollTimer !== undefined) {

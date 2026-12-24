@@ -566,6 +566,7 @@ const ACTIONS = {
   'security.hmac_key.rotated': t('轮换了脱敏指纹 HMAC 密钥'),
   'client.security.blocked': t('端侧安全护栏拦截了调用'),
   'client.security.redacted': t('端侧安全护栏脱敏了工具输出'),
+  'client.security.detected': t('端侧安全护栏检测到敏感信息（仅审计）'),
   'client.security.prompted': t('端侧安全护栏触发了高危确认'),
   'client.security.queue_dropped': t('端侧离线安全事件队列溢出汇总'),
 }

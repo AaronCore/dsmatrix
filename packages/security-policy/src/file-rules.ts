@@ -526,7 +526,16 @@ export function evaluateFileAccess(
       .filter((item): item is Extract<typeof item, { ok: true }> => item.ok)
       .map(item => item.resolved)
     const inside = resolvedRoots.some(root => isPathInsideRoot(root, resolved.resolved, platform))
-    if (!inside) {
+    // Builtin read-only managed enterprise resources (knowledge & managed skills) remain readable
+    // under workspace/roots boundary; metadata denies (.ledger.json, .objects/**, etc.) still apply below.
+    const isManagedReadonlyAllow = op.action === 'read' && rules.some(rule =>
+      rule.source === 'builtin'
+      && rule.effect === 'allow'
+      && (rule.id === 'builtin.dsmatrix.enterprise-knowledge-read' || rule.id === 'builtin.dsmatrix.enterprise-skills-read')
+      && rule.actions.includes('read')
+      && matchesPathRule(resolved.normalizedForCompare, expandPatternBase(rule.pathPattern, context)),
+    )
+    if (!inside && !isManagedReadonlyAllow) {
       return {
         effect: 'deny',
         ruleId: 'file.boundary.outside',

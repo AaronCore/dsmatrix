@@ -59,11 +59,25 @@ export function resolvePathWithNonExistentTail(
   if (hasEmbeddedDriveLetter(trimmed)) return { ok: false, reason: 'embedded_drive' }
 
   let expanded = trimmed
-  if (expanded === '~' && options.homeDir !== undefined) {
-    expanded = options.homeDir
-  } else if ((expanded.startsWith('~/') || expanded.startsWith('~\\')) && options.homeDir !== undefined) {
-    expanded = join(options.homeDir, expanded.slice(2))
-  } else if (expanded.startsWith('<clientHome>/') && options.clientHome !== undefined) {
+  if (options.homeDir !== undefined) {
+    if (
+      expanded === '~'
+      || expanded === '$HOME'
+      || expanded === '${HOME}'
+      || /^%USERPROFILE%$/iu.test(expanded)
+    ) {
+      expanded = options.homeDir
+    } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+      expanded = join(options.homeDir, expanded.slice(2))
+    } else if (expanded.startsWith('$HOME/') || expanded.startsWith('$HOME\\')) {
+      expanded = join(options.homeDir, expanded.slice('$HOME/'.length))
+    } else if (expanded.startsWith('${HOME}/') || expanded.startsWith('${HOME}\\')) {
+      expanded = join(options.homeDir, expanded.slice('${HOME}/'.length))
+    } else if (/^%USERPROFILE%[\\/]/iu.test(expanded)) {
+      expanded = join(options.homeDir, expanded.slice('%USERPROFILE%/'.length))
+    }
+  }
+  if (expanded.startsWith('<clientHome>/') && options.clientHome !== undefined) {
     expanded = join(options.clientHome, expanded.slice('<clientHome>/'.length))
   }
 

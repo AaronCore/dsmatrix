@@ -446,7 +446,7 @@ function compileIgnorePatterns(patterns: readonly string[] | undefined): RegExp[
     if (typeof raw !== 'string' || raw.trim() === '') continue
     try {
       out.push(new RegExp(raw, 'iu'))
-    } catch {
+    } catch (_invalidIgnorePattern) {
       // Skip invalid ignore pattern entries without failing the entire ruleset.
     }
   }
@@ -463,9 +463,7 @@ export function buildEffectiveDlpRules(config: DlpPolicyConfig | undefined): Dlp
     const enabled = override?.enabled ?? builtin.enabled
     let action = override?.action ?? (builtin.confidence === 'low' ? builtin.action : defaultAction)
     if (!builtin.allowedActions.includes(action)) {
-      action = override?.action !== undefined && builtin.confidence === 'low'
-        ? override.action
-        : builtin.allowedActions[0] ?? 'audit'
+      action = builtin.allowedActions[0] ?? 'audit'
     }
     const ignorePatterns = [
       ...(builtin.ignorePatterns ?? []),
@@ -555,18 +553,18 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
   const compiled: CompiledDlpRule[] = []
   for (const rule of rules) {
     if (!rule.enabled) continue
+    const flags = rule.id === 'http-auth-header' || rule.id === 'auth-bearer-basic' || rule.id === 'kv-secret-heuristic' || rule.id === 'uri-userinfo'
+      ? 'giu'
+      : 'gu'
     try {
-      const flags = rule.id === 'http-auth-header' || rule.id === 'auth-bearer-basic' || rule.id === 'kv-secret-heuristic' || rule.id === 'uri-userinfo'
-        ? 'giu'
-        : 'gu'
       compiled.push({
         rule,
         regex: new RegExp(rule.pattern, flags),
         keywordsLower: (rule.keywords ?? []).map(kw => kw.toLowerCase()),
         ignoreRegexes: compileIgnorePatterns(rule.ignorePatterns),
       })
-    } catch {
-      // Ignore uncompilable rules at runtime; validated at save time.
+    } catch (_invalidRulePattern) {
+      // Ignore uncompilable rules at runtime; patterns are validated at save time.
     }
   }
 
@@ -656,7 +654,10 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
             if (seenSpanKey.has(spanKey)) continue
             seenSpanKey.add(spanKey)
 
-            const effectiveAction = options.actionOverride ?? entry.rule.action
+            const effectiveAction = options.actionOverride !== undefined
+              && entry.rule.allowedActions.includes(options.actionOverride)
+              ? options.actionOverride
+              : entry.rule.action
             const fp = hmacFingerprint(options.hmacKey, secretValue)
             rawMatches.push({
               ruleId: entry.rule.id,

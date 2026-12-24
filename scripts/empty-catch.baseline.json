@@ -98,13 +98,6 @@
     "fb29fe2025876006e23faa169e37703e8f9b1bbb74dbcbc29dc544e743d2d9aa": 1,
     "ff9b7e2c404eb2aaec3f12a7e3deb302e5761bb6048699bdb63e9a477539621b": 1
   },
-  "packages/security-policy/src/command-rules.ts": {
-    "66cc69e7dc473991e1465b77c340bce1eaba648155cab9d05f96d4495a151f9f": 1
-  },
-  "packages/security-policy/src/dlp.ts": {
-    "4d468ae6f2ba2dc73306a3410d2689ffa1cdfd6c4ac9581bbe9c3e2e38e506be": 1,
-    "5ce86d0ad5f2ee66bf2e3f9835b13f82c2b5267965a770024e2097032843cf56": 1
-  },
   "scripts/check-enterprise-reconcile.mjs": {
     "01f7e71875b6d9f939a7ca496576af48fb936e85ec393ac297d3b5b3a0e973f2": 1
   },
@@ -237,26 +230,6 @@
   },
   "src/workbench-plugin/host/sanitize.ts": {
     "b5462840e4893eea37aa3fb21669ed1f57067b62f7ce944f90208ee189ed4465": 1
-  },
-  "src/workbench-plugin/host/security/audit-log.ts": {
-    "0971ea2a7df8eda9e1872c78640513776dda5329c5a872acfc4b11cd20b5d63f": 1,
-    "099a7212705e818ea9928e5293e5ccd59e796284522564fdb9c1cc7489da0bc1": 1,
-    "3ae6ecf1ee1beaed2a463e4418ae47644c79d29059ddf2eeb74bbe113237c0a6": 1,
-    "50b6570c2729fd8b581b5dc889c8b9aff19c6d4966e72e5744c6991be909297e": 1,
-    "79b3562ee29b4e829a18cf1c2df0c6b33cbd9e7010facf5408e941dc1613a961": 1,
-    "87c3fce83ef7693a9fae7b8383d9f86647a5422f38039f1c88ace190bb706dd9": 1,
-    "d268c04c73d5596a6a34bf3d8c926f1f9fd02dc02fc2da3546ede592b260a883": 1,
-    "f8ca2d48a87869fa2ddecf7dad72105289df2bffd31df63c81ca4c318ad94b4b": 1
-  },
-  "src/workbench-plugin/host/security/guard-plugin.ts": {
-    "c19b28fd20b65b331733576624c80bf2c82aa8554bc318e0f490444678c611a7": 1
-  },
-  "src/workbench-plugin/host/security/policy-store.ts": {
-    "1115edb01641565cef825c9c31877bfa77af05b2a6ed68845d36e66775b24aa9": 1,
-    "5aafb10480802286d7d06390aff396e7927c83ed1771b52c664f81a4cec3102d": 1,
-    "72cec17693f94a1f58ab1d577b3643201bf76e5926ebba66ee6a2cd122a97dd1": 1,
-    "94755172c66f5a46fe3573d854039eac9851e03adb9331b7656cf40b83e19695": 1,
-    "bd7a7a4b750b7f65b4b732b35f76c4f0c67c2c3534a2019e8e37574a0c5076c2": 1
   },
   "src/workbench-plugin/host/skill-assistant.ts": {
     "2923181cbf28fcfafc04e2ac0d76acf421da102ca3b2c4542c3ebf1722f0098f": 1

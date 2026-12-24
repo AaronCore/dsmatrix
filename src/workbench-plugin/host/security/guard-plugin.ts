@@ -154,12 +154,21 @@ function hasImageBlocks(content: readonly ContentBlock[] | undefined): boolean {
   return Array.isArray(content) && content.some(block => block.type === 'image')
 }
 
+interface DlpScanStats {
+  changed: boolean
+  matchCount: number
+  blocked: boolean
+  hasHighConfidence: boolean
+  hitRuleId?: string
+  hitRuleName?: string
+  hmacFingerprint?: string
+}
+
 function redactContentBlocks(
   content: readonly ContentBlock[],
   engine: CompiledDlpEngine,
   hmacKey: string,
   excludePublicExamples: boolean,
-  actionOverride: 'audit' | 'redact' | 'block',
 ): { nextContent: ContentBlock[]; changed: boolean; hitRuleId?: string; hitRuleName?: string; matchCount: number; blocked: boolean; hmacFingerprint?: string } {
   let changed = false
   let matchCount = 0
@@ -170,7 +179,7 @@ function redactContentBlocks(
 
   const nextContent = content.map((block) => {
     if (block.type !== 'text' || typeof block.text !== 'string' || block.text.length === 0) return block
-    const scan = engine.scanText(block.text, { hmacKey, excludePublicExamples, actionOverride })
+    const scan = engine.scanText(block.text, { hmacKey, excludePublicExamples })
     if (scan.matches.length === 0) return block
     matchCount += scan.matches.length
     const first = scan.matches[0]
@@ -195,16 +204,16 @@ function deepRedactStrings(
   engine: CompiledDlpEngine,
   hmacKey: string,
   excludePublicExamples: boolean,
-  actionOverride: 'audit' | 'redact' | 'block',
-  stats: { changed: boolean; matchCount: number; blocked: boolean; hitRuleId?: string; hitRuleName?: string; hmacFingerprint?: string },
+  stats: DlpScanStats,
   depth = 0,
 ): unknown {
   if (depth > 16 || input === null || input === undefined) return input
   if (typeof input === 'string') {
     if (input.length === 0) return input
-    const scan = engine.scanText(input, { hmacKey, excludePublicExamples, actionOverride })
+    const scan = engine.scanText(input, { hmacKey, excludePublicExamples })
     if (scan.matches.length === 0) return input
     stats.matchCount += scan.matches.length
+    if (scan.matches.some(m => m.confidence === 'high')) stats.hasHighConfidence = true
     const first = scan.matches[0]
     if (stats.hitRuleId === undefined && first !== undefined) {
       stats.hitRuleId = first.ruleId
@@ -219,7 +228,7 @@ function deepRedactStrings(
     return input
   }
   if (Array.isArray(input)) {
-    return input.map(item => deepRedactStrings(item, engine, hmacKey, excludePublicExamples, actionOverride, stats, depth + 1))
+    return input.map(item => deepRedactStrings(item, engine, hmacKey, excludePublicExamples, stats, depth + 1))
   }
   if (typeof input === 'object') {
     const obj = input as Record<string, unknown>
@@ -229,7 +238,7 @@ function deepRedactStrings(
         out[k] = v
         continue
       }
-      out[k] = deepRedactStrings(v, engine, hmacKey, excludePublicExamples, actionOverride, stats, depth + 1)
+      out[k] = deepRedactStrings(v, engine, hmacKey, excludePublicExamples, stats, depth + 1)
     }
     return out
   }
@@ -241,15 +250,77 @@ function scanObjectForDlp(
   engine: CompiledDlpEngine,
   hmacKey: string,
   excludePublicExamples: boolean,
-  actionOverride: 'audit' | 'redact' | 'block',
-): { matchCount: number; blocked: boolean; hitRuleId?: string; hitRuleName?: string; hmacFingerprint?: string } {
-  const stats: { changed: boolean; matchCount: number; blocked: boolean; hitRuleId?: string; hitRuleName?: string; hmacFingerprint?: string } = {
+): DlpScanStats {
+  const stats: DlpScanStats = {
     changed: false,
     matchCount: 0,
     blocked: false,
+    hasHighConfidence: false,
   }
-  deepRedactStrings(value, engine, hmacKey, excludePublicExamples, actionOverride, stats)
+  deepRedactStrings(value, engine, hmacKey, excludePublicExamples, stats)
   return stats
+}
+
+function redactMultilineTexts(
+  texts: readonly string[],
+  engine: CompiledDlpEngine,
+  hmacKey: string,
+  excludePublicExamples: boolean,
+  stats: DlpScanStats,
+): { nextTexts: string[]; changed: boolean } {
+  if (texts.length === 0) return { nextTexts: [], changed: false }
+  const joined = texts.join('\n')
+  if (joined.length === 0) return { nextTexts: [...texts], changed: false }
+  const scan = engine.scanText(joined, { hmacKey, excludePublicExamples })
+  if (scan.matches.length === 0) return { nextTexts: [...texts], changed: false }
+
+  stats.matchCount += scan.matches.length
+  if (scan.matches.some(m => m.confidence === 'high')) stats.hasHighConfidence = true
+  const first = scan.matches[0]
+  if (stats.hitRuleId === undefined && first !== undefined) {
+    stats.hitRuleId = first.ruleId
+    stats.hitRuleName = first.ruleName
+    stats.hmacFingerprint = first.hmacFingerprint
+  }
+  if (scan.blockedRuleIds.length > 0) stats.blocked = true
+
+  const actionMatches = scan.matches.filter(m => m.action === 'redact' || m.action === 'block')
+  if (actionMatches.length === 0) {
+    return { nextTexts: [...texts], changed: false }
+  }
+
+  const lineStarts: number[] = []
+  const lineEnds: number[] = []
+  let offset = 0
+  for (const t of texts) {
+    lineStarts.push(offset)
+    offset += t.length
+    lineEnds.push(offset)
+    offset += 1 // '\n'
+  }
+
+  const nextTexts = [...texts]
+  // Apply replacements from end to start so earlier offsets remain valid within each line.
+  for (let mIdx = actionMatches.length - 1; mIdx >= 0; mIdx -= 1) {
+    const match = actionMatches[mIdx]
+    if (match === undefined) continue
+    let firstAffected = -1
+    for (let i = 0; i < texts.length; i += 1) {
+      const start = lineStarts[i] ?? 0
+      const end = lineEnds[i] ?? 0
+      if (match.secretEnd <= start || match.secretStart >= end) continue
+      const localStart = Math.max(0, match.secretStart - start)
+      const localEnd = Math.min(end - start, match.secretEnd - start)
+      const cur = nextTexts[i] ?? ''
+      const replacement = firstAffected === -1 ? match.placeholder : ''
+      if (firstAffected === -1) firstAffected = i
+      nextTexts[i] = cur.slice(0, localStart) + replacement + cur.slice(localEnd)
+    }
+  }
+
+  const changed = nextTexts.some((t, i) => t !== texts[i])
+  if (changed) stats.changed = true
+  return { nextTexts, changed }
 }
 
 export interface SecurityGuardRuntime {
@@ -335,7 +406,7 @@ export function applySecurityGuard(
         const payload = rawPayload as { agent?: { ctx?: { tools?: { restrict(f: { deny: string[] }): () => void } } } } | undefined
         try {
           payload?.agent?.ctx?.tools?.restrict({ deny: maskable })
-        } catch {
+        } catch (_restrictErr) {
           // Scope-local own tools are still blocked by tools.guard below.
         }
         return undefined
@@ -600,27 +671,55 @@ export function applySecurityGuard(
 
       // 3e. Tool arguments DLP scan (when tool sends data externally, e.g., web_fetch / mcp__*)
       if (activeDlpEngine !== undefined && (exec.name === 'web_fetch' || exec.name.startsWith('mcp__'))) {
-        const dlpAction = policy.dlp?.action ?? 'redact'
         const argScan = scanObjectForDlp(
           exec.arguments,
           activeDlpEngine,
           policyStore.deviceHmacSalt,
           policy.dlp?.excludePublicExamples !== false,
-          dlpAction,
         )
-        if (argScan.matchCount > 0 && argScan.blocked) {
-          const mapped = resolveEffect({
-            effect: 'deny',
-            ruleId: argScan.hitRuleId ?? 'dlp.args',
-            ruleNameZh: `工具参数敏感信息防泄漏（${argScan.hitRuleName ?? 'DLP'}）`,
-            ruleNameEn: `Tool Arguments DLP (${argScan.hitRuleName ?? 'DLP'})`,
-            category: 'dlp',
-            adviceZh: '检测到工具调用参数包含敏感凭据，请移除敏感内容后重试。',
-            adviceEn: 'Sensitive credential detected in tool arguments; remove it and retry.',
-            onNonInteractive: 'deny',
-            targetType: 'tool.arguments',
-          })
-          if (mapped !== undefined) return mapped
+        if (argScan.matchCount > 0) {
+          if (argScan.blocked || (argScan.changed && argScan.hasHighConfidence)) {
+            const mapped = resolveEffect({
+              effect: 'deny',
+              ruleId: argScan.hitRuleId ?? 'dlp.args',
+              ruleNameZh: `工具参数敏感信息防泄漏（${argScan.hitRuleName ?? 'DLP'}）`,
+              ruleNameEn: `Tool Arguments DLP (${argScan.hitRuleName ?? 'DLP'})`,
+              category: 'dlp',
+              adviceZh: '检测到工具调用参数包含敏感凭据，请移除敏感内容后重试。',
+              adviceEn: 'Sensitive credential detected in tool arguments; remove it and retry.',
+              onNonInteractive: 'deny',
+              targetType: 'tool.arguments',
+            })
+            if (mapped !== undefined) return mapped
+          } else if (argScan.changed) {
+            const mapped = resolveEffect({
+              effect: 'prompt',
+              ruleId: argScan.hitRuleId ?? 'dlp.args',
+              ruleNameZh: `工具参数敏感信息防泄漏（${argScan.hitRuleName ?? 'DLP'}）`,
+              ruleNameEn: `Tool Arguments DLP (${argScan.hitRuleName ?? 'DLP'})`,
+              category: 'dlp',
+              adviceZh: '检测到工具调用参数可能包含敏感信息，请确认是否继续外发。',
+              adviceEn: 'Potential sensitive data detected in outbound tool arguments; confirm before sending.',
+              onNonInteractive: 'deny',
+              targetType: 'tool.arguments',
+            })
+            if (mapped !== undefined) return mapped
+          } else {
+            auditLogger.record({
+              eventId: newSecurityEventId(),
+              at: new Date().toISOString(),
+              action: 'security.detected',
+              source,
+              ruleId: argScan.hitRuleId ?? 'dlp.args',
+              ruleNameZh: `工具参数敏感信息审计（${argScan.hitRuleName ?? 'DLP'}）`,
+              ruleNameEn: `Tool Arguments DLP Audit (${argScan.hitRuleName ?? 'DLP'})`,
+              category: 'dlp',
+              tool: exec.name,
+              targetType: 'tool.arguments',
+              matchCount: argScan.matchCount,
+              ...(argScan.hmacFingerprint !== undefined ? { hmacFingerprint: argScan.hmacFingerprint } : {}),
+            })
+          }
         }
       }
 
@@ -645,7 +744,6 @@ export function applySecurityGuard(
         ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
         sessionAllowedPaths: getSessionPaths(session),
       }
-      const dlpAction = policy.dlp?.action ?? 'redact'
       const excludeExamples = policy.dlp?.excludePublicExamples !== false
       const hmacKey = policyStore.deviceHmacSalt
 
@@ -653,13 +751,13 @@ export function applySecurityGuard(
       if (result.isError) {
         if (activeDlpEngine === undefined) return downstream
         const baseContent = downstream.content ?? result.content
-        const scan = redactContentBlocks(baseContent, activeDlpEngine, hmacKey, excludeExamples, dlpAction)
-        if (!scan.blocked && !scan.changed) return downstream
+        const scan = redactContentBlocks(baseContent, activeDlpEngine, hmacKey, excludeExamples)
+        if (scan.matchCount === 0) return downstream
         const eventId = newSecurityEventId()
         auditLogger.record({
           eventId,
           at: new Date().toISOString(),
-          action: scan.blocked ? 'security.blocked' : 'security.redacted',
+          action: scan.blocked ? 'security.blocked' : (scan.changed ? 'security.redacted' : 'security.detected'),
           source,
           ruleId: scan.hitRuleId ?? 'dlp.error',
           ruleNameZh: `错误输出敏感信息清洗（${scan.hitRuleName ?? 'DLP'}）`,
@@ -670,6 +768,7 @@ export function applySecurityGuard(
           matchCount: scan.matchCount,
           ...(scan.hmacFingerprint !== undefined ? { hmacFingerprint: scan.hmacFingerprint } : {}),
         })
+        if (!scan.blocked && !scan.changed) return downstream
         const noticeMsg = buildAdditionalContextNotice(`DLP redaction (${exec.name})`, REDACTION_GUIDANCE_TEXT)
         if (scan.blocked) {
           const notice = formatBlockNotice({
@@ -697,17 +796,19 @@ export function applySecurityGuard(
       const valueSource = downstream.value !== undefined ? downstream.value : result.value
       let valueChanged = false
       let pathFilteredCount = 0
-      const dlpStats: { changed: boolean; matchCount: number; blocked: boolean; hitRuleId?: string; hitRuleName?: string; hmacFingerprint?: string } = {
+      const dlpStats: DlpScanStats = {
         changed: false,
         matchCount: 0,
         blocked: false,
+        hasHighConfidence: false,
       }
 
       const redactStr = (text: string): string => {
         if (activeDlpEngine === undefined || text.length === 0) return text
-        const scan = activeDlpEngine.scanText(text, { hmacKey, excludePublicExamples: excludeExamples, actionOverride: dlpAction })
+        const scan = activeDlpEngine.scanText(text, { hmacKey, excludePublicExamples: excludeExamples })
         if (scan.matches.length === 0) return text
         dlpStats.matchCount += scan.matches.length
+        if (scan.matches.some(m => m.confidence === 'high')) dlpStats.hasHighConfidence = true
         const first = scan.matches[0]
         if (dlpStats.hitRuleId === undefined && first !== undefined) {
           dlpStats.hitRuleId = first.ruleId
@@ -829,14 +930,29 @@ export function applySecurityGuard(
             }
             if (valueChanged) nextValue = cloned
           } else if (exec.name === 'read' && Array.isArray(valObj['lines'])) {
-            const nextLines = (valObj['lines'] as Array<Record<string, unknown>>).map((line) => {
-              if (typeof line['text'] === 'string') {
-                const cleaned = redactStr(line['text'])
-                if (cleaned !== line['text']) { valueChanged = true; return { ...line, text: cleaned } }
+            const rawLines = valObj['lines'] as Array<Record<string, unknown>>
+            const lineIndices: number[] = []
+            const lineTexts: string[] = []
+            for (let i = 0; i < rawLines.length; i += 1) {
+              const textVal = rawLines[i]?.['text']
+              if (typeof textVal === 'string') {
+                lineIndices.push(i)
+                lineTexts.push(textVal)
               }
-              return line
-            })
-            if (valueChanged) nextValue = { ...valObj, lines: nextLines }
+            }
+            const multi = redactMultilineTexts(lineTexts, activeDlpEngine, hmacKey, excludeExamples, dlpStats)
+            if (multi.changed) {
+              const nextLines = [...rawLines]
+              for (let j = 0; j < lineIndices.length; j += 1) {
+                const idx = lineIndices[j]
+                const updated = multi.nextTexts[j]
+                if (idx !== undefined && updated !== undefined && updated !== lineTexts[j]) {
+                  nextLines[idx] = { ...rawLines[idx], text: updated }
+                }
+              }
+              valueChanged = true
+              nextValue = { ...valObj, lines: nextLines }
+            }
           } else if (exec.name === 'web_fetch') {
             const bodyObj = valObj['body']
             if (bodyObj !== null && typeof bodyObj === 'object' && !Array.isArray(bodyObj) && typeof (bodyObj as Record<string, unknown>)['content'] === 'string') {
@@ -850,13 +966,13 @@ export function applySecurityGuard(
           } else if (exec.name === 'run_code') {
             // Preserve projected images in run_code: when image blocks exist, redact content text blocks only.
             if (hasImageBlocks(downstream.content ?? result.content)) {
-              const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples, dlpAction)
-              if (contentScan.blocked || contentScan.changed) {
+              const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
+              if (contentScan.matchCount > 0) {
                 const eventId = newSecurityEventId()
                 auditLogger.record({
                   eventId,
                   at: new Date().toISOString(),
-                  action: contentScan.blocked ? 'security.blocked' : 'security.redacted',
+                  action: contentScan.blocked ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
                   source,
                   ruleId: contentScan.hitRuleId ?? 'dlp.run_code',
                   ruleNameZh: `代码执行输出清洗（${contentScan.hitRuleName ?? 'DLP'}）`,
@@ -866,6 +982,7 @@ export function applySecurityGuard(
                   matchCount: contentScan.matchCount,
                   ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
                 })
+                if (!contentScan.blocked && !contentScan.changed) return downstream
                 const noticeMsg = buildAdditionalContextNotice('DLP redaction (run_code)', REDACTION_GUIDANCE_TEXT)
                 if (contentScan.blocked) {
                   return {
@@ -884,26 +1001,41 @@ export function applySecurityGuard(
               return downstream
             }
             if (Array.isArray(valObj['logs'])) {
-              const nextLogs = (valObj['logs'] as unknown[]).map((item) => {
+              const rawLogs = valObj['logs'] as unknown[]
+              const logIndices: number[] = []
+              const logTexts: string[] = []
+              for (let i = 0; i < rawLogs.length; i += 1) {
+                const item = rawLogs[i]
                 if (typeof item === 'string') {
-                  const cleaned = redactStr(item)
-                  if (cleaned !== item) { valueChanged = true; return cleaned }
+                  logIndices.push(i)
+                  logTexts.push(item)
                 }
-                return item
-              })
-              if (valueChanged) nextValue = { ...valObj, logs: nextLogs }
+              }
+              const multi = redactMultilineTexts(logTexts, activeDlpEngine, hmacKey, excludeExamples, dlpStats)
+              if (multi.changed) {
+                const nextLogs = [...rawLogs]
+                for (let j = 0; j < logIndices.length; j += 1) {
+                  const idx = logIndices[j]
+                  const updated = multi.nextTexts[j]
+                  if (idx !== undefined && updated !== undefined) {
+                    nextLogs[idx] = updated
+                  }
+                }
+                valueChanged = true
+                nextValue = { ...valObj, logs: nextLogs }
+              }
             }
           } else if (exec.name.startsWith('mcp__')) {
             const hasImg = hasImageBlocks(downstream.content ?? result.content)
             const isNestedPtc = exec.parent !== undefined
             if (hasImg && !isNestedPtc) {
-              const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples, dlpAction)
-              if (contentScan.blocked || contentScan.changed) {
+              const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
+              if (contentScan.matchCount > 0) {
                 const eventId = newSecurityEventId()
                 auditLogger.record({
                   eventId,
                   at: new Date().toISOString(),
-                  action: contentScan.blocked ? 'security.blocked' : 'security.redacted',
+                  action: contentScan.blocked ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
                   source,
                   ruleId: contentScan.hitRuleId ?? 'dlp.mcp',
                   ruleNameZh: `MCP 输出清洗（${contentScan.hitRuleName ?? 'DLP'}）`,
@@ -913,6 +1045,7 @@ export function applySecurityGuard(
                   matchCount: contentScan.matchCount,
                   ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
                 })
+                if (!contentScan.blocked && !contentScan.changed) return downstream
                 const noticeMsg = buildAdditionalContextNotice(`DLP redaction (${exec.name})`, REDACTION_GUIDANCE_TEXT)
                 if (contentScan.blocked) {
                   return {
@@ -942,19 +1075,20 @@ export function applySecurityGuard(
             }
             if (cloned['structuredContent'] !== undefined) {
               const beforeStr = JSON.stringify(cloned['structuredContent'])
-              cloned['structuredContent'] = deepRedactStrings(cloned['structuredContent'], activeDlpEngine, hmacKey, excludeExamples, dlpAction, dlpStats)
+              cloned['structuredContent'] = deepRedactStrings(cloned['structuredContent'], activeDlpEngine, hmacKey, excludeExamples, dlpStats)
               if (JSON.stringify(cloned['structuredContent']) !== beforeStr) valueChanged = true
             }
             if (valueChanged) nextValue = cloned
           } else {
             // Unknown custom tool: scan content (and block nested PTC if opaque value cannot be safely rewritten).
-            const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples, dlpAction)
-            if (contentScan.blocked || contentScan.changed) {
+            const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
+            if (contentScan.matchCount > 0) {
               const eventId = newSecurityEventId()
+              const shouldBlock = contentScan.blocked || (contentScan.changed && exec.parent !== undefined)
               auditLogger.record({
                 eventId,
                 at: new Date().toISOString(),
-                action: contentScan.blocked || exec.parent !== undefined ? 'security.blocked' : 'security.redacted',
+                action: shouldBlock ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
                 source,
                 ruleId: contentScan.hitRuleId ?? 'dlp.custom_tool',
                 ruleNameZh: `工具输出敏感信息防护（${contentScan.hitRuleName ?? 'DLP'}）`,
@@ -964,8 +1098,9 @@ export function applySecurityGuard(
                 matchCount: contentScan.matchCount,
                 ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
               })
+              if (!shouldBlock && !contentScan.changed) return downstream
               const noticeMsg = buildAdditionalContextNotice(`DLP (${exec.name})`, REDACTION_GUIDANCE_TEXT)
-              if (contentScan.blocked || exec.parent !== undefined) {
+              if (shouldBlock) {
                 return {
                   kind: 'block',
                   feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: '工具返回包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in tool output was blocked.', eventId }).combined }],
@@ -983,13 +1118,13 @@ export function applySecurityGuard(
           }
         }
       } else if (activeDlpEngine !== undefined) {
-        const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples, dlpAction)
-        if (contentScan.blocked || contentScan.changed) {
+        const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
+        if (contentScan.matchCount > 0) {
           const eventId = newSecurityEventId()
           auditLogger.record({
             eventId,
             at: new Date().toISOString(),
-            action: contentScan.blocked ? 'security.blocked' : 'security.redacted',
+            action: contentScan.blocked ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
             source,
             ruleId: contentScan.hitRuleId ?? 'dlp.content',
             ruleNameZh: `工具输出清洗（${contentScan.hitRuleName ?? 'DLP'}）`,
@@ -999,6 +1134,7 @@ export function applySecurityGuard(
             matchCount: contentScan.matchCount,
             ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
           })
+          if (!contentScan.blocked && !contentScan.changed) return downstream
           const noticeMsg = buildAdditionalContextNotice(`DLP (${exec.name})`, REDACTION_GUIDANCE_TEXT)
           if (contentScan.blocked) {
             return {
@@ -1016,7 +1152,7 @@ export function applySecurityGuard(
         }
       }
 
-      if (!dlpStats.blocked && !valueChanged && pathFilteredCount === 0) {
+      if (!dlpStats.blocked && !valueChanged && pathFilteredCount === 0 && dlpStats.matchCount === 0) {
         return downstream
       }
 
@@ -1024,10 +1160,13 @@ export function applySecurityGuard(
       const ruleId = dlpStats.hitRuleId ?? (pathFilteredCount > 0 ? 'file.search-filter' : 'dlp.output')
       const ruleNameZh = dlpStats.hitRuleName ?? '敏感文件路径搜索过滤'
       const ruleNameEn = dlpStats.hitRuleName ?? 'Sensitive File Search Filter'
+      const auditAction = dlpStats.blocked
+        ? 'security.blocked'
+        : ((valueChanged || pathFilteredCount > 0) ? 'security.redacted' : 'security.detected')
       auditLogger.record({
         eventId,
         at: new Date().toISOString(),
-        action: dlpStats.blocked ? 'security.blocked' : 'security.redacted',
+        action: auditAction,
         source,
         ruleId,
         ruleNameZh,
@@ -1037,6 +1176,10 @@ export function applySecurityGuard(
         matchCount: dlpStats.matchCount + pathFilteredCount,
         ...(dlpStats.hmacFingerprint !== undefined ? { hmacFingerprint: dlpStats.hmacFingerprint } : {}),
       })
+
+      if (!dlpStats.blocked && !valueChanged && pathFilteredCount === 0) {
+        return downstream
+      }
 
       const noticeMsg = buildAdditionalContextNotice(`Security filter (${exec.name})`, REDACTION_GUIDANCE_TEXT)
       if (dlpStats.blocked) {

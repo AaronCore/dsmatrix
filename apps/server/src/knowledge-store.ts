@@ -1597,7 +1597,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return spaces.map((space) => {
       const stats = statsBySpace.get(space.id) ?? { count: 0, bytes: 0 }
       const spacePerms = permsBySpace.get(space.id) ?? []
-      const profileEntries = profileMap.get(space.id) ?? []
+      const spaceType = rowSpaceType(space)
+      const profileEntries = spaceType === 'project' ? [] : (profileMap.get(space.id) ?? [])
       const profileIds = profileEntries.map(p => p.id)
       const reached = new Set<string>()
       let allTenant = false
@@ -2465,15 +2466,45 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, actorId, now],
         )
       }
-      // Cascade-revoke folder sharer grants whose user lost space-level membership.
+      // Cascade-revoke folder grants whose target lost space-level membership (including legacy department/tenant folder rules).
       const newRootPerms = await tx.all<KbPermissionRow>(
         "SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = ''",
         [tenantId, spaceId],
       )
       const remainingMembers = await resolveSpaceMemberRoles(tx, space, newRootPerms)
-      const subPerms = allSpacePerms.filter(r => (r.path_prefix_lower ?? '') !== '' && r.target_type === 'user')
+      const hasTenantRoot = newRootPerms.some(r => r.target_type === 'tenant' && r.target_id === tenantId)
+      const coveredDeptIds = new Set<string>()
+      if (!hasTenantRoot && allSpacePerms.some(r => (r.path_prefix_lower ?? '') !== '' && r.target_type === 'department')) {
+        const allDepts = await tx.all<{ id: string; parent_id: string | null }>(
+          'SELECT id, parent_id FROM departments WHERE tenant_id = $1',
+          [tenantId],
+        )
+        const childrenByDept = new Map<string, string[]>()
+        for (const dept of allDepts) {
+          if (dept.parent_id !== null) {
+            const list = childrenByDept.get(dept.parent_id) ?? []
+            list.push(dept.id)
+            childrenByDept.set(dept.parent_id, list)
+          }
+        }
+        const stack = newRootPerms.filter(r => r.target_type === 'department').map(r => r.target_id)
+        while (stack.length > 0) {
+          const cur = stack.pop()
+          if (cur === undefined || coveredDeptIds.has(cur)) continue
+          coveredDeptIds.add(cur)
+          for (const child of childrenByDept.get(cur) ?? []) stack.push(child)
+        }
+      }
+      const subPerms = allSpacePerms.filter(r => (r.path_prefix_lower ?? '') !== '')
       for (const subPerm of subPerms) {
-        if (!remainingMembers.has(subPerm.target_id)) {
+        const lostAccess = subPerm.target_type === 'user'
+          ? !remainingMembers.has(subPerm.target_id)
+          : subPerm.target_type === 'tenant'
+            ? !hasTenantRoot
+            : subPerm.target_type === 'department'
+              ? !hasTenantRoot && !coveredDeptIds.has(subPerm.target_id)
+              : false
+        if (lostAccess) {
           await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, subPerm.id])
         }
       }
@@ -2740,7 +2771,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const kind: 'space' | 'folder' | 'file' = prefix === '' ? 'space' : (activeDocPathSet.has(prefix.toLowerCase()) ? 'file' : 'folder')
       sources.push({ kind, targetType: rule.target_type, targetId: rule.target_id, pathPrefix: prefix, permission: rule.permission })
     }
-    for (const prefix of profileRefs.get(spaceId) ?? []) {
+    const spaceProfilePrefixes = rowSpaceType(space) === 'project' ? [] : (profileRefs.get(spaceId) ?? [])
+    for (const prefix of spaceProfilePrefixes) {
       read.push(prefix)
       const profile = (profileMap.get(spaceId) ?? []).find(item => item.pathPrefix.toLowerCase() === prefix.toLowerCase())
       sources.push({ kind: 'profile', ...(profile === undefined ? {} : { profileId: profile.id, profileName: profile.name }), pathPrefix: prefix, permission: 'read' })
@@ -2751,8 +2783,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return {
       readPrefixes,
       maintainPrefixes,
-      effectiveSyncMode: space.sync_policy === 'auto' || (profileRefs.get(spaceId)?.length ?? 0) > 0 ? 'auto' : 'optional',
-      hasFolderRules: perms.some(rule => (rule.path_prefix ?? '') !== '') || (profileRefs.get(spaceId) ?? []).some(prefix => prefix !== ''),
+      effectiveSyncMode: space.sync_policy === 'auto' || spaceProfilePrefixes.length > 0 ? 'auto' : 'optional',
+      hasFolderRules: perms.some(rule => (rule.path_prefix ?? '') !== '') || spaceProfilePrefixes.some(prefix => prefix !== ''),
       canManage,
       permission: canManage ? 'manage' : maintainPrefixes.length > 0 ? 'maintain' : readPrefixes.length > 0 ? 'read' : undefined,
       sources,

@@ -11,6 +11,7 @@ import { open, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import {
+  isSafeDirectOpenExtension,
   normalizePosixPath,
   type KnowledgeAttachmentRef,
   type KnowledgeDocumentDownload,
@@ -2371,7 +2372,9 @@ export class KnowledgeSyncEngine {
     if (!res.ok) throw new Error(await extractErrorMessage(res, 'download submission failed'))
     const relPath = decodeHeaderValue(res.headers.get('x-kb-rel-path')) ?? submissionId
     const rawFileName = relPath.split('/').at(-1) ?? 'submission.bin'
-    const safeFileName = rawFileName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 120) || 'submission.bin'
+    const safeDirectOpen = isSafeDirectOpenExtension(rawFileName)
+    const baseFileName = rawFileName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 120) || 'submission.bin'
+    const safeFileName = safeDirectOpen ? baseFileName : `${baseFileName}.download`
     const bytes = await readBinaryCapped(res, this.maxFileBytes)
     mkdirSync(this.reviewCacheDir, { recursive: true, mode: 0o700 })
     this.pruneReviewCache(bytes.byteLength)
@@ -2386,6 +2389,7 @@ export class KnowledgeSyncEngine {
       fileName: rawFileName,
       relPath,
       sizeBytes: bytes.byteLength,
+      safeDirectOpen,
     }
   }
 

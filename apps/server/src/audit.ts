@@ -322,6 +322,7 @@ const HIGH_RISK_ACTIONS = [
   'security.hmac_key.rotated',
   'client.security.blocked',
   'client.security.redacted',
+  'client.security.detected',
   'client.security.prompted',
   'client.security.queue_dropped',
 ] as const

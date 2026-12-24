@@ -1487,7 +1487,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     try { renameSync(file, sending) } catch { return }
     const lines = readTailUtf8(sending).split('\n').filter(Boolean)
     const events: AuditEventInput[] = []
-    const allowedSecurityActions = new Set(['security.blocked', 'security.redacted', 'security.prompted', 'security.queue_dropped'])
+    const allowedSecurityActions = new Set(['security.blocked', 'security.redacted', 'security.detected', 'security.prompted', 'security.queue_dropped'])
     for (const line of lines.slice(-500)) {
       try {
         const record = JSON.parse(line) as {

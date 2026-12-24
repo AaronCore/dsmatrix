@@ -353,7 +353,7 @@ export interface LocalSecurityGuardrailsView {
 export interface SecurityGuardEventView {
   eventId: string
   at: string
-  action: 'security.blocked' | 'security.redacted' | 'security.prompted' | 'security.queue_dropped'
+  action: 'security.blocked' | 'security.redacted' | 'security.detected' | 'security.prompted' | 'security.queue_dropped'
   ruleId: string
   category: 'file' | 'command' | 'dlp' | 'network' | 'tool' | 'mcp' | 'system'
   source: 'enterprise' | 'personal'
