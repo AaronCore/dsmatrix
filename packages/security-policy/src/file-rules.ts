@@ -1,6 +1,12 @@
 import { basename, join } from 'node:path'
 import type { FileAccessRule, FileAction, FilePolicyConfig, FilesystemBoundary, RuleEffect } from './catalog.ts'
-import { isPathInsideRoot, normalizePathForCompare, resolvePathWithNonExistentTail, type PathPlatform } from './path-fence.ts'
+import {
+  canonicalizeDirForCompare,
+  isPathInsideRoot,
+  normalizePathForCompare,
+  resolvePathWithNonExistentTail,
+  type PathPlatform,
+} from './path-fence.ts'
 
 export interface FileOperation {
   rawPath: string
@@ -373,13 +379,13 @@ function expandPatternBase(pattern: string, context: FileEvaluationContext): str
   const platform = context.platform ?? process.platform
   let expanded = pattern.trim()
   if (expanded === '~') {
-    expanded = context.homeDir
+    expanded = canonicalizeDirForCompare(context.homeDir)
   } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
-    expanded = join(context.homeDir, expanded.slice(2))
+    expanded = join(canonicalizeDirForCompare(context.homeDir), expanded.slice(2))
   } else if (expanded.startsWith('<clientHome>/')) {
-    expanded = join(context.clientHome, expanded.slice('<clientHome>/'.length))
+    expanded = join(canonicalizeDirForCompare(context.clientHome), expanded.slice('<clientHome>/'.length))
   } else if (expanded.startsWith('<workspace>/')) {
-    expanded = join(context.workspaceDir, expanded.slice('<workspace>/'.length))
+    expanded = join(canonicalizeDirForCompare(context.workspaceDir), expanded.slice('<workspace>/'.length))
   }
   return normalizePathForCompare(expanded, platform)
 }

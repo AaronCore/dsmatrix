@@ -366,7 +366,7 @@ app.whenReady().then(() => {
   assert.ok(projId, 'project space should be created')
   await page.goto(`${base}/console/#/knowledge/${projId}/permissions`)
   await page.reload()
-  await page.getByText(/项目空间仅支持显式成员池授权|Project spaces use an explicit member pool/).waitFor()
+  await page.getByText(/项目空间仅支持显式成员池授权|Project spaces use explicit member pools only/).waitFor()
   await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
 
   // Verify auditor sees read-only permissions view even if inheriting space manage via department

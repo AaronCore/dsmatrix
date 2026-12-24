@@ -114,6 +114,7 @@ jobs:
           CREATE DATABASE check_server;
           CREATE DATABASE check_server_migrate;
           CREATE DATABASE check_gateway;
+          CREATE DATABASE check_gateway_dlp;
           CREATE DATABASE check_mcp_gateway;
           CREATE DATABASE check_market;
           CREATE DATABASE check_office_catalog;
