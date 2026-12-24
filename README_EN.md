@@ -5,9 +5,19 @@
 **Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (`dsh`).**  
 Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, an enterprise knowledge base, scene-pack distribution (skills, plugins, and tool policies), an offline Python runtime, optional three-admin separation, intranet update hosting with a download portal, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
 
-[Target Organisations](#target-organisations--use-cases) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
+[Community Group](#community-group) · [Target Organisations](#target-organisations--use-cases) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
 
 ![DSMatrix management console overview](docs/images/console-overview-en.png)
+
+---
+
+## Community Group
+
+Scan the QR code in WeChat to join the **DSMatrix Community Group** for self-hosting tips, scene-pack setups, office IM integrations, and feedback:
+
+<img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix WeChat Group" width="220" />
+
+> WeChat group QR codes are valid for 7 days (until Dec 31). If expired, open a [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues) or email [brucevan@foxmail.com](mailto:brucevan@foxmail.com) for a fresh invite.
 
 ---
 
@@ -275,11 +285,9 @@ Review the following boundaries before production rollout (full list in [Enterpr
 
 ### Community & Contact
 
-Scan the QR code in WeChat to join the **DSMatrix Community Group** for self-hosting tips, scene-pack setups, office IM integrations, and feedback:
-
-<img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix WeChat Group" width="240" />
-
-> WeChat group QR codes are valid for 7 days (until Dec 24). If expired, open a GitHub Issue or email [brucevan@foxmail.com](mailto:brucevan@foxmail.com) for a fresh invite.
+- WeChat group: see the [Community Group](#community-group) QR code near the top of this page.
+- Bug reports and feature requests: open a [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues).
+- Email: [brucevan@foxmail.com](mailto:brucevan@foxmail.com).
 
 ### Related Projects & License
 

@@ -5,9 +5,19 @@
 **基于 DeepSeek Harness（`dsh`）的开源企业级桌面客户端与私有化管理平台。**  
 面向组织提供统一身份认证、模型与远程 MCP 服务端代理、周期额度管控、企业知识库、场景包分发（Skill / 插件 / 工具策略）、离线 Python 运行时、三员分立治理、内网更新托管与下载门户，以及防篡改链式审计；在无企业配置的设备上，同一安装包可直接作为个人桌面端运行。
 
-[适用组织与场景](#适用组织与典型场景) · [企业部署与 AI 辅助安装](#企业部署与接入) · [下载安装与个人使用](#下载安装与个人使用) · [前提条件与已知限制](#前提条件与已知限制) · [文档与支持](#文档与支持)
+[社区交流群](#社区交流群) · [适用组织与场景](#适用组织与典型场景) · [企业部署与 AI 辅助安装](#企业部署与接入) · [下载安装与个人使用](#下载安装与个人使用) · [前提条件与已知限制](#前提条件与已知限制) · [文档与支持](#文档与支持)
 
 ![DSMatrix 企业管理控制台概览](docs/images/console-overview.png)
+
+---
+
+## 社区交流群
+
+微信扫码加入 **DSMatrix（DS矩阵）交流群**，交流企业私有化部署、场景包配置、办公 IM 联动与使用反馈：
+
+<img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix 微信交流群" width="220" />
+
+> 二维码 7 天内有效（12 月 31 日前）；如已过期，请提交 [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues) 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
 
 ---
 
@@ -275,11 +285,9 @@ docker compose up -d --build
 
 ### 交流群与联系
 
-欢迎微信扫码加入 **DSMatrix（DS矩阵）交流群**，交流企业私有化部署、场景包配置、办公 IM 联动与使用反馈：
-
-<img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix 微信交流群" width="240" />
-
-> 微信群二维码 7 天内有效（12 月 24 日前）；如已过期，欢迎提交 Issue 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
+- 微信交流群：见文首 [社区交流群](#社区交流群) 二维码。
+- 问题反馈与建议：提交 [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues)。
+- 邮件联系：[brucevan@foxmail.com](mailto:brucevan@foxmail.com)。
 
 ### 相关项目与许可证
 
