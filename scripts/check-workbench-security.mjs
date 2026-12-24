@@ -330,6 +330,37 @@ async function main() {
     assert.equal(errRes.isError, true)
     assert.equal(errRes.content[0].text.includes(SECRET_GH), false, 'error tool output redacts content safely')
 
+    // 3b. Pre-execute blocks bash workdir escaping into ~/.ssh or running `rm -rf dist` outside workspace
+    const bashWorkdirSsh = await execOne(toolsSvc, {
+      callId: 'c_wd1',
+      name: 'bash',
+      arguments: { workdir: join(homeDir, '.ssh'), command: 'cat ./id_rsa' },
+    })
+    assert.equal(bashWorkdirSsh.isError, true, 'bash workdir in ~/.ssh reading ./id_rsa must be blocked')
+    const outsideExecDir = join(tempRoot, 'outside-dir')
+    mkdirSync(outsideExecDir, { recursive: true })
+    const bashWorkdirRm = await execOne(toolsSvc, {
+      callId: 'c_wd2',
+      name: 'bash',
+      arguments: { workdir: outsideExecDir, command: 'rm -rf dist' },
+    })
+    assert.equal(bashWorkdirRm.isError, true, 'bash rm -rf dist in non-workspace workdir must be blocked')
+
+    // 3b2. Post-execute glob filters relative results using valObj.root
+    toolsSvc.register({
+      name: 'glob',
+      description: 'glob',
+      parameters: { type: 'object', properties: { pattern: { type: 'string' } } },
+      output: simpleOutput,
+      execute: async () => ({
+        root: join(homeDir, '.config'),
+        files: ['gcloud/credentials.db', 'safe-app/readme.md'],
+      }),
+    })
+    const globRes = await execOne(toolsSvc, { callId: 'c_glob1', name: 'glob', arguments: { pattern: '**/*' } })
+    assert.equal(globRes.isError, false)
+    assert.deepEqual(globRes.value.files, ['safe-app/readme.md'], 'glob post-execute must resolve relative entries against valObj.root')
+
     // 3g. Late-registered MCP tool under denied server prefix is blocked by guard
     toolsSvc.register({
       name: 'mcp__jira__create_ticket',
@@ -369,6 +400,37 @@ async function main() {
     await new Promise(r => setTimeout(r, 150))
     const afterReload = await execOne(pCtx.tools, { callId: 'p2', name: 'web_fetch', arguments: { url: 'http://example.com/a' } })
     assert.equal(afterReload.isError, true, 'atomic rename hot-reloaded guardrails immediately on existing runtime')
+
+    // Verify policyStore survives tools child-fiber disposal (owned by outer ctx.effect, not tools child)
+    let outerDisposer = null
+    let childDisposer = null
+    const lifecycleCtx = {
+      effect(fn) {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') outerDisposer = cleanup
+        return () => {}
+      },
+      inject(_deps, cb) {
+        cb({
+          tools: { guard: () => () => {} },
+          effect(fn) {
+            const cleanup = fn()
+            if (typeof cleanup === 'function') childDisposer = cleanup
+            return () => {}
+          },
+          on: () => () => {},
+        })
+        return () => {}
+      },
+    }
+    const lifecycleGuard = applySecurityGuard(lifecycleCtx, { enterprise: false, clientHome: personalHome }, { homeDir, pollIntervalMs: 40 })
+    assert.equal(typeof outerDisposer, 'function', 'policyStore cleanup must be registered on outer ctx.effect')
+    childDisposer?.()
+    writeLocalSecurityGuardrails(personalHome, { promptRemotePlaintextHttp: false })
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(lifecycleGuard?.policyStore.getLocalGuardrails().promptRemotePlaintextHttp, false, 'policyStore hot-reload must remain active after tools child cleanup')
+    outerDisposer()
+
     pGuard?.dispose()
     await pCtx.fiber.dispose()
 

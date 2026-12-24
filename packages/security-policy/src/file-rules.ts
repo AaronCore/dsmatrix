@@ -11,6 +11,8 @@ export interface FileOperation {
 
 export interface FileEvaluationContext {
   workspaceDir: string
+  /** Optional relative-path resolution directory (e.g., bash workdir or glob root); defaults to workspaceDir without widening workspace boundaries. */
+  baseDir?: string
   homeDir: string
   clientHome: string
   platform?: PathPlatform
@@ -495,7 +497,7 @@ export function evaluateFileAccess(
   context: FileEvaluationContext,
 ): FileEvaluationResult {
   const platform = context.platform ?? process.platform
-  const resolved = resolvePathWithNonExistentTail(op.rawPath, context.workspaceDir, {
+  const resolved = resolvePathWithNonExistentTail(op.rawPath, context.baseDir ?? context.workspaceDir, {
     platform,
     homeDir: context.homeDir,
     clientHome: context.clientHome,

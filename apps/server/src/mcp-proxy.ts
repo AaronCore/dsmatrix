@@ -568,8 +568,8 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           for (let msgIdx = 0; msgIdx < parsed.messages.length; msgIdx += 1) {
             const msg = parsed.messages[msgIdx]
             if (msg === undefined) continue
-            const slots = extractMcpMessageSlots(msg)
-            if (slots.length === 0) continue
+            const extracted = extractMcpMessageSlots(msg)
+            if (extracted.slots.length === 0 && !extracted.depthTruncated) continue
             const dlpOutcome = await inspectGatewaySlots({
               store,
               securityStore,
@@ -577,7 +577,8 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
               person,
               deviceId,
               endpoint: MCP_PROXY_PREFIX + '/' + mcpId,
-              slots,
+              slots: extracted.slots,
+              preTruncated: extracted.depthTruncated,
             })
             if (dlpOutcome.verdict === 'error_fail_closed') {
               failClosedOutcome = {

@@ -264,9 +264,14 @@ function walkJsonStringSlots(
   container: unknown,
   targetType: string,
   slots: GatewayDlpTextSlot[],
+  state: { depthTruncated: boolean },
   depth = 0,
 ): void {
-  if (depth > 12 || container === null || typeof container !== 'object') return
+  if (container === null || typeof container !== 'object') return
+  if (depth > 12) {
+    state.depthTruncated = true
+    return
+  }
   if (Array.isArray(container)) {
     for (let i = 0; i < container.length; i += 1) {
       const val = container[i]
@@ -279,7 +284,7 @@ function walkJsonStringSlots(
           targetType,
         })
       } else {
-        walkJsonStringSlots(val, targetType, slots, depth + 1)
+        walkJsonStringSlots(val, targetType, slots, state, depth + 1)
       }
     }
     return
@@ -295,20 +300,28 @@ function walkJsonStringSlots(
         targetType: `${targetType}.${key}`,
       })
     } else {
-      walkJsonStringSlots(val, `${targetType}.${key}`, slots, depth + 1)
+      walkJsonStringSlots(val, `${targetType}.${key}`, slots, state, depth + 1)
     }
   }
 }
 
-export function extractMcpMessageSlots(msg: Record<string, unknown>): GatewayDlpTextSlot[] {
+export interface McpExtractedSlots {
+  slots: GatewayDlpTextSlot[]
+  depthTruncated: boolean
+}
+
+export function extractMcpMessageSlots(msg: Record<string, unknown>): McpExtractedSlots {
   const slots: GatewayDlpTextSlot[] = []
+  const state = { depthTruncated: false }
   const method = typeof msg['method'] === 'string' ? msg['method'] : ''
   const params = msg['params']
-  if (params === null || typeof params !== 'object' || Array.isArray(params)) return slots
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+    return { slots, depthTruncated: false }
+  }
   const rec = params as Record<string, unknown>
   if (method === 'tools/call' || method === 'prompts/get') {
     if (rec['arguments'] !== undefined) {
-      walkJsonStringSlots(rec['arguments'], `mcp.${method}.arguments`, slots)
+      walkJsonStringSlots(rec['arguments'], `mcp.${method}.arguments`, slots, state)
     }
   } else if (method === 'resources/read') {
     if (typeof rec['uri'] === 'string') {
@@ -320,7 +333,7 @@ export function extractMcpMessageSlots(msg: Record<string, unknown>): GatewayDlp
       })
     }
   }
-  return slots
+  return { slots, depthTruncated: state.depthTruncated }
 }
 
 export async function inspectGatewaySlots(options: {
@@ -331,14 +344,19 @@ export async function inspectGatewaySlots(options: {
   deviceId: string
   endpoint: string
   slots: readonly GatewayDlpTextSlot[]
+  preTruncated?: boolean
 }): Promise<GatewayDlpOutcome> {
-  const { store, securityStore, dlp, person, deviceId, endpoint, slots } = options
-  if (!dlp.enabled || slots.length === 0) {
+  const { store, securityStore, dlp, person, deviceId, endpoint, slots, preTruncated = false } = options
+  if (!dlp.enabled || (slots.length === 0 && !preTruncated)) {
     return { verdict: 'allow', rewroteBody: false }
   }
 
   const emergencyBypass = isEmergencyDlpBypassEnabled()
-  const enforcing = !emergencyBypass && (dlp.action === 'redact' || dlp.action === 'block')
+  const enforcing = !emergencyBypass && (
+    dlp.action === 'redact'
+    || dlp.action === 'block'
+    || dlp.engine.rules.some(rule => rule.enabled && (rule.action === 'redact' || rule.action === 'block'))
+  )
   const blockHistorical = dlp.config.blockHistoricalMessages === true
   const excludePublicExamples = dlp.config.excludePublicExamples !== false
 
@@ -347,7 +365,7 @@ export async function inspectGatewaySlots(options: {
   let anyBlocked = false
   let anyRedacted = false
   let anyTimedOut = false
-  let anyTruncated = false
+  let anyTruncated = preTruncated
 
   try {
     for (const slot of slots) {

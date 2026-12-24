@@ -8,6 +8,7 @@ import {
   SECURITY_PROFILE_PRESETS,
   strictestSecurityProfile,
   validateCustomDlpPattern,
+  validateSafeRegexPattern,
   type CompiledDlpEngine,
   type DesiredSecurityPolicy,
   type DlpAction,
@@ -227,6 +228,25 @@ function applyGuardrailsPresetDefaults(
   return out
 }
 
+function validateIgnorePatternList(patterns: unknown, label: string): string | undefined {
+  if (patterns === undefined) return undefined
+  if (!Array.isArray(patterns) || patterns.length > 100) {
+    return `${label} 必须是数组且不超过 100 条`
+  }
+  for (const pat of patterns) {
+    if (typeof pat !== 'string' || pat.length > 512) {
+      return `${label} 每项须为不超过 512 字符的字符串`
+    }
+    if (pat.trim() !== '') {
+      const checked = validateSafeRegexPattern(pat, { flags: 'u' })
+      if (!checked.ok) {
+        return `${label} 含不安全或无效正则（${pat}）：${checked.reason ?? 'invalid regex'}`
+      }
+    }
+  }
+  return undefined
+}
+
 function validateClientGuardrailsShape(value: unknown, label: string): string | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return `${label} 必须是 JSON 对象`
@@ -247,14 +267,15 @@ function validateClientGuardrailsShape(value: unknown, label: string): string | 
   if (rec.commands?.customRules !== undefined) {
     for (const rule of rec.commands.customRules) {
       if (typeof rule.pattern === 'string' && rule.pattern.trim() !== '') {
-        try {
-          new RegExp(rule.pattern, 'iu')
-        } catch {
-          return `${label}.commands.customRules 含无效正则：${rule.id}`
+        const checked = validateSafeRegexPattern(rule.pattern, { flags: 'iu' })
+        if (!checked.ok) {
+          return `${label}.commands.customRules 规则「${rule.id}」正则校验失败：${checked.reason ?? 'invalid regex'}`
         }
       }
     }
   }
+  const dlpIgnoreErr = validateIgnorePatternList(rec.dlp?.ignorePatterns, `${label}.dlp.ignorePatterns`)
+  if (dlpIgnoreErr !== undefined) return dlpIgnoreErr
   return undefined
 }
 
@@ -292,25 +313,12 @@ export function validateSecurityPolicyUpdate(input: Partial<TenantSecurityPolicy
         if (ruleCfg.action !== undefined && (typeof ruleCfg.action !== 'string' || !VALID_DLP_ACTIONS.has(ruleCfg.action))) {
           return `gatewayDlp.ruleOverrides.${ruleId}.action 无效`
         }
+        const ovIgnoreErr = validateIgnorePatternList(ruleCfg.ignorePatterns, `gatewayDlp.ruleOverrides.${ruleId}.ignorePatterns`)
+        if (ovIgnoreErr !== undefined) return ovIgnoreErr
       }
     }
-    if (gw.ignorePatterns !== undefined) {
-      if (!Array.isArray(gw.ignorePatterns) || gw.ignorePatterns.length > 100) {
-        return 'gatewayDlp.ignorePatterns 必须是数组且不超过 100 条'
-      }
-      for (const pat of gw.ignorePatterns) {
-        if (typeof pat !== 'string' || pat.length > 512) {
-          return 'gatewayDlp.ignorePatterns 每项须为不超过 512 字符的字符串'
-        }
-        if (pat.trim() !== '') {
-          try {
-            new RegExp(pat, 'u')
-          } catch {
-            return `gatewayDlp.ignorePatterns 含无效正则：${pat}`
-          }
-        }
-      }
-    }
+    const gwIgnoreErr = validateIgnorePatternList(gw.ignorePatterns, 'gatewayDlp.ignorePatterns')
+    if (gwIgnoreErr !== undefined) return gwIgnoreErr
   }
   const customRules = input.gatewayDlp?.customRules
   if (customRules !== undefined) {
@@ -331,6 +339,8 @@ export function validateSecurityPolicyUpdate(input: Partial<TenantSecurityPolicy
       if (!checked.ok) {
         return `规则「${rule.name || rule.id}」校验失败：${checked.reason ?? 'invalid pattern'}`
       }
+      const ruleIgnoreErr = validateIgnorePatternList(rule.ignorePatterns, `gatewayDlp.customRules.${rule.id}.ignorePatterns`)
+      if (ruleIgnoreErr !== undefined) return ruleIgnoreErr
     }
   }
   if (input.clientGuardrails !== undefined) {

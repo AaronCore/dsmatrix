@@ -560,6 +560,7 @@ const ACTIONS = {
   'gateway.dlp.redacted': t('网关防泄漏自动脱敏'),
   'gateway.dlp.blocked': t('网关防泄漏阻断请求'),
   'gateway.dlp.scan_timeout': t('网关防泄漏扫描超时'),
+  'gateway.dlp.scan_truncated': t('网关防泄漏扫描超限中止'),
   'gateway.dlp.emergency_bypass': t('网关防泄漏处于应急旁路模式'),
   'security.policy.updated': t('更新了租户安全护栏策略'),
   'security.hmac_key.rotated': t('轮换了脱敏指纹 HMAC 密钥'),

@@ -316,6 +316,7 @@ const HIGH_RISK_ACTIONS = [
   'gateway.dlp.redacted',
   'gateway.dlp.blocked',
   'gateway.dlp.scan_timeout',
+  'gateway.dlp.scan_truncated',
   'gateway.dlp.emergency_bypass',
   'security.policy.updated',
   'security.hmac_key.rotated',

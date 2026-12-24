@@ -445,6 +445,50 @@ async function main() {
     const audSim = await reqAdmin('POST', '/admin/api/security/dlp-test', { sample: 'key=' + SECRET_AWS }, audCookie)
     assert.equal(audSim.status, 200, 'auditor read-only dlp-test succeeds without DB writes')
 
+    // 9c. Regression: ReDoS rejection across ignorePatterns / ruleOverrides / commands.customRules
+    const badIgnoreOverride = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'audit', ruleOverrides: { 'aws-access-key': { ignorePatterns: ['(a+)+$'] } } },
+    }, secCookie)
+    assert.equal(badIgnoreOverride.status, 400, 'ReDoS in ruleOverrides.ignorePatterns must be rejected')
+    const badCmdRegex = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: { commands: { customRules: [{ id: 'r1', name: 'bad', pattern: '(x+)+$', effect: 'deny' }] } },
+    }, secCookie)
+    assert.equal(badCmdRegex.status, 400, 'ReDoS in commands.customRules must be rejected')
+    const badSimIgnore = await reqAdmin('POST', '/admin/api/security/dlp-test', {
+      sample: 'hello',
+      config: { ignorePatterns: ['(a+)+$'] },
+    }, audCookie)
+    assert.equal(badSimIgnore.status, 400, 'ReDoS in dlp-test config.ignorePatterns must be rejected')
+
+    // 9d. Regression: audit default + single enforcing rule override enforces fail-closed on deep-nested MCP payload (>12 levels)
+    const setMixedPolicy = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: {
+        enabled: true,
+        action: 'audit',
+        ruleOverrides: { 'aws-access-key': { enabled: true, action: 'block' } },
+      },
+      overrides: [],
+    }, secCookie)
+    assert.equal(setMixedPolicy.status, 200)
+    let deepPayload = { token: SECRET_AWS }
+    for (let d = 0; d < 15; d += 1) deepPayload = { nested: deepPayload }
+    capturedMcpBodies.length = 0
+    const deepMcpRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: { name: 'deep_tool', arguments: deepPayload },
+      }),
+    })
+    assert.equal(deepMcpRes.status, 413, 'MCP arguments nested beyond depth 12 must fail-closed with 413 when any rule enforces')
+    assert.equal(capturedMcpBodies.length, 0, 'truncated deep MCP request must not reach upstream')
+    await flushAudit(db, config.tenant.id)
+    const truncAudits = (await reqAdmin('GET', '/admin/api/audit?riskOnly=1&action=gateway.dlp.scan_truncated', undefined, audCookie)).body
+    assert.ok(truncAudits.length >= 1, 'gateway.dlp.scan_truncated must be recorded and classified as high-risk audit')
+
     // 10. Zero plaintext in audit_events & hash chain integrity
     await flushAudit(db, config.tenant.id)
     const allAuditRows = await db.all('SELECT action, target, detail FROM audit_events WHERE tenant_id = $1', [config.tenant.id])

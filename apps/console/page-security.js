@@ -10,6 +10,12 @@ const DLP_MODE_OPTIONS = [
   { id: 'block', label: () => t('阻断请求') },
 ]
 
+function dlpActionLabel(action) {
+  if (action === 'block') return t('阻断请求')
+  if (action === 'redact') return t('自动脱敏')
+  return t('仅审计')
+}
+
 const PROFILE_TIER_OPTIONS = [
   { id: 'relaxed', label: () => t('宽松') },
   { id: 'standard', label: () => t('标准') },
@@ -410,14 +416,14 @@ export async function render(ctx) {
           { label: t('动作覆盖'), cell: r => {
             const ov = gw.ruleOverrides?.[r.id]
             const current = ov?.action ?? (r.confidence === 'low' ? 'audit' : gw.action ?? 'audit')
-            const opts = r.allowedActions.map(a => [a, a])
+            const opts = r.allowedActions.map(a => [a, dlpActionLabel(a)])
             return canEdit
               ? select(opts, current, (v) => {
                   gw.ruleOverrides ??= {}
                   gw.ruleOverrides[r.id] = { ...(gw.ruleOverrides[r.id] ?? {}), action: v }
                   markDirty()
                 }, r.name)
-              : badge(current, 'plain')
+              : badge(dlpActionLabel(current), 'plain')
           } },
         ], builtinRules),
         h('div', { class: 'section-title title-line' },

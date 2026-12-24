@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path'
 
 export type PathPlatform = NodeJS.Platform
@@ -74,12 +74,57 @@ export function resolvePathWithNonExistentTail(
   const missingSegments: string[] = []
   let probe = absCandidate
   let crossedSymlink = false
-  const parsedRoot = parse(absCandidate).root
+  let parsedRoot = parse(absCandidate).root
+  let symlinkHops = 0
+  const MAX_SYMLINK_HOPS = 40
 
   while (true) {
     try {
       const stat = lstatSync(probe)
-      if (stat.isSymbolicLink()) crossedSymlink = true
+      if (stat.isSymbolicLink()) {
+        crossedSymlink = true
+        try {
+          const realBase = realpathNative(probe)
+          const reconstructed = missingSegments.length === 0
+            ? realBase
+            : join(realBase, ...missingSegments.reverse())
+          return {
+            ok: true,
+            resolved: reconstructed,
+            normalizedForCompare: normalizePathForCompare(reconstructed, platform),
+            crossedSymlink: true,
+          }
+        } catch (symErr) {
+          const symCode = (symErr as NodeJS.ErrnoException).code
+          if (symCode !== 'ENOENT' && symCode !== 'ENOTDIR') {
+            return { ok: false, reason: 'invalid_path' }
+          }
+          // Dangling symlink: resolve target via readlinkSync so writes cannot escape via non-existent link targets.
+          symlinkHops += 1
+          if (symlinkHops > MAX_SYMLINK_HOPS) {
+            return { ok: false, reason: 'invalid_path' }
+          }
+          let linkTarget: string
+          try {
+            linkTarget = readlinkSync(probe)
+          } catch {
+            return { ok: false, reason: 'invalid_path' }
+          }
+          if (linkTarget === '' || linkTarget.includes('\0') || hasEmbeddedDriveLetter(linkTarget)) {
+            return { ok: false, reason: 'invalid_path' }
+          }
+          const resolvedLinkTarget = isAbsolute(linkTarget) || /^[A-Za-z]:[\\/]/u.test(linkTarget)
+            ? normalize(linkTarget)
+            : resolve(dirname(probe), linkTarget)
+          const nextCandidate = missingSegments.length === 0
+            ? resolvedLinkTarget
+            : join(resolvedLinkTarget, ...missingSegments.reverse())
+          missingSegments.length = 0
+          probe = nextCandidate
+          parsedRoot = parse(nextCandidate).root
+          continue
+        }
+      }
       const realBase = realpathNative(probe)
       if (normalizePathForCompare(realBase, platform) !== normalizePathForCompare(probe, platform)) {
         crossedSymlink = true
@@ -95,19 +140,9 @@ export function resolvePathWithNonExistentTail(
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ELOOP' || code === 'EINVAL' || code === 'ENAMETOOLONG') {
-        return { ok: false, reason: 'invalid_path' }
-      }
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        const reconstructed = missingSegments.length === 0
-          ? probe
-          : join(probe, ...missingSegments.reverse())
-        return {
-          ok: true,
-          resolved: reconstructed,
-          normalizedForCompare: normalizePathForCompare(reconstructed, platform),
-          crossedSymlink,
-        }
+        // Fail closed on ELOOP, EACCES, EPERM, EINVAL, ENAMETOOLONG, etc.
+        return { ok: false, reason: 'invalid_path' }
       }
       const parent = dirname(probe)
       if (parent === probe || probe === parsedRoot) {

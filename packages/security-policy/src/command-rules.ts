@@ -159,6 +159,20 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
       continue
     }
 
+    if (ch === '&' && next === '>') {
+      flushToken()
+      i += command[i + 2] === '>' ? 3 : 2
+      expectRedirectMode = 'output'
+      continue
+    }
+
+    if (ch === '&') {
+      flushSegment('&', i)
+      i += 1
+      segStart = i
+      continue
+    }
+
     if (ch === '|') {
       flushSegment('|', i)
       i += 1
@@ -181,6 +195,12 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
     if (ch === '>' || (!hasToken && (ch === '1' || ch === '2') && next === '>')) {
       flushToken()
       if (ch !== '>') i += 1
+      if (command[i + 1] === '&') {
+        // FD duplication such as `2>&1` or `>&-`: consume target descriptor instead of splitting on `&`.
+        i += 2
+        while (i < command.length && /[0-9-]/.test(command.charAt(i))) i += 1
+        continue
+      }
       if (command[i + 1] === '>') i += 2
       else i += 1
       expectRedirectMode = 'output'
@@ -190,6 +210,11 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
     if (ch === '<' || (!hasToken && ch === '0' && next === '<')) {
       flushToken()
       if (ch !== '<') i += 1
+      if (command[i + 1] === '&') {
+        i += 2
+        while (i < command.length && /[0-9-]/.test(command.charAt(i))) i += 1
+        continue
+      }
       if (command[i + 1] === '<') {
         // Here-doc `<<` or here-string `<<<`: consume operator without treating delimiter/string as file path.
         i += command[i + 2] === '<' ? 3 : 2
@@ -219,8 +244,13 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
       i += 1
       while (i < command.length && command[i] !== '"') {
         const inner = command.charAt(i)
-        if (inner === '\\' && i + 1 < command.length) {
-          curValue += command[i + 1]
+        const nextInner = command[i + 1]
+        if (
+          inner === '\\'
+          && nextInner !== undefined
+          && (nextInner === '"' || nextInner === '\\' || nextInner === '$' || nextInner === '`' || nextInner === '\n')
+        ) {
+          curValue += nextInner
           i += 2
           continue
         }
@@ -546,12 +576,13 @@ function evaluateSingleLevel(
   fileRules: readonly FileAccessRule[],
   fileContext: FileEvaluationContext,
   depth: number,
+  initialCwd: string,
 ): CommandEvaluationResult | undefined {
   if (depth > MAX_RECURSION_DEPTH || command.trim() === '') return undefined
   const platform = fileContext.platform ?? process.platform
   const segments = tokenizeShellSegments(command)
   let worst: CommandEvaluationResult | undefined
-  let currentCwd = fileContext.workspaceDir
+  let currentCwd = initialCwd
 
   for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
     const seg = segments[sIdx]
@@ -561,7 +592,7 @@ function evaluateSingleLevel(
     // 1. Recurse into any command substitutions $(...) / `...` / <(...)
     for (const tok of seg.tokens) {
       for (const sub of tok.substitutions) {
-        const subResult = evaluateSingleLevel(sub, config, fileRules, { ...fileContext, workspaceDir: currentCwd }, depth + 1)
+        const subResult = evaluateSingleLevel(sub, config, fileRules, fileContext, depth + 1, currentCwd)
         if (subResult !== undefined) worst = stricterResult(worst, subResult)
         if (
           SHELL_INTERPRETERS.has(cmd)
@@ -597,7 +628,7 @@ function evaluateSingleLevel(
 
     // 4. Unwrap embedded scripts (`bash -c`, `pwsh -Command`, `eval`, `xargs`, `python -c`, `node -e`)
     for (const script of extractEmbeddedScripts(cmd, args)) {
-      const nested = evaluateSingleLevel(script, config, fileRules, { ...fileContext, workspaceDir: currentCwd }, depth + 1)
+      const nested = evaluateSingleLevel(script, config, fileRules, fileContext, depth + 1, currentCwd)
       if (nested !== undefined) worst = stricterResult(worst, nested)
     }
 
@@ -690,12 +721,20 @@ function evaluateSingleLevel(
       const fileEval = evaluateFileAccess(
         { rawPath: candidate, action: 'read', toolName: 'bash' },
         fileRules,
-        { ...fileContext, workspaceDir: currentCwd },
+        { ...fileContext, baseDir: currentCwd },
       )
       if (fileEval.effect !== 'allow') {
         const catDecision = pickCategoryDecision('credential-path-access', config, seg.raw)
-        // Never downgrade a hard file deny (e.g., ~/.ssh/id_rsa) to allow, preserve category policy or escalate if configured.
-        worst = stricterResult(worst, catDecision)
+        // Hard file denials (e.g., ~/.ssh/id_rsa or DSMatrix managed state) must never be downgraded by category settings.
+        const effectiveDecision: CommandEvaluationResult = fileEval.effect === 'deny'
+          ? {
+              ...catDecision,
+              effect: 'deny',
+              onNonInteractive: 'deny',
+              allowSessionRemember: false,
+            }
+          : catDecision
+        worst = stricterResult(worst, effectiveDecision)
       }
     }
     if ((cmd === 'ssh' || cmd === 'scp') && args.some(a => a.value === '-i')) {
@@ -705,10 +744,19 @@ function evaluateSingleLevel(
         const fileEval = evaluateFileAccess(
           { rawPath: keyArg, action: 'read', toolName: 'bash' },
           fileRules,
-          { ...fileContext, workspaceDir: currentCwd },
+          { ...fileContext, baseDir: currentCwd },
         )
         if (fileEval.effect !== 'allow') {
-          worst = stricterResult(worst, pickCategoryDecision('credential-path-access', config, seg.raw))
+          const catDecision = pickCategoryDecision('credential-path-access', config, seg.raw)
+          const effectiveDecision: CommandEvaluationResult = fileEval.effect === 'deny'
+            ? {
+                ...catDecision,
+                effect: 'deny',
+                onNonInteractive: 'deny',
+                allowSessionRemember: false,
+              }
+            : catDecision
+          worst = stricterResult(worst, effectiveDecision)
         }
       }
     }
@@ -755,7 +803,7 @@ export function evaluateCommand(
       allowSessionRemember: false,
     }
   }
-  const hit = evaluateSingleLevel(command, config, fileRules, fileContext, 0)
+  const hit = evaluateSingleLevel(command, config, fileRules, fileContext, 0, fileContext.baseDir ?? fileContext.workspaceDir)
   if (hit === undefined || hit.effect === 'allow') {
     return {
       effect: 'allow',

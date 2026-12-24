@@ -80,6 +80,7 @@ export interface SecurityGuardContext {
   tools?: GuardToolsServiceLike
   workingDirectory?: WorkingDirectoryServiceLike
   get?(name: string): unknown
+  effect?(cb: () => void | (() => void)): unknown
   on?(event: string, listener: (...args: unknown[]) => unknown, options?: { global?: boolean }): unknown
   inject?(services: string[], callback: (child: SecurityGuardContext & { effect(cb: () => () => void): void }) => void): void
 }
@@ -321,6 +322,10 @@ export function applySecurityGuard(
   }
   compileRuntimeState()
   const unsubPolicy = policyStore.onChange(() => compileRuntimeState())
+  ctx.effect?.(() => () => {
+    unsubPolicy()
+    policyStore.dispose()
+  })
 
   const mountOnTools = (scope: SecurityGuardContext, tools: GuardToolsServiceLike): void => {
     // 1. Mask denied tools on every agent creation WITHOUT tools.get() pre-filtering (supports PTC root & async MCP).
@@ -508,6 +513,36 @@ export function applySecurityGuard(
         const argObj = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
           ? exec.arguments as Record<string, unknown>
           : undefined
+        const rawWorkdir = typeof argObj?.['workdir'] === 'string' && argObj['workdir'].trim() !== ''
+          ? argObj['workdir'].trim()
+          : undefined
+        let commandBaseDir: string | undefined
+        if (rawWorkdir !== undefined) {
+          const workdirEval = evaluateFileAccess(
+            { rawPath: rawWorkdir, action: 'read', toolName: exec.name },
+            activeFileRules,
+            {
+              workspaceDir,
+              homeDir,
+              clientHome,
+              ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
+              sessionAllowedPaths: getSessionPaths(session),
+            },
+          )
+          const workdirMapped = resolveEffect({
+            effect: workdirEval.effect,
+            ruleId: workdirEval.ruleId,
+            ruleNameZh: workdirEval.ruleNameZh,
+            ruleNameEn: workdirEval.ruleNameEn,
+            category: 'file',
+            adviceZh: '命令工作目录受安全策略限制，请在受允许的目录内执行。',
+            adviceEn: 'Command working directory is restricted by file security policy.',
+            onNonInteractive: workdirEval.onNonInteractive,
+            targetType: 'command.workdir',
+          })
+          if (workdirMapped !== undefined) return workdirMapped
+          commandBaseDir = workdirEval.resolvedPath
+        }
         const commandText = typeof argObj?.['command'] === 'string'
           ? argObj['command']
           : typeof argObj?.['script'] === 'string'
@@ -516,6 +551,7 @@ export function applySecurityGuard(
         if (commandText.trim() !== '') {
           const cmdRes = evaluateCommand(commandText, policy.commands, activeFileRules, {
             workspaceDir,
+            ...(commandBaseDir !== undefined ? { baseDir: commandBaseDir } : {}),
             homeDir,
             clientHome,
             ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
@@ -721,6 +757,10 @@ export function applySecurityGuard(
           }
         } else if (exec.name === 'glob') {
           const cloned = { ...valObj }
+          const globRoot = typeof valObj['root'] === 'string' && valObj['root'].trim() !== ''
+            ? valObj['root'].trim()
+            : undefined
+          const globFileContext = globRoot !== undefined ? { ...fileContext, baseDir: globRoot } : fileContext
           for (const key of ['files', 'paths', 'entries', 'matches'] as const) {
             const list = cloned[key]
             if (!Array.isArray(list)) continue
@@ -730,7 +770,7 @@ export function applySecurityGuard(
                 : (item !== null && typeof item === 'object' && typeof (item as Record<string, unknown>)['path'] === 'string'
                     ? String((item as Record<string, unknown>)['path'])
                     : '')
-              if (p !== '' && isProtectedSearchResultPath(p, activeFileRules, fileContext)) {
+              if (p !== '' && isProtectedSearchResultPath(p, activeFileRules, globFileContext)) {
                 pathFilteredCount += 1
                 valueChanged = true
                 return false
@@ -1022,10 +1062,6 @@ export function applySecurityGuard(
       const tools = child.tools
       if (tools === undefined || typeof tools.guard !== 'function') return
       mountOnTools(child, tools)
-      child.effect(() => () => {
-        unsubPolicy()
-        policyStore.dispose()
-      })
     })
   } else if (ctx.tools !== undefined && typeof ctx.tools.guard === 'function') {
     mountOnTools(ctx, ctx.tools)

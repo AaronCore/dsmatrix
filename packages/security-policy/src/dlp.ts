@@ -351,21 +351,28 @@ export interface CustomPatternValidationResult {
   smokeTotal?: number
 }
 
-export function validateCustomDlpPattern(
+export interface SafeRegexValidationResult {
+  ok: boolean
+  reason?: string
+}
+
+export function validateSafeRegexPattern(
   pattern: string,
-  targetAction: DlpAction = 'audit',
-): CustomPatternValidationResult {
+  options: { flags?: string; maxLength?: number } = {},
+): SafeRegexValidationResult {
+  const maxLength = options.maxLength ?? MAX_CUSTOM_PATTERN_LENGTH
+  const flags = options.flags ?? 'u'
   if (typeof pattern !== 'string' || pattern.trim() === '') {
     return { ok: false, reason: '正则表达式不能为空 / Pattern must not be empty' }
   }
-  if (pattern.length > MAX_CUSTOM_PATTERN_LENGTH) {
-    return { ok: false, reason: `正则表达式长度超过上限（${String(MAX_CUSTOM_PATTERN_LENGTH)} 字符）` }
+  if (pattern.length > maxLength) {
+    return { ok: false, reason: `正则表达式长度超过上限（${String(maxLength)} 字符）` }
   }
   if (hasNestedQuantifier(pattern)) {
     return { ok: false, reason: '正则表达式包含嵌套量词，存在 ReDoS 回溯风险' }
   }
   if (/\\[1-9]/u.test(pattern)) {
-    return { ok: false, reason: '自定义 DLP 正则不允许使用反向引用' }
+    return { ok: false, reason: '自定义正则不允许使用反向引用' }
   }
   const repeatMatches = pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/gu)
   for (const match of repeatMatches) {
@@ -375,14 +382,31 @@ export function validateCustomDlpPattern(
       return { ok: false, reason: '正则表达式重复次数上限过高' }
     }
   }
-
   let compiled: RegExp
   try {
-    compiled = new RegExp(pattern, 'gu')
+    compiled = new RegExp(pattern, flags)
   } catch (error) {
     return { ok: false, reason: '无效正则表达式：' + (error instanceof Error ? error.message : String(error)) }
   }
+  const startedAt = performance.now()
+  for (const sample of SMOKE_CORPUS) {
+    compiled.lastIndex = 0
+    compiled.test(sample)
+    if (performance.now() - startedAt > 50) {
+      return { ok: false, reason: '正则表达式冒烟执行超时，存在性能风险' }
+    }
+  }
+  return { ok: true }
+}
 
+export function validateCustomDlpPattern(
+  pattern: string,
+  targetAction: DlpAction = 'audit',
+): CustomPatternValidationResult {
+  const safety = validateSafeRegexPattern(pattern, { flags: 'gu', maxLength: MAX_CUSTOM_PATTERN_LENGTH })
+  if (!safety.ok) return safety
+
+  const compiled = new RegExp(pattern, 'gu')
   let smokeHitCount = 0
   const startedAt = performance.now()
   for (const sample of SMOKE_CORPUS) {

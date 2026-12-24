@@ -4095,6 +4095,7 @@ export const EN = {
   '网关防泄漏自动脱敏': 'Gateway DLP auto-redacted',
   '网关防泄漏阻断请求': 'Gateway DLP blocked request',
   '网关防泄漏扫描超时': 'Gateway DLP scan timed out',
+  '网关防泄漏扫描超限中止': 'Gateway DLP scan aborted (limit exceeded)',
   '网关防泄漏处于应急旁路模式': 'Gateway DLP emergency bypass active',
   '更新了租户安全护栏策略': 'Updated tenant security guardrails policy',
   '轮换了脱敏指纹 HMAC 密钥': 'Rotated DLP HMAC salt key',
