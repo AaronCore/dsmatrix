@@ -183,14 +183,20 @@ export interface UpdateState {
   mandatory?: boolean
 }
 
+export type WorkbenchKnowledgeSpaceType = 'department' | 'project'
+
 export interface WorkbenchKnowledgeSpace {
   id: string
   slug: string
   name: string
+  spaceType?: WorkbenchKnowledgeSpaceType
+  isManager?: boolean
   permission: 'read' | 'maintain'
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
+  maintainPrefixes?: string[]
+  folders?: string[]
   manifestRevision?: number
   manifestHash?: string
   status: 'idle' | 'syncing' | 'synced' | 'error' | 'locked' | 'auth_error'
@@ -198,6 +204,44 @@ export interface WorkbenchKnowledgeSpace {
   totalBytes: number
   syncedFiles: number
   lastError?: string
+}
+
+export interface WorkbenchKnowledgeSubmission {
+  id: string
+  userId: string
+  userName?: string
+  spaceId: string
+  spaceName?: string
+  relPath: string
+  title: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+  note?: string
+  status: 'pending' | 'approved' | 'rejected'
+  reviewNote?: string
+  createdAt: string
+  reviewedAt?: string
+}
+
+export interface WorkbenchKnowledgeSpaceMember {
+  id: string
+  name: string
+  email?: string
+  departmentId: string | null
+  departmentName?: string
+  spacePermission: 'read' | 'maintain' | 'manage'
+}
+
+export interface WorkbenchKnowledgeFolderPermission {
+  id: string
+  pathPrefix: string
+  targetType: 'user' | 'department' | 'tenant'
+  targetId: string
+  targetName?: string
+  targetEmail?: string
+  departmentName?: string
+  permission: 'read' | 'maintain'
 }
 
 export interface WorkbenchKnowledgeDocument {
@@ -250,6 +294,20 @@ export interface WorkbenchKnowledgeActions {
   listSpaceDocuments(spaceId: string): Promise<{ ok: boolean; documents?: WorkbenchKnowledgeDocument[]; error?: string }>
   previewDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; preview?: WorkbenchKnowledgePreview; error?: string }>
   downloadDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
+  uploadFile?(spaceId: string, relPath: string, file: File): Promise<{ ok: boolean; error?: string }>
+  deleteDocument?(spaceId: string, docId: string): Promise<{ ok: boolean; error?: string }>
+  moveDocument?(spaceId: string, docId: string, nextRelPath: string): Promise<{ ok: boolean; error?: string }>
+  createFolder?(spaceId: string, path: string): Promise<{ ok: boolean; path?: string; error?: string }>
+  renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string): Promise<{ ok: boolean; error?: string }>
+  deleteFolder?(spaceId: string, path: string, recursive?: boolean): Promise<{ ok: boolean; error?: string }>
+  listSpaceMembers?(spaceId: string): Promise<{ ok: boolean; members?: WorkbenchKnowledgeSpaceMember[]; error?: string }>
+  listFolderPermissions?(spaceId: string): Promise<{ ok: boolean; permissions?: WorkbenchKnowledgeFolderPermission[]; error?: string }>
+  setFolderSharers?(spaceId: string, pathPrefix: string, userIds: string[]): Promise<{ ok: boolean; error?: string }>
+  listSubmissions?(spaceId?: string): Promise<{ ok: boolean; submissions?: WorkbenchKnowledgeSubmission[]; error?: string }>
+  reviewSubmission?(submissionId: string, decision: 'approve' | 'reject', reviewNote?: string): Promise<{ ok: boolean; error?: string }>
+  previewSubmission?(submissionId: string): Promise<{ ok: boolean; preview?: WorkbenchKnowledgePreview; error?: string }>
+  downloadSubmission?(submissionId: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
+  withdrawSubmission?(submissionId: string): Promise<{ ok: boolean; error?: string }>
 }
 
 export interface WorkbenchNavigatePayload {
@@ -285,6 +343,68 @@ export interface DiagnosticsRequestOptionsView {
   includeProbes?: boolean
 }
 
+export interface LocalSecurityGuardrailsView {
+  protectSensitiveRead: boolean
+  blockDangerousCommands: boolean
+  preventSecretLeakage: boolean
+  promptRemotePlaintextHttp: boolean
+}
+
+export interface SecurityGuardEventView {
+  eventId: string
+  at: string
+  action: 'security.blocked' | 'security.redacted' | 'security.prompted' | 'security.queue_dropped'
+  ruleId: string
+  category: 'file' | 'command' | 'dlp' | 'network' | 'tool' | 'mcp' | 'system'
+  source: 'enterprise' | 'personal'
+  tool?: string
+  targetType?: string
+  matchCount?: number
+  hmacFingerprint?: string
+}
+
+export interface SecurityGuardPolicyView {
+  locked?: boolean
+  profile?: 'relaxed' | 'standard' | 'strict'
+  disallowDangerFullAccess?: boolean
+  disablePtcNodeApi?: boolean
+  files?: {
+    protectSensitiveRead?: boolean
+    protectEnvFiles?: boolean
+    boundary?: { mode: 'workspace' | 'allowlisted-roots' | 'host'; roots?: string[] }
+  }
+  commands?: {
+    enabled?: boolean
+    categories?: Record<string, { effect: 'allow' | 'prompt' | 'deny' }>
+    optionalHardening?: { wsl?: boolean; osascript?: boolean }
+  }
+  network?: {
+    egress?: {
+      allowDomains?: string[]
+      denyDomains?: string[]
+      allowIntranetHttp?: boolean
+      remoteHttpEffect?: 'allow' | 'prompt' | 'deny'
+    }
+  }
+  dlp?: {
+    enabled?: boolean
+    action?: 'audit' | 'redact' | 'block'
+  }
+  gatewayDlpSummary?: {
+    enabled: boolean
+    action: 'audit' | 'redact' | 'block'
+  }
+}
+
+export interface SecurityGuardStateView {
+  enterprise: boolean
+  locked: boolean
+  localGuardrails: LocalSecurityGuardrailsView
+  effectivePolicy: SecurityGuardPolicyView
+  gatewayDlpSummary: { enabled: boolean; action: 'audit' | 'redact' | 'block' } | null
+  recentEvents: SecurityGuardEventView[]
+}
+
 export interface DesktopBridge {
   platform: string
   versions: { electron: string; chrome: string; node: string }
@@ -308,6 +428,7 @@ export interface DesktopBridge {
     changeEnterprisePassword?(payload: { currentPassword: string; newPassword: string }): Promise<{ ok: boolean; error?: string }>
     enterpriseSkillSubmissions?(): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     submitEnterpriseSkill?(payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
+    withdrawEnterpriseSkillSubmission?(id: string): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     setNetworkProxy?(payload: { mode: 'system' | 'direct' | 'custom'; url?: string }): Promise<{ saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; restartRequired?: boolean; error?: string }>
     setPluginRegistry?(payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; restartRequired?: boolean; error?: string }>
     setBundledMarketEnabled(enabled: boolean): Promise<{ enabled: boolean }>
@@ -357,6 +478,13 @@ export interface DesktopBridge {
       redactionCount?: number
       error?: string
     }>
+  }
+  security?: {
+    getState(): Promise<SecurityGuardStateView>
+    updateLocal(patch: Partial<LocalSecurityGuardrailsView>): Promise<
+      ({ ok: true } & SecurityGuardStateView) | { ok: false; error?: string }
+    >
+    clearLocalAudit(): Promise<{ ok: boolean; removed?: number; error?: string }>
   }
   update: {
     getStatus(): Promise<UpdateState>
@@ -409,6 +537,23 @@ export interface CordisClientContext {
       listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDocument[] } | { ok: false; error: { message?: string; code?: string } }>
       previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgePreview } | { ok: false; error: { message?: string; code?: string } }>
       downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDownload } | { ok: false; error: { message?: string; code?: string } }>
+      beginUpload?(spaceId: string, relPath: string, title?: string, note?: string, totalBytes?: number, signal?: AbortSignal): Promise<{ ok: true; value: { uploadId: string } } | { ok: false; error: { message?: string; code?: string } }>
+      appendUploadChunk?(uploadId: string, chunkBase64: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      finishUpload?(uploadId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean; id: string } } | { ok: false; error: { message?: string; code?: string } }>
+      abortUpload?(uploadId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      deleteDocument?(spaceId: string, docId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      moveDocument?(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      createFolder?(spaceId: string, path: string, signal?: AbortSignal): Promise<{ ok: true; value: { path: string; created: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<{ ok: true; value: { fromPrefix: string; toPrefix: string; movedDocuments: number } } | { ok: false; error: { message?: string; code?: string } }>
+      deleteFolder?(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<{ ok: true; value: { path: string; deletedDocuments: number; deletedFolders: number } } | { ok: false; error: { message?: string; code?: string } }>
+      listSpaceMembers?(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSpaceMember[] } | { ok: false; error: { message?: string; code?: string } }>
+      listFolderPermissions?(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeFolderPermission[] } | { ok: false; error: { message?: string; code?: string } }>
+      setFolderSharers?(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      listSubmissions?(spaceId?: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSubmission[] } | { ok: false; error: { message?: string; code?: string } }>
+      reviewSubmission?(submissionId: string, decision: string, reviewNote?: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      previewSubmission?(submissionId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgePreview } | { ok: false; error: { message?: string; code?: string } }>
+      downloadSubmission?(submissionId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDownload } | { ok: false; error: { message?: string; code?: string } }>
+      withdrawSubmission?(submissionId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
     }
   }
   sessions?: {

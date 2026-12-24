@@ -2,8 +2,9 @@ import { useState } from 'react'
 import { formatDeniedTools } from '../shared/tool-labels.ts'
 import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
-import type { CompanyMcpItem, CompanyPluginItemView, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, EnterpriseAccountOverview, TranslateFn, WorkbenchKnowledgeSpace } from '../types.ts'
+import type { CompanyMcpItem, CompanyPluginItemView, CompanyQuotaItem, CompanySkillItem, ConnectionStatus, DesktopBridge, EnterpriseAccountOverview, TranslateFn, WorkbenchKnowledgeSpace } from '../types.ts'
 import { isPluginActionRequired } from './PluginsTab.tsx'
+import { SecurityGuardrailsSection } from './SecurityGuardrailsSection.tsx'
 
 export interface OverviewTabProps {
   status: ConnectionStatus
@@ -26,6 +27,7 @@ export interface OverviewTabProps {
   onSelectTab: (tab: WorkbenchTabId) => void
   onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
+  bridge?: DesktopBridge
 }
 
 function formatTime(value: number | string | undefined, chinese: boolean): string {
@@ -78,6 +80,7 @@ export function OverviewTab({
   onSelectTab,
   onRevokeDevice,
   onChangePassword,
+  bridge,
 }: OverviewTabProps) {
   const [revokingId, setRevokingId] = useState<string | null>(null)
   const [deviceNote, setDeviceNote] = useState<{ text: string; isError: boolean } | null>(null)
@@ -368,6 +371,8 @@ export function OverviewTab({
           {t('wb.overview.accountLoadFailed', { error: accountError })}
         </div>
       )}
+
+      <SecurityGuardrailsSection mode="enterprise" compact chinese={chinese} t={t} bridge={bridge} />
 
       {ent.mode === 'server' && account !== null && (
         <div className="dsh_wb_splitGrid">

@@ -1,5 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { isIP } from 'node:net'
+import {
+  BUILTIN_HIGH_CONFIDENCE_DLP_RULES,
+  classifyIpAddress,
+  compileDlpEngine,
+} from '@dsmatrix/security-policy'
 import type { DiagnosticsPrivacyLevel, RedactionCategory, RedactionReport } from './types.ts'
 
 export interface RedactorOptions {
@@ -42,16 +47,8 @@ const EXCLUDED_DATA_NOTICE_EN = [
   'Full environment variable values (allowlisted presence flags only)',
 ]
 
-const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu
-const PEM_TRUNCATED_TAIL_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/gu
-const PEM_TRUNCATED_HEAD_RE = /(?:[A-Za-z0-9+/=\r\n]{16,})?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu
-const HEADER_SECRET_RE = /\b(authorization|cookie|set-cookie)(\s*[:=]\s*)(?!<REDACTED)([^\r\n]+)/giu
-const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+(?!<REDACTED)[A-Za-z0-9._~+/=-]{6,}/giu
-const SK_DSMATRIX_RE = /\bsk-dsmatrix-[A-Za-z0-9._-]{4,}/gu
-const SK_GENERIC_RE = /\bsk-[A-Za-z0-9_-]{16,}/gu
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu
-const KV_SECRET_RE = /(["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED)(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s&,;"'}\]]{1,512}))/giu
-const URL_AUTH_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+:[^/\s@?#]*@)/giu
+const SHARED_SECRET_DLP_ENGINE = compileDlpEngine(BUILTIN_HIGH_CONFIDENCE_DLP_RULES)
+const KV_SECRET_RE = /(["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED|\[REDACTED:)(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s&,;"'}\]]{1,512}))/giu
 const URL_QUERY_PARAM_RE = /([?&](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)(?!<REDACTED>)([^&#\s"'<>)\]},;]+)/giu
 
 const WIN_USER_HOME_RE = /[A-Za-z]:\\{1,2}Users\\{1,2}[^\\/:*?"<>|\s]+/giu
@@ -72,31 +69,9 @@ function escapeRegExp(literal: string): string {
 
 function isPrivateIp(host: string): boolean {
   const bare = host.replace(/^\[|\]$/gu, '')
-  const version = isIP(bare)
-  if (version === 4) {
-    PRIVATE_IPV4_RE.lastIndex = 0
-    return PRIVATE_IPV4_RE.test(bare)
-  }
-  if (version === 6) {
-    const lower = bare.toLowerCase()
-    if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) return true
-    if (lower.startsWith('::ffff:')) {
-      const mapped = lower.slice('::ffff:'.length)
-      if (isIP(mapped) === 4) {
-        PRIVATE_IPV4_RE.lastIndex = 0
-        return PRIVATE_IPV4_RE.test(mapped)
-      }
-      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(mapped)
-      if (hexPair !== null) {
-        const hi = Number.parseInt(hexPair[1] ?? '0', 16)
-        const lo = Number.parseInt(hexPair[2] ?? '0', 16)
-        const dotted = `${String((hi >>> 8) & 0xff)}.${String(hi & 0xff)}.${String((lo >>> 8) & 0xff)}.${String(lo & 0xff)}`
-        PRIVATE_IPV4_RE.lastIndex = 0
-        return PRIVATE_IPV4_RE.test(dotted)
-      }
-    }
-  }
-  return false
+  if (isIP(bare) === 0) return false
+  const cls = classifyIpAddress(bare)
+  return cls === 'private' || cls === 'link-local' || cls === 'cgnat'
 }
 
 function isInternalDomain(host: string): boolean {
@@ -180,47 +155,20 @@ export function createRedactor(options: RedactorOptions): Redactor {
   const redactString = (input: string, maxLen = DEFAULT_MAX_LEN): string => {
     let text = input
 
-    text = text.replace(PEM_PRIVATE_KEY_RE, () => {
-      bump('secret')
-      return '<REDACTED_PRIVATE_KEY>'
+    const dlpScan = SHARED_SECRET_DLP_ENGINE.scanText(text, {
+      hmacKey: salt,
+      excludePublicExamples: false,
+      actionOverride: 'redact',
     })
-    text = text.replace(PEM_TRUNCATED_TAIL_RE, () => {
-      bump('secret')
-      return '<REDACTED_PRIVATE_KEY>'
-    })
-    text = text.replace(PEM_TRUNCATED_HEAD_RE, () => {
-      bump('secret')
-      return '<REDACTED_PRIVATE_KEY>'
-    })
-    text = text.replace(HEADER_SECRET_RE, (_m, name: string, sep: string) => {
-      bump('secret')
-      return `${name}${sep}<REDACTED_SECRET>`
-    })
-    text = text.replace(AUTH_SCHEME_RE, (_m, scheme: string) => {
-      bump('secret')
-      return `${scheme} <REDACTED_SECRET>`
-    })
-    text = text.replace(SK_DSMATRIX_RE, () => {
-      bump('secret')
-      return '<REDACTED_SECRET>'
-    })
-    text = text.replace(SK_GENERIC_RE, () => {
-      bump('secret')
-      return '<REDACTED_SECRET>'
-    })
-    text = text.replace(JWT_RE, () => {
-      bump('secret')
-      return '<REDACTED_SECRET>'
-    })
+    if (dlpScan.matches.length > 0) {
+      for (let i = 0; i < dlpScan.matches.length; i += 1) bump('secret')
+      text = dlpScan.redactedText
+    }
     text = text.replace(KV_SECRET_RE, (_m, prefix: string, dq?: string, sq?: string) => {
       bump('secret')
       if (dq !== undefined) return `${prefix}"<REDACTED_SECRET>"`
       if (sq !== undefined) return `${prefix}'<REDACTED_SECRET>'`
       return `${prefix}<REDACTED_SECRET>`
-    })
-    text = text.replace(URL_AUTH_RE, (_m, scheme: string) => {
-      bump('secret')
-      return `${scheme}<REDACTED_AUTH>@`
     })
     text = text.replace(URL_QUERY_PARAM_RE, (_m, prefix: string) => {
       bump('urlParam')

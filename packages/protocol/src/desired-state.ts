@@ -146,6 +146,111 @@ export interface CuaPolicy {
   disabled?: boolean
 }
 
+export const PROTOCOL_TOOL_CAPABILITIES = [
+  'filesystem',
+  'terminal',
+  'network',
+  'desktop-automation',
+  'agent',
+  'host-control',
+  'mcp',
+] as const
+export type ProtocolToolCapability = typeof PROTOCOL_TOOL_CAPABILITIES[number]
+
+export const PROTOCOL_SECURITY_PROFILES = ['relaxed', 'standard', 'strict'] as const
+export type ProtocolSecurityProfileTier = typeof PROTOCOL_SECURITY_PROFILES[number]
+
+export const PROTOCOL_RULE_EFFECTS = ['allow', 'prompt', 'deny'] as const
+export type ProtocolRuleEffect = typeof PROTOCOL_RULE_EFFECTS[number]
+
+export const PROTOCOL_DLP_ACTIONS = ['audit', 'redact', 'block'] as const
+export type ProtocolDlpAction = typeof PROTOCOL_DLP_ACTIONS[number]
+
+export const PROTOCOL_FILE_ACTIONS = ['read', 'write', 'delete'] as const
+export type ProtocolFileAction = typeof PROTOCOL_FILE_ACTIONS[number]
+
+export const PROTOCOL_COMMAND_CATEGORIES = [
+  'destructive-fs',
+  'remote-pipe-exec',
+  'credential-path-access',
+  'script-proxy-encoded',
+  'persistence-schedule',
+  'privilege-system-config',
+] as const
+export type ProtocolCommandCategory = typeof PROTOCOL_COMMAND_CATEGORIES[number]
+
+export interface ProtocolMcpToolRef {
+  server: string
+  tool?: string
+}
+
+export interface DesiredMcpPolicy {
+  allowUserDefined?: boolean
+}
+
+export interface DesiredSecurityPolicy {
+  locked?: boolean
+  profile?: ProtocolSecurityProfileTier
+  disallowDangerFullAccess?: boolean
+  disablePtcNodeApi?: boolean
+  files?: {
+    protectSensitiveRead?: boolean
+    protectEnvFiles?: boolean
+    boundary?: {
+      mode: 'workspace' | 'allowlisted-roots' | 'host'
+      roots?: string[]
+    }
+    rules?: Array<{
+      id: string
+      pathPattern: string
+      actions: ProtocolFileAction[]
+      effect: ProtocolRuleEffect
+      source: 'builtin' | 'enterprise' | 'user'
+      onNonInteractive?: 'deny' | 'allow'
+    }>
+  }
+  commands?: {
+    enabled?: boolean
+    categories?: Partial<Record<ProtocolCommandCategory, {
+      effect: ProtocolRuleEffect
+      onNonInteractive?: 'deny' | 'allow'
+    }>>
+    optionalHardening?: {
+      wsl?: boolean
+      osascript?: boolean
+    }
+    customRules?: Array<{
+      id: string
+      name: string
+      pattern: string
+      effect: ProtocolRuleEffect
+      onNonInteractive?: 'deny' | 'allow'
+    }>
+  }
+  network?: {
+    egress?: {
+      allowDomains?: string[]
+      denyDomains?: string[]
+      allowIntranetHttp?: boolean
+      intranetSuffixes?: string[]
+      remoteHttpEffect?: ProtocolRuleEffect
+      onNonInteractive?: 'deny' | 'allow'
+      allowedCidrs?: string[]
+      hostnameAllowlist?: string[]
+    }
+  }
+  dlp?: {
+    enabled?: boolean
+    action?: ProtocolDlpAction
+    excludePublicExamples?: boolean
+    ignorePatterns?: string[]
+  }
+  gatewayDlpSummary?: {
+    enabled: boolean
+    action: ProtocolDlpAction
+  }
+}
+
 export const KB_SPACE_ID = /^kbs_[A-Za-z0-9_-]{1,64}$/
 export const KB_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/
 export const KB_SHA256 = /^[0-9a-f]{64}$/
@@ -153,6 +258,8 @@ export const KB_PERMISSIONS = ['read', 'maintain'] as const
 export type KbPermission = typeof KB_PERMISSIONS[number]
 export const KB_SYNC_POLICIES = ['auto', 'optional'] as const
 export type KbSyncPolicy = typeof KB_SYNC_POLICIES[number]
+export const KB_SPACE_TYPES = ['department', 'project'] as const
+export type KbSpaceType = typeof KB_SPACE_TYPES[number]
 
 export interface ManagedKnowledgeSpace {
   id: string
@@ -161,6 +268,8 @@ export interface ManagedKnowledgeSpace {
   permission: KbPermission
   syncPolicy: KbSyncPolicy
   subscribed: boolean
+  spaceType?: KbSpaceType
+  isManager?: boolean
   allowContributions?: boolean
   manifestRevision?: number
   manifestHash?: string
@@ -213,8 +322,17 @@ export interface DesiredState {
   skills?: ManagedSkill[]
   /** Managed MCP servers mounted into `@deepseek-ai/dsh-mcp-manager`. */
   mcp?: ManagedMcpServer[]
-  /** Tool names refused before dispatch, for every agent in the profile. */
-  tools?: { deny?: string[]; message?: string }
+  /** Policy governing unmanaged user-defined MCP servers (protocol >= 11). */
+  mcpPolicy?: DesiredMcpPolicy
+  /** Tool names and capability domains refused before dispatch, for every agent in the profile. */
+  tools?: {
+    deny?: string[]
+    denyCapabilities?: ProtocolToolCapability[]
+    denyMcp?: ProtocolMcpToolRef[]
+    message?: string
+  }
+  /** Enterprise security guardrails pushed to the desktop client (protocol >= 11). */
+  security?: DesiredSecurityPolicy
   updates?: {
     /** Replaces the public update feed, for an intranet mirror. */
     feedUrl?: string
@@ -250,7 +368,8 @@ export const CREDENTIAL_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
 const MODEL_ID = /^[\w./:@+-]{1,200}$/
 export const SKILL_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/
 export const MCP_NAME = /^[A-Za-z0-9_-]{1,32}$/
-const TOOL_NAME = /^[a-z][a-z0-9_]{0,127}$/
+export const LEGACY_TOOL_NAME = /^[a-z][a-z0-9_]{0,127}$/
+const TOOL_NAME = /^[A-Za-z0-9_-]{1,128}$/
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const ID = /^[\w.-]{1,128}$/
 
@@ -495,6 +614,217 @@ function parseCua(value: unknown, path: string): CuaPolicy {
   return out
 }
 
+function parseRuleEffect(value: unknown, path: string): ProtocolRuleEffect {
+  const effect = string(value, path)
+  if (!(PROTOCOL_RULE_EFFECTS as readonly string[]).includes(effect)) {
+    fail(path, 'must be one of ' + PROTOCOL_RULE_EFFECTS.join(', '))
+  }
+  return effect as ProtocolRuleEffect
+}
+
+function parseNonInteractive(value: unknown, path: string): 'deny' | 'allow' {
+  const mode = string(value, path)
+  if (mode !== 'deny' && mode !== 'allow') fail(path, 'must be deny or allow')
+  return mode
+}
+
+function parseDlpAction(value: unknown, path: string): ProtocolDlpAction {
+  const action = string(value, path)
+  if (!(PROTOCOL_DLP_ACTIONS as readonly string[]).includes(action)) {
+    fail(path, 'must be one of ' + PROTOCOL_DLP_ACTIONS.join(', '))
+  }
+  return action as ProtocolDlpAction
+}
+
+function parseMcpPolicy(value: unknown, path: string): DesiredMcpPolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['allowUserDefined'])
+  const out: DesiredMcpPolicy = {}
+  const allowUserDefined = optionalBoolean(raw['allowUserDefined'], path + '.allowUserDefined')
+  if (allowUserDefined !== undefined) out.allowUserDefined = allowUserDefined
+  return out
+}
+
+function parseSecurity(value: unknown, path: string): DesiredSecurityPolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, [
+    'locked',
+    'profile',
+    'disallowDangerFullAccess',
+    'disablePtcNodeApi',
+    'files',
+    'commands',
+    'network',
+    'dlp',
+    'gatewayDlpSummary',
+  ])
+  const out: DesiredSecurityPolicy = {}
+  const locked = optionalBoolean(raw['locked'], path + '.locked')
+  if (locked !== undefined) out.locked = locked
+  if (raw['profile'] !== undefined) {
+    const tier = string(raw['profile'], path + '.profile')
+    if (!(PROTOCOL_SECURITY_PROFILES as readonly string[]).includes(tier)) {
+      fail(path + '.profile', 'must be one of ' + PROTOCOL_SECURITY_PROFILES.join(', '))
+    }
+    out.profile = tier as ProtocolSecurityProfileTier
+  }
+  const disallowDanger = optionalBoolean(raw['disallowDangerFullAccess'], path + '.disallowDangerFullAccess')
+  if (disallowDanger !== undefined) out.disallowDangerFullAccess = disallowDanger
+  const disablePtcNodeApi = optionalBoolean(raw['disablePtcNodeApi'], path + '.disablePtcNodeApi')
+  if (disablePtcNodeApi !== undefined) out.disablePtcNodeApi = disablePtcNodeApi
+
+  if (raw['files'] !== undefined) {
+    const f = record(raw['files'], path + '.files')
+    onlyKeys(f, path + '.files', ['protectSensitiveRead', 'protectEnvFiles', 'boundary', 'rules'])
+    const files: NonNullable<DesiredSecurityPolicy['files']> = {}
+    const protectSensitiveRead = optionalBoolean(f['protectSensitiveRead'], path + '.files.protectSensitiveRead')
+    if (protectSensitiveRead !== undefined) files.protectSensitiveRead = protectSensitiveRead
+    const protectEnvFiles = optionalBoolean(f['protectEnvFiles'], path + '.files.protectEnvFiles')
+    if (protectEnvFiles !== undefined) files.protectEnvFiles = protectEnvFiles
+    if (f['boundary'] !== undefined) {
+      const b = record(f['boundary'], path + '.files.boundary')
+      onlyKeys(b, path + '.files.boundary', ['mode', 'roots'])
+      const mode = string(b['mode'], path + '.files.boundary.mode')
+      if (mode !== 'workspace' && mode !== 'allowlisted-roots' && mode !== 'host') {
+        fail(path + '.files.boundary.mode', 'must be workspace, allowlisted-roots, or host')
+      }
+      files.boundary = {
+        mode,
+        ...(b['roots'] !== undefined ? { roots: stringArray(b['roots'], path + '.files.boundary.roots', { max: 1024 }) } : {}),
+      }
+    }
+    if (f['rules'] !== undefined) {
+      files.rules = array(f['rules'], path + '.files.rules', 200).map((item, idx) => {
+        const at = path + '.files.rules[' + String(idx) + ']'
+        const r = record(item, at)
+        onlyKeys(r, at, ['id', 'pathPattern', 'actions', 'effect', 'source', 'onNonInteractive'])
+        const actions = array(r['actions'], at + '.actions', 10).map((act, ai) => {
+          const val = string(act, at + '.actions[' + String(ai) + ']')
+          if (!(PROTOCOL_FILE_ACTIONS as readonly string[]).includes(val)) {
+            fail(at + '.actions[' + String(ai) + ']', 'must be one of ' + PROTOCOL_FILE_ACTIONS.join(', '))
+          }
+          return val as ProtocolFileAction
+        })
+        if (actions.length === 0) fail(at + '.actions', 'must list at least one action')
+        const source = string(r['source'], at + '.source')
+        if (source !== 'builtin' && source !== 'enterprise' && source !== 'user') {
+          fail(at + '.source', 'must be builtin, enterprise, or user')
+        }
+        return {
+          id: string(r['id'], at + '.id', { max: 128 }),
+          pathPattern: string(r['pathPattern'], at + '.pathPattern', { max: 512 }),
+          actions,
+          effect: parseRuleEffect(r['effect'], at + '.effect'),
+          source,
+          ...(r['onNonInteractive'] !== undefined ? { onNonInteractive: parseNonInteractive(r['onNonInteractive'], at + '.onNonInteractive') } : {}),
+        }
+      })
+    }
+    out.files = files
+  }
+
+  if (raw['commands'] !== undefined) {
+    const c = record(raw['commands'], path + '.commands')
+    onlyKeys(c, path + '.commands', ['enabled', 'categories', 'optionalHardening', 'customRules'])
+    const commands: NonNullable<DesiredSecurityPolicy['commands']> = {}
+    const enabled = optionalBoolean(c['enabled'], path + '.commands.enabled')
+    if (enabled !== undefined) commands.enabled = enabled
+    if (c['categories'] !== undefined) {
+      const cats = record(c['categories'], path + '.commands.categories')
+      onlyKeys(cats, path + '.commands.categories', PROTOCOL_COMMAND_CATEGORIES)
+      const parsedCats: NonNullable<NonNullable<DesiredSecurityPolicy['commands']>['categories']> = {}
+      for (const key of Object.keys(cats) as ProtocolCommandCategory[]) {
+        const at = path + '.commands.categories.' + key
+        const entry = record(cats[key], at)
+        onlyKeys(entry, at, ['effect', 'onNonInteractive'])
+        parsedCats[key] = {
+          effect: parseRuleEffect(entry['effect'], at + '.effect'),
+          ...(entry['onNonInteractive'] !== undefined ? { onNonInteractive: parseNonInteractive(entry['onNonInteractive'], at + '.onNonInteractive') } : {}),
+        }
+      }
+      commands.categories = parsedCats
+    }
+    if (c['optionalHardening'] !== undefined) {
+      const oh = record(c['optionalHardening'], path + '.commands.optionalHardening')
+      onlyKeys(oh, path + '.commands.optionalHardening', ['wsl', 'osascript'])
+      const parsedOh: { wsl?: boolean; osascript?: boolean } = {}
+      const wsl = optionalBoolean(oh['wsl'], path + '.commands.optionalHardening.wsl')
+      if (wsl !== undefined) parsedOh.wsl = wsl
+      const osascript = optionalBoolean(oh['osascript'], path + '.commands.optionalHardening.osascript')
+      if (osascript !== undefined) parsedOh.osascript = osascript
+      commands.optionalHardening = parsedOh
+    }
+    if (c['customRules'] !== undefined) {
+      commands.customRules = array(c['customRules'], path + '.commands.customRules', 100).map((item, idx) => {
+        const at = path + '.commands.customRules[' + String(idx) + ']'
+        const r = record(item, at)
+        onlyKeys(r, at, ['id', 'name', 'pattern', 'effect', 'onNonInteractive'])
+        return {
+          id: string(r['id'], at + '.id', { max: 128 }),
+          name: string(r['name'], at + '.name', { max: 200 }),
+          pattern: string(r['pattern'], at + '.pattern', { max: 512 }),
+          effect: parseRuleEffect(r['effect'], at + '.effect'),
+          ...(r['onNonInteractive'] !== undefined ? { onNonInteractive: parseNonInteractive(r['onNonInteractive'], at + '.onNonInteractive') } : {}),
+        }
+      })
+    }
+    out.commands = commands
+  }
+
+  if (raw['network'] !== undefined) {
+    const n = record(raw['network'], path + '.network')
+    onlyKeys(n, path + '.network', ['egress'])
+    if (n['egress'] !== undefined) {
+      const e = record(n['egress'], path + '.network.egress')
+      onlyKeys(e, path + '.network.egress', [
+        'allowDomains',
+        'denyDomains',
+        'allowIntranetHttp',
+        'intranetSuffixes',
+        'remoteHttpEffect',
+        'onNonInteractive',
+        'allowedCidrs',
+        'hostnameAllowlist',
+      ])
+      const egress: NonNullable<NonNullable<DesiredSecurityPolicy['network']>['egress']> = {}
+      if (e['allowDomains'] !== undefined) egress.allowDomains = stringArray(e['allowDomains'], path + '.network.egress.allowDomains', { max: 255 })
+      if (e['denyDomains'] !== undefined) egress.denyDomains = stringArray(e['denyDomains'], path + '.network.egress.denyDomains', { max: 255 })
+      const allowIntranetHttp = optionalBoolean(e['allowIntranetHttp'], path + '.network.egress.allowIntranetHttp')
+      if (allowIntranetHttp !== undefined) egress.allowIntranetHttp = allowIntranetHttp
+      if (e['intranetSuffixes'] !== undefined) egress.intranetSuffixes = stringArray(e['intranetSuffixes'], path + '.network.egress.intranetSuffixes', { max: 128 })
+      if (e['remoteHttpEffect'] !== undefined) egress.remoteHttpEffect = parseRuleEffect(e['remoteHttpEffect'], path + '.network.egress.remoteHttpEffect')
+      if (e['onNonInteractive'] !== undefined) egress.onNonInteractive = parseNonInteractive(e['onNonInteractive'], path + '.network.egress.onNonInteractive')
+      if (e['allowedCidrs'] !== undefined) egress.allowedCidrs = stringArray(e['allowedCidrs'], path + '.network.egress.allowedCidrs', { max: 64 })
+      if (e['hostnameAllowlist'] !== undefined) egress.hostnameAllowlist = stringArray(e['hostnameAllowlist'], path + '.network.egress.hostnameAllowlist', { max: 255 })
+      out.network = { egress }
+    }
+  }
+
+  if (raw['dlp'] !== undefined) {
+    const d = record(raw['dlp'], path + '.dlp')
+    onlyKeys(d, path + '.dlp', ['enabled', 'action', 'excludePublicExamples', 'ignorePatterns'])
+    const dlp: NonNullable<DesiredSecurityPolicy['dlp']> = {}
+    const enabled = optionalBoolean(d['enabled'], path + '.dlp.enabled')
+    if (enabled !== undefined) dlp.enabled = enabled
+    if (d['action'] !== undefined) dlp.action = parseDlpAction(d['action'], path + '.dlp.action')
+    const excludePublicExamples = optionalBoolean(d['excludePublicExamples'], path + '.dlp.excludePublicExamples')
+    if (excludePublicExamples !== undefined) dlp.excludePublicExamples = excludePublicExamples
+    if (d['ignorePatterns'] !== undefined) dlp.ignorePatterns = stringArray(d['ignorePatterns'], path + '.dlp.ignorePatterns', { max: 256 })
+    out.dlp = dlp
+  }
+
+  if (raw['gatewayDlpSummary'] !== undefined) {
+    const s = record(raw['gatewayDlpSummary'], path + '.gatewayDlpSummary')
+    onlyKeys(s, path + '.gatewayDlpSummary', ['enabled', 'action'])
+    out.gatewayDlpSummary = {
+      enabled: boolean(s['enabled'], path + '.gatewayDlpSummary.enabled'),
+      action: parseDlpAction(s['action'], path + '.gatewayDlpSummary.action'),
+    }
+  }
+
+  return out
+}
+
 function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   const raw = record(value, path)
   onlyKeys(raw, path, ['serverUrl', 'credential', 'spaces', 'maxFileBytes', 'maxLocalBytes'])
@@ -505,7 +835,7 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   const spaces = array(raw['spaces'], path + '.spaces', 200).map((item, index) => {
     const at = path + '.spaces[' + String(index) + ']'
     const space = record(item, at)
-    onlyKeys(space, at, ['id', 'slug', 'name', 'permission', 'syncPolicy', 'subscribed', 'allowContributions', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
+    onlyKeys(space, at, ['id', 'slug', 'name', 'permission', 'syncPolicy', 'subscribed', 'spaceType', 'isManager', 'allowContributions', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
     const id = string(space['id'], at + '.id', { pattern: KB_SPACE_ID })
     if (ids.has(id)) fail(at + '.id', 'is a duplicate')
     ids.add(id)
@@ -529,6 +859,16 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
       permission: permission as KbPermission,
       syncPolicy: syncPolicy as KbSyncPolicy,
       subscribed,
+    }
+    if (space['spaceType'] !== undefined) {
+      const spaceType = string(space['spaceType'], at + '.spaceType')
+      if (!(KB_SPACE_TYPES as readonly string[]).includes(spaceType)) {
+        fail(at + '.spaceType', 'must be one of ' + KB_SPACE_TYPES.join(', '))
+      }
+      out.spaceType = spaceType as KbSpaceType
+    }
+    if (space['isManager'] !== undefined) {
+      out.isManager = boolean(space['isManager'], at + '.isManager')
     }
     if (space['allowContributions'] !== undefined) {
       out.allowContributions = boolean(space['allowContributions'], at + '.allowContributions')
@@ -557,7 +897,7 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge'])
+    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -690,13 +1030,39 @@ function parse(value: unknown): DesiredState {
       return parsed
     })
   }
+  if (doc['mcpPolicy'] !== undefined) {
+    state.mcpPolicy = parseMcpPolicy(doc['mcpPolicy'], '$.mcpPolicy')
+  }
   if (doc['tools'] !== undefined) {
     const tools = record(doc['tools'], '$.tools')
-    onlyKeys(tools, '$.tools', ['deny', 'message'])
+    onlyKeys(tools, '$.tools', ['deny', 'denyCapabilities', 'denyMcp', 'message'])
     state.tools = {}
     if (tools['deny'] !== undefined) state.tools.deny = stringArray(tools['deny'], '$.tools.deny', { pattern: TOOL_NAME })
+    if (tools['denyCapabilities'] !== undefined) {
+      const caps = stringArray(tools['denyCapabilities'], '$.tools.denyCapabilities')
+      for (let i = 0; i < caps.length; i += 1) {
+        const cap = caps[i]
+        if (cap === undefined || !(PROTOCOL_TOOL_CAPABILITIES as readonly string[]).includes(cap)) {
+          fail('$.tools.denyCapabilities[' + String(i) + ']', 'must be one of ' + PROTOCOL_TOOL_CAPABILITIES.join(', '))
+        }
+      }
+      state.tools.denyCapabilities = caps as ProtocolToolCapability[]
+    }
+    if (tools['denyMcp'] !== undefined) {
+      state.tools.denyMcp = array(tools['denyMcp'], '$.tools.denyMcp', 200).map((item, idx) => {
+        const at = '$.tools.denyMcp[' + String(idx) + ']'
+        const ref = record(item, at)
+        onlyKeys(ref, at, ['server', 'tool'])
+        const server = string(ref['server'], at + '.server', { pattern: MCP_NAME })
+        const tool = optionalString(ref['tool'], at + '.tool', { max: 128 })
+        return tool === undefined ? { server } : { server, tool }
+      })
+    }
     const message = optionalString(tools['message'], '$.tools.message', { max: 500 })
     if (message !== undefined) state.tools.message = message
+  }
+  if (doc['security'] !== undefined) {
+    state.security = parseSecurity(doc['security'], '$.security')
   }
   if (doc['updates'] !== undefined) {
     const updates = record(doc['updates'], '$.updates')

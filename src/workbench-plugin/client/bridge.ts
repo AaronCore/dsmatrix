@@ -135,8 +135,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   const refreshStatus = async (): Promise<ConnectionStatus | null> => {
     if (statusInFlight !== null) return statusInFlight
     const gen = ++statusGeneration
-    let task!: Promise<ConnectionStatus | null>
-    task = (async (): Promise<ConnectionStatus | null> => {
+    const run = async (): Promise<ConnectionStatus | null> => {
       try {
         const next = await bridge.connection.getStatus()
         if (disposed || gen !== statusGeneration) return null
@@ -149,7 +148,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       } finally {
         if (statusInFlight === task) statusInFlight = null
       }
-    })()
+    }
+    const task = run()
     statusInFlight = task
     return task
   }
@@ -184,8 +184,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (skillsInFlight !== null) return skillsInFlight
     const gen = ++skillsGeneration
     store.patch({ skillsLoading: true, skillsError: null })
-    let task!: Promise<void>
-    task = (async (): Promise<void> => {
+    const run = async (): Promise<void> => {
       try {
         const res = await bridge.connection.enterpriseSkills()
         if (disposed || gen !== skillsGeneration) return
@@ -197,7 +196,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       } finally {
         if (skillsInFlight === task) skillsInFlight = null
       }
-    })()
+    }
+    const task = run()
     skillsInFlight = task
     return task
   }
@@ -206,8 +206,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (mcpsInFlight !== null) return mcpsInFlight
     const gen = ++mcpsGeneration
     store.patch({ mcpsLoading: true, mcpsError: null })
-    let task!: Promise<void>
-    task = (async (): Promise<void> => {
+    const run = async (): Promise<void> => {
       try {
         const res = await bridge.connection.enterpriseMcps()
         if (disposed || gen !== mcpsGeneration) return
@@ -219,7 +218,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       } finally {
         if (mcpsInFlight === task) mcpsInFlight = null
       }
-    })()
+    }
+    const task = run()
     mcpsInFlight = task
     return task
   }
@@ -232,8 +232,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (pluginsInFlight !== null) return pluginsInFlight
     const gen = ++pluginsGeneration
     store.patch({ pluginsLoading: true, pluginsError: null })
-    let task!: Promise<void>
-    task = (async (): Promise<void> => {
+    const run = async (): Promise<void> => {
       try {
         const res = await bridge.connection.enterprisePlugins?.()
         if (res === undefined) return
@@ -246,7 +245,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       } finally {
         if (pluginsInFlight === task) pluginsInFlight = null
       }
-    })()
+    }
+    const task = run()
     pluginsInFlight = task
     return task
   }
@@ -291,8 +291,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (accountInFlight !== null) return accountInFlight
     const gen = ++accountGeneration
     store.patch({ accountLoading: true, accountError: null })
-    let task!: Promise<void>
-    task = (async (): Promise<void> => {
+    const run = async (): Promise<void> => {
       try {
         const res = await bridge.connection.enterpriseAccount?.()
         if (res === undefined) return
@@ -305,7 +304,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       } finally {
         if (accountInFlight === task) accountInFlight = null
       }
-    })()
+    }
+    const task = run()
     accountInFlight = task
     return task
   }
@@ -314,8 +314,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (typeof bridge.connection.enterpriseSkillSubmissions !== 'function') return
     if (submissionsInFlight !== null) return submissionsInFlight
     const gen = ++submissionsGeneration
-    let task!: Promise<void>
-    task = (async (): Promise<void> => {
+    const run = async (): Promise<void> => {
       try {
         const res = await bridge.connection.enterpriseSkillSubmissions?.()
         if (res === undefined) return
@@ -328,7 +327,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       } finally {
         if (submissionsInFlight === task) submissionsInFlight = null
       }
-    })()
+    }
+    const task = run()
     submissionsInFlight = task
     return task
   }

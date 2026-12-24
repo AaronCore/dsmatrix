@@ -17,8 +17,11 @@ import {
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
+  type KnowledgeFolderPermissionItem,
   type KnowledgeSnapshot,
+  type KnowledgeSpaceMemberItem,
   type KnowledgeSpaceState,
+  type KnowledgeStagedSubmissionFile,
   type KnowledgeSubmissionView,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
@@ -379,6 +382,50 @@ export function createKnowledgeRemoteService(
     async reviewSubmission(submissionId: string, decision: string, reviewNote?: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
       if (decision !== 'approve' && decision !== 'reject') throw new Error('invalid decision')
       return sync.reviewSubmission(submissionId, decision, reviewNote, signal)
+    },
+
+    async previewSubmission(submissionId: string, signal?: AbortSignal): Promise<KnowledgeDocumentPreview> {
+      return sync.previewSubmission(submissionId, signal)
+    },
+
+    async downloadSubmission(submissionId: string, signal?: AbortSignal): Promise<KnowledgeDocumentDownload> {
+      return sync.downloadSubmission(submissionId, signal)
+    },
+
+    async stageSubmissionForOpen(submissionId: string, signal?: AbortSignal): Promise<KnowledgeStagedSubmissionFile> {
+      return sync.stageSubmissionForOpen(submissionId, signal)
+    },
+
+    async withdrawSubmission(submissionId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+      return sync.withdrawSubmission(submissionId, signal)
+    },
+
+    async createFolder(spaceId: string, path: string, signal?: AbortSignal): Promise<{ path: string; created: boolean }> {
+      return sync.createFolder(spaceId, path, signal)
+    },
+
+    async renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number }> {
+      return sync.renameFolder(spaceId, fromPrefix, toPrefix, signal)
+    },
+
+    async deleteFolder(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<{ path: string; deletedDocuments: number; deletedFolders: number }> {
+      return sync.deleteFolder(spaceId, path, recursive ?? false, signal)
+    },
+
+    async moveDocument(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+      return sync.moveDocument(spaceId, docId, nextRelPath, signal)
+    },
+
+    async listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<KnowledgeSpaceMemberItem[]> {
+      return sync.listSpaceMembers(spaceId, signal)
+    },
+
+    async listFolderPermissions(spaceId: string, signal?: AbortSignal): Promise<KnowledgeFolderPermissionItem[]> {
+      return sync.listFolderPermissions(spaceId, signal)
+    },
+
+    async setFolderSharers(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<{ ok: boolean }> {
+      return sync.setFolderSharers(spaceId, pathPrefix, userIds, signal)
     },
 
     dispose(): void {

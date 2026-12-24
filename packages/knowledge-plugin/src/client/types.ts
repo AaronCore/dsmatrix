@@ -4,7 +4,10 @@ import type {
   KnowledgeDocumentItem,
   KnowledgeDocumentPreview,
   KnowledgeEntryItem,
+  KnowledgeFolderPermissionItem,
   KnowledgeSnapshot,
+  KnowledgeSpaceMemberItem,
+  KnowledgeStagedSubmissionFile,
   KnowledgeSubmissionView,
 } from '../shared/types.ts'
 
@@ -40,6 +43,17 @@ export interface KnowledgeRemoteClient {
   deleteDocument(spaceId: string, docId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
   listSubmissions(spaceId?: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSubmissionView[]>>
   reviewSubmission(submissionId: string, decision: string, reviewNote?: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
+  previewSubmission(submissionId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentPreview>>
+  downloadSubmission(submissionId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentDownload>>
+  stageSubmissionForOpen(submissionId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeStagedSubmissionFile>>
+  withdrawSubmission(submissionId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
+  createFolder(spaceId: string, path: string, signal?: AbortSignal): Promise<RemoteOutcome<{ path: string; created: boolean }>>
+  renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<RemoteOutcome<{ fromPrefix: string; toPrefix: string; movedDocuments: number }>>
+  deleteFolder(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<RemoteOutcome<{ path: string; deletedDocuments: number; deletedFolders: number }>>
+  moveDocument(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
+  listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSpaceMemberItem[]>>
+  listFolderPermissions(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeFolderPermissionItem[]>>
+  setFolderSharers(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
 }
 
 export interface DesktopFilesClient {

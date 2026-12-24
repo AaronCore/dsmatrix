@@ -314,13 +314,19 @@ try {
     assert.deepEqual(archBlocked.body.profiles, [{ id: profile.id, name: 'KB Profile' }])
     assert.equal((await adminCall('POST', '/admin/api/bindings', { profileId: profile.id, targetType: 'user', targetId: alice.id })).status, 200)
 
-    // Folder-scoped read access filters manifests and blobs on complete path boundaries.
+    // Console refuses folder-level permission edits (managed in desktop client); legacy folder-scoped read rows still enforce boundaries.
     await adminCall('POST', `/admin/api/kb/spaces/${folderSpace.id}/documents`, Buffer.from('hr'), { 'X-KB-Rel-Path': encodeURIComponent('hr/policy.md') })
     await adminCall('POST', `/admin/api/kb/spaces/${folderSpace.id}/documents`, Buffer.from('ops'), { 'X-KB-Rel-Path': encodeURIComponent('hr-ops/notes.md') })
     await adminCall('POST', `/admin/api/kb/spaces/${folderSpace.id}/documents`, Buffer.from('root'), { 'X-KB-Rel-Path': encodeURIComponent('root.md') })
-    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${folderSpace.id}/permissions`, {
+    const consoleFolderPermBlocked = await adminCall('PUT', `/admin/api/kb/spaces/${folderSpace.id}/permissions`, {
       pathPrefix: 'hr', permissions: [{ targetType: 'user', targetId: folderReader.id, permission: 'read', pathPrefix: 'hr' }],
-    })).status, 200)
+    })
+    assert.equal(consoleFolderPermBlocked.status, 400)
+    assert.equal(consoleFolderPermBlocked.body.error, 'kb_folder_perms_client_managed')
+    await db.run(
+      'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      ['kbp_legacy_hr', tenantId, folderSpace.id, 'user', folderReader.id, 'hr', 'hr', 'read', Date.now()],
+    )
     const folderDevice = await enrollDevice(base, 'folder-reader@kb.test', 9)
     const folderDesired = await (await folderDevice.signedFetch('GET', API.desiredState)).json()
     const folderToken = folderDesired.payload.credentials.DSMATRIX_KB_TOKEN
@@ -754,11 +760,11 @@ try {
     const badRollback = await adminCall('POST', `/admin/api/kb/documents/${firstBig.body.id}/rollback`, { version: 2 })
     assert.equal(badRollback.status, 413)
     assert.equal(badRollback.body.error, 'kb_space_quota_exceeded')
-    // Attach single-file permission to filler doc and verify retention cleans it up on expiry.
-    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${quotaSpace.id}/permissions`, {
-      pathPrefix: 'report/filler.bin',
-      permissions: [{ targetType: 'user', targetId: bob.id, permission: 'read', pathPrefix: 'report/filler.bin' }],
-    })).status, 200)
+    // Attach legacy single-file permission to filler doc and verify retention cleans it up on expiry.
+    await db.run(
+      'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      ['kbp_legacy_filler', tenantId, quotaSpace.id, 'user', bob.id, 'report/filler.bin', 'report/filler.bin', 'read', Date.now()],
+    )
     // Backdate updated_at past retentionDays and verify automatic expiry in retention.
     await db.run('UPDATE kb_documents SET updated_at = $1 WHERE tenant_id = $2 AND space_id = $3', [Date.now() - 3 * 86_400_000, tenantId, quotaSpace.id])
     const retentionOut = await ks.runRetention(Date.now(), { blobGraceMs: 0, tmpMaxAgeMs: 0 })
@@ -777,10 +783,10 @@ try {
       'X-KB-Rel-Path': encodeURIComponent('reports/private-two.md'),
     })
     const singleReader = (await adminCall('POST', '/admin/api/users', { name: 'Single', email: 'single@kb.test', role: 'member' })).body
-    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${singleFileSpace.id}/permissions`, {
-      pathPrefix: 'reports/public-one.md',
-      permissions: [{ targetType: 'user', targetId: singleReader.id, permission: 'read', pathPrefix: 'reports/public-one.md' }],
-    })).status, 200)
+    await db.run(
+      'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      ['kbp_legacy_single', tenantId, singleFileSpace.id, 'user', singleReader.id, 'reports/public-one.md', 'reports/public-one.md', 'read', Date.now()],
+    )
     const effSingle = await adminCall('GET', `/admin/api/kb/spaces/${singleFileSpace.id}/effective-access?userId=${encodeURIComponent(singleReader.id)}`)
     assert.equal(effSingle.status, 200)
     assert.equal(effSingle.body.sources.some(s => s.kind === 'file' && s.pathPrefix === 'reports/public-one.md'), true)
@@ -806,10 +812,10 @@ try {
     assert.equal(singleMan3Res.status, 403, 'recreated file must not inherit deleted single-file grant')
     // Directory-scoped maintainer can list submissions (LOWER(rel_path) SQL fix).
     const dirMaint = (await adminCall('POST', '/admin/api/users', { name: 'DirMaint', email: 'dirmaint@kb.test', role: 'member' })).body
-    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${singleFileSpace.id}/permissions`, {
-      pathPrefix: 'inbox',
-      permissions: [{ targetType: 'user', targetId: dirMaint.id, permission: 'maintain', pathPrefix: 'inbox' }],
-    })).status, 200)
+    await db.run(
+      'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      ['kbp_legacy_inbox', tenantId, singleFileSpace.id, 'user', dirMaint.id, 'inbox', 'inbox', 'maintain', Date.now()],
+    )
     const dirMaintDev = await enrollDevice(base, 'dirmaint@kb.test', 9)
     const dirMaintToken = (await (await dirMaintDev.signedFetch('GET', API.desiredState)).json()).payload.credentials.DSMATRIX_KB_TOKEN
     const dirSubs = await fetch(base + `${API.knowledgeSpaces}/${singleFileSpace.id}/submissions`, { headers: { authorization: 'Bearer ' + dirMaintToken } })
@@ -882,10 +888,10 @@ try {
         { targetType: 'department', targetId: deptB.id, permission: 'read', pathPrefix: '' },
       ],
     })).status, 200)
-    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
-      pathPrefix: 'secret',
-      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'read', pathPrefix: 'secret' }],
-    })).status, 200)
+    await db.run(
+      'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      ['kbp_legacy_secret', tenantId, selfSpace.body.id, 'user', peerB.id, 'secret', 'secret', 'read', Date.now()],
+    )
     assert.equal((await adminCall('PATCH', '/admin/api/organization', { kbSpaceManagerCrossDept: false })).status, 200)
     // Manager saves same-dept grant without pathPrefix -> preserves manage, tenant, deptB, and secret subfolder rules.
     assert.equal((await mgrCall('PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
@@ -1171,7 +1177,7 @@ try {
     assert.equal(await gcStore.canReadBlob(peerBPerson, sysDoc.sha256), false, 'unauthorized member cannot read blob')
     assert.equal(await gcStore.canReadBlob(sysPerson, '0'.repeat(64)), false, 'unknown sha256 returns false')
 
-    // Prefix-scoped access: manifestHash from resolveUserSpaces must match buildManifest, and canReadBlob must enforce prefix.
+    // Prefix-scoped access (legacy read row): manifestHash from resolveUserSpaces must match buildManifest, and canReadBlob must enforce prefix.
     const pubDocRes = await fetch(base + `/admin/api/kb/spaces/${selfSpace.body.id}/documents`, {
       method: 'POST',
       headers: {
@@ -1184,10 +1190,10 @@ try {
     })
     assert.equal(pubDocRes.status, 201)
     const pubDoc = await pubDocRes.json()
-    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
-      pathPrefix: 'public',
-      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'read', pathPrefix: 'public' }],
-    })).status, 200)
+    await db.run(
+      'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      ['kbp_legacy_pub', tenantId, selfSpace.body.id, 'user', peerB.id, 'public', 'public', 'read', Date.now()],
+    )
     assert.equal(await gcStore.canReadBlob(peerBPerson, pubDoc.sha256), true, 'prefix-scoped member can read allowed prefix blob')
     assert.equal(await gcStore.canReadBlob(peerBPerson, sysDoc.sha256), false, 'prefix-scoped member cannot read disallowed prefix blob')
     const scopedSpaces = await gcStore.resolveUserSpaces(peerBPerson, undefined, { includeDocuments: true })
@@ -1198,6 +1204,236 @@ try {
 
     // secadmin disables three-admin mode cleanly.
     assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 200)
+
+    // ---- Dual space model (department vs project), client folder governance, sharers, submission preview & withdraw ----
+    const projRes = await adminCall('POST', '/admin/api/kb/spaces', {
+      name: 'Alpha Project',
+      slug: 'alpha-project',
+      spaceType: 'project',
+      syncPolicy: 'auto',
+      allowContributions: true,
+    })
+    assert.equal(projRes.status, 201)
+    const projSpace = projRes.body
+    assert.equal(projSpace.spaceType, 'project')
+    assert.equal(spaceA.spaceType, 'department')
+
+    // Project space rejects tenant & department permissions and cannot be linked to profiles
+    const projTenantErr = await adminCall('PUT', `/admin/api/kb/spaces/${projSpace.id}/permissions`, {
+      permissions: [{ targetType: 'tenant', targetId: '', permission: 'read' }],
+    })
+    assert.equal(projTenantErr.status, 400)
+    assert.equal(projTenantErr.body.error, 'kb_project_space_user_only')
+    const projDeptErr = await adminCall('PUT', `/admin/api/kb/spaces/${projSpace.id}/permissions`, {
+      permissions: [{ targetType: 'department', targetId: rootDept.id, permission: 'read' }],
+    })
+    assert.equal(projDeptErr.status, 400)
+    assert.equal(projDeptErr.body.error, 'kb_project_space_user_only')
+    const projProfileErr = await adminCall('POST', '/admin/api/profiles', {
+      name: 'Forbidden Project Profile',
+      spec: { knowledgeLibrary: [projSpace.id] },
+    })
+    assert.equal(projProfileErr.status, 400)
+    assert.equal(projProfileErr.body.error, 'kb_project_space_profile_forbidden')
+
+    // Assign project space manager + member; keep outsider outside project space
+    const projMgr = (await adminCall('POST', '/admin/api/users', { name: 'ProjMgr', email: 'proj-mgr@kb.test', role: 'member' })).body
+    const projMember = (await adminCall('POST', '/admin/api/users', { name: 'ProjMember', email: 'proj-member@kb.test', role: 'member' })).body
+    const projOutsider = (await adminCall('POST', '/admin/api/users', { name: 'ProjOutsider', email: 'proj-outsider@kb.test', role: 'member' })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${projSpace.id}/permissions`, {
+      permissions: [
+        { targetType: 'user', targetId: projMgr.id, permission: 'manage' },
+        { targetType: 'user', targetId: projMember.id, permission: 'read' },
+      ],
+    })).status, 200)
+
+    // Protocol v11 strips spaceType + isManager; protocol v12 receives both
+    const devProjMgr11 = await enrollDevice(base, 'proj-mgr@kb.test', 11)
+    const dsMgr11Res = await devProjMgr11.signedFetch('GET', API.desiredState)
+    assert.equal(dsMgr11Res.status, 200)
+    const dsMgr11 = await dsMgr11Res.json()
+    const mgrSpace11 = dsMgr11.payload.knowledge.spaces.find(s => s.id === projSpace.id)
+    assert.equal('spaceType' in mgrSpace11, false, 'protocol < 12 must strip spaceType')
+    assert.equal('isManager' in mgrSpace11, false, 'protocol < 12 must strip isManager')
+
+    const devProjMgr12 = await enrollDevice(base, 'proj-mgr@kb.test', 12)
+    const dsMgr12Res = await devProjMgr12.signedFetch('GET', API.desiredState)
+    assert.equal(dsMgr12Res.status, 200)
+    const dsMgr12 = await dsMgr12Res.json()
+    const mgrSpace12 = dsMgr12.payload.knowledge.spaces.find(s => s.id === projSpace.id)
+    assert.equal(mgrSpace12.spaceType, 'project')
+    assert.equal(mgrSpace12.isManager, true)
+
+    const projMgrToken = dsMgr12.payload.credentials.DSMATRIX_KB_TOKEN
+    const devProjMember = await enrollDevice(base, 'proj-member@kb.test', 12)
+    const projMemberToken = (await (await devProjMember.signedFetch('GET', API.desiredState)).json()).payload.credentials.DSMATRIX_KB_TOKEN
+    // Give outsider read access to an unrelated space so they hold a valid kb token while remaining outside projSpace
+    const outsiderSpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: 'Outsider Space', slug: 'outsider-space', syncPolicy: 'auto' })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${outsiderSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: projOutsider.id, permission: 'read' }],
+    })).status, 200)
+    const devProjOutsider = await enrollDevice(base, 'proj-outsider@kb.test', 12)
+    const projOutsiderToken = (await (await devProjOutsider.signedFetch('GET', API.desiredState)).json()).payload.credentials.DSMATRIX_KB_TOKEN
+    assert.ok(projOutsiderToken && projOutsiderToken.startsWith('kb-dsmatrix-'))
+
+    // Client folder CRUD (explicit empty folder + rename + non-empty 409 + recursive delete)
+    const mkFolderRes = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'design/specs' }),
+    })
+    assert.equal(mkFolderRes.status, 201)
+    const projMan1 = await (await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/manifest`, {
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).json()
+    assert.ok(Array.isArray(projMan1.folders) && projMan1.folders.includes('design/specs'), 'manifest must include explicit empty folders')
+
+    const rnFolderRes = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders/rename`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ fromPrefix: 'design/specs', toPrefix: 'design/v2' }),
+    })
+    assert.equal(rnFolderRes.status, 200)
+    const projMan2 = await (await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/manifest`, {
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).json()
+    assert.ok(projMan2.folders.includes('design/v2') && !projMan2.folders.includes('design/specs'))
+
+    // Space members & folder sharers (rejects non-member with 403)
+    const membersRes = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/members`, {
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })
+    assert.equal(membersRes.status, 200)
+    const membersBody = await membersRes.json()
+    assert.deepEqual(membersBody.members.map(m => m.id).sort(), [projMgr.id, projMember.id].sort())
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/members`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).status, 403, 'non-manager cannot list space members')
+
+    const badSharerRes = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folder-permissions`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ pathPrefix: 'design/v2', userIds: [projOutsider.id] }),
+    })
+    assert.equal(badSharerRes.status, 403)
+    assert.equal((await badSharerRes.json()).error, 'kb_target_not_space_member')
+
+    const setSharerRes = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folder-permissions`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ pathPrefix: 'design/v2', userIds: [projMember.id] }),
+    })
+    assert.equal(setSharerRes.status, 200)
+
+    // Sharer can upload directly to assigned folder, blocked on unassigned folder
+    const sharerUpOk = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/documents`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + projMemberToken,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('design/v2/spec.md'),
+      },
+      body: Buffer.from('# Spec v2'),
+    })
+    assert.equal(sharerUpOk.status, 201)
+    const sharerUpDenied = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/documents`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + projMemberToken,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('other/nope.md'),
+      },
+      body: Buffer.from('# Nope'),
+    })
+    assert.equal(sharerUpDenied.status, 403)
+
+    // Client submission preview, download, outsider 403, and author withdraw
+    const projSubRes = await fetch(base + API.knowledgeSubmissions, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + projMemberToken,
+        'content-type': 'application/octet-stream',
+        'x-kb-space-id': projSpace.id,
+        'x-kb-rel-path': encodeURIComponent('other/draft.md'),
+        'x-kb-title': encodeURIComponent('Draft Doc'),
+      },
+      body: Buffer.from('# Draft Content'),
+    })
+    assert.equal(projSubRes.status, 201)
+    const projSub = await projSubRes.json()
+
+    const mgrPreview = await fetch(base + `${API.knowledgeSubmissions}/${projSub.id}/preview`, {
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })
+    assert.equal(mgrPreview.status, 200)
+    assert.equal(await mgrPreview.text(), '# Draft Content')
+    const authorPreview = await fetch(base + `${API.knowledgeSubmissions}/${projSub.id}/preview`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(authorPreview.status, 200)
+    assert.equal((await fetch(base + `${API.knowledgeSubmissions}/${projSub.id}/preview`, {
+      headers: { authorization: 'Bearer ' + projOutsiderToken },
+    })).status, 403)
+    const mgrDownload = await fetch(base + `${API.knowledgeSubmissions}/${projSub.id}/download`, {
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })
+    assert.equal(mgrDownload.status, 200)
+    assert.equal(await mgrDownload.text(), '# Draft Content')
+    assert.equal((await fetch(base + `${API.knowledgeSubmissions}/${projSub.id}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).status, 403, 'only author may withdraw submission')
+    assert.equal((await fetch(base + `${API.knowledgeSubmissions}/${projSub.id}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).status, 200)
+
+    // Non-empty folder delete returns 409; recursive=1 deletes documents and folder
+    const delNonEmpty = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders?path=${encodeURIComponent('design/v2')}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })
+    assert.equal(delNonEmpty.status, 409)
+    // Ancestor file collision guard on empty-folder rename and client folder-permissions
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'empty-src' }),
+    })).status, 201)
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders/rename`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ fromPrefix: 'empty-src', toPrefix: 'design/v2/spec.md/nested' }),
+    })).status, 409, 'renaming empty folder beneath existing file path must fail with 409')
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folder-permissions`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ pathPrefix: 'design/v2/spec.md/nested', userIds: [projMember.id] }),
+    })).status, 409, 'setting folder sharers beneath existing file path must fail with 409')
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders?path=${encodeURIComponent('empty-src')}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).status, 200)
+    const delRecursive = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folders?path=${encodeURIComponent('design/v2')}&recursive=1`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })
+    assert.equal(delRecursive.status, 200)
+
+    // Removing space member from console cascades removal of their folder sharer rows while preserving remaining members
+    const setSharerAgain = await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folder-permissions`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ pathPrefix: 'shared', userIds: [projMember.id] }),
+    })
+    assert.equal(setSharerAgain.status, 200)
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${projSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: projMgr.id, permission: 'manage' }],
+    })).status, 200)
+    const folderPermsAfterKick = await (await fetch(base + `${API.knowledgeSpaces}/${projSpace.id}/folder-permissions`, {
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).json()
+    assert.equal(folderPermsAfterKick.permissions.some(p => p.targetId === projMember.id), false, 'removing space member must cascade-revoke folder sharer rows')
 
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {

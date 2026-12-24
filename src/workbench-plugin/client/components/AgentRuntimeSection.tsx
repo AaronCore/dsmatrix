@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   describeAgentRuntime,
   formatAgentRuntimeError,
@@ -45,6 +45,14 @@ export function AgentRuntimeSection({
     isError: boolean
     clearMode?: 'on-progress-done' | 'auto-dismiss'
   } | null>(null)
+
+  const handleCancelRestart = useCallback(() => {
+    setRestartConfirmOpen(false)
+  }, [])
+  const handleConfirmRestart = useCallback(() => {
+    setRestartConfirmOpen(false)
+    void bridge.connection.restart()
+  }, [bridge])
 
   const model = agentRuntime !== undefined ? describeAgentRuntime(agentRuntime, chinese) : null
   const shouldPoll = model !== null && (model.progressActive || agentRuntime?.integrity === 'checking' || busy)
@@ -644,11 +652,8 @@ export function AgentRuntimeSection({
         detail={t('modal.runtimeRestart.detail')}
         confirmLabel={t('modal.runtimeRestart.now')}
         cancelLabel={t('modal.runtimeRestart.later')}
-        onCancel={() => { setRestartConfirmOpen(false) }}
-        onConfirm={() => {
-          setRestartConfirmOpen(false)
-          void bridge.connection.restart()
-        }}
+        onCancel={handleCancelRestart}
+        onConfirm={handleConfirmRestart}
       />
     </>
   )

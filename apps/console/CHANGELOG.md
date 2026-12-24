@@ -4,9 +4,41 @@
 
 ## [Unreleased]
 
+### 新功能
+
+#### 身份与安全
+
+- **服务端网关硬 DLP（模型网关与远程 MCP 代理）**：在内置直连网关 `/llm/v1/*`（`chat/completions`、`responses`、`completions`、`embeddings`）与远程 MCP 代理 `/mcp/:id` 入站链路实现实时敏感信息检测、加盐 HMAC 脱敏占位符（`[REDACTED:<ruleId>:<hmac8>]`）与请求阻断；支持 13 条高置信内置凭据规则、1 条低置信启发式规则（仅审计）、公开示例排除与企业自定义正则规则（保存前执行 ReDoS 与误报冒烟校验）；阻断模式下对历史对话中的既有敏感内容自动就地脱敏放行，对并行工具返回块与 MCP 批量请求（Batch）执行整批阻断，审计模式支持 60 秒聚合去重；新增租户独立加密存储的脱敏指纹 HMAC 密钥及在线轮换接口，并支持通过 `DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS=1` 应急降级为仅审计模式。
+- **管理控制台「安全护栏」专页（`#/security`）**：新增独立安全治理页面与三员分立权限约束（仅安全保密管理员 `secadmin` 与传统 `admin` 可修改策略与轮换 HMAC 密钥，系统管理员 `sysadmin` 与安全审计员 `auditor` 只读查看，审计员可查看统计）；提供近 7 天网关防泄漏脱敏聚合命中统计、一键添加忽略模式、网关硬 DLP 配置与部门/成员分级覆盖、实时样本模拟测试器（不写审计）、租户默认端侧护栏基线（含 MITRE ATT&CK 命令分类、可选 `wsl`/`osascript` 强化、`web_fetch` 出站域名/明文 HTTP 策略、非托管 MCP 开关与运行时锁定）及成员最终生效策略排查器。
+
+#### 知识库
+
+- **部门空间与项目空间双模型隔离**：新建知识空间支持选择不可变更的「部门空间」或「项目空间」类型；项目空间严格仅支持显式成员池授权（拒绝全员与部门动态规则，返回 `400 kb_project_space_user_only`）且禁止被场景包引用（返回 `400 kb_project_space_profile_forbidden`，场景包知识库选择器自动过滤项目空间）。
+- **文件夹管理与分享人授权下放客户端**：新增显式目录表 `kb_folders` 及客户端文件夹创建、重命名、删除（含非空保护与递归删除）、空间成员查询与文件夹分享人配置接口；指定文件夹分享人时强校验目标用户属于当前空间有效成员池（非空间成员返回 `403 kb_target_not_space_member`）。管理控制台移除目录与文档级权限编辑入口（非空 `pathPrefix` 写请求返回 `400 kb_folder_perms_client_managed`），在空间权限页提供「文件夹分享人授权（只读）」表格供查账核对；后台移出空间成员时自动级联吊销其残留的文件夹分享人记录。
+- **投稿预览、下载与本人撤回接口**：新增客户端知识库投稿预览（`GET /v1/knowledge/submissions/:id/preview`）、下载（`GET /v1/knowledge/submissions/:id/download`）与本人撤回（`DELETE /v1/knowledge/submissions/:id`）接口，控制台投稿审核弹窗同步新增「预览内容」与「下载原文件」操作；新增员工本人撤回待审核 Skill 投稿接口（`DELETE /v1/skills/submissions/:id`）。
+
+#### 场景包与分发
+
+- **场景包能力域治理与安全档位集成**：场景包「工具权限」页升级为 7 大能力域整组禁用（`tools.denyCapabilities`）、5 组快捷模板（禁用命令行与代码执行时显式提示对离线 Python 办公技能的影响）、租户安全档位引用（`securityProfile`：`relaxed`/`standard`/`strict`，多场景包叠加取最严档位与工具禁用并集）以及动态 MCP 工具名（`mcp__<server>__<tool>`，支持最长 128 字符）校验。
+
 ### 改进
 
 - **统一服务端页面鲸鱼 3×3 点阵品牌图标层次**：将服务端直出的登录与提示页面默认品牌图标由统一实心点阵调整为斜对角三档透明度（`0.38` / `0.72` / `1`），与管理控制台 `logo.svg` 及桌面端应用图标保持一致。
+- **审计日志扩展安全护栏与网关防泄漏分类**：新增 11 项高风险安全审计动作（涵盖 `gateway.dlp.*`、`security.policy.*`、`security.blocked`/`redacted`/`prompted`/`queue_dropped`），在控制台「审计日志」中提供对应筛选分组，并在 `/v1/audit` 入口对端侧上报明细字段执行严格标量白名单校验。
+
+### 错误修复
+
+- **修复插件市场「从来源挑选插件」弹窗列表空白（#52）**：在控制台 `openDialog()` 中引入挂载完成后的 `onMount` 回调并将 `browseDialog()` 首屏查询移至挂载后执行，修复因在弹窗挂载进 DOM 前触发 `list.isConnected` 检查导致首屏请求被静默跳过、弹窗长期空白的问题。
+
+### 安全加固
+
+- **数据库迁移 Migration 32、33 与协议 v12 能力协商**：新增增量数据库迁移 **Migration 32**（创建 `tenant_security_policies` 策略表并追加 `audit_events_action_at` 复合索引）与 **Migration 33**（为 `kb_spaces` 新增 `space_type` 列并创建 `kb_folders` 显式目录表，兼容 SQLite 与 PostgreSQL）；协议版本升级至 `PROTOCOL_VERSION = 12`，通过 `ComposeCapabilities` 自动向旧版桌面客户端裁剪新增安全字段、非传统工具名及 `spaceType`/`isManager` 字段，避免旧端校验失败。
+
+### 升级兼容性说明
+
+本版本将协议版本由 `PROTOCOL_VERSION = 10` 升级至 `12`，新增增量数据库迁移 **Migration 32**（`tenant_security_policies` 表与 `audit_events_action_at` 索引）与 **Migration 33**（`kb_spaces.space_type` 列默认填充 `'department'`，并新建 `kb_folders` 表，兼容 SQLite 与 PostgreSQL，启动时自动执行，不改动既有数据卷）。存量 `v2.0.10` 及更早桌面客户端可继续正常连接（服务端自动按协议能力裁剪 `security`、`mcpPolicy`、非传统工具名及 `spaceType`/`isManager`）；服务端网关硬 DLP 对所有经由内置直连网关的存量与新版客户端立即生效，端侧统一安全护栏、PTC/权限锁定、非托管 MCP 禁止、客户端文件夹治理与分享人授权以及投稿预览与撤回能力需同步升级桌面客户端至配套版本（建议先升级管理服务端，再升级桌面客户端）。新增可选环境变量 `DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS`（默认关闭，设为 `1` 时将网关 DLP 临时降级为仅审计模式并记录高风险审计事件）。
+
+感谢 @mmmrt 反馈并定位插件市场挑选弹窗 DOM 挂载时序问题（#52）。
 
 ## [2.0.10] - 2026-12-23
 
@@ -81,6 +113,12 @@
 #### 身份与安全
 
 - **可选三员分立治理模式**：新增组织级开关 `three_admin_mode`（默认关闭，沿用既有单管理员模式），支持将管理员职责拆分为系统管理员（`sysadmin`）、安全保密管理员（`secadmin`）与安全审计员（`auditor`）；开启前校验无残留活跃 `admin` 且三类角色各至少 1 名活跃成员；通讯录同步防误删校验适配三类角色；应急命令扩展为 `recover-admin <成员ID> [admin|sysadmin|secadmin]`（三员分立模式下默认恢复 `sysadmin`）。
+
+#### 知识库
+
+- **部门空间与项目空间双模型隔离**：新建知识空间支持选择不可变更的「部门空间」或「项目空间」类型；项目空间严格仅支持显式成员池授权（拒绝全员与部门动态规则，返回 `400 kb_project_space_user_only`）且禁止被场景包引用（返回 `400 kb_project_space_profile_forbidden`，场景包知识库选择器自动过滤项目空间）。
+- **文件夹管理与分享人授权下放客户端**：新增显式目录表 `kb_folders` 及客户端文件夹创建、重命名、删除（含非空保护与递归删除）、空间成员查询与文件夹分享人配置接口；指定文件夹分享人时强校验目标用户属于当前空间有效成员池（非空间成员返回 `403 kb_target_not_space_member`）。管理控制台移除目录与文档级权限编辑入口（非空 `pathPrefix` 写请求返回 `400 kb_folder_perms_client_managed`），在空间权限页提供「文件夹分享人授权（只读）」表格供查账核对；后台移出空间成员时自动级联吊销其残留的文件夹分享人记录。
+- **投稿预览、下载与本人撤回接口**：新增客户端知识库投稿预览（`GET /v1/knowledge/submissions/:id/preview`）、下载（`GET /v1/knowledge/submissions/:id/download`）与本人撤回（`DELETE /v1/knowledge/submissions/:id`）接口，控制台投稿审核弹窗同步新增「预览内容」与「下载原文件」操作；新增员工本人撤回待审核 Skill 投稿接口（`DELETE /v1/skills/submissions/:id`）。
 
 #### 场景包与分发
 

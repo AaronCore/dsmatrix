@@ -10,7 +10,7 @@
 1. [总原则](#1-总原则)
 2. [技术约束：插件能用什么、不能用什么](#2-技术约束)
 3. [设计令牌](#3-设计令牌)
-   - 3.1 颜色 · 3.2 字体 · 3.3 圆角 · 3.4 描边与阴影 · 3.5 间距 · 3.6 动效 · 3.7 焦点环 · 3.8 滚动条
+   - 3.1 颜色 · 3.2 字体 · 3.3 圆角 · 3.4 描边与阴影 · 3.5 对齐与间距 · 3.6 动效 · 3.7 焦点环 · 3.8 滚动条
 4. [基础组件规范（ui-primitives）](#4-基础组件规范)
 5. [按扩展点的布局模板](#5-按扩展点的布局模板)
 6. [交互与反馈](#6-交互与反馈)
@@ -39,7 +39,8 @@
 | 项 | 规定 |
 |---|---|
 | 样式方案 | CSS Modules + `clsx`。**禁止** Tailwind、第三方组件库（AntD/MUI 等）、CSS-in-JS 主题。 |
-| 颜色 | 只用 `--dsw-alias-*`（少数场景 `--dsw-specific-*`）。禁止 hex/rgb/`white`/`black`/`--dsw-static-*`。透明度变化用 `color-mix(in srgb, var(--dsw-alias-xxx) 10%, transparent)`。 |
+| 颜色 | 只用 `--dsw-alias-*`（少数场景 `--dsw-specific-*`）。禁止 hex/rgb/`white`/`black`/`--dsw-static-*`。透明度变化用 `color-mix(in srgb, var(--dsw-alias-xxx) 10%, transparent)`。需按明暗切换主题变量时使用标准 CSS `light-dark()`；JS/Canvas/图表判断明暗仅通过 `useTheme` 或 `ctx.theme.getTheme()` 读取 `active.colorScheme`（`'light'`/`'dark'`），不判断 `preference`，禁止读写 `body[data-ds-dark-theme]` 或 `html[data-ds-theme-source]`。 |
+| 选择器性能 | 最右侧复合选择器必须带键（class、id、属性或标签名）；禁止无键的 `:not()`、`:empty`、`:has()`（如 `.row > :not(.nav)`），禁止在祖先元素写 `:has()`（如 `.row:has(.x) .label`）。视觉状态由组件输出为 `data-*` 或 class。 |
 | 内联样式 | 只允许传递组件局部 CSS 自定义属性（如 `style={{ '--progress': '40%' }}`），不允许写主题分支。 |
 | hover | 所有 `:hover` 必须包在 `@media (hover: hover) { … }` 中；selected / expanded / pressed / focus 样式不放进该条件。 |
 | 圆角 | 只用 `--dsw-radius-*`；全圆（`50%`/`999px`）必须同一规则里加 `corner-shape: round`。 |
@@ -183,10 +184,11 @@
 - **嵌套同心内缩**：内 R = 外 R − 内边距。官方菜单：外 R16 + 4px padding + 项 R12；紧凑菜单：外 R12 + 4px + 项 R8。
 - **贴边填充**：子元素贴着父容器边时，父容器 `overflow: hidden` 负责圆角，子元素 `border-radius: 0`。
 - **独立子卡片**用自己的角色圆角（如 R20 卡片里放 R16 编辑器），不要机械减去父级 padding。
-- 全局默认使用 `superellipse(1.5)` 平滑曲线（宿主已注入，无需处理）；**圆形/胶囊**必须写：
+- 全局默认使用 `superellipse(1.5)` 平滑曲线（宿主已注入，无需处理）；`corner-shape` 不继承，**圆形/胶囊**（包括头像外框及其内部 `<img>`，且宽高相等）必须在同一规则里显式声明：
   ```css
-  .avatar { border-radius: 50%; corner-shape: round; }
-  .pill   { border-radius: 999px; corner-shape: round; }
+  .avatar,
+  .avatar img { border-radius: 50%; corner-shape: round; }
+  .pill       { border-radius: 999px; corner-shape: round; }
   ```
 - hover、pressed、selected、loading、disabled 各状态**不得改变圆角和尺寸**。
 - 禁止 10/14/18/24px 这类不在刻度上的圆角（官方对 40px 图标砖 R10 是登记过的例外）。
@@ -220,7 +222,22 @@ border: 0.5px solid var(--dsw-alias-border-l4);   /* 输入框 / 卡片 */
 - 普通设置卡片**不加阴影**。
 - Toast 使用 `--dsw-shadow-lv3`。
 
-### 3.5 间距
+### 3.5 对齐与间距
+
+**对齐判定**
+
+先区分**点击热区、按钮绘制边界、完整图标盒（含预设内部留白）与可见字形轮廓**；先调整容器、槽位与间距，再考虑光学微调。
+
+| 对齐方式 | 适用场景 | 判定要点 |
+|---|---|---|
+| 左边缘共轴 | 导航标签、列表标题、表单标签、正文列 | 同角色文字起点落在同一条轴线上（跨分组保持一致，即使 hover 填充向外扩 8px） |
+| 水平居中 | 独立主按钮、空态内容栈 | 将“图标 + 文案”或整个内容栈相对所属容器居中，不单把文案居中再外挂图标 |
+| 垂直居中 | 单行图标+文字、同排工具栏控件 | 核对可见中心与字形行框，避免仅靠 CSS 盒高相等掩盖 SVG 留白或 CJK/拉丁基线偏差 |
+| 首行/基线对齐 | 多行文本配前置图标、混排字号 | 图标对齐首行文字中心，不相对整段多行文本垂直居中 |
+| 两端对齐 | 页头标题+操作区、输入区左右控件组 | 左侧贴内容起点、右侧贴容器尾缘，不把控件平均撒满整行 |
+| 重复列对齐 | 列表操作组、时间戳、文件元信息 | 跨行对应槽位的中心或边缘对齐，而非仅最后一个图标对齐 |
+
+**间距与语义分组**
 
 官方不定义间距数值刻度，而是按**语义分组**决定距离：同组内的距离必须明显小于组与组之间的距离；标题要离自己的内容比离上一组更近。实践中官方使用的值集中在：
 
@@ -572,7 +589,9 @@ border: 0.5px solid var(--dsw-alias-border-l4);   /* 输入框 / 卡片 */
 - 点击外部关闭；可聚焦时 Esc 关闭；
 - 不超出视口，保留边距（官方 12px）；
 - 不被祖先 `overflow`、containing block、相邻元素遮挡，必要时 portal 到 body；
-- 只翻转到放得下的一侧，两侧都不行时不来回抖动。
+- 只翻转到放得下的一侧，两侧都不行时不来回抖动；上下均放不下时保留与锚点的横向对齐，优先通过 `position-try` 留出窗口边距；
+- 使用 CSS `anchor()` 计算浮层 inset 时保持线性，不外包 `max()` 或 `clamp()`（Chromium 在布局后叠加滚动补偿，钳制会导致滚动容器内的浮层位置漂移）；
+- 菜单背景模糊绘制在独立图层上，保证嵌套菜单和 fixed 浮层的定位及背景采样不受干扰。
 
 ### 6.4 状态组合
 
@@ -606,7 +625,7 @@ border: 0.5px solid var(--dsw-alias-border-l4);   /* 输入框 / 卡片 */
 - 截断的内容必须能在别处看到完整版（Tooltip `onlyWhenClipped`、详情页、菜单）；错误等关键信息不截断。
 - 页面标题优先完整显示；卡片标题优先自然换行。
 - 图标化的前提：含义清晰或高频使用，且有 Tooltip。
-- 触屏：hover 效果只在 `(hover: hover)` 下生效；点按不能残留 hover 态；纯辅助性的 tooltip（如"复制"）在移动端不显示，补充说明性 tooltip 支持点按显示（`openOnClick`）。
+- 触屏与混合输入：CSS `:hover` 统一放在 `@media (hover: hover)` 中，点按不能残留 hover 态；JS 悬停预览（如 HoverCard）在响应 mouse 进入事件时检测 `(any-hover: hover)` 且忽略 touch 进入事件，保证触屏外接鼠标时预览可用且触摸不误触发；纯辅助性的 tooltip（如"复制"）在移动端不显示，补充说明性 tooltip 支持点按显示（`openOnClick`）。
 - 移动端不要自动弹出键盘；`(pointer: coarse)` 下输入框字号 ≥16px。
 - 不用 UA 判断布局；用 media query。
 
@@ -625,10 +644,11 @@ border: 0.5px solid var(--dsw-alias-border-l4);   /* 输入框 / 卡片 */
 ## 10. 重构检查清单
 
 **样式**
-- [ ] 无字面色值、无 `--dsw-static-*`，只有 `--dsw-alias-*`
+- [ ] 无字面色值、无 `--dsw-static-*`，只有 `--dsw-alias-*`（JS 明暗判断仅读 `active.colorScheme`）
 - [ ] 无主题选择器，无 Tailwind/组件库
+- [ ] 选择器最右侧复合选择器带键，无祖先 `:has()` 与无键 `:not()`/`:empty`/`:has()`
 - [ ] 所有 `:hover` 都在 `@media (hover: hover)` 中
-- [ ] 圆角全部来自 `--dsw-radius-*`，角色正确；全圆配 `corner-shape: round`
+- [ ] 圆角全部来自 `--dsw-radius-*`，角色正确；全圆及头像内 `<img>` 均配 `corner-shape: round`
 - [ ] 中性描边 0.5px；浮层 `border: 0` + elevation，未叠加 border
 - [ ] `font-weight` ≤ 500；字号成对行高；同角色同字号
 - [ ] 无自定义 `::-webkit-scrollbar`；浮起表面重绑 l2 滚动条
@@ -648,7 +668,9 @@ border: 0.5px solid var(--dsw-alias-border-l4);   /* 输入框 / 卡片 */
 - [ ] 弹窗初始焦点用 `data-modal-autofocus`
 - [ ] 焦点环可见、未被裁剪
 
-**验证**
+**验证（按改动范围分级）**
+- 局部文案/图标/颜色/间距：在真实页面上下文中检查目标元素、直接相邻组与受影响状态（明暗主题、窄容器、长文案、hover/focus/disabled/loading/error/expanded）。
+- 页面/表单/卡片布局或共享组件/全局样式：排查全部受影响使用方，覆盖整页或整个弹窗（含滚动与展开区）及 390px 窄屏与 macOS/Windows 窗口栏。
 - [ ] 浅色 + 深色主题都看过（尤其是弱色文字与背景对比）
 - [ ] 窄容器 + 长文案（含中英文混排）看过
 - [ ] 390px 宽度看过
@@ -667,7 +689,9 @@ border: 0.5px solid var(--dsw-alias-border-l4);   /* 输入框 / 卡片 */
 | `border: 1px solid #e5e5e5` | `border: 0.5px solid var(--dsw-alias-border-l2)` |
 | 弹层 `border: 1px solid …; box-shadow: 0 4px 12px …` | `border: 0; box-shadow: var(--dsw-elevation-prominent)` |
 | `border-radius: 6px / 10px / 24px` | 按角色选 `--dsw-radius-sm/md/xl` |
-| `border-radius: 999px`（无 corner-shape） | 加 `corner-shape: round` |
+| `border-radius: 999px`（无 corner-shape） | 加 `corner-shape: round`（头像外框与内部 `<img>` 同加） |
+| `.row:has(.status) .title` / `.list > :not([hidden])` | 组件输出 `data-has-status` 或给子项加带键 class/属性 |
+| 读 `body[data-ds-dark-theme]` 或 `theme.preference` 判断深浅色 | CSS 用 `--dsw-alias-*` / `light-dark()`；JS 读 `active.colorScheme` |
 | `.btn:hover { … }` 裸写 | 包进 `@media (hover: hover)` |
 | `font-weight: 600/700` 做强调 | 500 + 更深墨色或更大字号 |
 | 主按钮用蓝色 | `Button variant="primary"`（单色） |

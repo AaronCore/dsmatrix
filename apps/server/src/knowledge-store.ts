@@ -10,7 +10,7 @@ import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { KB_SLUG, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
+import { KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
 import type { Db, Param } from './db.ts'
@@ -126,6 +126,7 @@ export interface KbSpaceRow {
   slug: string
   name: string
   description: string | null
+  space_type: KbSpaceType
   sync_policy: 'auto' | 'optional'
   allow_contributions: number
   quota_bytes: number | null
@@ -137,6 +138,17 @@ export interface KbSpaceRow {
   updated_at: number
   archived_at: number | null
   archive_key: string
+}
+
+export interface KbFolderRow {
+  id: string
+  tenant_id: string
+  space_id: string
+  path: string
+  path_lower: string
+  created_by: string | null
+  created_at: number
+  updated_at: number
 }
 
 export interface KbPermissionRow {
@@ -236,6 +248,7 @@ export interface KbSpaceAdminView {
   slug: string
   name: string
   description: string | null
+  spaceType: KbSpaceType
   syncPolicy: 'auto' | 'optional'
   allowContributions: boolean
   quotaBytes: number | null
@@ -250,6 +263,26 @@ export interface KbSpaceAdminView {
   createdAt: number
   updatedAt: number
   archivedAt: number | null
+}
+
+export interface KbSpaceMemberView {
+  id: string
+  name: string
+  email?: string
+  departmentId: string | null
+  departmentName?: string
+  spacePermission: KbAccessPermission
+}
+
+export interface KbFolderPermissionView {
+  id: string
+  pathPrefix: string
+  targetType: 'tenant' | 'department' | 'user'
+  targetId: string
+  targetName?: string
+  targetEmail?: string
+  departmentName?: string
+  permission: KbAccessPermission
 }
 
 export interface StagedBlob {
@@ -352,11 +385,33 @@ function parentPrefixes(relPathLower: string): string[] {
   return prefixes
 }
 
-function computeManifestHash(docs: ReadonlyArray<{ id: string; rel_path: string; rel_path_lower: string; current_version: number; sha256: string; size_bytes: number; title: string; tags: string; summary: string | null }>): string {
+function normalizeSpaceType(raw: unknown): KbSpaceType {
+  if (raw === undefined || raw === null || raw === '') return 'department'
+  if (typeof raw === 'string' && (KB_SPACE_TYPES as readonly string[]).includes(raw)) {
+    return raw as KbSpaceType
+  }
+  throw new HttpError(400, 'invalid_kb_space_type', 'spaceType must be department or project')
+}
+
+function rowSpaceType(row: Pick<KbSpaceRow, 'space_type'>): KbSpaceType {
+  return row.space_type === 'project' ? 'project' : 'department'
+}
+
+function computeManifestHash(
+  docs: ReadonlyArray<{ id: string; rel_path: string; rel_path_lower: string; current_version: number; sha256: string; size_bytes: number; title: string; tags: string; summary: string | null }>,
+  folders: ReadonlyArray<string> = [],
+): string {
   const sorted = [...docs].sort((a, b) => (a.rel_path_lower < b.rel_path_lower ? -1 : a.rel_path_lower > b.rel_path_lower ? 1 : 0))
   const hash = createHash('sha256')
   for (const doc of sorted) {
     hash.update(doc.id + '\t' + doc.rel_path + '\t' + String(doc.current_version) + '\t' + doc.sha256 + '\t' + String(Number(doc.size_bytes)) + '\t' + doc.title + '\t' + doc.tags + '\t' + (doc.summary ?? '') + '\n', 'utf8')
+  }
+  if (folders.length > 0) {
+    const sortedFolders = [...new Set(folders.map(f => normalizeFolderPrefix(f)).filter(Boolean))]
+      .sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0))
+    for (const folder of sortedFolders) {
+      hash.update('dir\t' + folder + '\n', 'utf8')
+    }
   }
   return hash.digest('hex')
 }
@@ -766,11 +821,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function recomputeSpaceManifest(tx: Db, spaceId: string, now: number): Promise<{ revision: number; hash: string }> {
-    const docs = await tx.all<{ id: string; rel_path: string; rel_path_lower: string; current_version: number; sha256: string; size_bytes: number; title: string; tags: string; summary: string | null }>(
-      'SELECT id, rel_path, rel_path_lower, current_version, sha256, size_bytes, title, tags, summary FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
-      [tenantId, spaceId],
-    )
-    const hash = computeManifestHash(docs)
+    const [docs, folderRows] = await Promise.all([
+      tx.all<{ id: string; rel_path: string; rel_path_lower: string; current_version: number; sha256: string; size_bytes: number; title: string; tags: string; summary: string | null }>(
+        'SELECT id, rel_path, rel_path_lower, current_version, sha256, size_bytes, title, tags, summary FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+        [tenantId, spaceId],
+      ),
+      tx.all<{ path: string }>(
+        'SELECT path FROM kb_folders WHERE tenant_id = $1 AND space_id = $2',
+        [tenantId, spaceId],
+      ),
+    ])
+    const hash = computeManifestHash(docs, folderRows.map(row => row.path))
     const space = await tx.get<{ manifest_revision: number }>(
       'SELECT manifest_revision FROM kb_spaces WHERE tenant_id = $1 AND id = $2',
       [tenantId, spaceId],
@@ -1232,7 +1293,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     if (person.status !== 'active') return []
     const includeDocuments = options?.includeDocuments !== false
     const includeStats = options?.includeStats !== false
-    const [spaces, perms, subs, chain, _profileRefs] = await Promise.all([
+    const [spaces, perms, subs, chain, _profileRefs, folderRows] = await Promise.all([
       db.all<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL ORDER BY name ASC, id ASC', [tenantId]),
       db.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1', [tenantId]),
       db.all<{ space_id: string }>('SELECT space_id FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [tenantId, person.id]),
@@ -1240,10 +1301,19 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       suppliedProfileIds instanceof Set
         ? Promise.resolve(new Map([...suppliedProfileIds].map(id => [id, ['']])))
         : suppliedProfileIds !== undefined ? Promise.resolve(suppliedProfileIds) : profileKnowledgeForUser(person),
+      includeDocuments
+        ? db.all<{ space_id: string; path: string; path_lower: string }>('SELECT space_id, path, path_lower FROM kb_folders WHERE tenant_id = $1', [tenantId])
+        : Promise.resolve([]),
     ])
     const deptSet = new Set(chain)
     const subSet = new Set(subs.map(s => s.space_id))
     const profileRefs: ReadonlyMap<string, string[]> = _profileRefs as ReadonlyMap<string, string[]>
+    const foldersBySpaceAll = new Map<string, Array<{ path: string; path_lower: string }>>()
+    for (const row of folderRows) {
+      const list = foldersBySpaceAll.get(row.space_id) ?? []
+      list.push(row)
+      foldersBySpaceAll.set(row.space_id, list)
+    }
     const permsBySpace = new Map<string, KbPermissionRow[]>()
     for (const perm of perms) {
       const hit = (perm.target_type === 'tenant' && perm.target_id === tenantId)
@@ -1254,23 +1324,26 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       list.push(perm)
       permsBySpace.set(perm.space_id, list)
     }
-    const accessBySpace = new Map<string, { readPrefixes: string[]; maintainPrefixes: string[]; fromProfile: boolean }>()
+    const accessBySpace = new Map<string, { readPrefixes: string[]; maintainPrefixes: string[]; fromProfile: boolean; isManager: boolean }>()
     for (const space of spaces) {
       const read: string[] = []
       const maintain: string[] = []
+      let isManager = false
       const spacePerms = permsBySpace.get(space.id) ?? []
       for (const perm of spacePerms) {
         const prefix = normalizeFolderPrefix(perm.path_prefix ?? '')
+        if (perm.permission === 'manage') isManager = true
         if (perm.permission === 'maintain' || perm.permission === 'manage') maintain.push(prefix)
         read.push(prefix)
       }
-      const profilePrefixes = profileRefs.get(space.id) ?? []
+      // Project spaces never inherit profile bindings; membership stays strictly explicit.
+      const profilePrefixes = rowSpaceType(space) === 'project' ? [] : (profileRefs.get(space.id) ?? [])
       for (const prefix of profilePrefixes) read.push(normalizeFolderPrefix(prefix))
       for (const prefix of maintain) read.push(prefix)
       const readPrefixes = reducePrefixes(read)
       const maintainPrefixes = reducePrefixes(maintain)
       if (readPrefixes.length === 0) continue
-      accessBySpace.set(space.id, { readPrefixes, maintainPrefixes, fromProfile: profilePrefixes.length > 0 })
+      accessBySpace.set(space.id, { readPrefixes, maintainPrefixes, fromProfile: profilePrefixes.length > 0, isManager })
     }
     const accessibleSpaceIds = [...accessBySpace.keys()]
     const fullSpaceIds: string[] = []
@@ -1348,9 +1421,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const space of spaces) {
       const access = accessBySpace.get(space.id)
       if (access === undefined) continue
-      const { readPrefixes, maintainPrefixes, fromProfile } = access
+      const { readPrefixes, maintainPrefixes, fromProfile, isManager } = access
       const effectiveSyncMode: 'auto' | 'optional' = space.sync_policy === 'auto' || fromProfile ? 'auto' : 'optional'
       const isFullSpace = readPrefixes.length === 1 && readPrefixes[0] === ''
+      const spaceExplicitFolders = (foldersBySpaceAll.get(space.id) ?? [])
+        .filter(row => isFullSpace || readPrefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase())))
+        .map(row => row.path)
+        .sort()
       let filteredHash = space.manifest_hash
       let fileCount = 0
       let totalBytes = 0
@@ -1360,7 +1437,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         totalBytes = stats?.bytes ?? 0
       } else if (includeDocuments) {
         const visibleDocs = (docsBySpace.get(space.id) ?? []).filter(doc => readPrefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
-        filteredHash = computeManifestHash(visibleDocs)
+        filteredHash = computeManifestHash(visibleDocs, spaceExplicitFolders)
         fileCount = visibleDocs.length
         totalBytes = visibleDocs.reduce((sum, doc) => sum + Number(doc.size_bytes), 0)
       }
@@ -1369,6 +1446,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         slug: space.slug,
         name: space.name,
         ...(space.description !== null && space.description !== '' ? { description: space.description } : {}),
+        spaceType: rowSpaceType(space),
+        isManager,
         permission: maintainPrefixes.length > 0 ? 'maintain' : 'read',
         syncPolicy: space.sync_policy,
         effectiveSyncMode,
@@ -1381,6 +1460,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         updatedAt: isIsoDate(Number(space.updated_at)),
         readPrefixes,
         maintainPrefixes,
+        ...(spaceExplicitFolders.length > 0 ? { folders: spaceExplicitFolders } : {}),
       })
     }
     return out
@@ -1395,6 +1475,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         permission: space.permission,
         syncPolicy: space.effectiveSyncMode,
         subscribed: space.subscribed,
+        spaceType: space.spaceType ?? 'department',
+        ...(space.isManager === true ? { isManager: true } : {}),
         allowContributions: space.allowContributions,
       }
       if (space.effectiveSyncMode === 'auto' || space.subscribed) {
@@ -1544,6 +1626,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         slug: space.slug,
         name: space.name,
         description: space.description,
+        spaceType: rowSpaceType(space),
         syncPolicy: space.sync_policy,
         allowContributions: Number(space.allow_contributions) !== 0,
         quotaBytes: space.quota_bytes === null || space.quota_bytes === undefined ? null : Number(space.quota_bytes),
@@ -1566,28 +1649,40 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const out = new Map<string, string[]>()
     if (spaceIds.length === 0) return out
     const sets = new Map<string, Set<string>>()
+    const addFolderWithAncestors = (spaceId: string, rawFolder: string): void => {
+      const parts = normalizeFolderPrefix(rawFolder).split('/').filter(Boolean)
+      if (parts.length === 0) return
+      let folderSet = sets.get(spaceId)
+      if (folderSet === undefined) {
+        folderSet = new Set<string>()
+        sets.set(spaceId, folderSet)
+      }
+      let acc = ''
+      for (const seg of parts) {
+        acc = acc === '' ? seg : acc + '/' + seg
+        folderSet.add(acc)
+      }
+    }
     const BATCH_SIZE = 500
     for (let offset = 0; offset < spaceIds.length; offset += BATCH_SIZE) {
       const slice = spaceIds.slice(offset, offset + BATCH_SIZE)
-      const rows = await db.all<{ space_id: string; rel_path: string }>(
-        `SELECT DISTINCT space_id, rel_path FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${slice.map((_, index) => '$' + String(index + 2)).join(', ')})`,
-        [tenantId, ...slice],
-      )
-      for (const row of rows) {
+      const placeholders = slice.map((_, index) => '$' + String(index + 2)).join(', ')
+      const [docRows, explicitRows] = await Promise.all([
+        db.all<{ space_id: string; rel_path: string }>(
+          `SELECT DISTINCT space_id, rel_path FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${placeholders})`,
+          [tenantId, ...slice],
+        ),
+        db.all<{ space_id: string; path: string }>(
+          `SELECT space_id, path FROM kb_folders WHERE tenant_id = $1 AND space_id IN (${placeholders})`,
+          [tenantId, ...slice],
+        ),
+      ])
+      for (const row of docRows) {
         const parts = row.rel_path.split('/')
-        if (parts.length <= 1) continue
-        let folderSet = sets.get(row.space_id)
-        if (folderSet === undefined) {
-          folderSet = new Set<string>()
-          sets.set(row.space_id, folderSet)
-        }
-        let acc = ''
-        for (let i = 0; i < parts.length - 1; i += 1) {
-          const seg = parts[i]
-          if (!seg) continue
-          acc = acc === '' ? seg : acc + '/' + seg
-          folderSet.add(acc)
-        }
+        if (parts.length > 1) addFolderWithAncestors(row.space_id, parts.slice(0, -1).join('/'))
+      }
+      for (const row of explicitRows) {
+        addFolderWithAncestors(row.space_id, row.path)
       }
     }
     for (const [spaceId, folderSet] of sets) {
@@ -1670,6 +1765,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       slug: unknown
       name: unknown
       description?: unknown
+      spaceType?: unknown
       syncPolicy?: unknown
       allowContributions?: unknown
       quotaBytes?: unknown
@@ -1684,6 +1780,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     if (name === '' || name.length > 120) throw new HttpError(400, 'invalid_kb_name', 'space name must be 1..120 chars')
     const description = typeof input.description === 'string' && input.description.trim() !== '' ? input.description.trim().slice(0, 500) : null
     assertNoNul(description, 'invalid_kb_description')
+    const spaceType = normalizeSpaceType(input.spaceType)
     const syncPolicy = input.syncPolicy === 'optional' ? 'optional' : 'auto'
     const allowContributions = input.allowContributions === false ? 0 : 1
     const quotaBytes = input.quotaBytes === undefined ? null : parseSpaceQuotaBytes(input.quotaBytes)
@@ -1711,9 +1808,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         )
         if (dup !== undefined) throw new HttpError(409, 'kb_slug_exists', `space slug "${slug}" already exists`)
         await tx.run(
-          `INSERT INTO kb_spaces (id, tenant_id, slug, name, description, sync_policy, allow_contributions, quota_bytes, retention_days, manifest_revision, manifest_hash, created_by, created_at, updated_at, archived_at, archive_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $12, NULL, 'active')`,
-          [id, tenantId, slug, name, description, syncPolicy, allowContributions, quotaBytes, retentionDays, hash, actorId, now],
+          `INSERT INTO kb_spaces (id, tenant_id, slug, name, description, space_type, sync_policy, allow_contributions, quota_bytes, retention_days, manifest_revision, manifest_hash, created_by, created_at, updated_at, archived_at, archive_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $12, $13, $13, NULL, 'active')`,
+          [id, tenantId, slug, name, description, spaceType, syncPolicy, allowContributions, quotaBytes, retentionDays, hash, actorId, now],
         )
         if (options?.autoGrantManagerUserId !== undefined) {
           await tx.run(
@@ -1929,14 +2026,227 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     )
   }
 
+  async function resolveSpaceMemberRoles(
+    conn: Db,
+    space: KbSpaceRow,
+    rootPerms: readonly KbPermissionRow[],
+  ): Promise<Map<string, KbAccessPermission>> {
+    const [allUsers, allDepts] = await Promise.all([
+      conn.all<{ id: string; department_id: string | null; status: string }>(
+        "SELECT id, department_id, status FROM users WHERE tenant_id = $1 AND status = 'active'",
+        [tenantId],
+      ),
+      conn.all<{ id: string; parent_id: string | null }>(
+        'SELECT id, parent_id FROM departments WHERE tenant_id = $1',
+        [tenantId],
+      ),
+    ])
+    const roles = new Map<string, KbAccessPermission>()
+    const grant = (userId: string, perm: KbAccessPermission): void => {
+      const cur = roles.get(userId)
+      if (cur === undefined || permRank(perm) > permRank(cur)) roles.set(userId, perm)
+    }
+    const activeUserIds = new Set(allUsers.map(u => u.id))
+    const childrenByDept = new Map<string, string[]>()
+    for (const dept of allDepts) {
+      if (dept.parent_id !== null) {
+        const list = childrenByDept.get(dept.parent_id) ?? []
+        list.push(dept.id)
+        childrenByDept.set(dept.parent_id, list)
+      }
+    }
+    const usersByDept = new Map<string, string[]>()
+    for (const user of allUsers) {
+      if (user.department_id !== null) {
+        const list = usersByDept.get(user.department_id) ?? []
+        list.push(user.id)
+        usersByDept.set(user.department_id, list)
+      }
+    }
+    const collectDeptUsers = (deptId: string): string[] => {
+      const seen = new Set<string>()
+      const stack = [deptId]
+      const out: string[] = []
+      while (stack.length > 0) {
+        const cur = stack.pop()
+        if (cur === undefined || seen.has(cur)) continue
+        seen.add(cur)
+        for (const uid of usersByDept.get(cur) ?? []) out.push(uid)
+        for (const child of childrenByDept.get(cur) ?? []) stack.push(child)
+      }
+      return out
+    }
+    for (const perm of rootPerms) {
+      if ((perm.path_prefix_lower ?? '') !== '') continue
+      if (perm.target_type === 'tenant') {
+        for (const uid of activeUserIds) grant(uid, perm.permission)
+      } else if (perm.target_type === 'user') {
+        if (activeUserIds.has(perm.target_id)) grant(perm.target_id, perm.permission)
+      } else if (perm.target_type === 'department') {
+        for (const uid of collectDeptUsers(perm.target_id)) grant(uid, perm.permission)
+      }
+    }
+    if (rowSpaceType(space) === 'department') {
+      const [profiles, bindings] = await Promise.all([
+        conn.all<{ id: string; spec: string }>(
+          `SELECT p.id, v.spec FROM profiles p
+           JOIN profile_versions v ON v.tenant_id = p.tenant_id AND v.profile_id = p.id AND v.version = p.current_version
+           WHERE p.tenant_id = $1 AND p.archived_at IS NULL`,
+          [tenantId],
+        ),
+        conn.all<{ profile_id: string; target_type: string; target_id: string }>(
+          'SELECT profile_id, target_type, target_id FROM profile_bindings WHERE tenant_id = $1',
+          [tenantId],
+        ),
+      ])
+      const referencingProfileIds = new Set<string>()
+      for (const profile of profiles) {
+        let spec: Record<string, unknown>
+        try { spec = JSON.parse(profile.spec) as Record<string, unknown> } catch (_badSpec) { continue /* Skip malformed profile JSON when computing member reach. */ }
+        const entries = spec['knowledgeLibrary']
+        if (!Array.isArray(entries)) continue
+        for (const entry of entries) {
+          const sid = typeof entry === 'string'
+            ? entry
+            : (typeof entry === 'object' && entry !== null && !Array.isArray(entry) && typeof (entry as Record<string, unknown>)['spaceId'] === 'string'
+                ? (entry as Record<string, unknown>)['spaceId'] as string
+                : '')
+          if (sid === space.id) {
+            referencingProfileIds.add(profile.id)
+            break
+          }
+        }
+      }
+      if (referencingProfileIds.size > 0) {
+        for (const binding of bindings) {
+          if (!referencingProfileIds.has(binding.profile_id)) continue
+          if (binding.target_type === 'tenant') {
+            for (const uid of activeUserIds) grant(uid, 'read')
+          } else if (binding.target_type === 'user') {
+            if (activeUserIds.has(binding.target_id)) grant(binding.target_id, 'read')
+          } else if (binding.target_type === 'department') {
+            for (const uid of collectDeptUsers(binding.target_id)) grant(uid, 'read')
+          }
+        }
+      }
+    }
+    return roles
+  }
+
+  async function ensureFoldersInTx(tx: Db, spaceId: string, rawPath: string, actorId: string, now: number): Promise<string> {
+    const clean = normalizeFolderPrefix(rawPath)
+    if (clean === '') return ''
+    const parts = clean.split('/')
+    let acc = ''
+    for (const seg of parts) {
+      acc = acc === '' ? seg : acc + '/' + seg
+      const lower = acc.toLowerCase()
+      const existing = await tx.get<{ id: string }>(
+        'SELECT id FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3',
+        [tenantId, spaceId, lower],
+      )
+      if (existing === undefined) {
+        await tx.run(
+          'INSERT INTO kb_folders (id, tenant_id, space_id, path, path_lower, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)',
+          [newId('kbf'), tenantId, spaceId, acc, lower, actorId, now],
+        )
+      }
+    }
+    return clean
+  }
+
+  async function assertProfileKnowledgeAllowed(entries: ReadonlyArray<KnowledgeLibraryEntry> | undefined): Promise<void> {
+    if (entries === undefined || entries.length === 0) return
+    const spaceIds = [...new Set(entries.map(entry => (typeof entry === 'string' ? entry : entry.spaceId)).filter(Boolean))]
+    if (spaceIds.length === 0) return
+    const placeholders = spaceIds.map((_, idx) => '$' + String(idx + 2)).join(', ')
+    const rows = await db.all<{ id: string; name: string; space_type: KbSpaceType }>(
+      `SELECT id, name, space_type FROM kb_spaces WHERE tenant_id = $1 AND id IN (${placeholders})`,
+      [tenantId, ...spaceIds],
+    )
+    const projectSpace = rows.find(row => rowSpaceType(row) === 'project')
+    if (projectSpace !== undefined) {
+      throw new HttpError(
+        400,
+        'kb_project_space_profile_forbidden',
+        `project knowledge space "${projectSpace.name}" cannot be linked to a profile`,
+      )
+    }
+  }
+
+  async function listSpaceMembers(spaceId: string): Promise<KbSpaceMemberView[]> {
+    const space = await getSpaceRow(spaceId)
+    if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const [perms, allUsers, allDepts] = await Promise.all([
+      db.all<KbPermissionRow>("SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = ''", [tenantId, spaceId]),
+      store.users(),
+      store.departments(),
+    ])
+    const roles = await resolveSpaceMemberRoles(db, space, perms)
+    const deptById = new Map(allDepts.map(d => [d.id, d.name]))
+    const out: KbSpaceMemberView[] = []
+    for (const user of allUsers) {
+      if (user.status !== 'active') continue
+      const spacePermission = roles.get(user.id)
+      if (spacePermission === undefined) continue
+      const departmentName = user.department_id !== null ? deptById.get(user.department_id) : undefined
+      out.push({
+        id: user.id,
+        name: user.name,
+        ...(user.email !== null && user.email !== '' ? { email: user.email } : {}),
+        departmentId: user.department_id,
+        ...(departmentName !== undefined ? { departmentName } : {}),
+        spacePermission,
+      })
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name, 'zh'))
+  }
+
+  async function listFolderPermissions(spaceId: string): Promise<KbFolderPermissionView[]> {
+    const space = await getSpaceRow(spaceId)
+    if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const [perms, allDepts] = await Promise.all([
+      db.all<KbPermissionRow>("SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower <> '' ORDER BY path_prefix_lower ASC, created_at ASC", [tenantId, spaceId]),
+      store.departments(),
+    ])
+    const userIds = [...new Set(perms.filter(p => p.target_type === 'user').map(p => p.target_id))]
+    const users = userIds.length === 0 ? [] : await store.usersByIds(userIds)
+    const userById = new Map(users.map(u => [u.id, u]))
+    const deptById = new Map(allDepts.map(d => [d.id, d.name]))
+    return perms.map((perm) => {
+      const user = perm.target_type === 'user' ? userById.get(perm.target_id) : undefined
+      const deptName = perm.target_type === 'department'
+        ? deptById.get(perm.target_id)
+        : (user?.department_id !== null && user?.department_id !== undefined ? deptById.get(user.department_id) : undefined)
+      const targetName = user?.name ?? (perm.target_type === 'department' ? deptName : undefined)
+      return {
+        id: perm.id,
+        pathPrefix: normalizeFolderPrefix(perm.path_prefix ?? ''),
+        targetType: perm.target_type,
+        targetId: perm.target_id,
+        ...(targetName !== undefined ? { targetName } : {}),
+        ...(user?.email !== null && user?.email !== undefined && user.email !== '' ? { targetEmail: user.email } : {}),
+        ...(deptName !== undefined ? { departmentName: deptName } : {}),
+        permission: perm.permission,
+      }
+    })
+  }
+
   async function replacePermissions(
     spaceId: string,
     rules: ReadonlyArray<KbPermissionInput>,
     actorId: string,
     scopePathPrefix?: string,
-    options?: { actor?: User; isGlobalSecurityAdmin?: boolean },
+    options?: { actor?: User; isGlobalSecurityAdmin?: boolean; source?: 'console' | 'client_folder' },
   ): Promise<KbPermissionRow[]> {
+    const source = options?.source ?? 'console'
     const scope = scopePathPrefix === undefined ? undefined : normalizeFolderPrefix(scopePathPrefix)
+    if (source === 'console' && scope !== undefined && scope !== '') {
+      throw new HttpError(400, 'kb_folder_perms_client_managed', 'folder-level permissions are managed by space managers in the desktop client')
+    }
+    if (source === 'client_folder' && (scope === undefined || scope === '')) {
+      throw new HttpError(400, 'invalid_kb_folder_path', 'folder pathPrefix is required')
+    }
     const isGlobalSecurityAdmin = options?.isGlobalSecurityAdmin !== false
     const normalized: KbPermissionInput[] = []
     const seen = new Set<string>()
@@ -1953,6 +2263,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const targetId = rule.targetType === 'tenant' ? tenantId : rule.targetId.trim()
       if (targetId === '') throw new HttpError(400, 'invalid_kb_permission', 'targetId is required')
       const pathPrefix = normalizeFolderPrefix(rule.pathPrefix ?? scope ?? '')
+      if (source === 'console' && pathPrefix !== '') {
+        throw new HttpError(400, 'kb_folder_perms_client_managed', 'folder-level permissions are managed by space managers in the desktop client')
+      }
+      if (source === 'client_folder') {
+        if (rule.targetType !== 'user') {
+          throw new HttpError(400, 'invalid_kb_permission', 'folder sharers must be individual space members')
+        }
+        if (rule.permission !== 'maintain') {
+          throw new HttpError(400, 'invalid_kb_permission', 'folder-level permissions only assign sharers (maintain)')
+        }
+      }
       if (rule.permission === 'manage' && pathPrefix !== '') {
         throw new HttpError(400, 'invalid_kb_permission', 'manage permission is only allowed at space root')
       }
@@ -1977,6 +2298,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       await lockSpace(tx, tenantId, spaceId)
       const space = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, spaceId])
       if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+      if (rowSpaceType(space) === 'project') {
+        const disallowed = normalized.find(rule => rule.targetType !== 'user')
+        if (disallowed !== undefined) {
+          throw new HttpError(400, 'kb_project_space_user_only', 'project knowledge spaces only support explicit member permissions')
+        }
+      }
       const deptIds = [...new Set(normalized.filter(r => r.targetType === 'department').map(r => r.targetId))]
       const userIds = [...new Set(normalized.filter(r => r.targetType === 'user').map(r => r.targetId))]
       let targetUsers: Array<{ id: string; department_id: string | null }> = []
@@ -2001,17 +2328,44 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         if (missing !== undefined) throw new HttpError(404, 'user_not_found', `user "${missing}" not found`)
         targetUsers = found
       }
-      let effectiveRules = normalized
-      if (!isGlobalSecurityAdmin) {
-        const allSpacePerms = await tx.all<KbPermissionRow>(
-          'SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2',
+      if (source === 'client_folder') {
+        const folderPath = scope as string
+        const folderLower = folderPath.toLowerCase()
+        await assertSpaceActiveForWrite(tx, spaceId)
+        await assertFolderAncestorsNoFileCollision(tx, spaceId, folderPath)
+        const rootPerms = await tx.all<KbPermissionRow>(
+          "SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = ''",
           [tenantId, spaceId],
         )
+        const memberRoles = await resolveSpaceMemberRoles(tx, space, rootPerms)
+        for (const rule of normalized) {
+          if (!memberRoles.has(rule.targetId)) {
+            throw new HttpError(403, 'kb_target_not_space_member', 'folder sharers must already belong to this knowledge space')
+          }
+        }
+        await ensureFoldersInTx(tx, spaceId, folderPath, actorId, now)
+        await tx.run(
+          'DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3',
+          [tenantId, spaceId, folderLower],
+        )
+        for (const rule of normalized) {
+          await tx.run(
+            'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+            [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, folderPath, folderLower, actorId, now],
+          )
+        }
+        await recomputeSpaceManifest(tx, spaceId, now)
+        await store.bumpConfigAndKbRevision(tx)
+        return
+      }
+      let effectiveRules = normalized
+      const allSpacePerms = await tx.all<KbPermissionRow>(
+        'SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2',
+        [tenantId, spaceId],
+      )
+      if (!isGlobalSecurityAdmin) {
         const existingManage = allSpacePerms.filter(r => r.permission === 'manage')
-        const scopeLower = scope?.toLowerCase()
-        const scopeExisting = scopeLower === undefined
-          ? allSpacePerms
-          : allSpacePerms.filter(r => (r.path_prefix_lower ?? '') === scopeLower)
+        const scopeExisting = allSpacePerms.filter(r => (r.path_prefix_lower ?? '') === '')
         const existingManageSet = new Set(existingManage.map(r => `${r.target_type}:${r.target_id}`))
         const incomingManage = normalized.filter(r => r.permission === 'manage')
         if (incomingManage.length > 0) {
@@ -2090,42 +2444,38 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             throw new HttpError(403, 'kb_cross_dept_forbidden', 'cannot grant permission to users outside your department')
           }
         }
-        const preservedSubRules: KbPermissionInput[] = scope === undefined && normalized.every(r => (r.pathPrefix ?? '') === '')
-          ? allSpacePerms
-            .filter(r => r.permission !== 'manage' && (r.path_prefix_lower ?? '') !== '')
-            .map(r => ({
-              targetType: r.target_type,
-              targetId: r.target_id,
-              permission: r.permission,
-              pathPrefix: r.path_prefix ?? '',
-            }))
-          : []
-        const preservedManage: KbPermissionInput[] = (scope === undefined || scope === '')
-          ? existingManage.map(r => ({
-            targetType: r.target_type,
-            targetId: r.target_id,
-            permission: 'manage',
-            pathPrefix: '',
-          }))
-          : []
+        const preservedManage: KbPermissionInput[] = existingManage.map(r => ({
+          targetType: r.target_type,
+          targetId: r.target_id,
+          permission: 'manage',
+          pathPrefix: '',
+        }))
         const merged = new Map<string, KbPermissionInput>()
-        for (const rule of [...preservedSubRules, ...preservedOutOfScope, ...normalized.filter(r => r.permission !== 'manage'), ...preservedManage]) {
+        for (const rule of [...preservedOutOfScope, ...normalized.filter(r => r.permission !== 'manage'), ...preservedManage]) {
           const key = (rule.pathPrefix ?? '').toLowerCase() + ':' + rule.targetType + ':' + rule.targetId
           const cur = merged.get(key)
           if (cur === undefined || permRank(rule.permission) > permRank(cur.permission)) merged.set(key, rule)
         }
         effectiveRules = [...merged.values()]
       }
-      if (scope === undefined) {
-        await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
-      } else {
-        await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3', [tenantId, spaceId, scope.toLowerCase()])
-      }
+      await tx.run("DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = ''", [tenantId, spaceId])
       for (const rule of effectiveRules) {
         await tx.run(
-          'INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
-          [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, rule.pathPrefix ?? '', (rule.pathPrefix ?? '').toLowerCase(), actorId, now],
+          "INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, permission, path_prefix, path_prefix_lower, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, '', '', $7, $8)",
+          [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, actorId, now],
         )
+      }
+      // Cascade-revoke folder sharer grants whose user lost space-level membership.
+      const newRootPerms = await tx.all<KbPermissionRow>(
+        "SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = ''",
+        [tenantId, spaceId],
+      )
+      const remainingMembers = await resolveSpaceMemberRoles(tx, space, newRootPerms)
+      const subPerms = allSpacePerms.filter(r => (r.path_prefix_lower ?? '') !== '' && r.target_type === 'user')
+      for (const subPerm of subPerms) {
+        if (!remainingMembers.has(subPerm.target_id)) {
+          await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, subPerm.id])
+        }
       }
       await pruneUnauthorizedSubscriptions(tx, { spaceId })
       await store.bumpConfigAndKbRevision(tx)
@@ -2134,23 +2484,141 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return listPermissions(spaceId)
   }
 
-  async function renameFolder(spaceId: string, fromRaw: string, toRaw: string, actorId: string): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number; updatedRules: number; updatedProfiles: number }> {
-    const fromPrefix = normalizeFolderPrefix(fromRaw)
-    const toPrefix = normalizeFolderPrefix(toRaw)
-    if (fromPrefix === '' || toPrefix === '' || fromPrefix.toLowerCase() === toPrefix.toLowerCase()) throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix must be different non-empty prefixes')
+  async function assertFolderAncestorsNoFileCollision(
+    tx: Db,
+    spaceId: string,
+    folderPath: string,
+    excludeDocIds?: ReadonlySet<string>,
+  ): Promise<void> {
+    const parts = folderPath.split('/')
+    let acc = ''
+    for (const seg of parts) {
+      acc = acc === '' ? seg : acc + '/' + seg
+      const fileConflict = await tx.get<{ id: string; rel_path: string }>(
+        'SELECT id, rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND rel_path_lower = $3',
+        [tenantId, spaceId, acc.toLowerCase()],
+      )
+      if (fileConflict !== undefined && excludeDocIds?.has(fileConflict.id) !== true) {
+        throw new HttpError(409, 'kb_path_conflict', `path collides with existing file "${fileConflict.rel_path}"`)
+      }
+    }
+  }
+
+  async function createFolder(spaceId: string, rawPath: string, actorId: string): Promise<{ path: string; created: boolean }> {
+    const clean = normalizeFolderPrefix(rawPath)
+    if (clean === '') throw new HttpError(400, 'invalid_kb_folder_path', 'folder path is required')
     const now = Date.now()
     const result = await db.transaction(async (tx) => {
       await lockSpace(tx, tenantId, spaceId)
       await assertSpaceActiveForWrite(tx, spaceId)
-      const docs = await tx.all<KbDocumentRow>(
-        'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+      await assertFolderAncestorsNoFileCollision(tx, spaceId, clean)
+      const already = await tx.get<{ id: string }>(
+        'SELECT id FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3',
+        [tenantId, spaceId, clean.toLowerCase()],
+      )
+      await ensureFoldersInTx(tx, spaceId, clean, actorId, now)
+      if (already === undefined) {
+        await recomputeSpaceManifest(tx, spaceId, now)
+        await store.bumpConfigAndKbRevision(tx)
+      }
+      return { path: clean, created: already === undefined }
+    }, { isolation: 'read_committed' })
+    store.invalidateCache()
+    return result
+  }
+
+  async function deleteFolder(
+    spaceId: string,
+    rawPath: string,
+    options?: { recursive?: boolean },
+  ): Promise<{ path: string; deletedDocuments: number; deletedFolders: number; removedPermissions: number }> {
+    const clean = normalizeFolderPrefix(rawPath)
+    if (clean === '') throw new HttpError(400, 'invalid_kb_folder_path', 'folder path is required')
+    const cleanLower = clean.toLowerCase()
+    const now = Date.now()
+    const result = await db.transaction(async (tx) => {
+      await lockSpace(tx, tenantId, spaceId)
+      await assertSpaceActiveForWrite(tx, spaceId)
+      const [docs, folders] = await Promise.all([
+        tx.all<KbDocumentRow>(
+          'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+          [tenantId, spaceId],
+        ),
+        tx.all<KbFolderRow>(
+          'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2',
+          [tenantId, spaceId],
+        ),
+      ])
+      const matchedDocs = docs.filter(doc => matchPathPrefix(doc.rel_path_lower, cleanLower))
+      const matchedFolders = folders.filter(folder => matchPathPrefix(folder.path_lower, cleanLower))
+      if (matchedDocs.length === 0 && matchedFolders.length === 0) {
+        throw new HttpError(404, 'kb_folder_not_found', 'folder not found')
+      }
+      if (matchedDocs.length > 0 && options?.recursive !== true) {
+        throw new HttpError(409, 'kb_folder_not_empty', `folder still contains ${matchedDocs.length} document(s)`)
+      }
+      for (const doc of matchedDocs) {
+        await tx.run(
+          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
+          [now, doc.id, tenantId, doc.id],
+        )
+      }
+      for (const folder of matchedFolders) {
+        await tx.run('DELETE FROM kb_folders WHERE tenant_id = $1 AND id = $2', [tenantId, folder.id])
+      }
+      const perms = await tx.all<KbPermissionRow>(
+        "SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower <> ''",
         [tenantId, spaceId],
       )
+      const removedPerms = perms.filter(rule => matchPathPrefix(rule.path_prefix_lower ?? '', cleanLower))
+      for (const rule of removedPerms) {
+        await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, rule.id])
+      }
+      await recomputeSpaceManifest(tx, spaceId, now)
+      await store.bumpConfigAndKbRevision(tx)
+      return {
+        path: clean,
+        deletedDocuments: matchedDocs.length,
+        deletedFolders: matchedFolders.length,
+        removedPermissions: removedPerms.length,
+      }
+    }, { isolation: 'read_committed' })
+    store.invalidateCache()
+    return result
+  }
+
+  async function renameFolder(spaceId: string, fromRaw: string, toRaw: string, actorId: string): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number; updatedRules: number; updatedProfiles: number }> {
+    const fromPrefix = normalizeFolderPrefix(fromRaw)
+    const toPrefix = normalizeFolderPrefix(toRaw)
+    if (fromPrefix === '' || toPrefix === '' || fromPrefix.toLowerCase() === toPrefix.toLowerCase()) throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix must be different non-empty prefixes')
+    if (matchPathPrefix(toPrefix.toLowerCase(), fromPrefix.toLowerCase())) {
+      throw new HttpError(400, 'invalid_kb_folder_rename', 'cannot move a folder into itself')
+    }
+    const now = Date.now()
+    const result = await db.transaction(async (tx) => {
+      await lockSpace(tx, tenantId, spaceId)
+      await assertSpaceActiveForWrite(tx, spaceId)
+      const [docs, folders] = await Promise.all([
+        tx.all<KbDocumentRow>(
+          'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+          [tenantId, spaceId],
+        ),
+        tx.all<KbFolderRow>(
+          'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2',
+          [tenantId, spaceId],
+        ),
+      ])
       const sourceDocs = docs.filter(doc => matchPathPrefix(doc.rel_path_lower, fromPrefix.toLowerCase()))
-      if (sourceDocs.length === 0) throw new HttpError(404, 'kb_folder_not_found', 'source folder has no active documents')
+      const sourceFolders = folders.filter(folder => matchPathPrefix(folder.path_lower, fromPrefix.toLowerCase()))
+      if (sourceDocs.length === 0 && sourceFolders.length === 0) throw new HttpError(404, 'kb_folder_not_found', 'source folder not found')
       const destinationLower = toPrefix.toLowerCase()
+      const sourceDocIdSet = new Set(sourceDocs.map(doc => doc.id))
+      await assertFolderAncestorsNoFileCollision(tx, spaceId, toPrefix, sourceDocIdSet)
       if (docs.some(doc => !sourceDocs.includes(doc) && (doc.rel_path_lower === destinationLower || doc.rel_path_lower.startsWith(destinationLower + '/')))) {
         throw new HttpError(409, 'kb_path_conflict', 'destination folder conflicts with existing documents')
+      }
+      if (folders.some(folder => !sourceFolders.includes(folder) && (folder.path_lower === destinationLower || folder.path_lower.startsWith(destinationLower + '/')))) {
+        throw new HttpError(409, 'kb_path_conflict', 'destination folder already exists')
       }
       const renamePath = (path: string): string => path.slice(fromPrefix.length) === '' ? toPrefix : toPrefix + path.slice(fromPrefix.length)
       for (const doc of sourceDocs) {
@@ -2158,6 +2626,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         const nextLower = nextPath.toLowerCase()
         await assertNoPathCollision(tx, spaceId, nextLower, doc.id)
         await tx.run('UPDATE kb_documents SET rel_path = $1, rel_path_lower = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5', [nextPath, nextLower, now, tenantId, doc.id])
+      }
+      for (const folder of sourceFolders) {
+        await tx.run('DELETE FROM kb_folders WHERE tenant_id = $1 AND id = $2', [tenantId, folder.id])
+      }
+      if (sourceFolders.length > 0) {
+        for (const folder of sourceFolders) {
+          await ensureFoldersInTx(tx, spaceId, renamePath(folder.path), actorId, now)
+        }
+      } else {
+        await ensureFoldersInTx(tx, spaceId, toPrefix, actorId, now)
       }
       const permissions = await tx.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
       const movedRules = permissions.filter(rule => matchPathPrefix(rule.path_prefix_lower ?? '', fromPrefix.toLowerCase()))
@@ -2688,16 +3166,28 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   async function buildManifest(spaceId: string, person?: User): Promise<KnowledgeManifestResponse> {
     let space: KbSpaceRow | undefined
     let docs: KbDocumentRow[] = []
+    let explicitFolders: string[] = []
     for (let attempt = 0; attempt < 3; attempt += 1) {
       space = await getSpaceRow(spaceId)
       if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
-      docs = await listDocuments(spaceId)
+      const [allDocs, folderRows] = await Promise.all([
+        listDocuments(spaceId),
+        db.all<{ path: string; path_lower: string }>(
+          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 ORDER BY path_lower ASC',
+          [tenantId, spaceId],
+        ),
+      ])
+      docs = allDocs
+      explicitFolders = folderRows.map(row => row.path)
       if (person !== undefined) {
         const access = await requireSpaceAccess(person, spaceId, 'read')
         const prefixes = access.readPrefixes ?? ['']
         docs = docs.filter(doc => prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
+        explicitFolders = folderRows
+          .filter(row => prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase())))
+          .map(row => row.path)
       }
-      if (person !== undefined || computeManifestHash(docs) === space.manifest_hash) break
+      if (person !== undefined || computeManifestHash(docs, explicitFolders) === space.manifest_hash) break
     }
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
     const entries: KnowledgeManifestEntry[] = docs.map(doc => ({
@@ -2716,8 +3206,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       spaceId: space.id,
       slug: space.slug,
       manifestRevision: Number(space.manifest_revision),
-      manifestHash: computeManifestHash(docs),
+      manifestHash: computeManifestHash(docs, explicitFolders),
       documents: entries,
+      ...(explicitFolders.length > 0 ? { folders: explicitFolders } : {}),
     }
   }
 
@@ -2902,6 +3393,39 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
 
   async function getSubmission(id: string): Promise<KbSubmissionRow | undefined> {
     return db.get<KbSubmissionRow>('SELECT * FROM kb_submissions WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+  }
+
+  async function canAccessSubmission(person: User, sub: KbSubmissionRow): Promise<boolean> {
+    if (person.status !== 'active') return false
+    if (sub.user_id === person.id) return true
+    try {
+      await assertPathPermission(person, sub.space_id, sub.rel_path, 'maintain')
+      return true
+    } catch (_denied) {
+      return false
+    }
+  }
+
+  async function withdrawSubmission(submissionId: string, userId: string): Promise<KbSubmissionRow> {
+    return db.transaction(async (tx) => {
+      const target = await tx.get<KbSubmissionRow>(
+        'SELECT * FROM kb_submissions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, submissionId],
+      )
+      if (target === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+      if (target.user_id !== userId) throw new HttpError(403, 'kb_forbidden', 'only the submitter can withdraw this submission')
+      if (target.status !== 'pending') {
+        throw new HttpError(409, 'kb_submission_already_reviewed', 'only pending submissions can be withdrawn')
+      }
+      const deleted = await tx.run(
+        "DELETE FROM kb_submissions WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'pending'",
+        [tenantId, submissionId, userId],
+      )
+      if (deleted === 0) {
+        throw new HttpError(409, 'kb_submission_already_reviewed', 'only pending submissions can be withdrawn')
+      }
+      return target
+    }, { isolation: 'read_committed' })
   }
 
   async function reviewSubmission(input: {
@@ -3423,7 +3947,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     restoreSpace,
     pruneUnauthorizedSubscriptions,
     listPermissions,
+    listSpaceMembers,
+    listFolderPermissions,
     replacePermissions,
+    assertProfileKnowledgeAllowed,
+    createFolder,
+    deleteFolder,
     renameFolder,
     setSubscription,
     listDocuments,
@@ -3440,6 +3969,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     listSubmissions,
     pendingSubmissionCount,
     getSubmission,
+    canAccessSubmission,
+    withdrawSubmission,
     reviewSubmission,
     canReadBlob,
     ensureDeviceToken,

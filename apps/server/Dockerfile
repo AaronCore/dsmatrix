@@ -14,6 +14,7 @@ RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY LICENSE NOTICE ./
 COPY packages/protocol packages/protocol
+COPY packages/security-policy packages/security-policy
 COPY apps/server apps/server
 COPY apps/console apps/console
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \

@@ -350,7 +350,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   let localProblems: string[] = []
   let pluginProblems: string[] = []
   let lastPluginFailures: PluginSyncFailure[] = []
-  let manualPluginErrors = new Map<string, { message: string; retryable: boolean }>()
+  const manualPluginErrors = new Map<string, { message: string; retryable: boolean }>()
   let problems: string[] = []
   const syncProblems = (): void => {
     problems = [...localProblems, ...pluginProblems]
@@ -843,6 +843,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       }).catch((error: unknown) => [errorDetail(error)])
       for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
       removeManagedConfiguration({ dshHome: dshHome(), lockedOverlayPath: lockedOverlayFile })
+      rmSync(join(dshHome(), DENIAL_LOG_FILE), { force: true })
+      rmSync(join(dshHome(), DENIAL_LOG_FILE + '.sending'), { force: true })
       rmSync(statePath, { force: true })
       rmSync(skillBlobsDir, { recursive: true, force: true })
       cacheMemo = undefined
@@ -1170,6 +1172,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function applyLocalFiles(state: DesiredState) {
     return applyDesiredState(state, {
       dshHome: dshHome(),
+      clientHome: options.clientHome,
       lockedOverlayPath: lockedOverlayFile,
       skillBlobsDir,
       policyPluginAvailable: options.policyPluginAvailable(),
@@ -1484,10 +1487,38 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     try { renameSync(file, sending) } catch { return }
     const lines = readTailUtf8(sending).split('\n').filter(Boolean)
     const events: AuditEventInput[] = []
+    const allowedSecurityActions = new Set(['security.blocked', 'security.redacted', 'security.prompted', 'security.queue_dropped'])
     for (const line of lines.slice(-500)) {
       try {
-        const record = JSON.parse(line) as { at?: unknown; tool?: unknown }
-        if (typeof record.tool === 'string') events.push({ at: typeof record.at === 'string' ? record.at : new Date().toISOString(), action: 'tool.denied', target: record.tool.slice(0, 120), detail: { tool: record.tool.slice(0, 120) } })
+        const record = JSON.parse(line) as {
+          at?: unknown
+          tool?: unknown
+          action?: unknown
+          target?: unknown
+          detail?: unknown
+        }
+        const at = typeof record.at === 'string' ? record.at : new Date().toISOString()
+        if (typeof record.action === 'string' && allowedSecurityActions.has(record.action)) {
+          const cleanDetail: Record<string, string | number | boolean> = {}
+          if (record.detail !== null && typeof record.detail === 'object' && !Array.isArray(record.detail)) {
+            let count = 0
+            for (const [k, v] of Object.entries(record.detail as Record<string, unknown>)) {
+              if (count >= 16) break
+              if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+                cleanDetail[k] = typeof v === 'string' ? v.slice(0, 200) : v
+                count += 1
+              }
+            }
+          }
+          events.push({
+            at,
+            action: record.action,
+            target: typeof record.target === 'string' && record.target !== '' ? record.target.slice(0, 120) : 'security-guardrail',
+            ...(Object.keys(cleanDetail).length > 0 ? { detail: cleanDetail } : {}),
+          })
+        } else if (typeof record.tool === 'string') {
+          events.push({ at, action: 'tool.denied', target: record.tool.slice(0, 120), detail: { tool: record.tool.slice(0, 120) } })
+        }
       } catch { /* a torn line */ }
     }
     try {
@@ -1501,7 +1532,29 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       try {
         const prevLines = readTailUtf8(sending).split('\n').filter(Boolean)
         const freshLines = existsSync(file) ? readTailUtf8(file).split('\n').filter(Boolean) : []
-        const merged = [...prevLines, ...freshLines].slice(-500)
+        const combined = [...prevLines, ...freshLines]
+        let merged = combined
+        if (combined.length > 500) {
+          const droppedCount = combined.length - 499
+          const dropped = combined.slice(0, droppedCount)
+          let firstAt = new Date().toISOString()
+          let lastAt = firstAt
+          try {
+            const firstObj = JSON.parse(dropped[0] ?? '{}') as { at?: unknown }
+            if (typeof firstObj.at === 'string') firstAt = firstObj.at
+          } catch { /* ignore */ }
+          try {
+            const lastObj = JSON.parse(dropped[dropped.length - 1] ?? '{}') as { at?: unknown }
+            if (typeof lastObj.at === 'string') lastAt = lastObj.at
+          } catch { /* ignore */ }
+          const summary = JSON.stringify({
+            at: new Date().toISOString(),
+            action: 'security.queue_dropped',
+            target: 'client-security-queue',
+            detail: { droppedCount, firstDroppedAt: firstAt, lastDroppedAt: lastAt },
+          })
+          merged = [summary, ...combined.slice(-499)]
+        }
         const tmp = file + '.' + String(process.pid) + '.tmp'
         writeFileSync(tmp, merged.length > 0 ? merged.join('\n') + '\n' : '', { mode: 0o600 })
         renameSync(tmp, file)
@@ -2801,6 +2854,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  /** Withdraw a pending skill submission created by the current employee. */
+  async function withdrawCompanySkillSubmission(id: string): Promise<ClientSkillSubmission[]> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能撤回 Skill 投稿', 'Sign in to your organisation to withdraw skill submissions'),
+      async (current) => {
+        await current.withdrawSkillSubmission(id)
+        return current.listSkillSubmissions()
+      },
+    )
+  }
+
   function needsStartupSecrets(): boolean {
     return active() && source.kind === 'server' && existsSync(join(root, LOCAL_SESSION_FILE))
   }
@@ -2810,7 +2874,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     reloadManagedSource, active, dshHome, needsStartupSecrets, lockedOverlayPath: () => lockedOverlayFile, skillBlobsDir: () => skillBlobsDir, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
-    companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill,
+    companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
     branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),

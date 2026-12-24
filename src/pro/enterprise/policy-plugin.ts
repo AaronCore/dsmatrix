@@ -58,16 +58,23 @@ function trimDenialLogIfNeeded(filePath: string): void {
 
 export interface PolicyConfig {
   enterprise?: unknown
+  clientHome?: unknown
   deny?: unknown
+  denyCapabilities?: unknown
+  denyMcp?: unknown
   message?: unknown
   /** MCP server names owned by the organisation; official UI edits cannot alter or delete them. */
   managedMcps?: unknown
+  /** When false, official UI edits cannot add, enable, or modify unmanaged MCP servers. */
+  allowUserDefinedMcp?: unknown
   /** Entry IDs locked by the organisation; official UI edits cannot alter, insert, or remove them. */
   lockedIds?: unknown
   /** Credential reference names managed by the organisation (names only, never secret values). */
   managedCredentials?: unknown
   /** Whether opening the raw settings file from the official UI is disabled (defaults to true). */
   disableSettingsDocument?: unknown
+  /** Optional enterprise security guardrails pushed from DesiredState.security (protocol >= 11). */
+  security?: unknown
   /** Optional enterprise skill submission assistant configuration (server mode only). */
   skillSubmit?: unknown
   /** JSON-lines file the client uploads to the organisation's audit log. */
@@ -166,17 +173,34 @@ function serverEntries(config: unknown): Record<string, unknown> {
   return servers as Record<string, unknown>
 }
 
-/** Refuse official-UI edits that remove or modify an organisation-managed MCP server. */
-export function assertManagedMcpEdit(managedNames: ReadonlySet<string>, current: unknown, next: unknown): void {
-  if (managedNames.size === 0) return
+/** Refuse official-UI edits that remove or modify an organisation-managed MCP server, or add/edit unmanaged servers when disallowed. */
+export function assertManagedMcpEdit(
+  managedNames: ReadonlySet<string>,
+  current: unknown,
+  next: unknown,
+  allowUserDefinedMcp = true,
+): void {
   const before = serverEntries(current)
   const after = serverEntries(next)
-  for (const name of managedNames) {
-    const hasBefore = Object.hasOwn(before, name) && before[name] !== undefined
-    const hasAfter = Object.hasOwn(after, name) && after[name] !== undefined
-    if (!hasBefore && !hasAfter) continue
-    if (!hasAfter || JSON.stringify(canonicalValue(before[name])) !== JSON.stringify(canonicalValue(after[name]))) {
-      throw new Error('MCP 服务「' + name + '」由企业管理，无法在客户端修改或删除 / MCP server "' + name + '" is managed by your organisation and cannot be modified or removed')
+  if (managedNames.size > 0) {
+    for (const name of managedNames) {
+      const hasBefore = Object.hasOwn(before, name) && before[name] !== undefined
+      const hasAfter = Object.hasOwn(after, name) && after[name] !== undefined
+      if (!hasBefore && !hasAfter) continue
+      if (!hasAfter || JSON.stringify(canonicalValue(before[name])) !== JSON.stringify(canonicalValue(after[name]))) {
+        throw new Error('MCP 服务「' + name + '」由企业管理，无法在客户端修改或删除 / MCP server "' + name + '" is managed by your organisation and cannot be modified or removed')
+      }
+    }
+  }
+  if (!allowUserDefinedMcp) {
+    for (const name of Object.keys(after)) {
+      if (managedNames.has(name)) continue
+      const nextVal = after[name]
+      if (nextVal === undefined) continue
+      const prevVal = Object.hasOwn(before, name) ? before[name] : undefined
+      if (prevVal === undefined || JSON.stringify(canonicalValue(prevVal)) !== JSON.stringify(canonicalValue(nextVal))) {
+        throw new Error('企业策略禁止添加或修改非托管 MCP 服务「' + name + '」 / Unmanaged MCP server "' + name + '" is forbidden by your organisation policy')
+      }
     }
   }
 }
@@ -192,9 +216,9 @@ export function createGuard(config: PolicyConfig | undefined, record?: (tool: st
   }
 }
 
-/** Names to take out of an agent's tool list: denied, present, and maskable. */
-export function maskableNames(config: PolicyConfig | undefined, present: (name: string) => boolean): string[] {
-  return denyList(config).filter(item => !UNMASKABLE.has(item) && present(item))
+/** Names to take out of an agent's tool list: denied and maskable (no `tools.get()` pre-filtering so PTC and async MCP tools are masked). */
+export function maskableNames(config: PolicyConfig | undefined, present?: (name: string) => boolean): string[] {
+  return denyList(config).filter(item => !UNMASKABLE.has(item) && (present === undefined || present(item)))
 }
 
 export const name = 'dsmatrix-policy'
@@ -206,6 +230,7 @@ const CREDENTIALS_GUARD_SYMBOL = Symbol.for('dsmatrix.credentials-guard')
 interface ConfigEditorGuardState {
   managed: ReadonlySet<string>
   lockedIds: ReadonlySet<string>
+  allowUserDefinedMcp: boolean
   owner: symbol | undefined
   rawEdit: ConfigEditorService['edit']
   rawEditRow: ConfigEditorService['editRow'] | undefined
@@ -261,7 +286,7 @@ export function unwrapMethod<T extends object, K extends keyof T>(target: T, key
 /** Install or update the ConfigEditor guard once per instance and return a disposer. */
 export function installConfigEditorGuard(
   editor: ConfigEditorService,
-  options: { managedMcps?: ReadonlySet<string>; lockedIds?: ReadonlySet<string> },
+  options: { managedMcps?: ReadonlySet<string>; lockedIds?: ReadonlySet<string>; allowUserDefinedMcp?: boolean },
 ): () => void {
   const host = editor as GuardedConfigEditor
   let state = host[MCP_GUARD_SYMBOL]
@@ -273,6 +298,7 @@ export function installConfigEditorGuard(
     state = {
       managed: new Set(),
       lockedIds: new Set(),
+      allowUserDefinedMcp: true,
       owner: undefined,
       rawEdit,
       rawEditRow,
@@ -292,13 +318,14 @@ export function installConfigEditorGuard(
       if (entryId !== undefined && shared.lockedIds.has(entryId)) {
         return Promise.reject(new Error(lockedIdErrorMessage(entryId)))
       }
-      if (entryId !== 'mcp-manager' || shared.managed.size === 0) {
+      if (entryId !== 'mcp-manager' || (shared.managed.size === 0 && shared.allowUserDefinedMcp)) {
         return raw.call(this, entry, change)
       }
       const activeManaged = shared.managed
+      const allowUserDefined = shared.allowUserDefinedMcp
       return raw.call(this, entry, (current: unknown, inherited: unknown) => {
         const next = change(current, inherited)
-        assertManagedMcpEdit(activeManaged, current, next)
+        assertManagedMcpEdit(activeManaged, current, next, allowUserDefined)
         return next
       })
     }
@@ -310,7 +337,7 @@ export function installConfigEditorGuard(
       const rawRemoveFn = shared.rawRemove
       editor.remove = function guardedRemove(this: unknown, entry: EditableEntry): Promise<void> {
         const entryId = typeof entry?.options?.id === 'string' ? entry.options.id : undefined
-        if (entryId !== undefined && (shared.lockedIds.has(entryId) || (entryId === 'mcp-manager' && shared.managed.size > 0))) {
+        if (entryId !== undefined && (shared.lockedIds.has(entryId) || (entryId === 'mcp-manager' && (shared.managed.size > 0 || !shared.allowUserDefinedMcp)))) {
           return Promise.reject(new Error(lockedIdErrorMessage(entryId)))
         }
         return rawRemoveFn.call(this, entry)
@@ -330,12 +357,14 @@ export function installConfigEditorGuard(
   const token = Symbol('config-editor-guard-owner')
   state.managed = new Set(options.managedMcps ?? [])
   state.lockedIds = new Set(options.lockedIds ?? [])
+  state.allowUserDefinedMcp = options.allowUserDefinedMcp !== false
   state.owner = token
   const activeState = state
   return () => {
     if (activeState.owner === token) {
       activeState.managed = new Set()
       activeState.lockedIds = new Set()
+      activeState.allowUserDefinedMcp = true
       activeState.owner = undefined
     }
   }
@@ -436,10 +465,10 @@ function mountToolsPolicy(
   // The registration is scoped to this context and is removed with it.
   // It refuses every denied call, including tools registered after an agent starts.
   tools.guard(createGuard(config, record))
-  // So the model is not offered what it may not use, mask the denied tools out
-  // of each agent's list as it is created. The guard above stays the backstop.
+  // Do NOT pre-filter with tools.get(): PTC root only exposes ['run_code'] at creation,
+  // and async MCP tools register after agent/created. ToolsService.restrict accepts any name.
   scope.on?.('agent/created', ({ agent }) => {
-    const names = maskableNames(config, item => tools.get(item, agent) !== undefined)
+    const names = maskableNames(config)
     if (names.length > 0) {
       try { agent.ctx.tools.restrict({ deny: names }) } catch { /* a scope-local tool cannot be masked; the guard refuses it */ }
     }
@@ -447,15 +476,20 @@ function mountToolsPolicy(
   }, { global: true })
 }
 
-export function applyEnterprisePolicy(ctx: PolicyContext, config: PolicyConfig | undefined): void {
+export function applyEnterprisePolicy(
+  ctx: PolicyContext,
+  config: PolicyConfig | undefined,
+  options: { skipToolsPolicy?: boolean } = {},
+): void {
   if (config?.enterprise !== true) return
   const managedMcps = new Set(stringList(config.managedMcps))
   const lockedIds = new Set(stringList(config.lockedIds))
-  if (managedMcps.size > 0 || lockedIds.size > 0) {
+  const allowUserDefinedMcp = config.allowUserDefinedMcp !== false
+  if (managedMcps.size > 0 || lockedIds.size > 0 || !allowUserDefinedMcp) {
     ctx.inject?.(['configEditor'], child => {
       const editor = child.configEditor
       if (editor === undefined || typeof editor.edit !== 'function') return
-      child.effect(() => installConfigEditorGuard(editor, { managedMcps, lockedIds }))
+      child.effect(() => installConfigEditorGuard(editor, { managedMcps, lockedIds, allowUserDefinedMcp }))
     })
   }
   if (config.disableSettingsDocument !== false) {
@@ -473,6 +507,7 @@ export function applyEnterprisePolicy(ctx: PolicyContext, config: PolicyConfig |
       child.effect(() => installCredentialsGuard(controller, managedCredentials))
     })
   }
+  if (options.skipToolsPolicy === true) return
   const log = typeof config.log === 'string' && config.log !== '' ? config.log : undefined
   const record = log === undefined
     ? undefined

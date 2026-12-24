@@ -1941,7 +1941,7 @@ try {
     // and companyPlugins/installCompanyPlugin/removeCompanyPlugin/installAllPendingPlugins work against a real HTTP server.
     const org = generateOrganizationKey()
     let revision = 1
-    let pluginSpecForServer = 'dsh-compact-manager@1.0.6'
+    const pluginSpecForServer = 'dsh-compact-manager@1.0.6'
     let failMode = '404'
     let pluginRunCalls = 0
     let pluginsEndpointMode = 'list'

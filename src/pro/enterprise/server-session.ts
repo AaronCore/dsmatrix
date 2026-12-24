@@ -1211,6 +1211,15 @@ export class ServerSession {
     return body.submission
   }
 
+  /** Withdraw a pending skill submission created by the current employee. */
+  async withdrawSkillSubmission(id: string): Promise<void> {
+    const response = await this.call('DELETE', `${API.skillSubmissions}/${encodeURIComponent(id)}`, undefined, { returnClientError: true })
+    if (!response.ok) {
+      const err = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; message?: string }))
+      throw new Error(err.message ?? err.error ?? zh(this.options.chinese, '撤回 Skill 投稿失败。', 'Could not withdraw skill submission.'))
+    }
+  }
+
   /** Revoke the refresh token on the server (best effort) and forget it locally. */
   async signOut(): Promise<void> {
     const session = this.readSession()

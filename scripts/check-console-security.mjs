@@ -1,0 +1,218 @@
+/**
+ * End-to-end browser test for the Security Guardrails & Gateway DLP Console UI:
+ * - Verifies #/security hard/soft control badges, live DLP sample simulator,
+ *   policy save persistence, and effective member policy inspector.
+ * - Verifies three-admin RBAC in the browser UI (sysadmin/auditor read-only vs
+ *   secadmin editable + HMAC rotation button visible).
+ * - Verifies #/profiles/:id quick templates and offline Python warning callout.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { _electron as electron } from 'playwright-core'
+import { createApp } from '../apps/server/src/app.ts'
+import { loadConfig } from '../apps/server/src/config.ts'
+import { openDb } from '../apps/server/src/db.ts'
+import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+const work = mkdtempSync(join(tmpdir(), 'dsmatrix-security-console-e2e-'))
+let db
+let server
+let browser
+
+async function apiJson(base, cookie, method, path, body) {
+  const res = await fetch(base + path, {
+    method,
+    headers: {
+      ...(cookie ? { cookie } : {}),
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const text = await res.text()
+  const json = text ? JSON.parse(text) : null
+  return { status: res.status, json, setCookie: res.headers.getSetCookie?.() ?? [] }
+}
+
+try {
+  const cfg = loadConfig({
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 's'.repeat(40),
+    PORT: '0',
+    HOST: '127.0.0.1',
+    DSMATRIX_TENANT_ID: 'sec-console-e2e',
+    DSMATRIX_TENANT_NAME: 'Security Console E2E',
+    DSMATRIX_GATEWAY: 'direct',
+    DSMATRIX_BOOTSTRAP_TOKEN: 'boot-sec-e2e',
+    DSMATRIX_DEV_LOGIN: '1',
+  })
+  db = await openDb('sqlite:' + join(work, 'server.sqlite'))
+  server = await createApp({ config: cfg, db })
+  const base = await server.listen()
+  cfg.publicUrl = base
+
+  // Bootstrap admin session via API to seed test users/profile quickly
+  const boot = await apiJson(base, null, 'POST', '/admin/api/session', { token: 'boot-sec-e2e' })
+  assert.equal(boot.status, 200, 'bootstrap login must succeed')
+  const adminCookie = boot.setCookie.map(c => c.split(';')[0]).join('; ')
+
+  const createdMember = await apiJson(base, adminCookie, 'POST', '/admin/api/users', {
+    name: 'Alice Member',
+    email: 'alice@sec.example',
+    role: 'member',
+  })
+  assert.ok(createdMember.status === 200 || createdMember.status === 201)
+
+  const createdProfile = await apiJson(base, adminCookie, 'POST', '/admin/api/profiles', {
+    name: '安全测试场景包',
+    description: '用于验证快捷模板与离线 Python 提示',
+    spec: { tools: { deny: [] } },
+  })
+  assert.ok(createdProfile.status === 200 || createdProfile.status === 201)
+  const profileId = createdProfile.json.id
+
+  const main = join(work, 'main.cjs')
+  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
+app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
+app.whenReady().then(() => {
+  const win = new BrowserWindow({
+    width: 1280, height: 900, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  win.loadURL(process.env.CONSOLE_URL);
+});
+`)
+
+  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+  browser = await electron.launch({
+    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
+    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
+    cwd: root,
+  })
+  const page = await browser.firstWindow()
+  const pageErrors = []
+  const consoleErrors = []
+  page.on('pageerror', (err) => { pageErrors.push(err); console.error('[pageerror]', err.message) })
+  page.on('console', (msg) => { if (msg.type() === 'error') { consoleErrors.push(msg.text()); console.error('[console.error]', msg.text()) } })
+
+  await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  await page.evaluate(() => {
+    localStorage.setItem('dsmatrix-console-lang', 'zh')
+  })
+  await page.reload()
+  await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  await page.locator('#bootstrap-token').fill('boot-sec-e2e')
+  await page.getByRole('button', { name: '登录并开始初始化' }).click()
+  await page.locator('.shell').waitFor()
+
+  // 1. Navigate to #/security and verify hard/soft scope badges
+  await page.locator('aside.sidebar nav a[href="#/security"]').click()
+  await page.getByRole('heading', { name: '安全护栏', exact: true }).waitFor()
+  await page.getByText('服务端网关硬管控', { exact: true }).waitFor()
+  await page.getByText('本机软护栏', { exact: true }).waitFor()
+
+  // 2. Live DLP sample simulator
+  const simTextarea = page.getByPlaceholder('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与加盐 HMAC 脱敏占位符，不会写入审计日志')
+  await simTextarea.fill('AWS_ACCESS_KEY_ID=AKIAIOSFODNN7LIVEKEY')
+  await page.getByRole('button', { name: '模拟扫描测试' }).click()
+  await page.getByText(/命中 1 处敏感信息/).waitFor()
+  await page.getByText(/\[REDACTED:aws-access-key:[0-9a-f]{8}\]/).waitFor()
+
+  // 3. Toggle Gateway DLP on, set mode to 自动脱敏, save and verify persistence across reload
+  const gwEnableSwitch = page.getByRole('switch', { name: '启用服务端网关硬 DLP' })
+  assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'false')
+  await gwEnableSwitch.click()
+  await page.getByRole('group', { name: '默认处置模式' }).getByRole('button', { name: '自动脱敏' }).click()
+  await page.locator('.page-head').getByRole('button', { name: '保存安全策略' }).click()
+  await page.getByText('安全策略已保存并生效').waitFor()
+
+  await page.reload()
+  await page.getByRole('heading', { name: '安全护栏', exact: true }).waitFor()
+  assert.equal(
+    await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).getAttribute('aria-checked'),
+    'true',
+    'Gateway DLP toggle must persist across reload',
+  )
+  assert.equal(
+    await page.getByRole('group', { name: '默认处置模式' }).getByRole('button', { name: '自动脱敏' }).getAttribute('aria-pressed'),
+    'true',
+    'Gateway DLP mode must persist across reload',
+  )
+
+  // 4. Effective member policy inspector
+  await page.getByRole('button', { name: '查询生效策略' }).click()
+  await page.getByText('生效来源层级', { exact: true }).waitFor()
+
+  // 5. Profile editor quick templates & offline Python warning callout
+  await page.evaluate((id) => { location.hash = '#/profiles/' + id + '/tools' }, profileId)
+  await page.getByRole('heading', { name: '安全测试场景包' }).waitFor()
+  await page.getByRole('button', { name: '只读问答' }).click()
+  await page.getByText('禁用命令行与代码执行后，依赖离线 Python 运行时的文档和表格处理技能将无法执行脚本').waitFor()
+  await page.getByRole('button', { name: '文档分析与办公' }).click()
+  assert.equal(
+    await page.getByText('禁用命令行与代码执行后，依赖离线 Python 运行时的文档和表格处理技能将无法执行脚本').count(),
+    0,
+    'offline Python warning callout must hide when terminal capability is allowed',
+  )
+  // Discard unsaved profile draft before switching accounts
+  await page.getByRole('button', { name: '放弃修改' }).click()
+
+  // 6. Enable three-admin mode and verify sysadmin/auditor read-only vs secadmin editable
+  for (const spec of [
+    { name: 'Sys Admin', email: 'sys@sec.example', role: 'sysadmin' },
+    { name: 'Sec Admin', email: 'sec@sec.example', role: 'secadmin' },
+    { name: 'Audit Admin', email: 'aud@sec.example', role: 'auditor' },
+  ]) {
+    const u = await apiJson(base, adminCookie, 'POST', '/admin/api/users', spec)
+    assert.ok(u.status === 200 || u.status === 201)
+  }
+  const orgRes = await apiJson(base, adminCookie, 'PATCH', '/admin/api/organization', {
+    threeAdminMode: true,
+  })
+  assert.equal(orgRes.status, 200, 'enabling threeAdminMode must succeed')
+
+  const signInAs = async (email) => {
+    const ok = await page.evaluate(async (targetEmail) => {
+      const res = await fetch('/admin/api/login/dev', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: targetEmail }),
+      })
+      return res.ok
+    }, email)
+    assert.equal(ok, true, `dev login must succeed for ${email}`)
+    await page.evaluate(() => { location.hash = '#/security' })
+    await page.reload()
+    await page.locator('.shell').waitFor()
+    await page.getByRole('heading', { name: '安全护栏', exact: true }).waitFor()
+  }
+
+  // sysadmin: read-only
+  await signInAs('sys@sec.example')
+  await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略或轮换密钥需由安全保密管理员执行。').waitFor()
+  assert.equal(await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).isDisabled(), true, 'sysadmin cannot toggle gateway DLP')
+  assert.equal(await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).count(), 0, 'sysadmin cannot see rotate key button')
+
+  // auditor: read-only + sees 7-day DLP stats panel
+  await signInAs('aud@sec.example')
+  await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略或轮换密钥需由安全保密管理员执行。').waitFor()
+  await page.getByText('近 7 天网关防泄漏命中统计', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).isDisabled(), true, 'auditor cannot toggle gateway DLP')
+
+  // secadmin: full edit + rotate key button visible
+  await signInAs('sec@sec.example')
+  assert.equal(await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).isDisabled(), false, 'secadmin can toggle gateway DLP')
+  await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).waitFor()
+
+  assert.equal(pageErrors.length, 0, `unexpected browser page errors: ${pageErrors.map(e => e.message).join('; ')}`)
+  console.log('✓ console #/security E2E (badges, DLP simulator, persistence, inspector, profiles warning, three-admin RBAC) verified')
+} finally {
+  if (browser) await browser.close().catch(() => undefined)
+  if (server) await server.close().catch(() => undefined)
+  if (db) await db.close().catch(() => undefined)
+  rmSync(work, { recursive: true, force: true })
+}

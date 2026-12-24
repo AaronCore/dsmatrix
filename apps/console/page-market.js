@@ -575,7 +575,8 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
         more.replaceChildren(...(state.entries.length < state.total ? [button(tf('再加载 20 个（共 {n} 个）', { n: state.total }), { kind: 'small', onclick: () => { state.offset = state.entries.length; void busy(null, () => load(true)) } })] : []))
       }
       const pickRow = (entry) => {
-        const chosen = { version: entry.versions.find(item => !item.version.includes('-'))?.version ?? entry.versions[0].version }
+        const versions = Array.isArray(entry.versions) ? entry.versions : []
+        const chosen = { version: versions.find(item => !item.version.includes('-'))?.version ?? versions[0]?.version ?? '' }
         const status = entry.company?.status === 'approved' ? badge(tf('已上架 {v}', { v: entry.company.version }), 'ok') : entry.company?.status === 'blocked' ? badge(t('已禁用'), 'bad') : null
         const repoUrl = safeHttpUrl(entry.repository?.url)
         const homeUrl = safeHttpUrl(entry.homepage)
@@ -586,8 +587,8 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
             entry.author && h('span', {}, entry.author),
             repoUrl && h('a', { href: repoUrl, target: '_blank', rel: 'noopener noreferrer' }, t('源码')),
             homeUrl && h('a', { href: homeUrl, target: '_blank', rel: 'noopener noreferrer' }, t('主页'))),
-          ctx.canWrite() && h('div', { class: 'pick-actions' },
-            select(entry.versions.map(item => [item.version, item.version + ' / ' + new Date(item.publishTimestamp * 1000).toLocaleDateString(lang === 'en' ? 'en' : 'zh-CN') + (item.engines.dsh ? ' / dsh ' + item.engines.dsh : '')]), chosen.version, (value) => { chosen.version = value }, t('版本')),
+          ctx.canWrite() && versions.length > 0 && h('div', { class: 'pick-actions' },
+            select(versions.map(item => [item.version, item.version + ' / ' + new Date(item.publishTimestamp * 1000).toLocaleDateString(lang === 'en' ? 'en' : 'zh-CN') + (item.engines.dsh ? ' / dsh ' + item.engines.dsh : '')]), chosen.version, (value) => { chosen.version = value }, t('版本')),
             button(entry.company?.status === 'approved' ? t('换成这个版本') : t('上架'), { kind: 'small primary', onclick: async () => {
               const done = await approveDialog(ctx, { sourceId: state.sourceId, entry, version: chosen.version })
               if (done) { close(true); ctx.refresh() }
@@ -604,8 +605,11 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
           void busy(null, () => load(false))
         }, 250)
       }, state.query)
-      void busy(null, () => load(false))
-      return { body: [h('div', { class: 'filters' }, search, sources), list, more], actions: [button(t('关闭'), { onclick: () => close() })] }
+      return {
+        body: [h('div', { class: 'filters' }, search, sources), list, more],
+        actions: [button(t('关闭'), { onclick: () => close() })],
+        onMount: () => { void busy(null, () => load(false)) },
+      }
     },
   })
   dialogPromise.finally(() => {

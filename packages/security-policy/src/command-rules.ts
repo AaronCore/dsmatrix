@@ -1,0 +1,774 @@
+import { basename, join } from 'node:path'
+import type {
+  CommandPolicyConfig,
+  CommandRiskCategory,
+  FileAccessRule,
+  RuleEffect,
+} from './catalog.ts'
+import { evaluateFileAccess, type FileEvaluationContext } from './file-rules.ts'
+import { isPathInsideRoot, normalizePathForCompare, resolvePathWithNonExistentTail } from './path-fence.ts'
+
+export interface CommandEvaluationResult {
+  effect: RuleEffect
+  category?: CommandRiskCategory | 'custom'
+  ruleId: string
+  ruleNameZh: string
+  ruleNameEn: string
+  matchedSegment?: string
+  onNonInteractive: 'deny' | 'allow'
+  allowSessionRemember: boolean
+}
+
+export interface ShellToken {
+  value: string
+  hadQuotes: boolean
+  singleQuotedOnly: boolean
+  hasSubstitution: boolean
+  substitutions: string[]
+}
+
+export interface ParsedCommandSegment {
+  tokens: ShellToken[]
+  redirectionTargets: string[]
+  inputRedirectionTargets: string[]
+  operatorAfter?: string
+  raw: string
+}
+
+const MAX_RECURSION_DEPTH = 4
+
+function extractCommandSubstitutions(input: string, startIndex: number): { content: string; endIndex: number } {
+  let depth = 1
+  let i = startIndex
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  while (i < input.length && depth > 0) {
+    const ch = input[i]
+    if (escaped) {
+      escaped = false
+      i += 1
+      continue
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true
+      i += 1
+      continue
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle
+      i += 1
+      continue
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble
+      i += 1
+      continue
+    }
+    if (!inSingle) {
+      if (ch === '(') depth += 1
+      else if (ch === ')') depth -= 1
+    }
+    i += 1
+  }
+  const end = depth === 0 ? i - 1 : input.length
+  return { content: input.slice(startIndex, end), endIndex: i }
+}
+
+export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
+  const segments: ParsedCommandSegment[] = []
+  let tokens: ShellToken[] = []
+  let redirectionTargets: string[] = []
+  let inputRedirectionTargets: string[] = []
+  let segStart = 0
+
+  let curValue = ''
+  let hasToken = false
+  let hadQuotes = false
+  let hasNonSingle = false
+  let hasSubstitution = false
+  let substitutions: string[] = []
+  let expectRedirectMode: 'none' | 'output' | 'input' = 'none'
+
+  const flushToken = (): void => {
+    if (!hasToken) return
+    const tok: ShellToken = {
+      value: curValue,
+      hadQuotes,
+      singleQuotedOnly: hadQuotes && !hasNonSingle,
+      hasSubstitution,
+      substitutions,
+    }
+    if (expectRedirectMode === 'output') {
+      redirectionTargets.push(tok.value)
+      expectRedirectMode = 'none'
+    } else if (expectRedirectMode === 'input') {
+      inputRedirectionTargets.push(tok.value)
+      expectRedirectMode = 'none'
+    } else {
+      tokens.push(tok)
+    }
+    curValue = ''
+    hasToken = false
+    hadQuotes = false
+    hasNonSingle = false
+    hasSubstitution = false
+    substitutions = []
+  }
+
+  const flushSegment = (operatorAfter: string | undefined, endIdx: number): void => {
+    flushToken()
+    if (tokens.length > 0 || redirectionTargets.length > 0 || inputRedirectionTargets.length > 0) {
+      segments.push({
+        tokens,
+        redirectionTargets,
+        inputRedirectionTargets,
+        ...(operatorAfter !== undefined ? { operatorAfter } : {}),
+        raw: command.slice(segStart, endIdx).trim(),
+      })
+    }
+    tokens = []
+    redirectionTargets = []
+    inputRedirectionTargets = []
+    expectRedirectMode = 'none'
+    segStart = endIdx
+  }
+
+  let i = 0
+  while (i < command.length) {
+    const ch = command.charAt(i)
+    const next = command[i + 1]
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      flushToken()
+      i += 1
+      continue
+    }
+
+    if (ch === '\n' || ch === ';') {
+      flushSegment(ch, i)
+      i += 1
+      segStart = i
+      continue
+    }
+
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      flushSegment(ch + next, i)
+      i += 2
+      segStart = i
+      continue
+    }
+
+    if (ch === '|') {
+      flushSegment('|', i)
+      i += 1
+      segStart = i
+      continue
+    }
+
+    // Process substitution `<(...)` or `>(...)` must be matched before `<` / `>` redirection.
+    if ((ch === '<' || ch === '>') && next === '(') {
+      const sub = extractCommandSubstitutions(command, i + 2)
+      hasToken = true
+      hasNonSingle = true
+      hasSubstitution = true
+      substitutions.push(sub.content)
+      curValue += `${ch}(${sub.content})`
+      i = sub.endIndex
+      continue
+    }
+
+    if (ch === '>' || (!hasToken && (ch === '1' || ch === '2') && next === '>')) {
+      flushToken()
+      if (ch !== '>') i += 1
+      if (command[i + 1] === '>') i += 2
+      else i += 1
+      expectRedirectMode = 'output'
+      continue
+    }
+
+    if (ch === '<' || (!hasToken && ch === '0' && next === '<')) {
+      flushToken()
+      if (ch !== '<') i += 1
+      if (command[i + 1] === '<') {
+        // Here-doc `<<` or here-string `<<<`: consume operator without treating delimiter/string as file path.
+        i += command[i + 2] === '<' ? 3 : 2
+      } else {
+        i += 1
+        expectRedirectMode = 'input'
+      }
+      continue
+    }
+
+    if (ch === "'") {
+      hasToken = true
+      hadQuotes = true
+      i += 1
+      while (i < command.length && command[i] !== "'") {
+        curValue += command[i]
+        i += 1
+      }
+      if (i < command.length) i += 1
+      continue
+    }
+
+    if (ch === '"') {
+      hasToken = true
+      hadQuotes = true
+      hasNonSingle = true
+      i += 1
+      while (i < command.length && command[i] !== '"') {
+        const inner = command.charAt(i)
+        if (inner === '\\' && i + 1 < command.length) {
+          curValue += command[i + 1]
+          i += 2
+          continue
+        }
+        if (inner === '$' && command[i + 1] === '(') {
+          const sub = extractCommandSubstitutions(command, i + 2)
+          hasSubstitution = true
+          substitutions.push(sub.content)
+          curValue += `$(${sub.content})`
+          i = sub.endIndex
+          continue
+        }
+        if (inner === '`') {
+          i += 1
+          const btStart = i
+          while (i < command.length && command[i] !== '`') i += 1
+          const btContent = command.slice(btStart, i)
+          hasSubstitution = true
+          substitutions.push(btContent)
+          curValue += `\`${btContent}\``
+          if (i < command.length) i += 1
+          continue
+        }
+        curValue += inner
+        i += 1
+      }
+      if (i < command.length) i += 1
+      continue
+    }
+
+    if (ch === '$' && next === '(') {
+      hasToken = true
+      hasNonSingle = true
+      hasSubstitution = true
+      const sub = extractCommandSubstitutions(command, i + 2)
+      substitutions.push(sub.content)
+      curValue += `$(${sub.content})`
+      i = sub.endIndex
+      continue
+    }
+
+    if (ch === '`') {
+      hasToken = true
+      hasNonSingle = true
+      hasSubstitution = true
+      i += 1
+      const btStart = i
+      while (i < command.length && command[i] !== '`') i += 1
+      const btContent = command.slice(btStart, i)
+      substitutions.push(btContent)
+      curValue += `\`${btContent}\``
+      if (i < command.length) i += 1
+      continue
+    }
+
+    if (ch === '\\' && next !== undefined) {
+      hasToken = true
+      hasNonSingle = true
+      curValue += next
+      i += 2
+      continue
+    }
+
+    hasToken = true
+    hasNonSingle = true
+    curValue += ch
+    i += 1
+  }
+
+  flushSegment(undefined, command.length)
+  return segments
+}
+
+const SAFE_WORKSPACE_BUILD_DIRS = new Set([
+  'dist',
+  'build',
+  'node_modules',
+  '.turbo',
+  '.next',
+  '.nuxt',
+  '.cache',
+  'coverage',
+  'out',
+  '.build',
+])
+
+const CATEGORY_LABELS: Record<CommandRiskCategory, { zh: string; en: string }> = {
+  'destructive-fs': { zh: '高危破坏性文件或磁盘删除命令', en: 'Destructive Filesystem / Disk Command' },
+  'remote-pipe-exec': { zh: '远程下载直接管道执行（T1059）', en: 'Remote Download Pipe Execution (T1059)' },
+  'credential-path-access': { zh: '命令访问受保护凭据路径（T1552）', en: 'Command Accessing Protected Credential Path (T1552)' },
+  'script-proxy-encoded': { zh: '编码混淆或代理脚本执行（T1059/T1218）', en: 'Encoded or Proxy Script Execution (T1059/T1218)' },
+  'persistence-schedule': { zh: '计划任务或持久化配置修改（T1053）', en: 'Scheduled Task or Persistence Modification (T1053)' },
+  'privilege-system-config': { zh: '提权或系统服务配置修改（T1112/T1548）', en: 'Privilege Escalation or System Config Change (T1112/T1548)' },
+}
+
+const DEFAULT_CATEGORY_EFFECTS: Record<CommandRiskCategory, { effect: RuleEffect; onNonInteractive: 'deny' | 'allow' }> = {
+  'destructive-fs': { effect: 'deny', onNonInteractive: 'deny' },
+  'remote-pipe-exec': { effect: 'deny', onNonInteractive: 'deny' },
+  'credential-path-access': { effect: 'prompt', onNonInteractive: 'deny' },
+  'script-proxy-encoded': { effect: 'prompt', onNonInteractive: 'deny' },
+  'persistence-schedule': { effect: 'prompt', onNonInteractive: 'deny' },
+  'privilege-system-config': { effect: 'prompt', onNonInteractive: 'deny' },
+}
+
+const EFFECT_RANK: Record<RuleEffect, number> = {
+  allow: 0,
+  prompt: 1,
+  deny: 2,
+}
+
+function normalizeCmdName(raw: string): string {
+  const base = basename(raw.replace(/\\/gu, '/')).toLowerCase()
+  return base.endsWith('.exe') || base.endsWith('.cmd') || base.endsWith('.bat')
+    ? base.slice(0, -4)
+    : base
+}
+
+function isEnvAssignment(tok: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)
+}
+
+function extractLeadingCommand(tokens: readonly ShellToken[]): { cmd: string; cmdIndex: number; args: ShellToken[] } {
+  let idx = 0
+  while (idx < tokens.length) {
+    const current = tokens[idx]
+    if (current === undefined || !isEnvAssignment(current.value)) break
+    idx += 1
+  }
+  const firstToken = tokens[idx]
+  if (firstToken === undefined) return { cmd: '', cmdIndex: idx, args: [] }
+  const first = normalizeCmdName(firstToken.value)
+  if (first === 'env' || first === 'command' || first === 'nohup' || first === 'time') {
+    idx += 1
+    while (idx < tokens.length) {
+      const current = tokens[idx]
+      if (current === undefined || (!current.value.startsWith('-') && !isEnvAssignment(current.value))) break
+      idx += 1
+    }
+    const resolved = tokens[idx]
+    if (resolved === undefined) return { cmd: first, cmdIndex: idx - 1, args: [] }
+    return {
+      cmd: normalizeCmdName(resolved.value),
+      cmdIndex: idx,
+      args: tokens.slice(idx + 1),
+    }
+  }
+  return {
+    cmd: first,
+    cmdIndex: idx,
+    args: tokens.slice(idx + 1),
+  }
+}
+
+function extractEmbeddedScripts(cmd: string, args: readonly ShellToken[]): string[] {
+  const scripts: string[] = []
+  if (cmd === 'sh' || cmd === 'bash' || cmd === 'zsh' || cmd === 'dash') {
+    for (let i = 0; i < args.length; i += 1) {
+      const v = args[i]?.value
+      const scriptArg = args[i + 1]
+      if ((v === '-c' || v === '-lc' || v === '-ec') && scriptArg !== undefined) {
+        scripts.push(scriptArg.value)
+        break
+      }
+    }
+  } else if (cmd === 'pwsh' || cmd === 'powershell') {
+    for (let i = 0; i < args.length; i += 1) {
+      const lower = (args[i]?.value ?? '').toLowerCase()
+      if ((lower === '-c' || lower === '-command') && args[i + 1] !== undefined) {
+        scripts.push(args.slice(i + 1).map(t => t.value).join(' '))
+        break
+      }
+    }
+  } else if (cmd === 'cmd') {
+    for (let i = 0; i < args.length; i += 1) {
+      const lower = (args[i]?.value ?? '').toLowerCase()
+      if ((lower === '/c' || lower === '/k') && args[i + 1] !== undefined) {
+        scripts.push(args.slice(i + 1).map(t => t.value).join(' '))
+        break
+      }
+    }
+  } else if (cmd === 'eval') {
+    if (args.length > 0) scripts.push(args.map(t => t.value).join(' '))
+  } else if (cmd === 'xargs') {
+    let i = 0
+    while (i < args.length) {
+      const flag = args[i]?.value
+      if (flag === undefined || !flag.startsWith('-')) break
+      i += (flag === '-I' || flag === '-n' || flag === '-L' || flag === '-P' || flag === '-d') ? 2 : 1
+    }
+    if (i < args.length) {
+      scripts.push(args.slice(i).map(t => t.value).join(' '))
+    }
+  } else if ((cmd === 'python' || cmd === 'python3' || cmd === 'node') && args.length >= 2) {
+    const flag = args[0]?.value
+    const script = args[1]?.value
+    if ((flag === '-c' || flag === '-e') && script !== undefined) {
+      scripts.push(script)
+    }
+  }
+  return scripts
+}
+
+function isNonExecutingLiteralSlot(cmd: string, args: readonly ShellToken[], argIndex: number): boolean {
+  const token = args[argIndex]
+  if (token === undefined || token.hasSubstitution) return false
+  if (cmd === 'echo' || cmd === 'printf') return true
+  if (cmd === 'git') {
+    const prev = argIndex > 0 ? (args[argIndex - 1]?.value ?? '') : ''
+    if (prev === '-m' || prev === '--message') return true
+  }
+  if (cmd === 'rg' || cmd === 'grep' || cmd === 'egrep' || cmd === 'fgrep') {
+    // First non-flag argument is the search pattern, not a path or subcommand.
+    let nonFlagIdx = 0
+    for (let i = 0; i <= argIndex; i += 1) {
+      const val = args[i]?.value ?? ''
+      if (!val.startsWith('-')) {
+        if (i === argIndex && nonFlagIdx === 0) return true
+        nonFlagIdx += 1
+      }
+    }
+  }
+  return false
+}
+
+function extractPathCandidatesFromToken(rawToken: string): string[] {
+  const candidates: string[] = []
+  const trimmed = rawToken.trim()
+  if (trimmed === '') return candidates
+
+  // Handle `--flag=/path/to/file`, `--from-file=~/.ssh/id_rsa`, `of=/dev/sda`, `-v ~/.ssh:/mnt`
+  let body = trimmed
+  const eqIdx = trimmed.indexOf('=')
+  if (eqIdx > 0 && trimmed.startsWith('-')) {
+    body = trimmed.slice(eqIdx + 1)
+  }
+  const volumeMatch = /^([^:]+):(\/[^:]*)(?::(?:ro|rw|z|Z))?$/u.exec(body)
+  if (volumeMatch !== null && volumeMatch[1] !== undefined) {
+    candidates.push(volumeMatch[1])
+  }
+  candidates.push(body)
+  return candidates
+}
+
+function isSafeWorkspaceBuildCleanup(target: string, cwd: string, workspaceDir: string, platform: NodeJS.Platform): boolean {
+  const resolved = resolvePathWithNonExistentTail(target, cwd, { platform })
+  const ws = resolvePathWithNonExistentTail(workspaceDir, workspaceDir, { platform })
+  if (!resolved.ok || !ws.ok) return false
+  if (!isPathInsideRoot(ws.resolved, resolved.resolved, platform)) return false
+  if (resolved.normalizedForCompare === ws.normalizedForCompare) return false
+  const name = basename(resolved.resolved).toLowerCase()
+  return SAFE_WORKSPACE_BUILD_DIRS.has(name)
+}
+
+function isDangerousRmTarget(target: string, cwd: string, context: FileEvaluationContext): boolean {
+  const platform = context.platform ?? process.platform
+  const trimmed = target.trim()
+  if (
+    trimmed === '/'
+    || trimmed === '/*'
+    || trimmed === '~'
+    || trimmed === '~/'
+    || trimmed === '$HOME'
+    || trimmed === '${HOME}'
+    || trimmed === '.'
+    || trimmed === '..'
+    || /^[A-Za-z]:[\\/]?$/u.test(trimmed)
+  ) {
+    return true
+  }
+  if (isSafeWorkspaceBuildCleanup(trimmed, cwd, context.workspaceDir, platform)) {
+    return false
+  }
+  const resolved = resolvePathWithNonExistentTail(trimmed, cwd, {
+    platform,
+    homeDir: context.homeDir,
+    clientHome: context.clientHome,
+  })
+  const ws = resolvePathWithNonExistentTail(context.workspaceDir, context.workspaceDir, { platform })
+  const home = resolvePathWithNonExistentTail(context.homeDir, context.homeDir, { platform })
+  if (!resolved.ok) return true
+  if (ws.ok && resolved.normalizedForCompare === ws.normalizedForCompare) return true
+  if (home.ok && resolved.normalizedForCompare === home.normalizedForCompare) return true
+  if (ws.ok && !isPathInsideRoot(ws.resolved, resolved.resolved, platform)) return true
+  return false
+}
+
+const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell', 'python', 'python3', 'node'])
+const REMOTE_FETCHERS = new Set(['curl', 'wget', 'iwr', 'invoke-webrequest', 'irm', 'invoke-restmethod'])
+const PERSISTENCE_FILES = new Set(['.bashrc', '.zshrc', '.profile', '.bash_profile', '.zprofile'])
+
+function pickCategoryDecision(
+  category: CommandRiskCategory,
+  config: CommandPolicyConfig | undefined,
+  matchedSegment: string,
+): CommandEvaluationResult {
+  const configured = config?.categories?.[category] ?? DEFAULT_CATEGORY_EFFECTS[category]
+  const label = CATEGORY_LABELS[category]
+  const allowSessionRemember = configured.effect === 'prompt'
+    && category !== 'destructive-fs'
+    && category !== 'remote-pipe-exec'
+  return {
+    effect: configured.effect,
+    category,
+    ruleId: `command.${category}`,
+    ruleNameZh: label.zh,
+    ruleNameEn: label.en,
+    matchedSegment,
+    onNonInteractive: configured.onNonInteractive ?? 'deny',
+    allowSessionRemember,
+  }
+}
+
+function stricterResult(
+  current: CommandEvaluationResult | undefined,
+  candidate: CommandEvaluationResult,
+): CommandEvaluationResult {
+  if (current === undefined) return candidate
+  return EFFECT_RANK[candidate.effect] > EFFECT_RANK[current.effect] ? candidate : current
+}
+
+function evaluateSingleLevel(
+  command: string,
+  config: CommandPolicyConfig | undefined,
+  fileRules: readonly FileAccessRule[],
+  fileContext: FileEvaluationContext,
+  depth: number,
+): CommandEvaluationResult | undefined {
+  if (depth > MAX_RECURSION_DEPTH || command.trim() === '') return undefined
+  const platform = fileContext.platform ?? process.platform
+  const segments = tokenizeShellSegments(command)
+  let worst: CommandEvaluationResult | undefined
+  let currentCwd = fileContext.workspaceDir
+
+  for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
+    const seg = segments[sIdx]
+    if (seg === undefined) continue
+    const { cmd, args } = extractLeadingCommand(seg.tokens)
+
+    // 1. Recurse into any command substitutions $(...) / `...` / <(...)
+    for (const tok of seg.tokens) {
+      for (const sub of tok.substitutions) {
+        const subResult = evaluateSingleLevel(sub, config, fileRules, { ...fileContext, workspaceDir: currentCwd }, depth + 1)
+        if (subResult !== undefined) worst = stricterResult(worst, subResult)
+        if (
+          SHELL_INTERPRETERS.has(cmd)
+          && /^\s*(?:curl|wget|iwr|invoke-webrequest)\b/iu.test(sub)
+        ) {
+          worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, seg.raw))
+        }
+      }
+    }
+
+    // 2. Track basic `cd <dir>` across chained segments
+    if (cmd === 'cd' && args[0] !== undefined) {
+      const nextDir = resolvePathWithNonExistentTail(args[0].value, currentCwd, {
+        platform,
+        homeDir: fileContext.homeDir,
+        clientHome: fileContext.clientHome,
+      })
+      if (nextDir.ok) currentCwd = nextDir.resolved
+      continue
+    }
+
+    // 3. Pipe-to-interpreter detection: `curl/wget ... | sh/bash/pwsh/python` and `base64 -d | sh`
+    const nextSeg = seg.operatorAfter === '|' ? segments[sIdx + 1] : undefined
+    if (nextSeg !== undefined) {
+      const nextCmd = extractLeadingCommand(nextSeg.tokens).cmd
+      if (REMOTE_FETCHERS.has(cmd) && SHELL_INTERPRETERS.has(nextCmd)) {
+        worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, `${seg.raw} | ${nextSeg.raw}`))
+      }
+      if (cmd === 'base64' && args.some(a => a.value === '-d' || a.value === '--decode' || a.value === '-D') && SHELL_INTERPRETERS.has(nextCmd)) {
+        worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, `${seg.raw} | ${nextSeg.raw}`))
+      }
+    }
+
+    // 4. Unwrap embedded scripts (`bash -c`, `pwsh -Command`, `eval`, `xargs`, `python -c`, `node -e`)
+    for (const script of extractEmbeddedScripts(cmd, args)) {
+      const nested = evaluateSingleLevel(script, config, fileRules, { ...fileContext, workspaceDir: currentCwd }, depth + 1)
+      if (nested !== undefined) worst = stricterResult(worst, nested)
+    }
+
+    // 5. Destructive filesystem checks
+    if (cmd === 'rm') {
+      const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a.value) || a.value === '--recursive')
+      const force = args.some(a => /^-[a-zA-Z]*f/.test(a.value) || a.value === '--force')
+      if (recursive && force) {
+        const targets = args.filter(a => !a.value.startsWith('-'))
+        if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
+          worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+        }
+      }
+    } else if (cmd === 'remove-item' || cmd === 'ri' || cmd === 'del' || cmd === 'rd' || cmd === 'rmdir') {
+      const recursive = args.some(a => /^-(?:recurse|r)$/iu.test(a.value) || /^\/s$/iu.test(a.value))
+      const force = args.some(a => /^-(?:force|f)$/iu.test(a.value) || /^\/q$/iu.test(a.value))
+      if (recursive && force) {
+        const targets = args.filter(a => !a.value.startsWith('-') && !a.value.startsWith('/'))
+        if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
+          worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+        }
+      }
+    } else if (cmd === 'mkfs' || cmd.startsWith('mkfs.') || cmd === 'format' || cmd === 'diskpart') {
+      worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+    } else if (cmd === 'dd' && args.some(a => /^of=\/dev\//u.test(a.value))) {
+      worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+    } else if (cmd === 'git' && args[0]?.value === 'clean') {
+      const flags = args.slice(1).filter(a => a.value.startsWith('-')).map(a => a.value)
+      const paths = args.slice(1).filter(a => !a.value.startsWith('-'))
+      const hasForceDirIgnored = flags.some(f => /^-[a-zA-Z]*f/.test(f)) && flags.some(f => /^-[a-zA-Z]*d/.test(f)) && flags.some(f => /^-[a-zA-Z]*x/.test(f))
+      if (hasForceDirIgnored && paths.length === 0) {
+        worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+      }
+    }
+
+    // 6. Script proxy / encoded commands
+    if (
+      cmd === 'mshta'
+      || cmd === 'cscript'
+      || cmd === 'wscript'
+      || cmd === 'rundll32'
+      || cmd === 'certutil'
+    ) {
+      worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, seg.raw))
+    } else if ((cmd === 'powershell' || cmd === 'pwsh') && args.some(a => /^-(?:enc|e|encodedcommand)$/iu.test(a.value))) {
+      worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, seg.raw))
+    } else if (cmd === 'osascript' && config?.optionalHardening?.osascript === true) {
+      worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, seg.raw))
+    }
+
+    // 7. Persistence & schedule commands
+    if (cmd === 'crontab' || cmd === 'launchctl' || cmd === 'schtasks') {
+      worst = stricterResult(worst, pickCategoryDecision('persistence-schedule', config, seg.raw))
+    }
+    for (const target of seg.redirectionTargets) {
+      const norm = normalizePathForCompare(target, platform)
+      const base = basename(norm)
+      if (PERSISTENCE_FILES.has(base) || target.toLowerCase() === '$profile' || norm.includes('/.git/hooks/')) {
+        worst = stricterResult(worst, pickCategoryDecision('persistence-schedule', config, seg.raw))
+      }
+    }
+    if (cmd === 'tee' || cmd === 'cp' || cmd === 'mv' || cmd === 'chmod') {
+      for (const a of args) {
+        const norm = normalizePathForCompare(a.value, platform)
+        const base = basename(norm)
+        if (PERSISTENCE_FILES.has(base) || norm.includes('/.git/hooks/')) {
+          worst = stricterResult(worst, pickCategoryDecision('persistence-schedule', config, seg.raw))
+        }
+      }
+    }
+
+    // 8. Privilege & system config commands
+    if (cmd === 'sudo' || cmd === 'su' || cmd === 'reg' || cmd === 'sc' || cmd === 'wmic') {
+      worst = stricterResult(worst, pickCategoryDecision('privilege-system-config', config, seg.raw))
+    } else if (cmd === 'wsl' && config?.optionalHardening?.wsl === true) {
+      worst = stricterResult(worst, pickCategoryDecision('privilege-system-config', config, seg.raw))
+    }
+
+    // 9. Credential path access check across command arguments & redirection targets
+    // Note: git/docker/kubectl/npm are allowed when their CLI args do NOT explicitly carry a protected credential path.
+    const checkPaths = [
+      ...args.flatMap((tok, idx) => (isNonExecutingLiteralSlot(cmd, args, idx) ? [] : extractPathCandidatesFromToken(tok.value))),
+      ...seg.redirectionTargets,
+      ...seg.inputRedirectionTargets,
+    ]
+    for (const candidate of checkPaths) {
+      if (candidate === '' || candidate === '-' || candidate.startsWith('--') || /^https?:\/\//iu.test(candidate)) continue
+      const looksLikePath = candidate.includes('/') || candidate.includes('\\') || candidate.startsWith('~') || candidate.startsWith('.env') || candidate.startsWith('<clientHome>')
+      if (!looksLikePath) continue
+      const fileEval = evaluateFileAccess(
+        { rawPath: candidate, action: 'read', toolName: 'bash' },
+        fileRules,
+        { ...fileContext, workspaceDir: currentCwd },
+      )
+      if (fileEval.effect !== 'allow') {
+        const catDecision = pickCategoryDecision('credential-path-access', config, seg.raw)
+        // Never downgrade a hard file deny (e.g., ~/.ssh/id_rsa) to allow, preserve category policy or escalate if configured.
+        worst = stricterResult(worst, catDecision)
+      }
+    }
+    if ((cmd === 'ssh' || cmd === 'scp') && args.some(a => a.value === '-i')) {
+      const idx = args.findIndex(a => a.value === '-i')
+      const keyArg = args[idx + 1]?.value
+      if (keyArg !== undefined) {
+        const fileEval = evaluateFileAccess(
+          { rawPath: keyArg, action: 'read', toolName: 'bash' },
+          fileRules,
+          { ...fileContext, workspaceDir: currentCwd },
+        )
+        if (fileEval.effect !== 'allow') {
+          worst = stricterResult(worst, pickCategoryDecision('credential-path-access', config, seg.raw))
+        }
+      }
+    }
+
+    // 10. Custom command regex rules (skip verified non-executing literal-only invocations)
+    for (const custom of config?.customRules ?? []) {
+      if (custom.pattern.trim() === '') continue
+      try {
+        const re = new RegExp(custom.pattern, 'iu')
+        if (re.test(seg.raw)) {
+          worst = stricterResult(worst, {
+            effect: custom.effect,
+            category: 'custom',
+            ruleId: custom.id,
+            ruleNameZh: custom.name || custom.id,
+            ruleNameEn: custom.name || custom.id,
+            matchedSegment: seg.raw,
+            onNonInteractive: custom.onNonInteractive ?? 'deny',
+            allowSessionRemember: custom.effect === 'prompt',
+          })
+        }
+      } catch {
+        // Ignore invalid custom command regex at runtime.
+      }
+    }
+  }
+
+  return worst
+}
+
+export function evaluateCommand(
+  command: string,
+  config: CommandPolicyConfig | undefined,
+  fileRules: readonly FileAccessRule[],
+  fileContext: FileEvaluationContext,
+): CommandEvaluationResult {
+  if (config?.enabled === false) {
+    return {
+      effect: 'allow',
+      ruleId: 'command.disabled',
+      ruleNameZh: '命令检查已关闭',
+      ruleNameEn: 'Command Guard Disabled',
+      onNonInteractive: 'allow',
+      allowSessionRemember: false,
+    }
+  }
+  const hit = evaluateSingleLevel(command, config, fileRules, fileContext, 0)
+  if (hit === undefined || hit.effect === 'allow') {
+    return {
+      effect: 'allow',
+      ruleId: 'command.allowed',
+      ruleNameZh: '允许的命令执行',
+      ruleNameEn: 'Allowed Command Execution',
+      onNonInteractive: 'allow',
+      allowSessionRemember: false,
+    }
+  }
+  return hit
+}
+
+export function resolveCommandWorkingDir(baseDir: string, rawPath: string): string {
+  return join(baseDir, rawPath)
+}

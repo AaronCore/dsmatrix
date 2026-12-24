@@ -7,6 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -240,6 +241,55 @@ app.whenReady().then(() => {
   await overwriteDialog.getByText(/新增 1 个，修改 1 个，删除 1 个|1 added, 1 modified, 1 removed/).waitFor()
   await overwriteDialog.locator('footer.dialog-foot').getByRole('button', { name: /关闭|Close/ }).click()
   await page.locator('dialog').waitFor({ state: 'detached' })
+
+  // Issue #52 regression: picking plugins from a market source must load initial entries after dialog mount.
+  const marketIndexServer = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({
+      format: 1,
+      title: { en: 'Local Market Source', zh: '本地插件来源' },
+      plugins: [
+        {
+          name: 'dsh-demo-pick',
+          title: { en: 'Demo Picker Plugin', zh: '演示挑选插件' },
+          description: { en: 'Verifies browseDialog loads after DOM mount.', zh: '验证挑选插件弹窗在挂载后加载首屏列表。' },
+          author: 'DSMatrix',
+          versions: [
+            {
+              version: '1.0.0',
+              publishTimestamp: 1735000000,
+              engines: { dsh: '>=0.1.0' },
+              source: { type: 'npm' },
+            },
+          ],
+        },
+      ],
+    }))
+  })
+  await new Promise((resolve) => marketIndexServer.listen(0, '127.0.0.1', resolve))
+  try {
+    const marketIndexUrl = `http://127.0.0.1:${marketIndexServer.address().port}/index.json`
+    const addSourceRes = await page.evaluate(async (url) => {
+      const res = await fetch('/admin/api/market/sources', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url }),
+      })
+      return { ok: res.ok, status: res.status }
+    }, marketIndexUrl)
+    assert.equal(addSourceRes.ok, true, `adding local market index source must succeed (got ${addSourceRes.status})`)
+    await page.evaluate(() => { location.hash = '#/market/sources' })
+    await page.getByText(/本地插件来源|Local Market Source/).waitFor()
+    await page.getByRole('button', { name: /挑选插件|Pick plugins/ }).click()
+    const pickDialog = page.locator('dialog[open]').last()
+    await pickDialog.waitFor()
+    await pickDialog.locator('.pick-row', { hasText: /演示挑选插件|Demo Picker Plugin/ }).waitFor()
+    await pickDialog.locator('footer.dialog-foot').getByRole('button', { name: /关闭|Close/ }).click()
+    await page.locator('dialog').waitFor({ state: 'detached' })
+  } finally {
+    marketIndexServer.close()
+  }
 
   assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-skills-batch: PASS')

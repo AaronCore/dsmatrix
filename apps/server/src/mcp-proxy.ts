@@ -21,9 +21,11 @@ import { renderIdentityHeaderValue } from './attributes.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { readText, type Context, type Router } from './http.ts'
+import { extractMcpMessageSlots, inspectGatewaySlots } from './gateway-dlp.ts'
 import type { LibraryMcp, Market } from './market.ts'
 import type { McpRequestRecord, Metering } from './metering.ts'
 import { authenticateDeviceKeyDetailed, clientName, createIdleTimer, createSharedGatewayBudget, PERIOD_TEXT, type SharedGatewayBudget } from './proxy.ts'
+import type { SecurityStore } from './security-store.ts'
 import type { Store, User } from './store.ts'
 
 export const MCP_PROXY_PREFIX = '/mcp'
@@ -277,7 +279,7 @@ async function streamUpstreamResponse(
   return { tail: tailSlice.toString('utf8'), cut, type }
 }
 
-export function installMcpProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, market: Market, auth?: Auth, sharedBudget?: SharedGatewayBudget): void {
+export function installMcpProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, market: Market, auth?: Auth, sharedBudget?: SharedGatewayBudget, securityStore?: SecurityStore): void {
   const gateway = config.gateway
   if (gateway.kind !== 'direct') return
 
@@ -557,6 +559,106 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         })))
       }
 
+      let rewroteByDlp = false
+      if (securityStore !== undefined) {
+        const activeDlp = await securityStore.effectiveGatewayDlp(person)
+        if (activeDlp.enabled) {
+          const blockedByMsgIndex = new Map<number, { message: string; eventId?: string }>()
+          let failClosedOutcome: { status: number; code: string; message: string } | undefined
+          for (let msgIdx = 0; msgIdx < parsed.messages.length; msgIdx += 1) {
+            const msg = parsed.messages[msgIdx]
+            if (msg === undefined) continue
+            const slots = extractMcpMessageSlots(msg)
+            if (slots.length === 0) continue
+            const dlpOutcome = await inspectGatewaySlots({
+              store,
+              securityStore,
+              dlp: activeDlp,
+              person,
+              deviceId,
+              endpoint: MCP_PROXY_PREFIX + '/' + mcpId,
+              slots,
+            })
+            if (dlpOutcome.verdict === 'error_fail_closed') {
+              failClosedOutcome = {
+                status: dlpOutcome.httpStatus ?? 503,
+                code: dlpOutcome.errorCode ?? 'dlp_engine_unavailable',
+                message: dlpOutcome.blockMessage ?? 'Gateway DLP unavailable',
+              }
+              break
+            }
+            if (dlpOutcome.verdict === 'block') {
+              blockedByMsgIndex.set(msgIdx, {
+                message: dlpOutcome.blockMessage ?? 'Blocked by gateway DLP policy',
+                ...(dlpOutcome.eventId !== undefined ? { eventId: dlpOutcome.eventId } : {}),
+              })
+            } else if (dlpOutcome.rewroteBody) {
+              rewroteByDlp = true
+            }
+          }
+
+          if (failClosedOutcome !== undefined) {
+            if (parsed.toolCalls.length > 0) await recordCalls('refused', failClosedOutcome.status, failClosedOutcome.code)
+            sendJsonError(ctx.res, failClosedOutcome.status, failClosedOutcome.code, failClosedOutcome.message)
+            return
+          }
+
+          if (blockedByMsgIndex.size > 0) {
+            if (parsed.toolCalls.length > 0) await recordCalls('refused', 400, 'dlp_policy_blocked')
+            const headers = {
+              'content-type': 'application/json; charset=utf-8',
+              'x-dsmatrix-mcp-refused': 'dlp_policy_blocked',
+            }
+            const firstHit = blockedByMsgIndex.values().next().value
+            const siblingNotice = firstHit?.eventId !== undefined
+              ? `同批请求因命中企业安全策略已整批取消执行（关联事件 ID: ${firstHit.eventId}）。 / Batch cancelled because another item matched gateway DLP policy (Event ID: ${firstHit.eventId}).`
+              : '同批请求因命中企业安全策略已整批取消执行。 / Batch cancelled because another item matched gateway DLP policy.'
+
+            const buildBlockedResponse = (msg: Record<string, unknown>, idx: number): Record<string, unknown> | undefined => {
+              const rawId = msg['id']
+              if (rawId === undefined) return undefined
+              const id = typeof rawId === 'string' || typeof rawId === 'number' || rawId === null ? rawId : null
+              const method = typeof msg['method'] === 'string' ? msg['method'] : ''
+              const hit = blockedByMsgIndex.get(idx)
+              const reasonText = hit !== undefined ? hit.message : siblingNotice
+              if (method === 'tools/call') {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: { isError: true, content: [{ type: 'text', text: reasonText }] },
+                }
+              }
+              return {
+                jsonrpc: '2.0',
+                id,
+                error: {
+                  code: -32000,
+                  message: reasonText,
+                  data: { type: 'dlp_policy_blocked', ...(hit?.eventId !== undefined ? { eventId: hit.eventId } : {}) },
+                },
+              }
+            }
+
+            if (parsed.isBatch) {
+              const responses = parsed.messages
+                .map((msg, idx) => buildBlockedResponse(msg, idx))
+                .filter((item): item is Record<string, unknown> => item !== undefined)
+              ctx.res.writeHead(200, headers)
+              ctx.res.end(JSON.stringify(responses))
+              return
+            }
+            const single = parsed.messages[0] !== undefined ? buildBlockedResponse(parsed.messages[0], 0) : undefined
+            if (single !== undefined) {
+              ctx.res.writeHead(200, headers)
+              ctx.res.end(JSON.stringify(single))
+              return
+            }
+            sendJsonError(ctx.res, 400, 'dlp_policy_blocked', firstHit?.message ?? 'Blocked by gateway DLP policy', { 'x-dsmatrix-mcp-refused': 'dlp_policy_blocked' })
+            return
+          }
+        }
+      }
+
       if (parsed.toolCalls.length > 0) {
         if (unrecorded >= UNRECORDED_LIMIT) {
           await recordCalls('refused', 503, 'metering_unavailable')
@@ -600,7 +702,9 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       let upstream: Response
       try {
         idle.arm()
-        const bodyToSend = text
+        const bodyToSend = rewroteByDlp
+          ? JSON.stringify(parsed.isBatch ? parsed.messages : parsed.messages[0])
+          : text
         text = undefined
         upstream = await fetchImpl(item.config.url as string, {
           method: 'POST',

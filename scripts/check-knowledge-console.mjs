@@ -339,10 +339,35 @@ app.whenReady().then(() => {
   assert.equal(await page.locator('aside.sidebar nav a[href="#/knowledge"]').count(), 1)
   await page.goto(`${base}/console/#/knowledge/${spaceId}/documents`)
   await page.locator('tbody tr', { hasText: 'guide.pdf' }).getByRole('button', { name: /操作|actions/i }).click()
-  await page.getByRole('menuitem', { name: /文档权限|Document permissions/ }).click()
-  await page.locator('dialog[open]').waitFor()
-  await page.locator('dialog[open]').getByRole('button', { name: /保存|Save/ }).click()
-  await page.getByText(/已保存文件权限|File permissions saved/).waitFor()
+  assert.equal(await page.getByRole('menuitem', { name: /文档权限|Document permissions/ }).count(), 0, 'console must not expose document/folder permission editing')
+  await page.keyboard.press('Escape')
+
+  // Verify permissions page shows read-only folder sharers section
+  await page.goto(`${base}/console/#/knowledge/${spaceId}/permissions`)
+  await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
+
+  // Verify project space creation, user-only permission model, and exclusion from profile KB picker
+  const projId = await page.evaluate(async () => {
+    const res = await fetch('/admin/api/session', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'boot-kb-e2e' }),
+    })
+    if (res.status !== 200) return ''
+    const created = await fetch('/admin/api/kb/spaces', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Project X', slug: 'project-x', spaceType: 'project', syncPolicy: 'auto' }),
+    })
+    return (await created.json()).id ?? ''
+  })
+  assert.ok(projId, 'project space should be created')
+  await page.goto(`${base}/console/#/knowledge/${projId}/permissions`)
+  await page.reload()
+  await page.getByText(/项目空间仅支持显式成员池授权|Project spaces use an explicit member pool/).waitFor()
+  await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
 
   // Verify auditor sees read-only permissions view even if inheriting space manage via department
   const audStatus = await page.evaluate(async () => {

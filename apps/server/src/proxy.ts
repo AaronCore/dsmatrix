@@ -29,7 +29,9 @@ import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
 import { bearer, readText, type Context, type Router } from './http.ts'
+import { createResponseDlpObserver, extractLlmSlots, inspectGatewaySlots } from './gateway-dlp.ts'
 import { costOf, tokensFrom, type DailyUsageDelta, type Metering, type RequestRecord } from './metering.ts'
+import type { EffectiveGatewayDlp, SecurityStore } from './security-store.ts'
 import { toUser, USER_COLUMNS, type Store, type User, type UserRow } from './store.ts'
 
 export const PROXY_PREFIX = '/llm/v1'
@@ -168,7 +170,7 @@ export function createSharedGatewayBudget(gateway: ServerConfig['gateway']): Sha
   }
 }
 
-export function installProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, auth?: Auth, sharedBudget?: SharedGatewayBudget): void {
+export function installProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, auth?: Auth, sharedBudget?: SharedGatewayBudget, securityStore?: SecurityStore): void {
   const gateway = config.gateway
   if (gateway.kind !== 'direct') return
 
@@ -314,14 +316,24 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         }
         throw error
       }
-      const requestByteLength = Buffer.byteLength(text, 'utf8')
+      let requestByteLength = Buffer.byteLength(text, 'utf8')
       if (!adjustBytes(requestByteLength)) {
         text = undefined
         openAiError(ctx.res, 503, 'server_busy', 'The organisation gateway request buffer budget is full; retry shortly', { 'retry-after': '2' })
         return
       }
-      let body: { model?: unknown; stream?: unknown; stream_options?: unknown }
-      try { body = JSON.parse(text) as typeof body } catch { openAiError(ctx.res, 400, 'invalid_request_error', 'Request body is not JSON'); return }
+      let body: Record<string, unknown> & { model?: unknown; stream?: unknown; stream_options?: unknown }
+      try {
+        const parsedBody = JSON.parse(text) as unknown
+        if (parsedBody === null || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+          openAiError(ctx.res, 400, 'invalid_request_error', 'Request body must be a JSON object')
+          return
+        }
+        body = parsedBody as typeof body
+      } catch {
+        openAiError(ctx.res, 400, 'invalid_request_error', 'Request body is not JSON')
+        return
+      }
       const asked = typeof body.model === 'string' ? body.model : ''
       const stream = body.stream === true
       const base: Omit<RequestRecord, 'status' | 'httpStatus' | 'durationMs' | 'tokens' | 'costMicros'> = {
@@ -351,6 +363,46 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       if (!entry.enabled) {
         await refuse(400, 'model_disabled', '模型「' + asked + '」已被管理员停用，请切换其他可用模型。 (Model "' + asked + '" is turned off by your organisation.)')
         return
+      }
+
+      let activeDlp: EffectiveGatewayDlp | undefined
+      let rewroteByDlp = false
+      if (securityStore !== undefined) {
+        activeDlp = await securityStore.effectiveGatewayDlp(found)
+        if (activeDlp.enabled) {
+          const slots = extractLlmSlots(path, body)
+          const dlpOutcome = await inspectGatewaySlots({
+            store,
+            securityStore,
+            dlp: activeDlp,
+            person: found,
+            deviceId,
+            endpoint: PROXY_PREFIX + '/' + path,
+            slots,
+          })
+          if (dlpOutcome.verdict === 'block') {
+            await refuse(
+              dlpOutcome.httpStatus ?? 400,
+              dlpOutcome.errorCode ?? 'dlp_policy_blocked',
+              dlpOutcome.blockMessage ?? 'Blocked by gateway DLP policy',
+              {},
+              {
+                ...(dlpOutcome.eventId !== undefined ? { eventId: dlpOutcome.eventId } : {}),
+                ...(dlpOutcome.primaryRuleId !== undefined ? { ruleId: dlpOutcome.primaryRuleId } : {}),
+              },
+            )
+            return
+          }
+          if (dlpOutcome.verdict === 'error_fail_closed') {
+            await refuse(
+              dlpOutcome.httpStatus ?? 503,
+              dlpOutcome.errorCode ?? 'dlp_engine_unavailable',
+              dlpOutcome.blockMessage ?? 'Gateway DLP unavailable',
+            )
+            return
+          }
+          if (dlpOutcome.rewroteBody) rewroteByDlp = true
+        }
       }
 
       // Limits: a spent blocking limit refuses; a spent fallback limit changes the model.
@@ -404,11 +456,14 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           outgoing['stream_options'] = { ...baseOptions, include_usage: true }
           rewroteStreamOptions = true
         }
-        return entry?.upstreamModel === asked && fallbackFrom === null && !rewroteStreamOptions && text !== undefined
+        return entry?.upstreamModel === asked && fallbackFrom === null && !rewroteStreamOptions && !rewroteByDlp && text !== undefined
           ? text
           : JSON.stringify(outgoing)
       }
       let forwarded: string | undefined = buildOutgoingBody()
+      if (rewroteByDlp) {
+        requestByteLength = Buffer.byteLength(forwarded, 'utf8')
+      }
       text = undefined
       body = {}
       const record = { ...base, model, fallbackFrom, upstreamId }
@@ -459,45 +514,69 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let streamedTextBytes = 0
       const isEventStream = stream && type.includes('event-stream')
       const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
+      const responseObserver = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
+        ? createResponseDlpObserver({
+            store,
+            securityStore,
+            dlp: activeDlp,
+            person: found,
+            deviceId,
+            endpoint: PROXY_PREFIX + '/' + path,
+          })
+        : undefined
+      const responseTextDecoder = responseObserver !== undefined && sseDecoder === undefined ? new StringDecoder('utf8') : undefined
       let sseLineBuf = ''
       const accumulateSseDataLine = (rawLine: string): void => {
         const line = rawLine.trim()
         if (!line.startsWith('data:')) return
         const payload = line.slice(5).trim()
         if (payload === '' || payload === '[DONE]') return
+        let parsed: {
+          delta?: unknown
+          choices?: Array<{
+            text?: unknown
+            delta?: {
+              content?: unknown
+              reasoning_content?: unknown
+              tool_calls?: Array<{ function?: { arguments?: unknown } }>
+            }
+          }>
+        }
         try {
-          const parsed = JSON.parse(payload) as {
-            delta?: unknown
-            choices?: Array<{
-              text?: unknown
-              delta?: {
-                content?: unknown
-                reasoning_content?: unknown
-                tool_calls?: Array<{ function?: { arguments?: unknown } }>
-              }
-            }>
-          }
-          if (typeof parsed.delta === 'string') {
-            streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
-          }
-          if (Array.isArray(parsed.choices)) {
-            for (const choice of parsed.choices) {
-              if (typeof choice.text === 'string') streamedTextBytes += Buffer.byteLength(choice.text, 'utf8')
-              const delta = choice.delta
-              if (delta === undefined) continue
-              if (typeof delta.content === 'string') streamedTextBytes += Buffer.byteLength(delta.content, 'utf8')
-              if (typeof delta.reasoning_content === 'string') streamedTextBytes += Buffer.byteLength(delta.reasoning_content, 'utf8')
-              if (Array.isArray(delta.tool_calls)) {
-                for (const call of delta.tool_calls) {
-                  if (typeof call.function?.arguments === 'string') {
-                    streamedTextBytes += Buffer.byteLength(call.function.arguments, 'utf8')
-                  }
+          parsed = JSON.parse(payload) as typeof parsed
+        } catch (_parseErr) {
+          // Ignore partial or non-JSON SSE lines.
+          return
+        }
+        if (typeof parsed.delta === 'string') {
+          streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
+          responseObserver?.push(parsed.delta)
+        }
+        if (Array.isArray(parsed.choices)) {
+          for (const choice of parsed.choices) {
+            if (typeof choice.text === 'string') {
+              streamedTextBytes += Buffer.byteLength(choice.text, 'utf8')
+              responseObserver?.push(choice.text)
+            }
+            const delta = choice.delta
+            if (delta === undefined) continue
+            if (typeof delta.content === 'string') {
+              streamedTextBytes += Buffer.byteLength(delta.content, 'utf8')
+              responseObserver?.push(delta.content)
+            }
+            if (typeof delta.reasoning_content === 'string') {
+              streamedTextBytes += Buffer.byteLength(delta.reasoning_content, 'utf8')
+              responseObserver?.push(delta.reasoning_content)
+            }
+            if (Array.isArray(delta.tool_calls)) {
+              for (const call of delta.tool_calls) {
+                if (typeof call.function?.arguments === 'string') {
+                  streamedTextBytes += Buffer.byteLength(call.function.arguments, 'utf8')
+                  responseObserver?.push(call.function.arguments)
                 }
               }
             }
           }
-        } catch {
-          // Ignore partial or non-JSON SSE lines.
         }
       }
       let ttftMs: number | null = null
@@ -528,7 +607,8 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
             streamedBytes += buf.length
             if (sseDecoder !== undefined) {
-              sseLineBuf += sseDecoder.write(buf)
+              const decoded = sseDecoder.write(buf)
+              sseLineBuf += decoded
               let lineStart = 0
               let nl = sseLineBuf.indexOf('\n', lineStart)
               while (nl >= 0) {
@@ -538,6 +618,8 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
               }
               sseLineBuf = lineStart > 0 ? sseLineBuf.slice(lineStart) : sseLineBuf
               if (sseLineBuf.length > 65_536) sseLineBuf = ''
+            } else if (responseTextDecoder !== undefined && responseObserver !== undefined) {
+              responseObserver.push(responseTextDecoder.write(buf))
             }
             tailChunks.push(buf)
             tailBytes += buf.length
@@ -564,7 +646,9 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         ctx.res.off('close', onClose)
       }
       if (sseDecoder !== undefined) {
-        sseLineBuf += sseDecoder.end()
+        const trailing = sseDecoder.end()
+        responseObserver?.push(trailing)
+        sseLineBuf += trailing
         let lineStart = 0
         let nl = sseLineBuf.indexOf('\n', lineStart)
         while (nl >= 0) {
@@ -573,7 +657,10 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           nl = sseLineBuf.indexOf('\n', lineStart)
         }
         if (lineStart < sseLineBuf.length) accumulateSseDataLine(sseLineBuf.slice(lineStart))
+      } else if (responseTextDecoder !== undefined && responseObserver !== undefined) {
+        responseObserver.push(responseTextDecoder.end())
       }
+      responseObserver?.flush()
       const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
       let tailSlice = joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail
       if (joinedTail.length > TAIL_LIMIT_BYTES) {

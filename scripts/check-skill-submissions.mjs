@@ -264,7 +264,7 @@ try {
   console.log('✓ shared skill-package ZIP parsing, security blocks, secret scanning, and risk analysis verified')
 
   // ---- 2. Real server + SQLite + Migration 28/30 + DSMATRIX_SKILL_TOKEN ----
-  assert.equal(PROTOCOL_VERSION, 10, 'PROTOCOL_VERSION bumped to 10 for content-addressed skill bundles')
+  assert.ok(PROTOCOL_VERSION >= 10, 'PROTOCOL_VERSION >= 10 for content-addressed skill bundles')
   const config = loadConfig({
     DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
     DSMATRIX_SERVER_SECRET: 's'.repeat(40),
@@ -378,6 +378,29 @@ try {
   const bigSub = (await bigRes.json()).submission
   assert.equal(bigSub.fileCount, 5)
   assert.equal(bigSub.scriptCount, 1)
+
+  // Author can withdraw their own pending skill submission; repeated withdraw returns 404
+  const draftSubRes = await fetch(`${base}${API.skillSubmissions}`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      skillId: 'withdraw-demo-skill',
+      title: 'Withdraw Demo',
+      files: { 'SKILL.md': '---\nname: withdraw-demo-skill\n---\n# Draft\n' },
+    }),
+  })
+  assert.equal(draftSubRes.status, 201)
+  const draftSub = (await draftSubRes.json()).submission
+  const withdrawOk = await fetch(`${base}${API.skillSubmissions}/${encodeURIComponent(draftSub.id)}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  })
+  assert.equal(withdrawOk.status, 200, 'author must be able to withdraw pending skill submission')
+  const withdrawAgain = await fetch(`${base}${API.skillSubmissions}/${encodeURIComponent(draftSub.id)}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  })
+  assert.equal(withdrawAgain.status, 404, 'withdrawn skill submission must no longer exist')
 
   // Reject > 2 MB multi-file submission
   const tooBigRes = await fetch(`${base}${API.skillSubmissions}`, {

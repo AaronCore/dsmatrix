@@ -20,9 +20,10 @@
  */
 
 import {
-  canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, mergeProfiles, signDocument, validateDesiredState,
+  canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, LEGACY_TOOL_NAME, mergeProfiles, PROTOCOL_VERSION, signDocument, validateDesiredState,
   type DesiredState, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type SignedDocument,
 } from '@dsmatrix/protocol'
+import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
 import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
@@ -31,6 +32,7 @@ import { SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, SKILL_TOKEN_CREDENTIAL_REF, type Ma
 import { hasMaskedMcpSecrets } from './mcp-credentials.ts'
 import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import type { CatalogModel } from './metering.ts'
+import type { SecurityStore } from './security-store.ts'
 import { tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type User } from './store.ts'
 
 /** Reissue a gateway key this long before it expires. */
@@ -49,21 +51,9 @@ function dedupeStrings(items: readonly (string | undefined)[]): string[] {
   return out
 }
 
-const MCP_SECRET_KEY = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|BEARER|COOKIE|SESSION/i
-const MCP_SECRET_VALUE = [
-  /^sk-[A-Za-z0-9_-]{16,}/,
-  /^(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}/,
-  /^xox[abprs]-[A-Za-z0-9-]{10,}/,
-  /^(?:Bearer|Basic|token)\s+\S{12,}$/i,
-  /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./,
-]
-const EXACT_CREDENTIAL_TEMPLATE = /^\$\{credential:[A-Z][A-Z0-9_]{0,63}\}$/
-const CONTAINS_CREDENTIAL_TEMPLATE = /\$\{credential:[A-Z][A-Z0-9_]{0,63}\}/
-
 /** Headers/env often carry tokens, but names alone are not proof; recognise either a sensitive key or a secret-shaped value. */
 function looksLikeMcpSecret(key: string, value: string): boolean {
-  if (value === '' || EXACT_CREDENTIAL_TEMPLATE.test(value) || CONTAINS_CREDENTIAL_TEMPLATE.test(value)) return false
-  return MCP_SECRET_KEY.test(key) || MCP_SECRET_VALUE.some(pattern => pattern.test(value))
+  return looksLikeSecretMcpEntry(key, value)
 }
 
 /** Stable UPPER_SNAKE reference for one server field; the hash keeps renamed/case-folded keys from colliding. */
@@ -106,7 +96,73 @@ function credentialiseMcpSecrets(state: DesiredState): void {
 }
 
 /** Optional sections a client can parse. Older clients reject unknown keys wholesale, so newer sections are capability-gated. */
-export interface ComposeCapabilities { mcp?: boolean; branding?: boolean; modelCapabilities?: boolean; agentRuntime?: boolean; forceUpdates?: boolean; pluginPolicies?: boolean; knowledge?: boolean; skillBlobs?: boolean }
+export interface ComposeCapabilities {
+  mcp?: boolean
+  branding?: boolean
+  modelCapabilities?: boolean
+  agentRuntime?: boolean
+  forceUpdates?: boolean
+  pluginPolicies?: boolean
+  knowledge?: boolean
+  knowledgeWorkspace?: boolean
+  skillBlobs?: boolean
+  securityPolicy?: boolean
+}
+
+export interface ResolvedComposeCapabilities {
+  readonly mcp: boolean
+  readonly branding: boolean
+  readonly modelCapabilities: boolean
+  readonly agentRuntime: boolean
+  readonly forceUpdates: boolean
+  readonly pluginPolicies: boolean
+  readonly knowledge: boolean
+  readonly knowledgeWorkspace: boolean
+  readonly skillBlobs: boolean
+  readonly securityPolicy: boolean
+}
+
+export function resolveComposeCapabilities(protocol: number): ResolvedComposeCapabilities {
+  return {
+    mcp: protocol >= 3,
+    branding: protocol >= 4,
+    modelCapabilities: protocol >= 5,
+    agentRuntime: protocol >= 6,
+    forceUpdates: protocol >= 7,
+    pluginPolicies: protocol >= 8,
+    knowledge: protocol >= 9,
+    knowledgeWorkspace: protocol >= 12,
+    skillBlobs: protocol >= 10,
+    securityPolicy: protocol >= 11,
+  }
+}
+
+function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): ResolvedComposeCapabilities {
+  return {
+    mcp: capabilities.mcp !== false,
+    branding: capabilities.branding !== false,
+    modelCapabilities: capabilities.modelCapabilities !== false,
+    agentRuntime: capabilities.agentRuntime !== false,
+    forceUpdates: capabilities.forceUpdates !== false,
+    pluginPolicies: capabilities.pluginPolicies !== false,
+    knowledge: capabilities.knowledge === true,
+    knowledgeWorkspace: capabilities.knowledgeWorkspace === true,
+    skillBlobs: capabilities.skillBlobs === true,
+    securityPolicy: capabilities.securityPolicy === true,
+  }
+}
+
+function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
+  return (caps.mcp ? 'm' : '-')
+    + (caps.branding ? 'b' : '-')
+    + (caps.modelCapabilities ? 'c' : '-')
+    + (caps.agentRuntime ? 'a' : '-')
+    + (caps.forceUpdates ? 'u' : '-')
+    + (caps.pluginPolicies ? 'p' : '-')
+    + (caps.knowledge ? 'k' : '-')
+    + (caps.knowledgeWorkspace ? 'w' : '-')
+    + (caps.securityPolicy ? 's' : '-')
+}
 
 export interface CatalogSnapshot {
   models: CatalogModel[]
@@ -163,6 +219,7 @@ export function createComposer(
   catalogSource?: () => Promise<CatalogSnapshot>,
   publishedClientVersion?: () => Promise<string | undefined>,
   knowledgeStore?: KnowledgeStore,
+  securityStore?: SecurityStore,
 ): Composer {
   /** One entry per person, valid for one tenant revision, market-token rotation bucket, and (for v9+) kb_revision. */
   const MAX_COMPOSE_CACHE = 5_000
@@ -188,7 +245,18 @@ export function createComposer(
   }
 
   /** The person's configuration without credentials. Pure: nothing is issued or written. */
-  async function content(person: User, includeMcp: boolean, includeBranding: boolean, includeModelCapabilities: boolean, includeAgentRuntime: boolean, includeForceUpdates: boolean, includePluginPolicies: boolean, includeKnowledge: boolean): Promise<Content> {
+  async function content(person: User, caps: ResolvedComposeCapabilities): Promise<Content> {
+    const {
+      mcp: includeMcp,
+      branding: includeBranding,
+      modelCapabilities: includeModelCapabilities,
+      agentRuntime: includeAgentRuntime,
+      forceUpdates: includeForceUpdates,
+      pluginPolicies: includePluginPolicies,
+      knowledge: includeKnowledge,
+      knowledgeWorkspace: includeKnowledgeWorkspace,
+      securityPolicy: includeSecurityPolicy,
+    } = caps
     const tenant = await store.tenant()
     const marketBucket = market === undefined ? 0 : market.tokenBucket()
     const scope = String(tenant.config_revision) + '|' + String(marketBucket)
@@ -196,7 +264,7 @@ export function createComposer(
       cache.clear()
       cacheScope = scope
     }
-    const cacheKey = person.id + '|' + (includeMcp ? 'm' : '-') + (includeBranding ? 'b' : '-') + (includeModelCapabilities ? 'c' : '-') + (includeAgentRuntime ? 'a' : '-') + (includeForceUpdates ? 'u' : '-') + (includePluginPolicies ? 'p' : '-') + (includeKnowledge ? 'k' : '-')
+    const cacheKey = person.id + '|' + (person.department_id ?? '') + '|' + capabilitiesCacheTag(caps)
     const cached = cache.get(cacheKey)
     const kbRevision = includeKnowledge ? tenant.kb_revision : 0
     if (cached !== undefined && cached.revision === tenant.config_revision && cached.marketBucket === marketBucket && (!includeKnowledge || cached.kbRevision === kbRevision)) {
@@ -421,6 +489,45 @@ export function createComposer(
         }
       }
     }
+    const { securityProfile: mergedSecurityProfile, ...mergedStateFields } = merged
+    let desiredSecurity: DesiredState['security']
+    let resolvedMcpPolicy = mergedStateFields.mcpPolicy
+    if (securityStore !== undefined) {
+      const resolvedSec = await securityStore.effectiveClientSecurity(person, mergedSecurityProfile)
+      desiredSecurity = resolvedSec.security
+      if (!resolvedSec.mcpAllowUserDefined) {
+        resolvedMcpPolicy = { allowUserDefined: false }
+      }
+    }
+    // Strip protocol v11 fields for legacy (< 11) clients and filter expanded tool names through LEGACY_TOOL_NAME.
+    if (!includeSecurityPolicy) {
+      desiredSecurity = undefined
+      resolvedMcpPolicy = undefined
+      delete mergedStateFields.mcpPolicy
+      if (mergedStateFields.tools !== undefined) {
+        const expanded = [
+          ...expandCapabilities(mergedStateFields.tools.denyCapabilities),
+          ...(mergedStateFields.tools.deny ?? []),
+        ]
+        const legacyDeny = [...new Set(expanded.filter(name => LEGACY_TOOL_NAME.test(name)))]
+        const nextTools: NonNullable<DesiredState['tools']> = {}
+        if (legacyDeny.length > 0) nextTools.deny = legacyDeny
+        if (mergedStateFields.tools.message !== undefined) nextTools.message = mergedStateFields.tools.message
+        if (Object.keys(nextTools).length > 0) mergedStateFields.tools = nextTools
+        else delete mergedStateFields.tools
+      }
+    } else {
+      if (resolvedMcpPolicy !== undefined) mergedStateFields.mcpPolicy = resolvedMcpPolicy
+    }
+    // Sync CUA plugin disable when desktop-automation capability or both CUA tools are denied.
+    const deniedCaps = mergedStateFields.tools?.denyCapabilities ?? []
+    const deniedList = mergedStateFields.tools?.deny ?? []
+    if (
+      deniedCaps.includes('desktop-automation')
+      || (deniedList.includes('cua') && deniedList.includes('cua_run_code'))
+    ) {
+      mergedStateFields.cua = { disabled: true }
+    }
     const branding = includeBranding ? tenantBranding(tenant) : undefined
     const state: DesiredState = {
       schema: DESIRED_STATE_SCHEMA,
@@ -431,7 +538,8 @@ export function createComposer(
       allowPersonal: tenant.allow_personal !== 0,
       ...branding !== undefined && { branding },
       source: { profiles: layers.map(layer => ({ id: layer.id, version: layer.version })) },
-      ...merged,
+      ...mergedStateFields,
+      ...desiredSecurity !== undefined && { security: desiredSecurity },
     }
     credentialiseMcpSecrets(state)
     let needsKnowledgeToken = false
@@ -449,10 +557,15 @@ export function createComposer(
       if (userSpaces.length > 0) {
         const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
         const maxLocalBytes = Math.min(107_374_182_400, Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes))
+        const managedSpaces = knowledgeStore.toManagedSpaces(userSpaces).map((space) => {
+          if (includeKnowledgeWorkspace) return space
+          const { spaceType: _spaceType, isManager: _isManager, ...legacy } = space
+          return legacy
+        })
         state.knowledge = {
           serverUrl: publicBase,
           credential: KB_TOKEN_CREDENTIAL_REF,
-          spaces: knowledgeStore.toManagedSpaces(userSpaces),
+          spaces: managedSpaces,
           maxFileBytes,
           maxLocalBytes,
         }
@@ -596,19 +709,11 @@ export function createComposer(
   }
 
   async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined; skillToken: { created_at: number; token_hash?: string } | undefined }> {
-    const configuration = await content(
-      person,
-      capabilities.mcp !== false,
-      capabilities.branding !== false,
-      capabilities.modelCapabilities !== false,
-      capabilities.agentRuntime !== false,
-      capabilities.forceUpdates !== false,
-      capabilities.pluginPolicies !== false,
-      capabilities.knowledge === true,
-    )
+    const resolvedCaps = normalizeComposeCapabilities(capabilities)
+    const configuration = await content(person, resolvedCaps)
     // A fresh object each time: the cached one must not pick up a device's key or bundle projection.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
-    if (capabilities.skillBlobs === true && state.skills !== undefined) {
+    if (resolvedCaps.skillBlobs && state.skills !== undefined) {
       state.skills = state.skills.map((skill) => {
         if (skill.files === undefined) return skill
         return { name: skill.name, bundle: skillBundleMeta(skill.files) }
@@ -673,7 +778,7 @@ export function createComposer(
       }
     },
     async skillBundleFor(person, sha256Hex) {
-      const configuration = await content(person, true, true, true, true, true, true, true)
+      const configuration = await content(person, resolveComposeCapabilities(PROTOCOL_VERSION))
       for (const skill of configuration.state.skills ?? []) {
         if (skill.files === undefined) continue
         if (skillBundleMeta(skill.files).sha256 === sha256Hex) return skill.files
@@ -745,16 +850,7 @@ export function createComposer(
           const item = entries[cursor++]
           if (item === undefined) break
           const [key, { person, proto }] = item
-          contentByKey.set(key, await content(
-            person,
-            proto >= 3,
-            proto >= 4,
-            proto >= 5,
-            proto >= 6,
-            proto >= 7,
-            proto >= 8,
-            proto >= 9,
-          ))
+          contentByKey.set(key, await content(person, resolveComposeCapabilities(proto)))
         }
       }))
       for (const device of devices) {

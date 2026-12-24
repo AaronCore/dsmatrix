@@ -487,6 +487,32 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
           slugTouched = slugInput.value.trim() !== ''
         },
       })
+      let spaceType = 'department'
+      const spaceTypeHelp = h('div', { class: 'help' }, t('按部门/成员/全员只读授权，支持通过场景包按岗位自动分发'))
+      const deptTypeBtn = h('button', {
+        type: 'button',
+        class: 'active',
+        'aria-pressed': 'true',
+        onclick: () => setSpaceType('department'),
+      }, t('部门空间'))
+      const projectTypeBtn = h('button', {
+        type: 'button',
+        'aria-pressed': 'false',
+        onclick: () => setSpaceType('project'),
+      }, t('项目空间'))
+      const setSpaceType = (next) => {
+        spaceType = next
+        deptTypeBtn.classList.toggle('active', next === 'department')
+        deptTypeBtn.setAttribute('aria-pressed', next === 'department' ? 'true' : 'false')
+        projectTypeBtn.classList.toggle('active', next === 'project')
+        projectTypeBtn.setAttribute('aria-pressed', next === 'project' ? 'true' : 'false')
+        spaceTypeHelp.textContent = next === 'project'
+          ? t('按显式项目成员池授权，不随部门组织变更扩张，不参与场景包关联')
+          : t('按部门/成员/全员只读授权，支持通过场景包按岗位自动分发')
+      }
+      const spaceTypeControl = h('div', {},
+        h('div', { class: 'segmented small', role: 'group', 'aria-label': t('空间类型') }, deptTypeBtn, projectTypeBtn),
+        spaceTypeHelp)
       const descInput = h('textarea', { rows: 2, maxlength: 500, placeholder: t('说明该空间存放哪类企业文档（选填）') })
       const syncSel = select([
         ['auto', t('自动同步（获授权成员自动下载到本地）')],
@@ -497,6 +523,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
       const retentionDaysInput = h('input', { type: 'number', min: 1, max: 3650, placeholder: t('留空表示永久保留（例如 90 天）') })
       return {
         body: [
+          field(t('空间类型'), spaceTypeControl, t('创建后不可更改空间类型')),
           field(t('空间名称'), nameInput, null, nameErr),
           field(t('空间标识（slug）'), slugInput, t('根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'), slugErr),
           field(t('简介'), descInput),
@@ -529,6 +556,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
             const created = await api('POST', '/admin/api/kb/spaces', {
               name,
               slug,
+              spaceType,
               description: descInput.value.trim(),
               syncPolicy: syncSel.value,
               allowContributions: contribCheck.checked,
@@ -602,68 +630,9 @@ async function openFolderRenameDialog(space, prefix, onDone) {
   })
 }
 
-async function openFolderPermissionDialog(space, prefix, ctx, onDone, targetKind = 'folder') {
-  const orgPicker = await api('GET', '/admin/api/kb/org-picker').catch(() => ({ departments: [], users: [], allowTenant: false, crossDeptAllowed: false }))
-  const departments = orgPicker.departments ?? []
-  const users = (orgPicker.users ?? []).filter(user => user.status === 'active')
-  const allowTenant = orgPicker.allowTenant !== false
-  const crossDeptRestricted = orgPicker.crossDeptAllowed === false
-  const deptIdSet = new Set(departments.map(d => d.id))
-  const userIdSet = new Set(users.map(u => u.id))
-  const inPickerScope = (rule) => {
-    if (rule.targetType === 'tenant') return allowTenant
-    if (rule.targetType === 'department') return deptIdSet.has(rule.targetId)
-    return userIdSet.has(rule.targetId) || !crossDeptRestricted
-  }
-  const rules = (space.permissions ?? []).filter(rule => (rule.pathPrefix ?? '').toLowerCase() === prefix.toLowerCase())
-  const preservedOutOfScope = crossDeptRestricted ? rules.filter(rule => rule.permission !== 'manage' && !inPickerScope(rule)) : []
-  const extraSelected = crossDeptRestricted
-    ? []
-    : rules
-      .filter(p => p.targetType === 'user' && !userIdSet.has(p.targetId) && p.targetStatus === 'disabled')
-      .map(p => ({ type: 'user', id: p.targetId, label: (p.targetName ?? p.targetId) + t('（已停用）') }))
-  const selected = (permission) => rules
-    .filter(rule => rule.permission === permission && (!crossDeptRestricted || inPickerScope(rule)))
-    .map(rule => ({ type: rule.targetType, id: rule.targetType === 'tenant' ? '' : rule.targetId }))
-  const formatPreservedLabel = (rule) => {
-    if (rule.targetType === 'tenant') return t('全员')
-    if (rule.targetType === 'department') return `${t('部门')}: ${rule.targetName ?? rule.targetId}`
-    return `${t('成员')}: ${rule.targetName ?? rule.targetId}${rule.targetStatus === 'disabled' ? t('（已停用）') : ''}`
-  }
-  const maintainPicker = orgTreePicker({ orgName: orgDisplayName(ctx.me.organization.name), departments, users, extraSelected, mode: 'multi', allowTenant: false, allowDepartment: true, allowUser: true, selected: selected('maintain'), showSelectedPane: true, showInheritance: true, onChange: () => {} })
-  const readPicker = orgTreePicker({ orgName: orgDisplayName(ctx.me.organization.name), departments, users, extraSelected, mode: 'multi', allowTenant, allowDepartment: true, allowUser: true, selected: selected('read'), showSelectedPane: true, showInheritance: true, onChange: () => {} })
-  openDialog({
-    title: targetKind === 'file' ? tf('授权文件：{prefix}', { prefix }) : tf('授权目录：{prefix}', { prefix }),
-    wide: true,
-    build: (close) => ({
-      body: [
-        crossDeptRestricted && callout('info', t('当前策略仅允许授权给本部门及子部门成员')),
-        preservedOutOfScope.length > 0 && panel({
-          title: t('其他范围授权（只读）'),
-          description: t('以下由安全保密管理员配置的其他范围授权将保持不变'),
-          body: h('div', { class: 'title-line' }, preservedOutOfScope.map(r => badge(`${formatPreservedLabel(r)} · ${r.permission === 'maintain' ? t('维护权限') : t('访问权限')}`, 'plain'))),
-        }),
-        panel({ title: t('维护权限'), body: maintainPicker.element }),
-        panel({ title: t('访问权限'), body: readPicker.element }),
-      ].filter(Boolean),
-      actions: [
-        button(t('取消'), { onclick: () => close() }),
-        button(t('保存'), { kind: 'primary', onclick: (event) => busy(event.currentTarget, async () => {
-          const permissions = [
-            ...maintainPicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'maintain', pathPrefix: prefix })),
-            ...readPicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'read', pathPrefix: prefix })),
-          ]
-          await api('PUT', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/permissions', { pathPrefix: prefix, permissions })
-          toast(targetKind === 'file' ? t('已保存文件权限') : t('已保存目录权限'))
-          close(true)
-          onDone()
-        }) }),
-      ],
-    }),
-  })
-}
-
 function openReviewDialog(sub, onDone) {
+  const previewUrl = '/admin/api/kb/submissions/' + encodeURIComponent(sub.id) + '/preview'
+  const downloadUrl = '/admin/api/kb/submissions/' + encodeURIComponent(sub.id) + '/download'
   openDialog({
     title: tf('审核投稿：{title}', { title: sub.title }),
     build: (close) => {
@@ -711,6 +680,20 @@ function openReviewDialog(sub, onDone) {
             h('dt', {}, t('目标路径')), h('dd', { class: 'mono' }, sub.relPath),
             h('dt', {}, t('文件大小')), h('dd', {}, bytes(sub.sizeBytes)),
             sub.note && h('dt', {}, t('投稿说明')), sub.note && h('dd', {}, sub.note)),
+          h('div', { class: 'title-line' },
+            button(t('预览内容'), { kind: 'small', iconName: 'fileText', onclick: () => openPreviewDrawer({
+              title: sub.title,
+              relPath: sub.relPath,
+              sizeBytes: sub.sizeBytes,
+              mimeType: sub.mimeType,
+              previewUrl,
+              downloadUrl,
+            }) }),
+            button(t('下载原文件'), { kind: 'small ghost', iconName: 'download', onclick: (event) => {
+              void guardDownload(event.currentTarget, () => verifiedDownload(downloadUrl, fileNameOf(sub.relPath))).catch((error) => {
+                if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+              })
+            } })),
           field(t('审核意见'), noteInput),
         ],
         actions: [
@@ -814,6 +797,7 @@ export async function renderList(ctx) {
             h('div', { class: 'cell-sub kb-space-sub' },
               h('span', { class: 'mono' }, space.slug),
               space.description ? [' · ', space.description] : null))) },
+        { label: t('空间类型'), cell: (space) => badge(space.spaceType === 'project' ? t('项目空间') : t('部门空间'), space.spaceType === 'project' ? 'accent plain' : 'plain') },
         { label: t('同步策略'), cell: (space) => badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain') },
         { label: t('文件数'), className: 'right num', cell: (space) => full(space.fileCount) },
         { label: t('逻辑容量'), className: 'right num', cell: (space) => space.quotaBytes ? `${bytes(space.logicalBytes)} / ${bytes(space.quotaBytes)}` : bytes(space.logicalBytes) },
@@ -1126,7 +1110,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         if (docSearchTimer !== null) clearTimeout(docSearchTimer)
       }, { once: true })
     }
-    const extraFolders = []
+    const extraFolders = Array.isArray(space.folders) ? [...space.folders] : []
     let treeData = buildDirectoryTree(docs, extraFolders, space.permissions)
     const expanded = new Set([''])
     if (treeData.nodesByPath.size <= 30) {
@@ -1255,13 +1239,6 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           onclick: () => void openVersionsDrawer(doc, writable, () => ctx.refresh()).catch(error => toast(error.message || t('加载失败'), 'bad')),
         },
       ]
-      if (canEditPerms) {
-        items.push({
-          label: t('文档权限'),
-          iconName: 'shield',
-          onclick: () => void openFolderPermissionDialog(space, doc.relPath, ctx, () => ctx.refresh(), 'file'),
-        })
-      }
       if (writable) {
         items.push(
           {
@@ -1319,16 +1296,8 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           },
         )
       }
-      if (canEditPerms) {
-        if (items.length > 0) items.push('divider')
-        items.push({
-          label: t('目录权限'),
-          iconName: 'shield',
-          onclick: () => void openFolderPermissionDialog(space, node.path, ctx, () => ctx.refresh(), 'folder'),
-        })
-      }
       if (writable) {
-        items.push({
+        items.push('divider', {
           label: t('重命名目录'),
           iconName: 'edit',
           onclick: () => void openFolderRenameDialog(space, node.path, () => ctx.refresh()),
@@ -1566,18 +1535,11 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
       contextBarHost.replaceChildren(h('div', { class: 'kb-context-bar' },
         h('div', { class: 'kb-context-info' },
           h('nav', { class: 'kb-breadcrumbs', 'aria-label': t('当前目录') }, crumbNodes),
-          node.hasCustomPermission && (canEditPerms
-            ? h('button', {
-              type: 'button',
-              class: 'badge-btn',
-              onclick: () => void openFolderPermissionDialog(space, node.path, ctx, () => ctx.refresh(), 'folder'),
-            }, badge(t('目录专项权限'), 'accent plain'))
-            : badge(t('目录专项权限'), 'accent plain')),
+          node.hasCustomPermission && badge(t('已配置文件夹分享人'), 'accent plain'),
           node.isVirtual && badge(t('空目录 · 待上传'), 'plain')),
-        (writable || canEditPerms) && selectedFolder !== '' && h('div', { class: 'kb-context-actions' },
-          canEditPerms && button(t('目录权限'), { kind: 'small', iconName: 'shield', onclick: () => void openFolderPermissionDialog(space, selectedFolder, ctx, () => ctx.refresh(), 'folder') }),
-          writable && button(t('重命名'), { kind: 'small', iconName: 'edit', onclick: () => void openFolderRenameDialog(space, selectedFolder, () => ctx.refresh()) }),
-          writable && button(t('新建子目录'), { kind: 'small', iconName: 'plus', onclick: () => openCreateFolderDialog(selectedFolder) }))))
+        writable && selectedFolder !== '' && h('div', { class: 'kb-context-actions' },
+          button(t('重命名'), { kind: 'small', iconName: 'edit', onclick: () => void openFolderRenameDialog(space, selectedFolder, () => ctx.refresh()) }),
+          button(t('新建子目录'), { kind: 'small', iconName: 'plus', onclick: () => openCreateFolderDialog(selectedFolder) }))))
     }
 
     const drawScopeSwitch = () => {
@@ -1854,7 +1816,9 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
     const activeUsers = users.filter(u => u.status === 'active')
     const userById = new Map(users.map(u => [u.id, u]))
     const depById = new Map(departments.map(d => [d.id, d]))
-    const allowTenant = orgPicker.allowTenant !== false
+    const isProjectSpace = space.spaceType === 'project'
+    const allowTenant = !isProjectSpace && orgPicker.allowTenant !== false
+    const allowDept = !isProjectSpace
     const crossDeptRestricted = orgPicker.crossDeptAllowed === false
     const inPickerScope = (rule) => {
       if (rule.targetType === 'tenant') return allowTenant
@@ -1927,11 +1891,11 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         extraSelected,
         mode: 'multi',
         allowTenant: false,
-        allowDepartment: true,
+        allowDepartment: allowDept,
         allowUser: true,
         selected: manageSelected,
         showSelectedPane: true,
-        showInheritance: true,
+        showInheritance: allowDept,
         onChange: () => {},
       }) : null
       const maintainPicker = orgTreePicker({
@@ -1941,11 +1905,11 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         extraSelected,
         mode: 'multi',
         allowTenant: false,
-        allowDepartment: true,
+        allowDepartment: allowDept,
         allowUser: true,
         selected: maintainSelected,
         showSelectedPane: true,
-        showInheritance: true,
+        showInheritance: allowDept,
         onChange: () => {},
       })
       const readPicker = orgTreePicker({
@@ -1955,41 +1919,43 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         extraSelected,
         mode: 'multi',
         allowTenant,
-        allowDepartment: true,
+        allowDepartment: allowDept,
         allowUser: true,
         selected: readSelected,
         showSelectedPane: true,
-        showInheritance: true,
+        showInheritance: allowDept,
         onChange: () => {},
       })
 
       body = [
         callout('info', tf('已授予有效触达总人数：{n} 人', { n: full(space.reachCount ?? 0) })),
+        isProjectSpace && callout('info', t('项目空间仅支持显式成员池授权，不支持全员或部门动态继承，也不参与场景包关联；文件夹分区与分享人授权由空间管理员在桌面客户端管理')),
+        !isProjectSpace && callout('info', t('管理后台仅维护空间级授权；文件夹分区与文件夹分享人由空间管理员在桌面客户端管理')),
         orgPicker.crossDeptAllowed === false && callout('info', t('当前策略仅允许授权给本部门及子部门成员，跨部门或全员授权需联系安全保密管理员')),
         preservedOutOfScopeRoot.length > 0 && panel({
           title: t('其他范围授权（只读）'),
           description: t('以下由安全保密管理员配置的其他范围授权将保持不变'),
           body: h('div', { class: 'title-line' }, preservedOutOfScopeRoot.map(r => badge(`${formatRuleLabel(r)} · ${r.permission === 'maintain' ? t('维护权限') : t('访问权限')}`, 'plain'))),
         }),
-        linkedProfiles.length > 0 && callout('info', tf('该空间同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
+        !isProjectSpace && linkedProfiles.length > 0 && callout('info', tf('该空间同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
         canDelegateManagers
           ? panel({
-            title: t('空间管理员（部门 / 成员）'),
-            description: t('获委派的空间管理员可进入控制台管理本空间文档、设置与目录/文件授权（受跨部门策略约束）'),
+            title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
+            description: t('获委派的空间管理员可在桌面客户端新建文件夹、管理文档并从空间成员中指定文件夹分享人'),
             body: managePicker.element,
           })
           : manageSelected.length > 0 && panel({
-            title: t('空间管理员（部门 / 成员）'),
+            title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
             description: t('仅安全保密管理员或全局管理员可调整空间管理员'),
             body: h('div', { class: 'title-line' }, rootRules.filter(p => p.permission === 'manage').map(r => badge(formatRuleLabel(r), 'accent plain'))),
           }),
         panel({
-          title: t('维护权限（部门 / 成员）'),
+          title: isProjectSpace ? t('整空间维护成员') : t('维护权限（部门 / 成员）'),
           description: t('可上传、覆盖、移动、删除本空间文档，并审核提交至本空间的员工共享投稿'),
           body: maintainPicker.element,
         }),
         panel({
-          title: t('访问权限（全员 / 部门 / 成员）'),
+          title: isProjectSpace ? t('项目空间成员') : t('访问权限（全员 / 部门 / 成员）'),
           description: t('可同步、预览与在对话中引用本空间文档；空间允许投稿时可提交共享审核'),
           actions: [button(t('保存权限设置'), { kind: 'primary', onclick: (event) => busy(event.currentTarget, async () => {
             const rules = [
@@ -2003,14 +1969,16 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           }) })],
           body: readPicker.element,
         }),
-        subRules.length > 0 && panel({
-          title: t('目录与文件专项授权'),
-          body: table([
-            { label: t('路径（目录 / 文件）'), cell: rule => h('span', { class: 'mono' }, rule.pathPrefix) },
-            { label: t('授权对象'), cell: rule => formatRuleLabel(rule) },
-            { label: t('权限级别'), cell: rule => permBadge(rule.permission) },
-            { label: '', className: 'right', cell: rule => button(t('编辑'), { kind: 'small ghost', onclick: () => void openFolderPermissionDialog(space, rule.pathPrefix, ctx, () => ctx.refresh(), rule.pathKind === 'file' ? 'file' : 'folder') }) },
-          ], subRules),
+        panel({
+          title: t('文件夹分享人授权（只读）'),
+          description: t('由空间管理员在桌面客户端按文件夹指定，此处仅用于查账核对'),
+          body: subRules.length === 0
+            ? h('p', { class: 'muted' }, t('暂未在客户端配置文件夹级分享人'))
+            : table([
+              { label: t('文件夹路径'), cell: rule => h('span', { class: 'mono' }, rule.pathPrefix) },
+              { label: t('分享人'), cell: rule => formatRuleLabel(rule) },
+              { label: t('权限级别'), cell: rule => permBadge(rule.permission) },
+            ], subRules),
         }),
       ].filter(Boolean)
     }
@@ -2104,6 +2072,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
     pageHead({
       title: space.name,
       badges: [
+        badge(space.spaceType === 'project' ? t('项目空间') : t('部门空间'), space.spaceType === 'project' ? 'accent plain' : 'plain'),
         badge(space.slug, 'plain'),
         badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain'),
         space.archivedAt !== null && badge(t('已归档'), 'warn plain'),

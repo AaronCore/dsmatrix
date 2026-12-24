@@ -12,7 +12,10 @@
  * @module @dsmatrix/protocol/profile
  */
 
-import { DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, KB_SPACE_ID, MCP_NAME, SKILL_NAME, validateDesiredState, type DesiredState } from './desired-state.ts'
+import {
+  DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, KB_SPACE_ID, MCP_NAME, PROTOCOL_SECURITY_PROFILES, SKILL_NAME,
+  validateDesiredState, type DesiredState, type ProtocolMcpToolRef, type ProtocolSecurityProfileTier,
+} from './desired-state.ts'
 import { array, asResult, fail, string, type Result } from './validation.ts'
 
 export interface KnowledgeLibraryRef {
@@ -66,19 +69,27 @@ function normalizeKnowledgeLibrary(entries: readonly KnowledgeLibraryEntry[]): K
   })
 }
 
-export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'tools' | 'updates' | 'offline' | 'agentRuntime' | 'cua'> & {
+export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'mcpPolicy' | 'tools' | 'updates' | 'offline' | 'agentRuntime' | 'cua'> & {
   /** Library IDs resolved by the server before composing a device document. */
   skillLibrary?: string[]
   mcpLibrary?: string[]
   knowledgeLibrary?: KnowledgeLibraryEntry[]
+  /** Optional reference to a tenant security profile preset (strictest wins on merge). */
+  securityProfile?: ProtocolSecurityProfileTier
 }
 
-const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'tools', 'updates', 'offline', 'agentRuntime', 'cua'] as const
+const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'updates', 'offline', 'agentRuntime', 'cua'] as const
+
+const SECURITY_PROFILE_RANK: Record<ProtocolSecurityProfileTier, number> = {
+  relaxed: 1,
+  standard: 2,
+  strict: 3,
+}
 
 /** Validate an authored profile with the desired-state rules for the same fields. */
 export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { ok: false, path: '$', reason: 'must be an object' }
-  const { mcpLibrary, skillLibrary, knowledgeLibrary, ...settings } = value as Record<string, unknown>
+  const { mcpLibrary, skillLibrary, knowledgeLibrary, securityProfile, ...settings } = value as Record<string, unknown>
   for (const key of Object.keys(settings)) {
     if (!(PROFILE_KEYS as readonly string[]).includes(key)) return { ok: false, path: '$.' + key, reason: 'is not a profile field' }
   }
@@ -133,6 +144,12 @@ export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
     }))
     if (!entries.ok) return entries
     spec.knowledgeLibrary = normalizeKnowledgeLibrary(entries.value)
+  }
+  if (securityProfile !== undefined) {
+    if (typeof securityProfile !== 'string' || !(PROTOCOL_SECURITY_PROFILES as readonly string[]).includes(securityProfile)) {
+      return { ok: false, path: '$.securityProfile', reason: 'must be one of ' + PROTOCOL_SECURITY_PROFILES.join(', ') }
+    }
+    spec.securityProfile = securityProfile as ProtocolSecurityProfileTier
   }
   return { ok: true, value: spec }
 }
@@ -191,12 +208,40 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
       for (const server of layer.mcp) byName.set(server.name, server)
       merged.mcp = [...byName.values()]
     }
+    if (layer.mcpPolicy !== undefined) {
+      if (layer.mcpPolicy.allowUserDefined === false) {
+        merged.mcpPolicy = { allowUserDefined: false }
+      } else if (merged.mcpPolicy === undefined && layer.mcpPolicy.allowUserDefined !== undefined) {
+        merged.mcpPolicy = { allowUserDefined: layer.mcpPolicy.allowUserDefined }
+      }
+    }
     if (layer.tools !== undefined) {
       const tools = { ...merged.tools }
       const deny = unionInOrder(merged.tools?.deny, layer.tools.deny)
       if (deny !== undefined) tools.deny = deny
+      const denyCapabilities = unionInOrder(merged.tools?.denyCapabilities, layer.tools.denyCapabilities) as typeof tools.denyCapabilities
+      if (denyCapabilities !== undefined) tools.denyCapabilities = denyCapabilities
+      if (merged.tools?.denyMcp !== undefined || layer.tools.denyMcp !== undefined) {
+        const seenMcp = new Set<string>()
+        const combinedMcp: ProtocolMcpToolRef[] = []
+        for (const list of [merged.tools?.denyMcp, layer.tools.denyMcp]) {
+          for (const ref of list ?? []) {
+            const key = `${ref.server}\0${ref.tool ?? '*'}`
+            if (!seenMcp.has(key)) {
+              seenMcp.add(key)
+              combinedMcp.push(ref.tool === undefined ? { server: ref.server } : { server: ref.server, tool: ref.tool })
+            }
+          }
+        }
+        if (combinedMcp.length > 0) tools.denyMcp = combinedMcp
+      }
       if (layer.tools.message !== undefined) tools.message = layer.tools.message
       merged.tools = tools
+    }
+    if (layer.securityProfile !== undefined) {
+      if (merged.securityProfile === undefined || SECURITY_PROFILE_RANK[layer.securityProfile] > SECURITY_PROFILE_RANK[merged.securityProfile]) {
+        merged.securityProfile = layer.securityProfile
+      }
     }
     if (layer.updates !== undefined) merged.updates = { ...merged.updates, ...layer.updates }
     if (layer.offline?.graceDays !== undefined) {

@@ -34,6 +34,8 @@ const STATIC_TASKS = [
   toolTask('lint:own', OXLINT_BIN, ['-c', '.oxlintrc.json', 'src', 'scripts', 'packages', 'apps']),
   nodeTask('check:identity', 'scripts/check-identity.mjs'),
   nodeTask('check:architecture', 'scripts/check-architecture-boundaries.mjs'),
+  nodeTask('check:empty-catch', 'scripts/check-empty-catch.mjs'),
+  nodeTask('check:no-unknown-casts', 'scripts/check-no-unknown-casts.mjs'),
   nodeTask('check:console-tokens', 'scripts/check-console-tokens.mjs'),
   nodeTask('check:ci-tooling', 'scripts/check-ci-tooling.mjs'),
 ]
@@ -45,11 +47,13 @@ const CLIENT_TASKS = [
   nodeTask('check:legacy-update-feed', 'scripts/check-legacy-update-feed.mjs'),
   nodeTask('check:web-to-desktop-migration', 'scripts/check-web-to-desktop-migration.mjs'),
   nodeTask('check:workbench-plugin', 'scripts/check-workbench-plugin.mjs'),
+  nodeTask('check:workbench-security', 'scripts/check-workbench-security.mjs'),
   nodeTask('check:runtime-network', 'scripts/check-runtime-network.mjs'),
   nodeTask('check:mac-folder-access', 'scripts/check-mac-folder-access.mjs'),
   nodeTask('check:protocol', 'scripts/check-protocol.mjs'),
   nodeTask('check:enterprise', 'scripts/check-enterprise-reconcile.mjs'),
   nodeTask('check:role-workflows', 'scripts/check-role-workflows.mjs'),
+  nodeTask('check:security-policy', 'scripts/check-security-policy.mjs'),
   nodeTask('check:security', 'scripts/check-security-controls.mjs'),
   nodeTask('check:knowledge-plugin', 'scripts/check-knowledge-plugin.mjs'),
 ]
@@ -59,6 +63,7 @@ const SERVER_TASKS = [
   nodeTask('check:server', 'scripts/check-server.mjs'),
   nodeTask('check:scale-guards', 'scripts/check-scale-guards.mjs'),
   nodeTask('check:gateway', 'scripts/check-gateway.mjs'),
+  nodeTask('check:gateway-dlp', 'scripts/check-gateway-dlp.mjs'),
   nodeTask('check:mcp-gateway', 'scripts/check-mcp-gateway.mjs'),
   nodeTask('check:market', 'scripts/check-market.mjs'),
   nodeTask('check:skill-submissions', 'scripts/check-skill-submissions.mjs'),
@@ -71,6 +76,7 @@ const SERVER_TASKS = [
   nodeTask('check:console-select', 'scripts/check-console-select.mjs'),
   nodeTask('check:console-login', 'scripts/check-console-login.mjs'),
   nodeTask('check:console-skills-batch', 'scripts/check-console-skills-batch.mjs'),
+  nodeTask('check:console-security', 'scripts/check-console-security.mjs'),
   nodeTask('check:knowledge-console', 'scripts/check-knowledge-console.mjs'),
 ]
 
@@ -92,6 +98,9 @@ function buildPostgresTasks(pgBaseUrl) {
     }),
     nodeTask('pg:gateway', 'scripts/check-gateway.mjs', [], {
       DSMATRIX_CHECK_DATABASE_URL: `${base}/check_gateway`,
+    }),
+    nodeTask('pg:gateway-dlp', 'scripts/check-gateway-dlp.mjs', [], {
+      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_gateway_dlp`,
     }),
     nodeTask('pg:mcp-gateway', 'scripts/check-mcp-gateway.mjs', [], {
       DSMATRIX_CHECK_DATABASE_URL: `${base}/check_mcp_gateway`,

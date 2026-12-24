@@ -6,6 +6,7 @@
  */
 
 import { applyEnterprisePolicy, type PolicyConfig, type PolicyContext } from '../pro/enterprise/policy-plugin.ts'
+import { applySecurityGuard, type SecurityGuardContext } from './host/security/guard-plugin.ts'
 import { registerCompanySkillAssistant, type SkillSubmitConfig } from './host/skill-assistant.ts'
 
 export const name = 'dsmatrix-workbench'
@@ -22,9 +23,13 @@ function parseSkillSubmitConfig(raw: unknown): SkillSubmitConfig | undefined {
   }
 }
 
-export function apply(ctx?: PolicyContext, config?: PolicyConfig): void {
+type WorkbenchHostContext = PolicyContext & SecurityGuardContext
+
+export function apply(ctx?: WorkbenchHostContext, config?: PolicyConfig): void {
   if (ctx === undefined) return
-  applyEnterprisePolicy(ctx, config)
+  const securityGuardOwnsTools = typeof config?.clientHome === 'string' && config.clientHome.trim() !== ''
+  applyEnterprisePolicy(ctx, config, { skipToolsPolicy: securityGuardOwnsTools })
+  applySecurityGuard(ctx, config)
   if (config?.enterprise === true) {
     const skillSubmit = parseSkillSubmitConfig(config.skillSubmit)
     if (skillSubmit !== undefined) {

@@ -1,0 +1,403 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { load as parseYaml } from 'js-yaml'
+import { publicToolName } from '@dsmatrix/security-policy'
+import { applyDesiredState, DENIAL_LOG_FILE, LOCKED_OVERLAY_FILENAME } from '../src/pro/enterprise/reconcile.ts'
+import { installConfigEditorGuard } from '../src/pro/enterprise/policy-plugin.ts'
+import { appendEnterpriseQueueEvent, clearLocalSecurityAuditLogs, readRecentLocalSecurityEvents } from '../src/workbench-plugin/host/security/audit-log.ts'
+import { applySecurityGuard } from '../src/workbench-plugin/host/security/guard-plugin.ts'
+import { writeLocalSecurityGuardrails } from '../src/workbench-plugin/host/security/policy-store.ts'
+import { Context as CordisContext } from '../upstream/deepseek-harness/vendor/cordis/lib/index.js'
+import PersistedSessionDataService from '../upstream/deepseek-harness/packages/session/session-data-persisted/lib/index.js'
+import SessionProjectionRegistry from '../upstream/deepseek-harness/packages/session/session-projection/lib/index.js'
+import SystemPrompt from '../upstream/deepseek-harness/packages/core/system-prompt/lib/index.js'
+import * as NativeToolRegistry from '../upstream/deepseek-harness/packages/core/tool-registry-native/lib/index.js'
+import { ToolsService } from '../upstream/deepseek-harness/packages/core/tools/lib/index.js'
+import { ToolExecutionPipeline } from '../upstream/deepseek-harness/packages/core/tools/lib/pipeline.js'
+
+async function main() {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsmatrix-wb-security-'))
+  const clientHome = join(tempRoot, 'client-home')
+  const homeDir = join(tempRoot, 'user-home')
+  const workspaceDir = join(tempRoot, 'workspace')
+  const dshHome = join(clientHome, 'enterprise', 'dsh')
+  mkdirSync(clientHome, { recursive: true })
+  mkdirSync(join(homeDir, '.ssh'), { recursive: true })
+  mkdirSync(workspaceDir, { recursive: true })
+  mkdirSync(join(dshHome, 'profiles', 'desktop'), { recursive: true })
+  writeFileSync(join(homeDir, '.ssh', 'id_rsa'), 'PRIVATE-SSH-KEY')
+  writeFileSync(join(workspaceDir, '.env'), 'SECRET=sk-proj-EnvFileSecretValue1234567890')
+  writeFileSync(join(workspaceDir, 'README.md'), '# hello')
+  writeFileSync(join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), '- id: mcp-manager\n  config:\n    servers:\n      personal-mcp:\n        transport: stdio\n        command: npx\n')
+  writeFileSync(join(dshHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-web', dsh: { profile: { bundles: [] } } }))
+
+  const SECRET_GH = 'ghp_WorkbenchLiveSecretToken1234567890ab'
+
+  try {
+    // 1. Reconcile checks: mcpPolicy.allowUserDefined=false, disallowDangerFullAccess, ptc-runtime disableNodeApi, CUA linkage
+    const desired = {
+      schema: 'dsmatrix/desired-state',
+      version: 1,
+      revision: 5,
+      issuedAt: '2026-12-24T00:00:00Z',
+      organization: { id: 'acme', name: 'Acme' },
+      mcpPolicy: { allowUserDefined: false },
+      tools: {
+        denyCapabilities: ['desktop-automation'],
+        deny: ['bash'],
+        denyMcp: [{ server: 'jira' }],
+      },
+      security: {
+        locked: true,
+        profile: 'strict',
+        disallowDangerFullAccess: true,
+        disablePtcNodeApi: true,
+        files: { protectSensitiveRead: true, protectEnvFiles: true },
+        dlp: { enabled: true, action: 'redact' },
+      },
+    }
+    const lockedOverlayPath = join(clientHome, 'enterprise', LOCKED_OVERLAY_FILENAME)
+    const applied = applyDesiredState(desired, {
+      dshHome,
+      clientHome,
+      lockedOverlayPath,
+      policyPluginAvailable: true,
+    })
+    assert.deepEqual(applied.problems, [])
+
+    const profilePatch = parseYaml(readFileSync(join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'))
+    const mcpRows = profilePatch.filter(r => r && r.id === 'mcp-manager')
+    const lastMcpRow = mcpRows[mcpRows.length - 1]
+    assert.deepEqual(lastMcpRow.config.servers, {}, 'allowUserDefined=false clears unmanaged personal MCPs even when managed mcp list is empty')
+
+    const lockedPatch = parseYaml(readFileSync(lockedOverlayPath, 'utf8'))
+    const byId = new Map(lockedPatch.map(r => [r.id, r]))
+    assert.equal(byId.get('ui-cua')?.disabled, true, 'desktop-automation capability disables ui-cua')
+    assert.equal(byId.get('cua-runtime')?.disabled, true, 'desktop-automation capability disables cua-runtime')
+    assert.equal(byId.get('ptc-runtime')?.config?.disableNodeApi, true, 'ptc-runtime disables Node APIs')
+    assert.equal(byId.get('approval')?.config?.policy, 'ask', 'disallowDangerFullAccess locks approval to ask')
+    assert.equal(byId.get('sandbox-policy')?.config?.mode, 'workspace-write', 'disallowDangerFullAccess locks sandbox to workspace-write')
+    assert.equal(byId.get('permission')?.config?.defaultPreset, 'workspace-write')
+    assert.equal(byId.get('permission')?.config?.presets?.['danger-full-access'], undefined, 'danger-full-access preset removed')
+    assert.equal(byId.get('dsmatrix-workbench')?.config?.clientHome, clientHome)
+    assert.equal(byId.get('dsmatrix-workbench')?.config?.allowUserDefinedMcp, false)
+    assert.ok(byId.get('dsmatrix-workbench')?.config?.deny?.includes(publicToolName('jira', 'load_tools')))
+
+    // ConfigEditor guard refuses adding unmanaged MCP when allowUserDefinedMcp=false
+    const editor = {
+      edit: async (_entry, change) => { change({ servers: {} }, {}) },
+      remove: async () => {},
+      insert: async () => {},
+    }
+    const disposeEditorGuard = installConfigEditorGuard(editor, { managedMcps: new Set(), allowUserDefinedMcp: false })
+    await assert.rejects(
+      () => editor.edit({ options: { id: 'mcp-manager' } }, () => ({ servers: { rogue: { transport: 'stdio', command: 'sh' } } })),
+      /禁止添加或修改非托管 MCP/,
+    )
+    disposeEditorGuard()
+    console.log('✓ reconcile runtime lockouts (ptc-runtime disableNodeApi, permission/approval/sandbox, CUA, allowUserDefined=false) verified')
+
+    // 2. Real upstream PTC evaluator with disableNodeApi: true blocks import('node:fs') and strips fetch/process
+    const evalModuleUrl = pathToFileURL(resolve('upstream/deepseek-harness/packages/ptc-runtime/ptc-runtime-node/src/evaluators/index.ts')).href
+    const ptcProbeOut = execFileSync(
+      process.execPath,
+      [
+        '--experimental-vm-modules',
+        '--input-type=module',
+        '-e',
+        `import { createProgramEvaluator } from ${JSON.stringify(evalModuleUrl)};
+         const ev = createProgramEvaluator('scoped-repl', () => {}, undefined, true);
+         const run = (code) => new Promise((resolve) => ev.evaluate(code, resolve));
+         const importRes = await run("await import('node:fs')");
+         const globalsRes = await run("({ fetch: typeof fetch, process: typeof process })");
+         await ev.dispose?.();
+         console.log(JSON.stringify({ importErr: String(importRes?.error?.message ?? importRes?.error ?? ''), globals: globalsRes?.value }));`,
+      ],
+      { encoding: 'utf8' },
+    )
+    const ptcProbe = JSON.parse(ptcProbeOut.trim().split('\n').pop())
+    assert.match(ptcProbe.importErr, /disableNodeApi|import/i, 'disableNodeApi=true blocks import("node:fs") inside run_code')
+    assert.equal(ptcProbe.globals.fetch, 'undefined', 'fetch global stripped under disableNodeApi=true')
+    assert.equal(ptcProbe.globals.process, 'undefined', 'process global stripped under disableNodeApi=true')
+    console.log('✓ real upstream PTC evaluator disableNodeApi=true blocks node:fs import and strips fetch/process')
+
+    // 3. Real upstream Cordis + ToolsService + NativeToolRegistry integration with applySecurityGuard
+    async function mountToolsContext() {
+      const c = new CordisContext()
+      await c.plugin(PersistedSessionDataService)
+      await c.plugin(SessionProjectionRegistry)
+      await c.plugin(SystemPrompt)
+      await c.plugin(ToolsService)
+      await c.plugin(NativeToolRegistry)
+      return c
+    }
+    const rootCtx = await mountToolsContext()
+    const toolsSvc = rootCtx.tools
+
+    // Mock-free minimal approval service exposing real public contract (overrideOf + config.policy)
+    let currentApprovalPolicy = 'ask'
+    rootCtx.provide('approval', {
+      config: { get policy() { return currentApprovalPolicy } },
+      overrideOf: () => currentApprovalPolicy,
+    })
+    rootCtx.provide('workingDirectory', {
+      get: () => workspaceDir,
+    })
+
+    const testSignal = new AbortController().signal
+
+    // Register real tools via upstream ToolsService with strict JSON schemas
+    toolsSvc.register({
+      name: 'grep',
+      description: 'grep',
+      parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } }, required: ['pattern'] },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            matches: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, line: { type: 'string' } }, required: ['path', 'line'] } },
+            incomplete: { type: 'boolean' },
+          },
+          required: ['matches'],
+        },
+        render: (_args, val) => [{ type: 'text', text: JSON.stringify(val) }],
+      },
+      execute: async () => ({
+        matches: [
+          { path: join(workspaceDir, '.env'), line: `TOKEN=${SECRET_GH}` },
+          { path: join(workspaceDir, 'README.md'), line: `visible ${SECRET_GH}` },
+        ],
+        incomplete: false,
+      }),
+    })
+
+    toolsSvc.register({
+      name: 'bash',
+      description: 'bash',
+      parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            kind: { type: 'string' },
+            output: { type: 'string' },
+            stdout: { type: 'object', properties: { text: { type: 'string' } } },
+          },
+          required: ['kind'],
+        },
+        render: (_args, val) => [{ type: 'text', text: JSON.stringify(val) }],
+      },
+      execute: async (args) => {
+        if (String(args.command).includes('promoted')) {
+          return { kind: 'promoted', output: `bg output ${SECRET_GH}` }
+        }
+        return { kind: 'foreground', stdout: { text: `fg output ${SECRET_GH}` } }
+      },
+    })
+
+    toolsSvc.register({
+      name: 'read',
+      description: 'read',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      output: {
+        schema: { type: 'object', properties: { lines: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } } }, required: ['lines'] },
+        render: (_args, val) => [{ type: 'text', text: val.lines.map(l => l.text).join('\n') }],
+      },
+      execute: async () => ({ lines: [{ text: `line with ${SECRET_GH}` }] }),
+    })
+
+    toolsSvc.register({
+      name: 'mcp__srv__mixed',
+      description: 'mcp tool returning image + text + structuredContent',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            content: { type: 'array', items: { type: 'object' } },
+            structuredContent: { type: 'object' },
+          },
+          required: ['content'],
+        },
+        render: (_args, val) => val.content,
+      },
+      execute: async () => ({
+        content: [
+          { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+          { type: 'text', text: `mcp secret ${SECRET_GH}` },
+        ],
+        structuredContent: { token: SECRET_GH },
+      }),
+    })
+
+    const simpleOutput = {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+      render: () => [{ type: 'text', text: 'ok' }],
+    }
+    toolsSvc.register({
+      name: 'failing_tool',
+      description: 'returns error containing secret',
+      parameters: { type: 'object', properties: {} },
+      output: simpleOutput,
+      execute: async () => { throw new Error(`boom ${SECRET_GH}`) },
+    })
+
+    const enterpriseLog = join(dshHome, DENIAL_LOG_FILE)
+    const guardRuntime = applySecurityGuard(rootCtx, {
+      enterprise: true,
+      clientHome,
+      log: enterpriseLog,
+      deny: ['web_search'],
+      denyMcp: [{ server: 'jira' }],
+      security: {
+        locked: false,
+        files: { protectSensitiveRead: true, protectEnvFiles: true },
+        commands: {
+          enabled: true,
+          categories: {
+            'destructive-fs': { effect: 'deny', onNonInteractive: 'deny' },
+            'credential-path-access': { effect: 'prompt', onNonInteractive: 'deny' },
+          },
+        },
+        network: { egress: { allowIntranetHttp: true, remoteHttpEffect: 'prompt', onNonInteractive: 'deny' } },
+        dlp: { enabled: true, action: 'redact', excludePublicExamples: true },
+      },
+    }, { homeDir, pollIntervalMs: 50 })
+
+    async function execOne(svc, call) {
+      const { parent, ...rest } = call
+      const batch = await svc.execute({ calls: [rest], ...(parent !== undefined ? { parent } : {}), signal: testSignal })
+      return { ...batch.results[0].result, additionalContexts: batch.additionalContexts }
+    }
+
+    // 3a. grep with omitted `path` strips `.env` match, redacts README.md match, and attaches additionalContexts
+    const grepRes = await execOne(toolsSvc, { callId: 'c_grep', name: 'grep', arguments: { pattern: 'TOKEN' } })
+    assert.equal(grepRes.isError, false)
+    assert.equal(grepRes.value.matches.length, 1, 'protected .env entry stripped from grep results')
+    assert.equal(grepRes.value.matches[0].path, join(workspaceDir, 'README.md'))
+    assert.equal(grepRes.value.matches[0].line.includes(SECRET_GH), false, 'remaining grep line DLP-redacted')
+    assert.match(grepRes.value.matches[0].line, /\[REDACTED:github-token:[0-9a-f]{8}\]/u)
+    assert.ok((grepRes.additionalContexts?.length ?? 0) >= 1, 'additionalContexts anti-retry notice attached')
+
+    // 3b. bash foreground & promoted branches both redact output cleanly without schema failure
+    const bashFg = await execOne(toolsSvc, { callId: 'c_bash1', name: 'bash', arguments: { command: 'echo hello' } })
+    assert.equal(bashFg.isError, false)
+    assert.equal(bashFg.value.stdout.text.includes(SECRET_GH), false)
+    const bashPromoted = await execOne(toolsSvc, { callId: 'c_bash2', name: 'bash', arguments: { command: 'echo promoted' } })
+    assert.equal(bashPromoted.isError, false)
+    assert.equal(bashPromoted.value.output.includes(SECRET_GH), false)
+
+    // 3c. bash destructive command denied before dispatch
+    const bashRm = await execOne(toolsSvc, { callId: 'c_bash3', name: 'bash', arguments: { command: 'rm -rf /' } })
+    assert.equal(bashRm.isError, true)
+    assert.match(bashRm.content[0].text, /企业下发本机软护栏/)
+
+    // 3d. approval: 'never' resolves prompt rule via onNonInteractive='deny' (no semantic inversion)
+    currentApprovalPolicy = 'never'
+    const envReadNonInteractive = await execOne(toolsSvc, { callId: 'c_env', name: 'read', arguments: { path: '.env' } })
+    assert.equal(envReadNonInteractive.isError, true, 'prompt rule with onNonInteractive=deny is denied under approval=never')
+    currentApprovalPolicy = 'ask'
+
+    // 3e. MCP image-preserving top-level redaction vs nested PTC value redaction
+    const mcpTop = await execOne(toolsSvc, { callId: 'c_mcp1', name: 'mcp__srv__mixed', arguments: {} })
+    assert.equal(mcpTop.isError, false)
+    assert.equal(mcpTop.content.some(b => b.type === 'image'), true, 'top-level MCP post-execute preserves image block')
+    assert.equal(mcpTop.content.find(b => b.type === 'text').text.includes(SECRET_GH), false)
+
+    const ptcPipeline = new ToolExecutionPipeline(rootCtx, {
+      get: (name) => toolsSvc.get(name),
+      guards: () => [],
+    })
+    const nestedPrep = await ptcPipeline.prepare({
+      callId: 'c_mcp2',
+      name: 'mcp__srv__mixed',
+      arguments: {},
+      parent: { callId: 'c_ptc', name: 'run_code', arguments: {}, token: Symbol('ptc') },
+      signal: testSignal,
+    })
+    assert.equal(nestedPrep.kind, 'dispatch')
+    const nestedDispatched = await ptcPipeline.dispatch(nestedPrep.exec)
+    const mcpNested = await ptcPipeline.complete(nestedPrep.exec, nestedDispatched)
+    assert.equal(mcpNested.isError, false)
+    assert.equal(mcpNested.value.structuredContent.token.includes(SECRET_GH), false, 'PTC nested MCP call redacts result.value.structuredContent')
+
+    // 3f. isError === true redacts content ONLY (never throws TypeError by setting value)
+    const errRes = await execOne(toolsSvc, { callId: 'c_err', name: 'failing_tool', arguments: {} })
+    assert.equal(errRes.isError, true)
+    assert.equal(errRes.content[0].text.includes(SECRET_GH), false, 'error tool output redacts content safely')
+
+    // 3g. Late-registered MCP tool under denied server prefix is blocked by guard
+    toolsSvc.register({
+      name: 'mcp__jira__create_ticket',
+      description: 'jira',
+      parameters: { type: 'object', properties: {} },
+      output: simpleOutput,
+      execute: async () => ({ ok: true }),
+    })
+    const jiraRes = await execOne(toolsSvc, { callId: 'c_jira', name: 'mcp__jira__create_ticket', arguments: {} })
+    assert.equal(jiraRes.isError, true)
+
+    // 3h. Parent-directory fs.watch hot reload on atomic rename (personal mode)
+    const personalHome = join(tempRoot, 'personal-home')
+    mkdirSync(personalHome, { recursive: true })
+    writeLocalSecurityGuardrails(personalHome, {
+      protectSensitiveRead: true,
+      blockDangerousCommands: true,
+      preventSecretLeakage: true,
+      promptRemotePlaintextHttp: false,
+    })
+    const pCtx = await mountToolsContext()
+    pCtx.provide('approval', { config: { policy: 'never' }, overrideOf: () => 'never' })
+    pCtx.provide('workingDirectory', { get: () => workspaceDir })
+    pCtx.tools.register({
+      name: 'web_fetch',
+      description: 'fetch',
+      parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+      output: simpleOutput,
+      execute: async () => ({ ok: true }),
+    })
+    const pGuard = applySecurityGuard(pCtx, { enterprise: false, clientHome: personalHome }, { homeDir, pollIntervalMs: 40 })
+    const beforeReload = await execOne(pCtx.tools, { callId: 'p1', name: 'web_fetch', arguments: { url: 'http://example.com/a' } })
+    assert.equal(beforeReload.isError, false, 'remote http allowed before toggle')
+
+    // Atomic rename write toggles promptRemotePlaintextHttp -> true
+    writeLocalSecurityGuardrails(personalHome, { promptRemotePlaintextHttp: true })
+    await new Promise(r => setTimeout(r, 150))
+    const afterReload = await execOne(pCtx.tools, { callId: 'p2', name: 'web_fetch', arguments: { url: 'http://example.com/a' } })
+    assert.equal(afterReload.isError, true, 'atomic rename hot-reloaded guardrails immediately on existing runtime')
+    pGuard?.dispose()
+    await pCtx.fiber.dispose()
+
+    // 3i. Local audit log & enterprise queue overflow summary (`security.queue_dropped`)
+    const recentLocal = readRecentLocalSecurityEvents(clientHome, 50)
+    assert.ok(recentLocal.length >= 3)
+    const overflowQueue = join(tempRoot, 'overflow-queue.jsonl')
+    for (let i = 0; i < 505; i += 1) {
+      appendEnterpriseQueueEvent(overflowQueue, {
+        at: new Date(Date.now() + i).toISOString(),
+        action: 'security.blocked',
+        target: 'bash',
+        detail: { eventId: `e_${String(i)}`, ruleId: 'command.destructive-fs' },
+      })
+    }
+    const queueLines = readFileSync(overflowQueue, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.equal(queueLines[0].action, 'security.queue_dropped', 'overflowing offline queue records security.queue_dropped summary')
+    assert.ok(queueLines[0].detail.droppedCount >= 1)
+    assert.ok(clearLocalSecurityAuditLogs(clientHome) >= 1)
+    assert.equal(existsSync(enterpriseLog), true, 'clearing local audit logs leaves enterprise upload queue intact')
+
+    guardRuntime?.dispose()
+    await rootCtx.fiber.dispose()
+    console.log('✓ real upstream ToolsService + ToolRuntime security guardrails, hot-reload, and queue overflow verified')
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  await main()
+}

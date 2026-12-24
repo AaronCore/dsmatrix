@@ -1437,6 +1437,19 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     return next
   }
 
+  async function withdrawSkillSubmission(id: string, userId: string): Promise<SkillSubmissionRecord> {
+    const current = await skillSubmission(id)
+    if (current === undefined) throw new HttpError(404, 'submission_not_found')
+    if (current.userId !== userId) throw new HttpError(403, 'forbidden', 'Only the submitter can withdraw this submission.')
+    if (current.status !== 'pending') throw new HttpError(409, 'submission_already_reviewed')
+    const deleted = await db.run(
+      "DELETE FROM skill_submissions WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'pending'",
+      [tenantId, id, userId],
+    )
+    if (deleted === 0) throw new HttpError(409, 'submission_already_reviewed')
+    return current
+  }
+
   /** Whether the call changed anything. */
   async function subscribe(userId: string, id: string, on: boolean): Promise<boolean> {
     const target = await db.get<{ distribution: string }>('SELECT distribution FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id])
@@ -1735,7 +1748,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     plugins, plugin, pluginCatalog, hostedVersions, approve, update, block, remove, uploadPackage, packument, tarballMeta, tarballBlob,
     tokenBucket, tokenUser, indexUrl, registryUrl, index,
     skills, skillMetas, skill, createSkill, saveSkill, validateSkillBatch, importSkillBatchInTx, deleteSkill, skillsForClient, subscribe, subscribers,
-    submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, listSkillSubmissionSummaries, approveSkillSubmission, rejectSkillSubmission,
+    submitSkill, skillSubmission, mySkillSubmissions, listSkillSubmissions, listSkillSubmissionSummaries, approveSkillSubmission, rejectSkillSubmission, withdrawSkillSubmission,
     ensureSkillDeviceToken, authenticateSkillToken, revokeSkillDeviceToken, revokeUserSkillTokens, revokeOtherUserSkillTokens,
     mcps, mcp, mcpForProxy, saveMcp, deleteMcp, mcpsForClient, subscribeMcp, mcpSubscribers, isSubscribedMcp, sealMcpConfigsAtRest,
     forPerson,

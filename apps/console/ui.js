@@ -416,7 +416,6 @@ export function toast(message, tone = '', action = null) {
   toastHost ??= document.body.appendChild(h('div', { class: 'toasts', 'aria-live': 'polite', popover: 'manual' }))
   const meta = TOAST_TONES[tone] ?? TOAST_TONES.ok
   let node
-  let timer
   const dismiss = () => {
     if (!node) return
     clearTimeout(timer)
@@ -437,7 +436,7 @@ export function toast(message, tone = '', action = null) {
     h('button', { type: 'button', class: 'toast-close', 'aria-label': t('关闭'), onclick: dismiss }, icon('x')))
   toastHost.append(node)
   raiseToasts()
-  timer = setTimeout(dismiss, tone === 'bad' ? 7000 : action ? 6000 : 4000)
+  const timer = setTimeout(dismiss, tone === 'bad' ? 7000 : action ? 6000 : 4000)
 }
 
 /**
@@ -499,7 +498,7 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
         confirmLabel: t('放弃修改'),
       }).then((confirmed) => { if (confirmed) close(undefined) })
     }
-    const { body, actions = [] } = build(close)
+    const { body, actions = [], onMount } = build(close)
     const headTitle = tone === 'warning'
       ? h('h2', { class: 'dialog-title-warn' }, h('span', { class: 'dialog-warn-icon', 'aria-hidden': 'true' }, icon('alert')), h('span', {}, title))
       : h('h2', {}, title)
@@ -515,6 +514,7 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
     // Honour explicit [data-modal-autofocus] first, otherwise start in the first input field.
     ;(dialog.querySelector('[data-modal-autofocus]') ?? dialog.querySelector('.dialog-body input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .dialog-body textarea'))?.focus()
     raiseToasts()
+    if (typeof onMount === 'function') onMount()
   })
 }
 

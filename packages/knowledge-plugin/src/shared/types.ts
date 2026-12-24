@@ -10,15 +10,20 @@ export const KNOWLEDGE_TAB_ID = 'dsmatrix-knowledge.panel'
 export const KNOWLEDGE_TAB_KIND = 'knowledge'
 export const KNOWLEDGE_PREVIEW_LIMIT_BYTES = 32 * 1024 * 1024
 
+export type KnowledgeSpaceType = 'department' | 'project'
+
 export interface KnowledgeSpaceState {
   id: string
   slug: string
   name: string
+  spaceType?: KnowledgeSpaceType
+  isManager?: boolean
   permission: 'read' | 'maintain'
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
   allowContributions?: boolean
   maintainPrefixes?: string[]
+  folders?: string[]
   manifestRevision?: number
   manifestHash?: string
   status: 'idle' | 'syncing' | 'synced' | 'error' | 'locked' | 'auth_error'
@@ -28,6 +33,33 @@ export interface KnowledgeSpaceState {
   lastError?: string
   lockedFiles?: string[]
   lockedFilesCount?: number
+}
+
+export interface KnowledgeSpaceMemberItem {
+  id: string
+  name: string
+  email?: string
+  departmentId: string | null
+  departmentName?: string
+  spacePermission: 'read' | 'maintain' | 'manage'
+}
+
+export interface KnowledgeFolderPermissionItem {
+  id: string
+  pathPrefix: string
+  targetType: 'user' | 'department' | 'tenant'
+  targetId: string
+  targetName?: string
+  targetEmail?: string
+  departmentName?: string
+  permission: 'read' | 'maintain'
+}
+
+export interface KnowledgeStagedSubmissionFile {
+  path: string
+  fileName: string
+  relPath: string
+  sizeBytes: number
 }
 
 export interface KnowledgeSnapshot {
@@ -240,6 +272,10 @@ const numSchema = makeSchema<number>((value) => {
   if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError('expected finite number')
   return value
 })
+const strArraySchema = makeSchema<string[]>((value) => {
+  if (!Array.isArray(value)) throw new TypeError('expected string array')
+  return value.map(item => strSchema.parse(item))
+})
 const unknownSchema = makeSchema<unknown>((value) => value)
 const attachArraySchema = makeSchema<KnowledgeAttachmentRef[]>((value) => {
   if (!Array.isArray(value)) throw new TypeError('expected array')
@@ -295,6 +331,11 @@ function pBool(name: string, optional = false): ParamDef {
 function pNum(name: string, optional = false): ParamDef {
   const codec = strictCodec(`kb:${name}:number`, optional ? numSchema.optional() : numSchema, { type: 'number' })
   return { name, source: 'json', ...(optional ? { acceptsUndefined: true } : {}), codec, strictCodec: codec }
+}
+
+function pStrArray(name: string): ParamDef {
+  const codec = strictCodec(`kb:${name}:string[]`, strArraySchema, { type: 'array', items: { type: 'string' } })
+  return { name, source: 'json', codec, strictCodec: codec }
 }
 
 function pAttachments(name: string): ParamDef {
@@ -354,6 +395,72 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   reviewSubmission: {
     mode: 'direct',
     parameters: [pStr('submissionId'), pStr('decision'), pStr('reviewNote', true)],
+    hasSignal: true,
+    resultSymbol: 'kb:Ok',
+  },
+  previewSubmission: {
+    mode: 'direct',
+    parameters: [pStr('submissionId')],
+    hasSignal: true,
+    resultSymbol: 'kb:DocumentPreview',
+  },
+  downloadSubmission: {
+    mode: 'direct',
+    parameters: [pStr('submissionId')],
+    hasSignal: true,
+    resultSymbol: 'kb:DocumentDownload',
+  },
+  stageSubmissionForOpen: {
+    mode: 'direct',
+    parameters: [pStr('submissionId')],
+    hasSignal: true,
+    resultSymbol: 'kb:StagedSubmissionFile',
+  },
+  withdrawSubmission: {
+    mode: 'direct',
+    parameters: [pStr('submissionId')],
+    hasSignal: true,
+    resultSymbol: 'kb:Ok',
+  },
+  createFolder: {
+    mode: 'direct',
+    parameters: [pStr('spaceId'), pStr('path')],
+    hasSignal: true,
+    resultSymbol: 'kb:FolderCreateResult',
+  },
+  renameFolder: {
+    mode: 'direct',
+    parameters: [pStr('spaceId'), pStr('fromPrefix'), pStr('toPrefix')],
+    hasSignal: true,
+    resultSymbol: 'kb:FolderRenameResult',
+  },
+  deleteFolder: {
+    mode: 'direct',
+    parameters: [pStr('spaceId'), pStr('path'), pBool('recursive', true)],
+    hasSignal: true,
+    resultSymbol: 'kb:FolderDeleteResult',
+  },
+  moveDocument: {
+    mode: 'direct',
+    parameters: [pStr('spaceId'), pStr('docId'), pStr('nextRelPath')],
+    hasSignal: true,
+    resultSymbol: 'kb:Ok',
+  },
+  listSpaceMembers: {
+    mode: 'direct',
+    parameters: [pStr('spaceId')],
+    hasSignal: true,
+    resultSymbol: 'kb:SpaceMembers',
+  },
+  listFolderPermissions: {
+    mode: 'direct',
+    parameters: [pStr('spaceId')],
+    hasSignal: true,
+    resultSymbol: 'kb:FolderPermissions',
+  },
+  setFolderSharers: {
+    mode: 'direct',
+    parameters: [pStr('spaceId'), pStr('pathPrefix'), pStrArray('userIds')],
     hasSignal: true,
     resultSymbol: 'kb:Ok',
   },

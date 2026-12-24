@@ -517,6 +517,7 @@ try {
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useEffect: () => {},
         useMemo: (factory) => factory(),
+        useCallback: (fn) => fn,
         useRef: (v) => ({ current: v }),
       }
     }

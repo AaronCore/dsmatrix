@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import type { WorkbenchTabId } from '../bridge.ts'
 import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
@@ -10,6 +10,11 @@ import { OverviewTab } from './OverviewTab.tsx'
 import { isPluginActionRequired, PluginsTab } from './PluginsTab.tsx'
 import { QuotasTab } from './QuotasTab.tsx'
 import { SkillsTab } from './SkillsTab.tsx'
+
+const NOOP_REFRESH_PLUGINS = async (): Promise<void> => {}
+const UNSUPPORTED_INSTALL_PLUGIN = async () => ({ installed: false, error: 'Unsupported' })
+const UNSUPPORTED_REMOVE_PLUGIN = async () => ({ removed: false, error: 'Unsupported' })
+const UNSUPPORTED_INSTALL_ALL_PLUGINS = async () => ({ attempted: 0, succeeded: 0, failed: 0, errors: [] as string[] })
 
 export interface WorkbenchPageProps {
   useWorkbench: UseWorkbenchHook
@@ -26,6 +31,7 @@ export interface WorkbenchPageProps {
   onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
+  onWithdrawSkillSubmission?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onOpenSkillChat?: () => Promise<{ ok: boolean; reason?: 'unavailable' | 'draft-exists' | 'cancelled' | 'failed'; message?: string }>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
@@ -52,6 +58,7 @@ export function WorkbenchPage({
   onRevokeDevice,
   onChangePassword,
   onSubmitSkill,
+  onWithdrawSkillSubmission,
   onOpenSkillChat,
   onToggleSkill,
   onToggleMcp,
@@ -129,66 +136,13 @@ export function WorkbenchPage({
     }
   }, [entMode, entUser])
 
-  if (status === null) {
-    return (
-      <div className="dsh_wb_page">
-        <div className="dsh_wb_scroll">
-          <div className="dsh_wb_container">
-            <div className="dsh_wb_content">
-              <div className="dsh_wb_empty">{state.statusError ?? 'Loading…'}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
+  const handleRefreshEnterprise = useCallback(async () => {
+    const res = await onEnterpriseAction('sync')
+    await onRefreshStatus()
+    return res
+  }, [onEnterpriseAction, onRefreshStatus])
 
-  const ent = status.enterprise
-  if (ent === undefined || ent.mode === 'personal') {
-    return (
-      <PersonalDesktopPage
-        useWorkbench={useWorkbench}
-        t={t}
-        isChinese={isChinese}
-        activeTab={state.activeTab}
-        onSelectTab={onSelectTab}
-        onRefreshStatus={onRefreshStatus}
-        onRepinToSidebar={onRepinToSidebar}
-        bridge={bridge}
-      />
-    )
-  }
-
-  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' =
-    state.activeTab === 'skills'
-      || state.activeTab === 'mcps'
-      || state.activeTab === 'plugins'
-      || state.activeTab === 'client'
-      || ((state.activeTab === 'knowledge' || state.activeTab === 'quotas') && ent.mode === 'server')
-      ? state.activeTab
-      : 'overview'
-
-  const problems = ent.problems ?? []
-  const branding = ent.branding
-  const headerTitle = branding?.appName ?? ent.organization ?? t('wb.defaultOrg')
-  const pillClass = ent.mode === 'invalid'
-    ? 'is-err'
-    : ent.offline === true
-      ? 'is-warn'
-      : problems.length > 0
-        ? 'is-err'
-        : 'is-ok'
-  const pillLabel = ent.mode === 'invalid'
-    ? t('wb.status.invalid')
-    : ent.mode === 'file'
-      ? t('wb.status.file')
-      : ent.offline === true
-        ? t('wb.status.offline')
-        : problems.length > 0
-          ? t('wb.status.issues')
-          : t('wb.status.online')
-
-  const handleAction = async (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed'): Promise<void> => {
+  const handleAction = useCallback(async (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed'): Promise<void> => {
     if (busyAction !== null) return
     setBusyAction(action)
     if (action === 'sync') setBanner({ text: t('wb.syncing'), isError: false })
@@ -200,7 +154,7 @@ export function WorkbenchPage({
           if (timedOut || !mountedRef.current) return { ok: false, error: '' }
           await onRefreshStatus()
           if (timedOut || !mountedRef.current) return { ok: false, error: '' }
-          const kbSyncPromise = state.knowledgeAvailable && knowledgeActions !== undefined
+          const kbSyncPromise = knowledgeAvailable && knowledgeActions !== undefined
             ? knowledgeActions.syncNow().catch((err: unknown) => ({
                 ok: false as const,
                 error: err instanceof Error ? err.message : String(err),
@@ -276,7 +230,78 @@ export function WorkbenchPage({
       }
       if (mountedRef.current) setBusyAction(null)
     }
+  }, [
+    busyAction,
+    knowledgeActions,
+    knowledgeAvailable,
+    onEnterpriseAction,
+    onLoadAccount,
+    onLoadMcps,
+    onLoadPlugins,
+    onLoadQuotas,
+    onLoadSkills,
+    onRefreshStatus,
+    t,
+  ])
+
+  if (status === null) {
+    return (
+      <div className="dsh_wb_page">
+        <div className="dsh_wb_scroll">
+          <div className="dsh_wb_container">
+            <div className="dsh_wb_content">
+              <div className="dsh_wb_empty">{state.statusError ?? 'Loading…'}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
   }
+
+  const ent = status.enterprise
+  if (ent === undefined || ent.mode === 'personal') {
+    return (
+      <PersonalDesktopPage
+        useWorkbench={useWorkbench}
+        t={t}
+        isChinese={isChinese}
+        activeTab={state.activeTab}
+        onSelectTab={onSelectTab}
+        onRefreshStatus={onRefreshStatus}
+        onRepinToSidebar={onRepinToSidebar}
+        bridge={bridge}
+      />
+    )
+  }
+
+  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' =
+    state.activeTab === 'skills'
+      || state.activeTab === 'mcps'
+      || state.activeTab === 'plugins'
+      || state.activeTab === 'client'
+      || ((state.activeTab === 'knowledge' || state.activeTab === 'quotas') && ent.mode === 'server')
+      ? state.activeTab
+      : 'overview'
+
+  const problems = ent.problems ?? []
+  const branding = ent.branding
+  const headerTitle = branding?.appName ?? ent.organization ?? t('wb.defaultOrg')
+  const pillClass = ent.mode === 'invalid'
+    ? 'is-err'
+    : ent.offline === true
+      ? 'is-warn'
+      : problems.length > 0
+        ? 'is-err'
+        : 'is-ok'
+  const pillLabel = ent.mode === 'invalid'
+    ? t('wb.status.invalid')
+    : ent.mode === 'file'
+      ? t('wb.status.file')
+      : ent.offline === true
+        ? t('wb.status.offline')
+        : problems.length > 0
+          ? t('wb.status.issues')
+          : t('wb.status.online')
 
   const runtimeAttention = status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
@@ -396,6 +421,7 @@ export function WorkbenchPage({
                 onSelectTab={onSelectTab}
                 onRevokeDevice={onRevokeDevice}
                 onChangePassword={onChangePassword}
+                bridge={bridge}
               />
             )}
             {activeEnterpriseTab === 'skills' && (
@@ -409,6 +435,7 @@ export function WorkbenchPage({
                 onRefresh={onLoadSkills}
                 onToggleSkill={onToggleSkill}
                 onSubmitSkill={onSubmitSkill}
+                onWithdrawSkillSubmission={onWithdrawSkillSubmission}
                 onOpenSkillChat={onOpenSkillChat}
               />
             )}
@@ -430,10 +457,10 @@ export function WorkbenchPage({
                 loading={Boolean(state.pluginsLoading)}
                 error={state.pluginsError ?? null}
                 t={t}
-                onRefresh={onLoadPlugins ?? (async () => {})}
-                onInstallPlugin={onInstallPlugin ?? (async () => ({ installed: false, error: 'Unsupported' }))}
-                onRemovePlugin={onRemovePlugin ?? (async () => ({ removed: false, error: 'Unsupported' }))}
-                onInstallAllPending={onInstallAllPlugins ?? (async () => ({ attempted: 0, succeeded: 0, failed: 0, errors: [] }))}
+                onRefresh={onLoadPlugins ?? NOOP_REFRESH_PLUGINS}
+                onInstallPlugin={onInstallPlugin ?? UNSUPPORTED_INSTALL_PLUGIN}
+                onRemovePlugin={onRemovePlugin ?? UNSUPPORTED_REMOVE_PLUGIN}
+                onInstallAllPending={onInstallAllPlugins ?? UNSUPPORTED_INSTALL_ALL_PLUGINS}
               />
             )}
             {activeEnterpriseTab === 'knowledge' && ent.mode === 'server' && (
@@ -443,11 +470,7 @@ export function WorkbenchPage({
                 authError={state.knowledgeAuthError}
                 spaces={state.knowledgeSpaces}
                 actions={knowledgeActions}
-                onRefreshEnterprise={async () => {
-                  const res = await onEnterpriseAction('sync')
-                  await onRefreshStatus()
-                  return res
-                }}
+                onRefreshEnterprise={handleRefreshEnterprise}
                 t={t}
               />
             )}
@@ -467,7 +490,7 @@ export function WorkbenchPage({
                 useWorkbench={useWorkbench}
                 t={t}
                 isChinese={isChinese}
-                onAction={action => handleAction(action)}
+                onAction={handleAction}
                 onRefreshStatus={onRefreshStatus}
                 actionBusy={busyAction !== null}
                 bridge={bridge}

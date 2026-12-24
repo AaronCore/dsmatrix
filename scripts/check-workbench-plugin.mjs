@@ -283,6 +283,7 @@ try {
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useEffect: () => {},
         useMemo: (factory) => factory(),
+        useCallback: (fn) => fn,
         useRef: (v) => ({ current: v }),
       }
     }
@@ -299,7 +300,7 @@ try {
   let mockKbSyncAuthError
   let mockKbListError
   let mockKbListThrow
-  let fakeRemoteKnowledge = {
+  const fakeRemoteKnowledge = {
     getSnapshot: async () => ({
       ok: true,
       value: {
@@ -1288,7 +1289,7 @@ try {
         pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-pt' }, args => ({
           contents: args.path === 'react/jsx-runtime'
             ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
-            : 'export const useEffect = () => {}; export const useRef = (v) => ({ current: v }); export const useMemo = (fn) => fn(); export const useState = (v) => [typeof v === "function" ? v() : v, (next) => { if (Array.isArray(globalThis.__ptSetStateCalls)) globalThis.__ptSetStateCalls.push(next) }];',
+            : 'export const useEffect = () => {}; export const useRef = (v) => ({ current: v }); export const useMemo = (fn) => fn(); export const useCallback = (fn) => fn; export const useState = (v) => [typeof v === "function" ? v() : v, (next) => { if (Array.isArray(globalThis.__ptSetStateCalls)) globalThis.__ptSetStateCalls.push(next) }];',
           loader: 'js',
         }))
       },
@@ -1477,6 +1478,7 @@ try {
               export const useEffect = () => {};
               export const useRef = (v) => ({ current: v });
               export const useMemo = (fn) => fn();
+              export const useCallback = (fn) => fn;
               export const useState = (v) => {
                 const idx = globalThis.__kbStateIdx++;
                 const preset = globalThis.__kbStatePresets;
@@ -1679,7 +1681,66 @@ try {
   const enterpriseDiagJson = JSON.stringify(renderDeep(diagMod.DiagnosticsSection({ mode: 'enterprise', t: (k) => k, bridge: diagBridgeStub })))
   assert.ok(enterpriseDiagJson.includes('set.diag.privacyAnon') && enterpriseDiagJson.includes('set.diag.privacyIt') && enterpriseDiagJson.includes('role":"radiogroup"'), 'enterprise mode exposes privacy level segmented control')
 
-  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab, DiagnosticsSection & ConfirmModal)')
+  const zhSecKeys = Object.keys(localeDictionaries.zh).filter(k => k.startsWith('sec.')).sort()
+  const enSecKeys = Object.keys(localeDictionaries.en).filter(k => k.startsWith('sec.')).sort()
+  assert.ok(zhSecKeys.length >= 30, 'expected full security guardrails dictionary keys')
+  assert.deepEqual(zhSecKeys, enSecKeys, 'security guardrails zh and en dictionary keys match')
+
+  const secOut = join(tempDir, 'security-section.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'SecurityGuardrailsSection.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react-sec',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react-sec' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-sec' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}]; export const useEffect = () => {};',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: secOut,
+    logLevel: 'silent',
+  })
+  const secMod = await import(pathToFileURL(secOut).href)
+  const secBridgeStub = {
+    platform: 'darwin',
+    versions: { electron: '44.7.0', chrome: '132', node: '24' },
+    connection: { enterpriseAction: async () => ({ ok: true }) },
+    security: {
+      getState: async () => ({
+        enterprise: false,
+        locked: false,
+        localGuardrails: {
+          protectSensitiveRead: true,
+          blockDangerousCommands: true,
+          preventSecretLeakage: true,
+          promptRemotePlaintextHttp: false,
+        },
+        effectivePolicy: { profile: 'standard' },
+        gatewayDlpSummary: null,
+        recentEvents: [],
+      }),
+      updateLocal: async () => ({ ok: false }),
+      clearLocalAudit: async () => ({ ok: true, removed: 0 }),
+    },
+    update: {},
+  }
+  const personalSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub })))
+  assert.ok(personalSecJson.includes('sec.sourcePersonalSoft'), 'personal mode displays personal soft guardrails badge')
+  assert.ok(personalSecJson.includes('sec.sw.protectSensitiveRead') && personalSecJson.includes('sec.sw.blockDangerousCommands') && personalSecJson.includes('sec.sw.preventSecretLeakage') && personalSecJson.includes('sec.sw.promptRemotePlaintextHttp'), 'personal mode renders all 4 guardrail switches')
+  const enterpriseSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'enterprise', chinese: true, t: (k) => k, bridge: secBridgeStub })))
+  assert.ok(enterpriseSecJson.includes('sec.sourceGatewayHard') && enterpriseSecJson.includes('sec.sourceEnterpriseSoft'), 'enterprise mode distinguishes gateway hard control and local soft guardrails')
+  assert.ok(enterpriseSecJson.includes('sec.clearLocalAuditEnterpriseNote') && !enterpriseSecJson.includes('role":"switch"'), 'enterprise mode is read-only and clarifies local log clearing does not affect server audit')
+
+  console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab, DiagnosticsSection, SecurityGuardrailsSection & ConfirmModal)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })
 }

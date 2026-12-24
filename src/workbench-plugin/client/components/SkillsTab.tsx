@@ -29,6 +29,7 @@ export interface SkillsTabProps {
   onRefresh: () => Promise<void>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
+  onWithdrawSkillSubmission?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onOpenSkillChat?: () => Promise<{ ok: boolean; reason?: 'unavailable' | 'draft-exists' | 'cancelled' | 'failed'; message?: string }>
 }
 
@@ -111,11 +112,13 @@ export function SkillsTab({
   onRefresh,
   onToggleSkill,
   onSubmitSkill,
+  onWithdrawSkillSubmission,
   onOpenSkillChat,
 }: SkillsTabProps) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<SkillFilter>('all')
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [withdrawingId, setWithdrawingId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
 
   const [submitOpen, setSubmitOpen] = useState(false)
@@ -371,6 +374,21 @@ export function SkillsTab({
       setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const handleWithdrawSubmission = async (id: string): Promise<void> => {
+    if (onWithdrawSkillSubmission === undefined || withdrawingId !== null) return
+    setWithdrawingId(id)
+    setFeedback(null)
+    try {
+      const res = await onWithdrawSkillSubmission(id)
+      if (!res.ok) throw new Error(res.error ?? 'Withdraw failed')
+      setFeedback({ text: t('wb.skills.withdrawOk'), isError: false })
+    } catch (err) {
+      setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
+    } finally {
+      setWithdrawingId(null)
     }
   }
 
@@ -729,6 +747,16 @@ export function SkillsTab({
                       <span className="dsh_wb_badge">{t('wb.skills.pkgScriptBadge', { scripts: sub.scriptCount })}</span>
                     )}
                     <span className={`dsh_wb_badge ${badgeCls}`}>{badgeLabel}</span>
+                    {sub.status === 'pending' && onWithdrawSkillSubmission !== undefined && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        disabled={withdrawingId !== null}
+                        onClick={() => { void handleWithdrawSubmission(sub.id) }}
+                      >
+                        {t('wb.skills.withdrawBtn')}
+                      </button>
+                    )}
                   </div>
                 </div>
               )

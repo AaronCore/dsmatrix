@@ -312,6 +312,17 @@ const HIGH_RISK_ACTIONS = [
   'organization.three_admin_updated',
   'kb.permissions.updated',
   'kb.delegation.updated',
+  'gateway.dlp.detected',
+  'gateway.dlp.redacted',
+  'gateway.dlp.blocked',
+  'gateway.dlp.scan_timeout',
+  'gateway.dlp.emergency_bypass',
+  'security.policy.updated',
+  'security.hmac_key.rotated',
+  'client.security.blocked',
+  'client.security.redacted',
+  'client.security.prompted',
+  'client.security.queue_dropped',
 ] as const
 
 export async function queryAudit(db: Db, tenantId: string, query: AuditQuery): Promise<Array<Record<string, unknown>>> {

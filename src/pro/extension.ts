@@ -89,6 +89,18 @@ import {
   verifyPeerCertificateAgainstCa,
   type ActiveEnterpriseCa,
 } from './enterprise/tls-ca.ts'
+import {
+  mergeEnterpriseAndLocalSecurity,
+  type LocalSecurityGuardrails,
+} from '@dsmatrix/security-policy/catalog'
+import {
+  clearLocalSecurityAuditLogs,
+  readRecentLocalSecurityEvents,
+} from '../workbench-plugin/host/security/audit-log.ts'
+import {
+  readLocalSecurityGuardrails,
+  writeLocalSecurityGuardrails,
+} from '../workbench-plugin/host/security/policy-store.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import {
@@ -2804,6 +2816,49 @@ export function createProExtension(): ProExtensionHooks {
       assertProductSender(event)
       return await copyDiagnosticsSummary({ privacyLevel: 'anonymous', includeProbes: false })
     })
+    ipcMain.handle(PRO_IPC.securityGetState, (event) => {
+      assertProductSender(event)
+      const isEnterprise = enterprise.active()
+      const desired = isEnterprise ? enterprise.currentDesiredState() : undefined
+      const enterpriseSecurity = desired?.security
+      const { guardrails: localGuardrails } = readLocalSecurityGuardrails(clientHome)
+      const effectivePolicy = mergeEnterpriseAndLocalSecurity(enterpriseSecurity, localGuardrails)
+      return {
+        enterprise: isEnterprise,
+        locked: isEnterprise && enterpriseSecurity?.locked === true,
+        localGuardrails,
+        effectivePolicy,
+        gatewayDlpSummary: enterpriseSecurity?.gatewayDlpSummary ?? null,
+        recentEvents: readRecentLocalSecurityEvents(clientHome, 30),
+      }
+    })
+    ipcMain.handle(PRO_IPC.securityUpdateLocal, (event, rawPatch?: unknown) => {
+      assertProductSender(event)
+      const isEnterprise = enterprise.active()
+      const desired = isEnterprise ? enterprise.currentDesiredState() : undefined
+      if (isEnterprise && desired?.security?.locked === true) {
+        return { ok: false, error: 'locked_by_enterprise' }
+      }
+      const patch = rawPatch !== null && typeof rawPatch === 'object' && !Array.isArray(rawPatch)
+        ? rawPatch as Partial<LocalSecurityGuardrails>
+        : {}
+      const localGuardrails = writeLocalSecurityGuardrails(clientHome, patch)
+      const effectivePolicy = mergeEnterpriseAndLocalSecurity(desired?.security, localGuardrails)
+      return {
+        ok: true,
+        enterprise: isEnterprise,
+        locked: false,
+        localGuardrails,
+        effectivePolicy,
+        gatewayDlpSummary: desired?.security?.gatewayDlpSummary ?? null,
+        recentEvents: readRecentLocalSecurityEvents(clientHome, 30),
+      }
+    })
+    ipcMain.handle(PRO_IPC.securityClearLocalAudit, (event) => {
+      assertProductSender(event)
+      const removed = clearLocalSecurityAuditLogs(clientHome)
+      return { ok: true, removed }
+    })
     ipcMain.handle(PRO_IPC.diagnosticsPreview, async (event, rawOptions?: unknown): Promise<DiagnosticsPreviewResult> => {
       assertProductSender(event)
       try {
@@ -3106,6 +3161,16 @@ export function createProExtension(): ProExtensionHooks {
       if (!validated.ok) return { ok: false, error: validated.error }
       try {
         const submissions = await enterprise.submitCompanySkill(validated.value)
+        return { ok: true, submissions }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    ipcMain.handle(PRO_IPC.enterpriseWithdrawSkillSubmission, async (event, id: unknown) => {
+      assertProductSender(event)
+      if (typeof id !== 'string' || id.trim() === '') return { ok: false, error: 'invalid_submission_id' }
+      try {
+        const submissions = await enterprise.withdrawCompanySkillSubmission(id.trim())
         return { ok: true, submissions }
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -3507,7 +3572,11 @@ export function createProExtension(): ProExtensionHooks {
       const pluginsOverlayPath = join(clientHome, 'desktop-plugins-overlay.patch.yml')
       const insertEntries: Array<Record<string, unknown>> = []
       if (workbenchPluginEntry !== undefined) {
-        insertEntries.push({ id: WORKBENCH_PLUGIN_ID, name: workbenchPluginEntry.replaceAll('\\', '/') })
+        insertEntries.push({
+          id: WORKBENCH_PLUGIN_ID,
+          name: workbenchPluginEntry.replaceAll('\\', '/'),
+          config: { clientHome, enterprise: enterprise.active() },
+        })
       }
       const hasInstalledMarketKnowledge = existsSync(join(dshHome, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
         || existsSync(join(profileDir, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
@@ -3517,6 +3586,12 @@ export function createProExtension(): ProExtensionHooks {
         insertEntries.push({ id: KNOWLEDGE_PLUGIN_ID, name: knowledgePluginEntry.replaceAll('\\', '/'), disabled: true })
       }
       const pluginOverlayRows: unknown[] = insertEntries.length > 0 ? [{ insert: insertEntries }] : []
+      if (!enterprise.active()) {
+        const { guardrails: localGuardrails } = readLocalSecurityGuardrails(clientHome)
+        if (localGuardrails.protectSensitiveRead || localGuardrails.promptRemotePlaintextHttp) {
+          pluginOverlayRows.push({ id: 'ptc-runtime', disabled: false, config: { disableNodeApi: true } })
+        }
+      }
       const patchFiles: string[] = []
       if (bundledOverlayFile) patchFiles.push(bundledOverlayFile)
       if (networkConfig !== undefined) {

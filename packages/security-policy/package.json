@@ -1,0 +1,15 @@
+{
+  "name": "@dsmatrix/security-policy",
+  "version": "1.0.0",
+  "description": "Shared security guardrails, capability catalog, DLP, file, command, and network policy engine for DSMatrix",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts",
+    "./catalog": "./src/catalog.ts"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  }
+}

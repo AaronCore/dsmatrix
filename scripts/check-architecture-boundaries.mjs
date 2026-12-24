@@ -244,11 +244,12 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     )
   }
 
-  // 2. Client plugin bundles must stay strictly browser-only with no node:* / electron / Node-side src/pro imports.
+  // 2. Client plugin bundles and browser-safe sub-entries must stay strictly browser-only with no node:* / electron / Node-side src/pro imports.
   const clientFiles = [
     ...collectSourceFiles(join(ROOT_DIR, 'src', 'workbench-plugin', 'client')),
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'client')),
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'shared')),
+    join(ROOT_DIR, 'packages', 'security-policy', 'src', 'catalog.ts'),
   ]
   const nodeBuiltinRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:node:|electron['"]|(?:fs|path|child_process|crypto|http|https|os|net|tls|worker_threads)['"]|[^'"\n]*\/pro\/(?!brand-mark\.ts['"]))/u
   for (const file of clientFiles) {
@@ -302,11 +303,12 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
   ]
   const hostForbiddenRe = /(?:(?:from|import|require)\s*(?:\(\s*|\s+)['"]electron['"]|extension\.ts|shell-pages)/u
   const knowledgeHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host'))
+  const securityPolicyFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'security-policy', 'src'))
   const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
-  for (const file of knowledgeHostFiles) {
+  for (const file of [...knowledgeHostFiles, ...securityPolicyFiles]) {
     const content = readNormalized(file)
     if (knowledgeHostForbiddenRe.test(content)) {
-      throw new Error(`Knowledge plugin host must not statically import @deepseek-ai/* or zod: ${file}`)
+      throw new Error(`Shared package / host must not statically import @deepseek-ai/* or zod: ${file}`)
     }
   }
   for (const hostFile of hostPluginFiles) {
@@ -315,6 +317,17 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
       hostForbiddenRe.test(content),
       false,
       `host plugin boundary violation in ${hostFile}`,
+    )
+  }
+
+  // 3b. Plugins must obtain services and listeners from their own Context rather than Cordis root.
+  const cordisRootRe = /(?:\b(?:Context|symbols)\.root\b|Symbol\.for\(\s*['"]cordis\.root['"]\s*\))/u
+  for (const file of [...hostPluginFiles, ...clientFiles]) {
+    const content = readNormalized(file)
+    assert.equal(
+      cordisRootRe.test(content),
+      false,
+      `Cordis root context access is forbidden in ${file}; declare inject or use ctx.get(name) / { global: true }`,
     )
   }
 

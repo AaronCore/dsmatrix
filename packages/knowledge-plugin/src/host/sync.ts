@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, watch, type FSWatcher } from 'node:fs'
+import { chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
 import { open, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
@@ -17,9 +17,13 @@ import {
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
+  type KnowledgeFolderPermissionItem,
   type KnowledgePluginConfig,
   type KnowledgeSnapshot,
+  type KnowledgeSpaceMemberItem,
   type KnowledgeSpaceState,
+  type KnowledgeSpaceType,
+  type KnowledgeStagedSubmissionFile,
   type KnowledgeSubmissionView,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
@@ -27,6 +31,7 @@ import type { KnowledgeAttachmentsStore } from './attachments.ts'
 export const DESIRED_SPACES_FILENAME = '.desired-spaces.json'
 export const LEDGER_FILENAME = '.ledger.json'
 export const OBJECTS_DIRNAME = '.objects'
+const REVIEW_CACHE_DIRNAME = '.review-cache'
 const RANGE_CHUNK_BYTES = 8 * 1024 * 1024
 const DOWNLOAD_CONCURRENCY = 3
 const LOCK_RETRY_DELAYS_MS = [50, 150, 350]
@@ -47,6 +52,8 @@ const ERROR_BODY_MAX_BYTES = 64 * 1024
 const MAX_PRUNE_DEPTH = 32
 const MAX_PRUNE_ENTRIES = 100_000
 const MAX_REPORTED_LOCKED_FILES = 50
+const MAX_REVIEW_CACHE_FILES = 16
+const MAX_REVIEW_CACHE_BYTES = 128 * 1024 * 1024
 
 async function readTextCapped(res: Response, maxBytes: number, label: string): Promise<string> {
   const declared = res.headers.get('content-length')
@@ -85,6 +92,80 @@ async function readTextCapped(res: Response, maxBytes: number, label: string): P
 async function readJsonCapped<T>(res: Response, maxBytes: number, label: string): Promise<T> {
   const text = await readTextCapped(res, maxBytes, label)
   return JSON.parse(text) as T
+}
+
+async function readBinaryCapped(res: Response, maxBytes: number): Promise<Buffer> {
+  const declared = res.headers.get('content-length')
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > maxBytes) {
+    await res.body?.cancel().catch(() => undefined)
+    throw createTooLargeError({ sizeBytes: Number(declared.trim()) })
+  }
+  if (res.body === null) {
+    const ab = await res.arrayBuffer()
+    if (ab.byteLength > maxBytes) throw createTooLargeError({ sizeBytes: ab.byteLength })
+    return Buffer.from(ab)
+  }
+  const reader = res.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw createTooLargeError({ sizeBytes: total })
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total)
+}
+
+async function extractErrorMessage(res: Response, fallback: string): Promise<string> {
+  const text = await readTextCapped(res, ERROR_BODY_MAX_BYTES, fallback).catch(() => '')
+  if (text !== '') {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown; message?: unknown }
+      if (typeof parsed.error === 'string' && parsed.error !== '') return parsed.error
+      if (typeof parsed.message === 'string' && parsed.message !== '') return parsed.message
+    } catch {
+      return `${fallback} (${res.status}): ${text}`
+    }
+  }
+  return `${fallback} (${res.status})`
+}
+
+function decodeHeaderValue(raw: string | null): string | undefined {
+  if (raw === null || raw === '') return undefined
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function normalizeFolderList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const cleaned = normalizePosixPath(item).replace(/^\/+|\/+$/g, '')
+    if (cleaned === '' || cleaned.includes('\0') || /^[a-zA-Z]:/.test(cleaned)) continue
+    const parts = cleaned.split('/')
+    if (parts.some(part => part === '' || part === '.' || part === '..')) continue
+    const normalized = parts.join('/')
+    const key = normalized.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(normalized)
+  }
+  return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 }
 const PREVIEW_IMAGE_MIMES: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -194,6 +275,8 @@ export interface DesiredSpaceSummary {
   id: string
   slug: string
   name: string
+  spaceType?: KnowledgeSpaceType
+  isManager?: boolean
   permission: 'read' | 'maintain'
   syncPolicy: 'auto' | 'optional'
   subscribed: boolean
@@ -224,6 +307,7 @@ interface LedgerSpaceEntry {
   manifestRevision: number
   manifestHash: string
   files: Record<string, LedgerFileEntry>
+  folders?: string[]
   pendingDeletes?: string[]
 }
 
@@ -237,6 +321,7 @@ interface ManifestResponse {
   slug: string
   manifestRevision: number
   manifestHash: string
+  folders?: string[]
   documents: Array<{
     id: string
     relPath: string
@@ -386,6 +471,7 @@ export class KnowledgeSyncEngine {
   private readonly desiredFile: string
   private readonly ledgerFile: string
   private readonly objectsDir: string
+  private readonly reviewCacheDir: string
   private readonly serverUrl: string
   private readonly credentialName: string
   private readonly maxFileBytes: number
@@ -419,6 +505,7 @@ export class KnowledgeSyncEngine {
     this.desiredFile = resolve(config.desiredFile)
     this.ledgerFile = join(this.knowledgeDir, LEDGER_FILENAME)
     this.objectsDir = join(this.knowledgeDir, OBJECTS_DIRNAME)
+    this.reviewCacheDir = join(this.knowledgeDir, REVIEW_CACHE_DIRNAME)
     this.serverUrl = config.serverUrl.replace(/\/+$/, '')
     this.credentialName = config.credential
     this.maxFileBytes = config.maxFileBytes ?? 50 * 1024 * 1024
@@ -452,6 +539,7 @@ export class KnowledgeSyncEngine {
     if (this.disposed || this.started) return
     this.started = true
     mkdirSync(this.objectsDir, { recursive: true })
+    this.cleanupReviewCache()
     this.refreshSpacesFromDesired()
     this.startWatching()
     void this.syncNow()
@@ -480,6 +568,54 @@ export class KnowledgeSyncEngine {
     this.watcher = undefined
     this.inFlightDownloads.clear()
     this.listeners.clear()
+    this.cleanupReviewCache()
+  }
+
+  private cleanupReviewCache(): void {
+    try {
+      rmSync(this.reviewCacheDir, { recursive: true, force: true })
+    } catch (_err) {
+      // Best-effort cleanup of temporary review preview files on start/dispose.
+    }
+  }
+
+  private pruneReviewCache(incomingBytes: number): void {
+    if (!existsSync(this.reviewCacheDir)) return
+    let names: string[]
+    try {
+      names = readdirSync(this.reviewCacheDir)
+    } catch (_err) {
+      // Ignore transient directory read errors when pruning optional preview cache.
+      return
+    }
+    const items: Array<{ fullPath: string; size: number; mtimeMs: number }> = []
+    let totalBytes = incomingBytes
+    for (const name of names) {
+      const fullPath = join(this.reviewCacheDir, name)
+      let info
+      try {
+        info = lstatSync(fullPath)
+      } catch (_statErr) {
+        // Entry disappeared concurrently during cache scan.
+        continue
+      }
+      if (!info.isFile()) continue
+      items.push({ fullPath, size: info.size, mtimeMs: info.mtimeMs })
+      totalBytes += info.size
+    }
+    items.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    let remaining = items.length
+    for (const item of items) {
+      if (remaining < MAX_REVIEW_CACHE_FILES && totalBytes <= MAX_REVIEW_CACHE_BYTES) break
+      try {
+        rmSync(item.fullPath, { force: true })
+      } catch (_unlinkErr) {
+        // Skip locked preview files currently open in an external viewer.
+        continue
+      }
+      remaining -= 1
+      totalBytes -= item.size
+    }
   }
 
   onCredentialUpdated(refName: string): void {
@@ -663,6 +799,8 @@ export class KnowledgeSyncEngine {
         id: space.id,
         slug: space.slug,
         name: space.name,
+        ...(space.spaceType !== undefined ? { spaceType: space.spaceType } : {}),
+        ...(space.isManager !== undefined ? { isManager: space.isManager } : {}),
         permission: space.permission,
         syncPolicy: space.syncPolicy,
         subscribed: space.subscribed,
@@ -670,6 +808,7 @@ export class KnowledgeSyncEngine {
         ...(space.manifestRevision !== undefined ? { manifestRevision: space.manifestRevision } : {}),
         ...(space.manifestHash !== undefined ? { manifestHash: space.manifestHash } : {}),
         ...(space.maintainPrefixes !== undefined ? { maintainPrefixes: space.maintainPrefixes } : {}),
+        ...(led?.folders !== undefined && led.folders.length > 0 ? { folders: led.folders } : {}),
         status: prev?.status ?? 'idle',
         fileCount: files.length,
         totalBytes: files.reduce((sum, f) => sum + f.sizeBytes, 0),
@@ -711,9 +850,25 @@ export class KnowledgeSyncEngine {
     return target
   }
 
+  private ensureExplicitFolders(slug: string, folders: readonly string[]): void {
+    if (folders.length === 0 || !isValidSlug(slug)) return
+    const spaceRoot = resolve(this.knowledgeDir, slug)
+    for (const folder of folders) {
+      let target: string
+      try {
+        target = this.safeSpaceFilePath(slug, folder)
+      } catch (_err) {
+        // Ignore malformed folder entries from server manifest.
+        continue
+      }
+      ensureSafeParentDirectories(spaceRoot, join(target, '.keep'), true)
+    }
+  }
+
   private async pruneUntrackedSpaceFiles(
     slug: string,
     expectedRelPaths: ReadonlySet<string>,
+    expectedFolders: readonly string[] = [],
   ): Promise<{ locked: string[]; failed: string[]; firstError?: string }> {
     const locked: string[] = []
     const failed: string[] = []
@@ -734,6 +889,14 @@ export class KnowledgeSyncEngine {
     const normalizedExpected = new Set(
       caseInsensitive ? [...expectedRelPaths].map(p => p.toLowerCase()) : expectedRelPaths,
     )
+    const preservedDirs = new Set<string>()
+    for (const folder of expectedFolders) {
+      const parts = normalizePosixPath(folder).replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+      for (let i = 0; i < parts.length; i += 1) {
+        const prefix = parts.slice(0, i + 1).join('/')
+        preservedDirs.add(caseInsensitive ? prefix.toLowerCase() : prefix)
+      }
+    }
     const ensureParentWritable = (parentDir: string): void => {
       if (parentDir !== spaceRoot && !isInsideDir(spaceRoot, parentDir)) return
       try {
@@ -837,6 +1000,8 @@ export class KnowledgeSyncEngine {
         }
         if (info.isDirectory()) {
           await walk(fullPath, depth + 1)
+          const dirKey = caseInsensitive ? relPath.toLowerCase() : relPath
+          if (preservedDirs.has(dirKey)) continue
           try {
             if (readdirSync(fullPath).length === 0) {
               try {
@@ -1144,6 +1309,8 @@ export class KnowledgeSyncEngine {
       for (const key of Object.keys(patch) as Array<keyof KnowledgeSpaceState>) {
         if (key === 'lockedFiles') {
           if (!this.sameStringArray(s.lockedFiles, patch.lockedFiles)) { changed = true; break }
+        } else if (key === 'folders') {
+          if (!this.sameStringArray(s.folders, patch.folders)) { changed = true; break }
         } else if (s[key] !== patch[key]) {
           changed = true
           break
@@ -1286,7 +1453,9 @@ export class KnowledgeSyncEngine {
             }
           }
           if (led.manifestHash !== '') {
-            const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set(Object.keys(led.files)))
+            const ledFolders = led.folders ?? []
+            this.ensureExplicitFolders(space.slug, ledFolders)
+            const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set(Object.keys(led.files)), ledFolders)
             const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
             const files = Object.values(led.files)
             const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
@@ -1301,6 +1470,7 @@ export class KnowledgeSyncEngine {
               fileCount: files.length,
               syncedFiles: Math.max(0, files.length - lockedFiles.length),
               totalBytes: spaceBytes,
+              folders: ledFolders.length > 0 ? ledFolders : undefined,
               lockedFiles: nextLocked,
               lockedFilesCount: nextLockedCount,
               lastError: pruned.firstError,
@@ -1447,7 +1617,9 @@ export class KnowledgeSyncEngine {
         })
         if (authFailed || abort.signal.aborted || this.disposed) break
 
-        const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set([...desiredPaths, ...nextPendingDeletes]))
+        const manifestFolders = normalizeFolderList(manifest.folders)
+        this.ensureExplicitFolders(space.slug, manifestFolders)
+        const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set([...desiredPaths, ...nextPendingDeletes]), manifestFolders)
         const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
         const mergedFailed = [...new Set([...failedFiles, ...pruned.failed])]
         if (pruned.firstError !== undefined) firstError ??= pruned.firstError
@@ -1460,6 +1632,7 @@ export class KnowledgeSyncEngine {
           manifestRevision: manifest.manifestRevision,
           manifestHash: docsClean ? manifest.manifestHash : '',
           files: nextFiles,
+          ...(manifestFolders.length > 0 ? { folders: manifestFolders } : {}),
           ...(nextPendingDeletes.length > 0 ? { pendingDeletes: nextPendingDeletes } : {}),
         }
         await this.writeLedgerAtomic(ledger)
@@ -1475,6 +1648,7 @@ export class KnowledgeSyncEngine {
           status: nextStatus,
           manifestRevision: manifest.manifestRevision,
           manifestHash: manifest.manifestHash,
+          folders: manifestFolders.length > 0 ? manifestFolders : undefined,
           fileCount: manifest.documents.length,
           syncedFiles: syncedList.length,
           totalBytes: spaceBytes,
@@ -1558,6 +1732,33 @@ export class KnowledgeSyncEngine {
           mtimeMs: file.mtimeMs,
         })
       }
+    }
+    for (const folder of space.folders ?? []) {
+      const cleanFolder = normalizePosixPath(folder).replace(/^\/+|\/+$/g, '')
+      if (cleanFolder === '') continue
+      let rest: string
+      if (cleanPrefix === '') {
+        rest = cleanFolder
+      } else if (cleanFolder.startsWith(cleanPrefix + '/')) {
+        rest = cleanFolder.slice(cleanPrefix.length + 1)
+      } else {
+        continue
+      }
+      if (rest === '') continue
+      const slash = rest.indexOf('/')
+      const name = slash >= 0 ? rest.slice(0, slash) : rest
+      const relPath = cleanPrefix === '' ? name : cleanPrefix + '/' + name
+      if (dirSeen.has(relPath)) continue
+      dirSeen.add(relPath)
+      out.push({
+        kind: 'directory',
+        spaceId: space.id,
+        slug: space.slug,
+        relPath,
+        absPath: normalizePosixPath(join(this.knowledgeDir, space.slug, relPath)),
+        name,
+        sizeBytes: 0,
+      })
     }
     const sorted = out.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)))
     return sorted.length > cap ? sorted.slice(0, cap) : sorted
@@ -2034,9 +2235,272 @@ export class KnowledgeSyncEngine {
       },
       signal,
     )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'review failed'))
     await this.cancelBody(res)
-    if (!res.ok) throw new Error(`review failed (${res.status})`)
     if (decision === 'approve') void this.syncNow({ forceManifest: true })
+    return { ok: true }
+  }
+
+  async previewSubmission(submissionId: string, signal?: AbortSignal): Promise<KnowledgeDocumentPreview> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/submissions/${encodeURIComponent(submissionId)}/preview`,
+      { method: 'GET' },
+      signal,
+      FETCH_BLOB_TIMEOUT_MS,
+    )
+    const relPath = decodeHeaderValue(res.headers.get('x-kb-rel-path')) ?? submissionId
+    const fileName = relPath.split('/').at(-1) ?? relPath
+    const headerSize = Number(res.headers.get('x-kb-size-bytes') ?? '0')
+    const declaredSize = Number.isFinite(headerSize) && headerSize >= 0 ? headerSize : 0
+    const mimeHeader = res.headers.get('x-kb-mime-type') ?? res.headers.get('content-type') ?? 'application/octet-stream'
+    const mimeBase = mimeHeader.split(';')[0]?.trim().toLowerCase() ?? 'application/octet-stream'
+
+    if (res.status === 413 || res.status === 415) {
+      await this.cancelBody(res)
+      return {
+        kind: 'unsupported',
+        fileName,
+        relPath,
+        mimeType: mimeBase,
+        sizeBytes: declaredSize,
+        reason: res.status === 413 ? 'too_large' : 'binary',
+      }
+    }
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, 'preview submission failed'))
+    }
+
+    const contentType = (res.headers.get('content-type') ?? mimeBase).split(';')[0]?.trim().toLowerCase() ?? 'application/octet-stream'
+    const dot = fileName.lastIndexOf('.')
+    const ext = dot >= 0 ? fileName.slice(dot).toLowerCase() : ''
+
+    if (contentType === 'application/pdf' || ext === '.pdf') {
+      try {
+        const bytes = await readBinaryCapped(res, PREVIEW_PDF_MAX_BYTES)
+        if (!matchesPdfMagic(bytes)) {
+          return { kind: 'unsupported', fileName, relPath, mimeType: contentType, sizeBytes: bytes.byteLength, reason: 'binary' }
+        }
+        return {
+          kind: 'pdf',
+          fileName,
+          relPath,
+          mimeType: 'application/pdf',
+          sizeBytes: bytes.byteLength,
+          dataUrl: `data:application/pdf;base64,${bytes.toString('base64')}`,
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'kb_file_too_large') {
+          return { kind: 'unsupported', fileName, relPath, mimeType: 'application/pdf', sizeBytes: declaredSize, reason: 'too_large' }
+        }
+        throw error
+      }
+    }
+
+    const imageMime = PREVIEW_IMAGE_MIMES[ext] ?? (contentType.startsWith('image/') && contentType !== 'image/svg+xml' ? contentType : undefined)
+    if (imageMime !== undefined) {
+      try {
+        const bytes = await readBinaryCapped(res, PREVIEW_IMAGE_MAX_BYTES)
+        return {
+          kind: 'image',
+          fileName,
+          relPath,
+          mimeType: imageMime,
+          sizeBytes: bytes.byteLength,
+          dataUrl: `data:${imageMime};base64,${bytes.toString('base64')}`,
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'kb_file_too_large') {
+          return { kind: 'unsupported', fileName, relPath, mimeType: imageMime, sizeBytes: declaredSize, reason: 'too_large' }
+        }
+        throw error
+      }
+    }
+
+    try {
+      const bytes = await readBinaryCapped(res, PREVIEW_TEXT_MAX_BYTES)
+      const text = bytes.toString('utf8')
+      const kind: KnowledgeDocumentPreview['kind'] = (ext === '.md' || ext === '.markdown')
+        ? 'markdown'
+        : (ext === '.csv' || ext === '.tsv')
+          ? 'csv'
+          : 'text'
+      return {
+        kind,
+        fileName,
+        relPath,
+        mimeType: contentType,
+        sizeBytes: bytes.byteLength,
+        text,
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'kb_file_too_large') {
+        return { kind: 'unsupported', fileName, relPath, mimeType: contentType, sizeBytes: declaredSize, reason: 'too_large' }
+      }
+      throw error
+    }
+  }
+
+  async downloadSubmission(submissionId: string, signal?: AbortSignal): Promise<KnowledgeDocumentDownload> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/submissions/${encodeURIComponent(submissionId)}/download`,
+      { method: 'GET' },
+      signal,
+      FETCH_BLOB_TIMEOUT_MS,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'download submission failed'))
+    const relPath = decodeHeaderValue(res.headers.get('x-kb-rel-path')) ?? submissionId
+    const fileName = relPath.split('/').at(-1) ?? relPath
+    const mimeType = (res.headers.get('x-kb-mime-type') ?? res.headers.get('content-type') ?? 'application/octet-stream').split(';')[0]?.trim() || 'application/octet-stream'
+    const bytes = await readBinaryCapped(res, DOWNLOAD_RPC_MAX_BYTES)
+    return {
+      fileName,
+      relPath,
+      mimeType,
+      sizeBytes: bytes.byteLength,
+      base64: bytes.toString('base64'),
+    }
+  }
+
+  async stageSubmissionForOpen(submissionId: string, signal?: AbortSignal): Promise<KnowledgeStagedSubmissionFile> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/submissions/${encodeURIComponent(submissionId)}/download`,
+      { method: 'GET' },
+      signal,
+      FETCH_BLOB_TIMEOUT_MS,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'download submission failed'))
+    const relPath = decodeHeaderValue(res.headers.get('x-kb-rel-path')) ?? submissionId
+    const rawFileName = relPath.split('/').at(-1) ?? 'submission.bin'
+    const safeFileName = rawFileName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 120) || 'submission.bin'
+    const bytes = await readBinaryCapped(res, this.maxFileBytes)
+    mkdirSync(this.reviewCacheDir, { recursive: true, mode: 0o700 })
+    this.pruneReviewCache(bytes.byteLength)
+    const safeId = submissionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)
+    const stagedPath = join(this.reviewCacheDir, `${safeId}-${safeFileName}`)
+    if (!isInsideDir(this.reviewCacheDir, stagedPath)) {
+      throw new Error('invalid submission filename')
+    }
+    writeFileSync(stagedPath, bytes, { mode: 0o600 })
+    return {
+      path: normalizePosixPath(stagedPath),
+      fileName: rawFileName,
+      relPath,
+      sizeBytes: bytes.byteLength,
+    }
+  }
+
+  async withdrawSubmission(submissionId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/submissions/${encodeURIComponent(submissionId)}`,
+      { method: 'DELETE' },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'withdraw submission failed'))
+    await this.cancelBody(res)
+    return { ok: true }
+  }
+
+  async createFolder(spaceId: string, rawPath: string, signal?: AbortSignal): Promise<{ path: string; created: boolean }> {
+    const cleanPath = this.normalizeSafeRelPath(rawPath)
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/folders`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: cleanPath }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'create folder failed'))
+    const data = await readJsonCapped<{ path: string; created: boolean }>(res, JSON_META_MAX_BYTES, 'create folder')
+    await this.syncNow({ forceManifest: true })
+    return data
+  }
+
+  async renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number }> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/folders/rename`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ fromPrefix, toPrefix }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'rename folder failed'))
+    const data = await readJsonCapped<{ fromPrefix: string; toPrefix: string; movedDocuments: number }>(res, JSON_META_MAX_BYTES, 'rename folder')
+    await this.syncNow({ forceManifest: true })
+    return data
+  }
+
+  async deleteFolder(spaceId: string, rawPath: string, recursive = false, signal?: AbortSignal): Promise<{ path: string; deletedDocuments: number; deletedFolders: number }> {
+    const cleanPath = this.normalizeSafeRelPath(rawPath)
+    const params = new URLSearchParams({ path: cleanPath })
+    if (recursive) params.set('recursive', '1')
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/folders?${params.toString()}`,
+      { method: 'DELETE' },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'delete folder failed'))
+    const data = await readJsonCapped<{ path: string; deletedDocuments: number; deletedFolders: number }>(res, JSON_META_MAX_BYTES, 'delete folder')
+    await this.syncNow({ forceManifest: true })
+    return data
+  }
+
+  async moveDocument(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+    const cleanRelPath = this.normalizeSafeRelPath(nextRelPath)
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/documents/${encodeURIComponent(docId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ relPath: cleanRelPath }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'move document failed'))
+    await this.cancelBody(res)
+    await this.syncNow({ forceManifest: true })
+    return { ok: true }
+  }
+
+  async listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<KnowledgeSpaceMemberItem[]> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/members`,
+      { method: 'GET' },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'list space members failed'))
+    const data = await readJsonCapped<{ members?: KnowledgeSpaceMemberItem[] }>(res, JSON_META_MAX_BYTES, 'space members')
+    return data.members ?? []
+  }
+
+  async listFolderPermissions(spaceId: string, signal?: AbortSignal): Promise<KnowledgeFolderPermissionItem[]> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/folder-permissions`,
+      { method: 'GET' },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'list folder permissions failed'))
+    const data = await readJsonCapped<{ permissions?: KnowledgeFolderPermissionItem[] }>(res, JSON_META_MAX_BYTES, 'folder permissions')
+    return data.permissions ?? []
+  }
+
+  async setFolderSharers(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<{ ok: boolean }> {
+    const cleanPrefix = this.normalizeSafeRelPath(pathPrefix)
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/folder-permissions`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pathPrefix: cleanPrefix, userIds }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'set folder sharers failed'))
+    await this.cancelBody(res)
+    await this.syncNow({ forceManifest: true })
     return { ok: true }
   }
 }

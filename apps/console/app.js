@@ -21,6 +21,7 @@ import * as skills from './page-skills.js'
 import * as mcps from './page-mcps.js'
 import * as branding from './page-branding.js'
 import * as knowledge from './page-knowledge.js'
+import * as security from './page-security.js'
 
 const root = document.getElementById('app')
 let me = null
@@ -46,7 +47,8 @@ const NAV = [
     { href: '#/devices', match: ['#/devices', '#/distribution', '#/updates'], label: t('设备与接入'), icon: 'device', count: () => counts.devices },
     { href: '#/branding', label: t('品牌与个性化'), icon: 'branding' },
     { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
-    { href: '#/audit', label: t('审计日志'), icon: 'shield' },
+    { href: '#/security', label: t('安全护栏'), icon: 'shield' },
+    { href: '#/audit', label: t('审计日志'), icon: 'history' },
   ] },
 ]
 
@@ -71,6 +73,7 @@ const ROUTES = [
   [/^#\/knowledge\/([^/]+)(?:\/([a-z-]+))?$/, knowledge.renderDetail],
   [/^#\/devices$/, devices.render],
   [/^#\/updates$/, updates.render],
+  [/^#\/security$/, security.render],
   [/^#\/audit$/, audit.render],
   [/^#\/distribution$/, settings.renderDistribution],
   [/^#\/branding$/, branding.render],

@@ -286,3 +286,44 @@ export function SlidersIcon({ size = 15, className }: IconProps) {
     </svg>
   )
 }
+
+export function FolderPlusIcon({ size = 15, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.35}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path vectorEffect="non-scaling-stroke" d="M1.75 4.25a1.5 1.5 0 0 1 1.5-1.5h2.55a1 1 0 0 1 .76.35l.88 1.03a1 1 0 0 0 .76.35h4.55a1.5 1.5 0 0 1 1.5 1.5v5.77a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5V4.25Z" />
+      <path vectorEffect="non-scaling-stroke" d="M8 7v3.5" />
+      <path vectorEffect="non-scaling-stroke" d="M6.25 8.75h3.5" />
+    </svg>
+  )
+}
+
+export function EyeIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.35}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path vectorEffect="non-scaling-stroke" d="M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4Z" />
+      <circle vectorEffect="non-scaling-stroke" cx="8" cy="8" r="1.75" />
+    </svg>
+  )
+}

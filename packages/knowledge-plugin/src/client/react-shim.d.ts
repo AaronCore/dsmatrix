@@ -143,6 +143,9 @@ declare namespace JSX {
     div: React.HTMLAttributes<HTMLDivElement> & { ref?: React.RefObject<HTMLDivElement | null> }
     span: React.HTMLAttributes<HTMLSpanElement> & { ref?: React.RefObject<HTMLSpanElement | null> }
     p: React.HTMLAttributes<HTMLParagraphElement>
+    pre: React.HTMLAttributes<HTMLPreElement>
+    img: React.HTMLAttributes<HTMLImageElement> & { src?: string; alt?: string }
+    object: React.HTMLAttributes<HTMLObjectElement> & { data?: string; type?: string }
     h2: React.HTMLAttributes<HTMLHeadingElement>
     h3: React.HTMLAttributes<HTMLHeadingElement>
     h4: React.HTMLAttributes<HTMLHeadingElement>

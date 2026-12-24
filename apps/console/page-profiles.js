@@ -12,6 +12,24 @@ import { orgTreePicker, targetKey } from './org-tree.js'
 
 // ---------- vocabulary ----------
 
+const CAPABILITY_DOMAINS = [
+  { id: 'filesystem', label: t('文件系统与文档'), desc: t('读写工作区文件、目录检索、补丁修改与文档转换') },
+  { id: 'terminal', label: t('命令行与代码执行'), desc: t('Shell 命令、持久化终端、后台任务与 PTC 代码执行') },
+  { id: 'network', label: t('联网抓取与搜索'), desc: t('直接网页抓取与网络检索工具') },
+  { id: 'desktop-automation', label: t('桌面操控（CUA）'), desc: t('截屏与键鼠操控本机桌面（禁用时同步停用 CUA 插件）') },
+  { id: 'agent', label: t('多智能体与工作流'), desc: t('派生子智能体、团队协作与工作流编排') },
+  { id: 'host-control', label: t('宿主管理与计划任务'), desc: t('插件安装管理、定时任务持久化与执行宿主切换') },
+  { id: 'mcp', label: t('MCP 工具与资源'), desc: t('外部 MCP 服务资源读取与动态挂载工具') },
+]
+
+const TOOL_QUICK_PRESETS = [
+  { id: 'unrestricted', label: t('不限制'), denyCapabilities: [], deny: [], affectsPython: false },
+  { id: 'readonly-qa', label: t('只读问答'), denyCapabilities: ['terminal', 'network', 'desktop-automation', 'host-control'], deny: ['write', 'edit', 'str_replace_editor', 'apply_patch', 'enter_worktree', 'exit_worktree'], affectsPython: true },
+  { id: 'text-office', label: t('纯文字办公'), denyCapabilities: ['terminal', 'desktop-automation', 'host-control'], deny: [], affectsPython: true },
+  { id: 'doc-analysis-office', label: t('文档分析与办公'), denyCapabilities: ['desktop-automation'], deny: ['plugin_manager', 'plugin_market', 'cordis_inspect', 'change_host'], affectsPython: false },
+  { id: 'engineering', label: t('研发编程'), denyCapabilities: ['desktop-automation'], deny: ['plugin_manager'], affectsPython: false },
+]
+
 const TOOL_GROUPS = [
   { title: t('命令行与代码执行'), tools: [
     { id: ['bash'], label: t('Bash 命令'), desc: t('在电脑上执行任意 Shell 命令') },
@@ -27,6 +45,14 @@ const TOOL_GROUPS = [
   { title: t('联网'), tools: [
     { id: ['web_fetch'], label: t('打开网页'), desc: t('读取指定网址的内容') },
     { id: ['web_search'], label: t('网页搜索'), desc: t('通过搜索引擎检索网页信息') },
+  ] },
+  { title: t('桌面操控（CUA）'), tools: [
+    { id: ['cua', 'cua_run_code'], label: t('桌面操控'), desc: t('截屏与键鼠操控本机桌面') },
+  ] },
+  { title: t('宿主管理与计划任务'), tools: [
+    { id: ['plugin_manager', 'plugin_market', 'cordis_inspect'], label: t('插件管理'), desc: t('安装、卸载或检查宿主插件') },
+    { id: ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'], label: t('计划任务'), desc: t('创建或修改定时持久化任务') },
+    { id: ['change_host', 'list_host'], label: t('执行宿主切换'), desc: t('查看或切换远程执行宿主') },
   ] },
   { title: t('多智能体'), tools: [
     { id: ['subagent', 'subagent_fork'], label: t('子智能体'), desc: t('将子任务委派给其他智能体执行') },
@@ -494,7 +520,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
   const scope = '#/profiles/' + id
   const isDirty = () => !archived && (stableJson(draft.spec) !== stableJson(saved) || draft.name !== profile.name || draft.description !== (profile.description ?? ''))
   const modelsDirty = () => stableJson(draft.spec.models ?? null) !== stableJson(saved.models ?? null)
-  const toolsDirty = () => stableJson(draft.spec.tools ?? null) !== stableJson(saved.tools ?? null)
+  const toolsDirty = () => stableJson({ t: draft.spec.tools ?? null, sp: draft.spec.securityProfile ?? null }) !== stableJson({ t: saved.tools ?? null, sp: saved.securityProfile ?? null })
   const extensionsDirty = () => stableJson({ p: draft.spec.plugins ?? null, s: draft.spec.skills ?? null, sl: draft.spec.skillLibrary ?? null, m: draft.spec.mcp ?? null, ml: draft.spec.mcpLibrary ?? null, kl: draft.spec.knowledgeLibrary ?? null })
     !== stableJson({ p: saved.plugins ?? null, s: saved.skills ?? null, sl: saved.skillLibrary ?? null, m: saved.mcp ?? null, ml: saved.mcpLibrary ?? null, kl: saved.knowledgeLibrary ?? null })
   const advancedDirty = () => stableJson({ u: draft.spec.updates ?? null, o: draft.spec.offline ?? null, ar: draft.spec.agentRuntime ?? null })
@@ -817,37 +843,88 @@ function toolsTab(draft, changed, writable) {
   const spec = draft.spec
   const host = h('div')
   const redraw = () => { changed(); host.replaceChildren(content()) }
-  const content = () => panel({
-    title: t('工具权限'),
-    description: t('勾选的工具将被禁止调用；模型收到拦截提示后不会继续执行'),
-    body: [
-      ...TOOL_GROUPS.map(group => h('div', {}, h('div', { class: 'section-title' }, group.title), h('div', { class: 'checks' }, group.tools.map(tool => {
-        const on = tool.id.every(name => spec.tools?.deny?.includes(name))
-        return h('label', { class: 'check' + (on ? ' on' : '') },
-          h('input', { type: 'checkbox', checked: on, disabled: !writable, onchange: (event) => {
-            spec.tools ??= {}
-            const deny = new Set(spec.tools.deny ?? [])
-            for (const name of tool.id) {
-              if (event.target.checked) deny.add(name)
-              else deny.delete(name)
-            }
-            spec.tools.deny = [...deny]
-            if (spec.tools.deny.length === 0) delete spec.tools.deny
-            redraw()
-          } }),
-          h('div', {}, h('div', { class: 'check-title' }, tf('禁用{space}{label}', { space: /^[A-Za-z]/.test(tool.label) ? ' ' : '', label: tool.label })), h('div', { class: 'check-desc' }, tool.desc)))
-      })))),
-      h('div', { class: 'field' }, h('div', { class: 'label' }, t('其他禁用的工具')),
-        chips((spec.tools?.deny ?? []).filter(name => !KNOWN_TOOLS.has(name)), (name) => { spec.tools.deny = spec.tools.deny.filter(item => item !== name); redraw() }, writable),
-        addRow(t('输入工具名，例如 job_kill'), (name) => { spec.tools ??= {}; spec.tools.deny = [...new Set([...(spec.tools.deny ?? []), name])]; redraw() }, writable,
-          value => (/^[a-z][a-z0-9_]*$/.test(value) ? undefined : t('工具名仅支持小写字母、数字和下划线')))),
-      field(t('拦截提示'), h('input', { value: spec.tools?.message ?? '', disabled: !writable, placeholder: t('该工具已被管理员禁用。'), oninput: (event) => {
-        spec.tools ??= {}
-        if (event.target.value === '') delete spec.tools.message; else spec.tools.message = event.target.value
-        changed()
-      } }), t('工具被拦截时返回给模型的提示，模型会据此向员工说明原因')),
-    ],
-  })
+  const content = () => {
+    const denyCaps = spec.tools?.denyCapabilities ?? []
+    const terminalDisabled = denyCaps.includes('terminal')
+      || (spec.tools?.deny?.includes('bash') && spec.tools?.deny?.includes('pwsh'))
+    return panel({
+      title: t('工具权限与安全档位'),
+      description: t('按能力域或单工具配置禁用规则，多场景包叠加时取纯并集与最严安全档位'),
+      body: [
+        writable && h('div', { class: 'field' },
+          h('div', { class: 'label' }, t('快捷模板填充')),
+          h('div', { class: 'actions' }, TOOL_QUICK_PRESETS.map(preset => button(preset.label, {
+            kind: 'small',
+            onclick: () => {
+              spec.tools ??= {}
+              if (preset.denyCapabilities.length > 0) spec.tools.denyCapabilities = [...preset.denyCapabilities]
+              else delete spec.tools.denyCapabilities
+              if (preset.deny.length > 0) spec.tools.deny = [...preset.deny]
+              else delete spec.tools.deny
+              if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
+              redraw()
+            },
+          }))),
+        ),
+        terminalDisabled && callout('warn', t('禁用命令行与代码执行后，依赖离线 Python 运行时的文档和表格处理技能将无法执行脚本')),
+        (() => {
+          const tierSelect = select([
+            ['', t('沿用租户默认')],
+            ['relaxed', t('宽松（relaxed）')],
+            ['standard', t('标准（standard）')],
+            ['strict', t('严格（strict）')],
+          ], spec.securityProfile ?? '', (val) => {
+            if (val === '') delete spec.securityProfile
+            else spec.securityProfile = val
+            changed()
+          }, t('引用租户安全档位'))
+          tierSelect.disabled = !writable
+          return field(t('引用租户安全档位'), tierSelect, t('多场景包叠加时自动取最严安全档位'))
+        })(),
+        h('div', { class: 'section-title' }, t('能力域整组禁用')),
+        h('div', { class: 'checks' }, CAPABILITY_DOMAINS.map((cap) => {
+          const on = denyCaps.includes(cap.id)
+          return h('label', { class: 'check' + (on ? ' on' : '') },
+            h('input', { type: 'checkbox', checked: on, disabled: !writable, onchange: (event) => {
+              spec.tools ??= {}
+              const set = new Set(spec.tools.denyCapabilities ?? [])
+              if (event.target.checked) set.add(cap.id)
+              else set.delete(cap.id)
+              if (set.size > 0) spec.tools.denyCapabilities = [...set]
+              else delete spec.tools.denyCapabilities
+              if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
+              redraw()
+            } }),
+            h('div', {}, h('div', { class: 'check-title' }, tf('禁用 {label}', { label: cap.label })), h('div', { class: 'check-desc' }, cap.desc)))
+        })),
+        ...TOOL_GROUPS.map(group => h('div', {}, h('div', { class: 'section-title' }, group.title), h('div', { class: 'checks' }, group.tools.map(tool => {
+          const on = tool.id.every(name => spec.tools?.deny?.includes(name))
+          return h('label', { class: 'check' + (on ? ' on' : '') },
+            h('input', { type: 'checkbox', checked: on, disabled: !writable, onchange: (event) => {
+              spec.tools ??= {}
+              const deny = new Set(spec.tools.deny ?? [])
+              for (const name of tool.id) {
+                if (event.target.checked) deny.add(name)
+                else deny.delete(name)
+              }
+              spec.tools.deny = [...deny]
+              if (spec.tools.deny.length === 0) delete spec.tools.deny
+              redraw()
+            } }),
+            h('div', {}, h('div', { class: 'check-title' }, tf('禁用{space}{label}', { space: /^[A-Za-z]/.test(tool.label) ? ' ' : '', label: tool.label })), h('div', { class: 'check-desc' }, tool.desc)))
+        })))),
+        h('div', { class: 'field' }, h('div', { class: 'label' }, t('其他禁用的工具')),
+          chips((spec.tools?.deny ?? []).filter(name => !KNOWN_TOOLS.has(name)), (name) => { spec.tools.deny = spec.tools.deny.filter(item => item !== name); redraw() }, writable),
+          addRow(t('输入工具名，例如 job_kill 或 mcp__srv__tool'), (name) => { spec.tools ??= {}; spec.tools.deny = [...new Set([...(spec.tools.deny ?? []), name])]; redraw() }, writable,
+            value => (/^[A-Za-z0-9_-]{1,128}$/.test(value) ? undefined : t('工具名仅支持字母、数字、下划线和连字符')))),
+        field(t('拦截提示'), h('input', { value: spec.tools?.message ?? '', disabled: !writable, placeholder: t('该工具已被管理员禁用。'), oninput: (event) => {
+          spec.tools ??= {}
+          if (event.target.value === '') delete spec.tools.message; else spec.tools.message = event.target.value
+          changed()
+        } }), t('工具被拦截时返回给模型的提示，模型会据此向员工说明原因')),
+      ],
+    })
+  }
   host.append(content())
   return host
 }
@@ -1191,8 +1268,9 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
 }
 
 async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
-  const list = await api('GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
-  kbLibraryRef.items = list
+  const allList = await api('GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
+  const list = allList.filter(item => item.spaceType !== 'project')
+  kbLibraryRef.items = allList
   const foldersBySpace = new Map()
   const missingFolders = []
   for (const space of list) {
@@ -1258,7 +1336,7 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
         body: list.length === 0
           ? empty({ iconName: 'folder', title: t('暂无知识空间'), text: t('请先在知识库中创建空间，再在此按场景包关联下发'), action: h('a', { class: 'btn', href: '#/knowledge', onclick: () => close() }, t('前往知识库')) })
           : [
-            h('p', { class: 'muted' }, t('勾选的知识空间将按引用随此场景包自动同步给命中成员')),
+            h('p', { class: 'muted' }, t('勾选的知识空间将按引用随此场景包自动同步给命中成员（仅支持部门空间，项目空间不参与场景包关联）')),
             h('div', { class: 'preset-picker-bar' }, searchBox(t('搜索知识空间（名称、标识、简介）'), (value) => { query = value; drawList() })),
             listHost,
           ],

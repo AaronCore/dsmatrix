@@ -46,12 +46,14 @@ function emptyBuckets(): ScopeBuckets {
 function TreeCheckbox({
   state,
   ariaLabel,
+  nodeRef,
   onToggle,
   disabled = false,
 }: {
   state: NodeCheckState
   ariaLabel: string
-  onToggle: () => void
+  nodeRef: KnowledgeAttachmentRef
+  onToggle: (ref: KnowledgeAttachmentRef) => void | Promise<void>
   disabled?: boolean
 }) {
   return (
@@ -66,7 +68,7 @@ function TreeCheckbox({
         disabled={disabled}
         aria-label={ariaLabel}
         aria-checked={state === 'indeterminate' ? 'mixed' : state === 'checked'}
-        onChange={() => onToggle()}
+        onChange={() => { void onToggle(nodeRef) }}
       />
       <span className="dsh_kb_checkboxMark" aria-hidden="true">
         <CheckIcon size={12} />
@@ -574,7 +576,8 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
               <TreeCheckbox
                 state={checkState}
                 ariaLabel={entry.name}
-                onToggle={() => void toggleNode(ref)}
+                nodeRef={ref}
+                onToggle={toggleNode}
               />
               <button
                 type="button"
@@ -611,7 +614,8 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
           <TreeCheckbox
             state={checkState}
             ariaLabel={entry.name}
-            onToggle={() => void toggleNode(ref)}
+            nodeRef={ref}
+            onToggle={toggleNode}
           />
           <span className="dsh_kb_treeIcon">
             <FileIcon size={16} />
@@ -682,7 +686,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
                 className={`dsh_kb_treeRow is-space is-file ${rowStateClass}`}
                 onClick={() => void toggleNode(ref)}
               >
-                <TreeCheckbox state={checkState} ariaLabel={space.name} onToggle={() => void toggleNode(ref)} />
+                <TreeCheckbox state={checkState} ariaLabel={space.name} nodeRef={ref} onToggle={toggleNode} />
                 <span className="dsh_kb_treeIcon"><BookIcon size={16} /></span>
                 <span className="dsh_kb_treeName">{space.name}</span>
                 <span className="dsh_kb_treeSub">{space.slug}</span>
@@ -713,7 +717,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
                 className={`dsh_kb_treeRow is-file ${rowStateClass}`}
                 onClick={() => void toggleNode(ref)}
               >
-                <TreeCheckbox state={checkState} ariaLabel={entry.name} onToggle={() => void toggleNode(ref)} />
+                <TreeCheckbox state={checkState} ariaLabel={entry.name} nodeRef={ref} onToggle={toggleNode} />
                 <span className="dsh_kb_treeIcon"><FileIcon size={16} /></span>
                 <div className="dsh_kb_searchText">
                   <span className="dsh_kb_treeName" title={`${spaceName}/${entry.relPath}`}>{entry.name}</span>
@@ -754,7 +758,8 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
                 <TreeCheckbox
                   state={checkState}
                   ariaLabel={space.name}
-                  onToggle={() => void toggleNode(spaceRef)}
+                  nodeRef={spaceRef}
+                  onToggle={toggleNode}
                 />
                 <button
                   type="button"

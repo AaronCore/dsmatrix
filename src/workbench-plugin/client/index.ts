@@ -13,6 +13,18 @@ export const WORKBENCH_PANEL_ID = 'dsmatrix-workbench'
 
 export const inject = ['slots', 'locale', 'layout']
 
+const KB_UPLOAD_CHUNK_BYTES = 256 * 1024
+const KB_BASE64_SLICE = 8192
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const parts: string[] = []
+  for (let i = 0; i < bytes.length; i += KB_BASE64_SLICE) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + KB_BASE64_SLICE))
+    parts.push(String.fromCharCode.apply(null, Array.from(slice)))
+  }
+  return btoa(parts.join(''))
+}
+
 function panelIdForEpoch(epoch: number): string {
   return epoch === 0 ? WORKBENCH_PANEL_ID : `${WORKBENCH_PANEL_ID}-${epoch}`
 }
@@ -154,6 +166,62 @@ export function apply(ctx: CordisClientContext): void {
       if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.downloadDocument(spaceId, relPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
+    async uploadFile(spaceId, relPath, file) {
+      if (liveKnowledgeActions?.uploadFile === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.uploadFile(spaceId, relPath, file) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async deleteDocument(spaceId, docId) {
+      if (liveKnowledgeActions?.deleteDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.deleteDocument(spaceId, docId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async moveDocument(spaceId, docId, nextRelPath) {
+      if (liveKnowledgeActions?.moveDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.moveDocument(spaceId, docId, nextRelPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async createFolder(spaceId, path) {
+      if (liveKnowledgeActions?.createFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.createFolder(spaceId, path) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async renameFolder(spaceId, fromPrefix, toPrefix) {
+      if (liveKnowledgeActions?.renameFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.renameFolder(spaceId, fromPrefix, toPrefix) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async deleteFolder(spaceId, path, recursive) {
+      if (liveKnowledgeActions?.deleteFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.deleteFolder(spaceId, path, recursive) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async listSpaceMembers(spaceId) {
+      if (liveKnowledgeActions?.listSpaceMembers === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.listSpaceMembers(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async listFolderPermissions(spaceId) {
+      if (liveKnowledgeActions?.listFolderPermissions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.listFolderPermissions(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async setFolderSharers(spaceId, pathPrefix, userIds) {
+      if (liveKnowledgeActions?.setFolderSharers === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.setFolderSharers(spaceId, pathPrefix, userIds) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async listSubmissions(spaceId) {
+      if (liveKnowledgeActions?.listSubmissions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.listSubmissions(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async reviewSubmission(submissionId, decision, reviewNote) {
+      if (liveKnowledgeActions?.reviewSubmission === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.reviewSubmission(submissionId, decision, reviewNote) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async previewSubmission(submissionId) {
+      if (liveKnowledgeActions?.previewSubmission === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.previewSubmission(submissionId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async downloadSubmission(submissionId) {
+      if (liveKnowledgeActions?.downloadSubmission === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.downloadSubmission(submissionId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async withdrawSubmission(submissionId) {
+      if (liveKnowledgeActions?.withdrawSubmission === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.withdrawSubmission(submissionId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
   }
 
   ctx.inject(['remote', 'remote.knowledge'], (kbCtx) => {
@@ -192,6 +260,113 @@ export function apply(ctx: CordisClientContext): void {
         const res = await remoteKnowledge.downloadDocument(spaceId, relPath)
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true, file: res.value }
+      },
+      async uploadFile(spaceId, relPath, file) {
+        if (
+          typeof remoteKnowledge.beginUpload !== 'function'
+          || typeof remoteKnowledge.appendUploadChunk !== 'function'
+          || typeof remoteKnowledge.finishUpload !== 'function'
+        ) {
+          return { ok: false, error: 'Upload not supported by knowledge plugin' }
+        }
+        const started = await remoteKnowledge.beginUpload(spaceId, relPath, file.name, undefined, file.size)
+        if (!started.ok) return { ok: false, error: formatRemoteError(started.error) }
+        const uploadId = started.value.uploadId
+        try {
+          for (let offset = 0; offset < file.size; offset += KB_UPLOAD_CHUNK_BYTES) {
+            const end = Math.min(file.size, offset + KB_UPLOAD_CHUNK_BYTES)
+            const chunk = new Uint8Array(await file.slice(offset, end).arrayBuffer())
+            const appended = await remoteKnowledge.appendUploadChunk(uploadId, bytesToBase64(chunk))
+            if (!appended.ok) {
+              await remoteKnowledge.abortUpload?.(uploadId)
+              return { ok: false, error: formatRemoteError(appended.error) }
+            }
+          }
+          const finished = await remoteKnowledge.finishUpload(uploadId)
+          if (!finished.ok) return { ok: false, error: formatRemoteError(finished.error) }
+          return { ok: true }
+        } catch (error) {
+          await remoteKnowledge.abortUpload?.(uploadId)
+          return { ok: false, error: knowledgeError(error) }
+        }
+      },
+      async deleteDocument(spaceId, docId) {
+        if (typeof remoteKnowledge.deleteDocument !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.deleteDocument(spaceId, docId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
+      },
+      async moveDocument(spaceId, docId, nextRelPath) {
+        if (typeof remoteKnowledge.moveDocument !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.moveDocument(spaceId, docId, nextRelPath)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
+      },
+      async createFolder(spaceId, path) {
+        if (typeof remoteKnowledge.createFolder !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.createFolder(spaceId, path)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, path: res.value.path }
+      },
+      async renameFolder(spaceId, fromPrefix, toPrefix) {
+        if (typeof remoteKnowledge.renameFolder !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.renameFolder(spaceId, fromPrefix, toPrefix)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
+      },
+      async deleteFolder(spaceId, path, recursive) {
+        if (typeof remoteKnowledge.deleteFolder !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.deleteFolder(spaceId, path, recursive)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
+      },
+      async listSpaceMembers(spaceId) {
+        if (typeof remoteKnowledge.listSpaceMembers !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.listSpaceMembers(spaceId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, members: res.value }
+      },
+      async listFolderPermissions(spaceId) {
+        if (typeof remoteKnowledge.listFolderPermissions !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.listFolderPermissions(spaceId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, permissions: res.value }
+      },
+      async setFolderSharers(spaceId, pathPrefix, userIds) {
+        if (typeof remoteKnowledge.setFolderSharers !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.setFolderSharers(spaceId, pathPrefix, userIds)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
+      },
+      async listSubmissions(spaceId) {
+        if (typeof remoteKnowledge.listSubmissions !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.listSubmissions(spaceId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, submissions: res.value }
+      },
+      async reviewSubmission(submissionId, decision, reviewNote) {
+        if (typeof remoteKnowledge.reviewSubmission !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.reviewSubmission(submissionId, decision, reviewNote)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
+      },
+      async previewSubmission(submissionId) {
+        if (typeof remoteKnowledge.previewSubmission !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.previewSubmission(submissionId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, preview: res.value }
+      },
+      async downloadSubmission(submissionId) {
+        if (typeof remoteKnowledge.downloadSubmission !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.downloadSubmission(submissionId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, file: res.value }
+      },
+      async withdrawSubmission(submissionId) {
+        if (typeof remoteKnowledge.withdrawSubmission !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.withdrawSubmission(submissionId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true }
       },
     }
 
@@ -316,8 +491,6 @@ export function apply(ctx: CordisClientContext): void {
     ctx.layout.selectPanel(currentPanelId)
   }
 
-  let mountSidebarPanel: (status: ConnectionStatus, options?: { bumpEpoch?: boolean; keepSelected?: boolean }) => void
-
   const onRepinToSidebar = (): void => {
     const status = controller.store.getSnapshot().status
     if (status !== null) {
@@ -353,6 +526,14 @@ export function apply(ctx: CordisClientContext): void {
     onSubmitSkill: async (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => {
       if (typeof bridge.connection.submitEnterpriseSkill !== 'function') return { ok: false, error: 'Unsupported' }
       const res = await bridge.connection.submitEnterpriseSkill(payload)
+      if (res.ok && res.submissions !== undefined) {
+        controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
+      }
+      return res
+    },
+    onWithdrawSkillSubmission: async (id: string) => {
+      if (typeof bridge.connection.withdrawEnterpriseSkillSubmission !== 'function') return { ok: false, error: 'Unsupported' }
+      const res = await bridge.connection.withdrawEnterpriseSkillSubmission(id)
       if (res.ok && res.submissions !== undefined) {
         controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
       }
@@ -420,7 +601,7 @@ export function apply(ctx: CordisClientContext): void {
     currentHasBranding = false
   }
 
-  mountSidebarPanel = (status: ConnectionStatus, options: { bumpEpoch?: boolean; keepSelected?: boolean } = {}): void => {
+  function mountSidebarPanel(status: ConnectionStatus, options: { bumpEpoch?: boolean; keepSelected?: boolean } = {}): void {
     const ent = status.enterprise
     const isEnterprise = ent !== undefined && ent.mode !== 'personal'
     const navTitle = ent?.branding?.workbenchTitle ?? ''

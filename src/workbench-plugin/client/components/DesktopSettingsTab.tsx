@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import { formatMarketInstallationStatus } from '../shared/market-status-copy.ts'
 import { renderReleaseNotes } from '../shared/release-notes.ts'
@@ -8,6 +8,7 @@ import type { ConnectionStatus, DesktopBridge, TranslateFn, UpdateState } from '
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import { DiagnosticsSection } from './DiagnosticsSection.tsx'
+import { SecurityGuardrailsSection } from './SecurityGuardrailsSection.tsx'
 
 export interface DesktopSettingsTabProps {
   useWorkbench: UseWorkbenchHook
@@ -442,6 +443,13 @@ export function EnterpriseClientSettingsTab({
   const chinese = isChinese()
   const releaseNotes = update?.info?.notes ?? ''
   const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
+  const handleCancelSignOut = useCallback(() => {
+    setSignOutModalOpen(false)
+  }, [])
+  const handleConfirmSignOut = useCallback(() => {
+    setSignOutModalOpen(false)
+    void onAction('sign-out-confirmed')
+  }, [onAction])
 
   if (status === null) {
     return <div className="dsh_wb_settingsInner"><div className="dsh_wb_empty">Loading…</div></div>
@@ -513,6 +521,8 @@ export function EnterpriseClientSettingsTab({
         )}
 
         <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
+        <SecurityGuardrailsSection mode="enterprise" chinese={chinese} t={t} bridge={bridge} />
 
         <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
 
@@ -660,11 +670,8 @@ export function EnterpriseClientSettingsTab({
           confirmLabel={ent.joined === true ? t('modal.leave.confirm') : t('modal.signOut.confirm')}
           cancelLabel={t('modal.cancel')}
           busy={actionBusy}
-          onCancel={() => { setSignOutModalOpen(false) }}
-          onConfirm={() => {
-            setSignOutModalOpen(false)
-            void onAction('sign-out-confirmed')
-          }}
+          onCancel={handleCancelSignOut}
+          onConfirm={handleConfirmSignOut}
         />
       )}
     </div>
@@ -700,6 +707,28 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
     return () => { cancelled = true }
   }, [bridge, enterprise])
 
+  const handleCancelLegacy = useCallback(() => {
+    setOpen(false)
+  }, [])
+  const handleConfirmLegacy = useCallback(() => {
+    if (busy || !bridge.connection.requestLegacyImport) return
+    setBusy(true)
+    void bridge.connection.requestLegacyImport({ sourceDataDir: selected }).then(
+      (result) => {
+        if (!result.started) {
+          setBusy(false)
+          setOpen(false)
+          setError(result.error ?? t('set.legacy.error'))
+        }
+      },
+      (err: unknown) => {
+        setBusy(false)
+        setOpen(false)
+        setError(err instanceof Error ? err.message : String(err))
+      },
+    )
+  }, [bridge, busy, selected, t])
+
   const detection = info ? info.detection : status.legacyImport
   const backups = info?.backupDirs ?? status.legacyBackupDirs ?? []
   const removed = status.legacyImportRemovedPluginDetails ?? info?.removedPlugins
@@ -707,18 +736,6 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
   const pendingPlugins = status.legacyImportPendingPlugins ?? []
   if (!detection && !backups.length && !removed.length && !pendingPlugins.length) return null
 
-  const request = async (): Promise<void> => {
-    if (busy || !bridge.connection.requestLegacyImport) return
-    setBusy(true)
-    try {
-      const result = await bridge.connection.requestLegacyImport({ sourceDataDir: selected })
-      if (!result.started) throw new Error(result.error ?? t('set.legacy.error'))
-    } catch (err) {
-      setBusy(false)
-      setOpen(false)
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
   const dismiss = async (): Promise<void> => {
     await bridge.connection.dismissRemovedPlugins?.()
     setInfo(prev => prev && { ...prev, removedPlugins: [] })
@@ -751,8 +768,8 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
             confirmLabel={t('modal.legacy.confirm')}
             cancelLabel={t('modal.cancel')}
             busy={busy}
-            onCancel={() => setOpen(false)}
-            onConfirm={() => { void request() }}
+            onCancel={handleCancelLegacy}
+            onConfirm={handleConfirmLegacy}
           >
             {detection.settingsOnly && <div className="dsh_wb_mono">{detection.settingsPath}</div>}
             {detection.candidates.length === 1 && (
@@ -858,6 +875,61 @@ export function PersonalDesktopPage({
   const [marketError, setMarketError] = useState<string | null>(null)
   const [updateBusy, setUpdateBusy] = useState(false)
 
+  const completeJoin = useCallback(async (targetInput: string, confirmed: boolean, confirmationToken?: string): Promise<void> => {
+    setJoinBusy(true)
+    setJoinNote({ text: t('set.org.joining'), isError: false })
+    try {
+      const res = await bridge.connection.joinOrganisation(
+        targetInput,
+        confirmed
+          ? { confirmed: true, ...(confirmationToken !== undefined ? { confirmationToken } : {}) }
+          : undefined,
+      )
+      if (!res.saved) {
+        if (res.cancelled === true) {
+          setJoinNote(null)
+          return
+        }
+        throw new Error(res.error ?? 'Failed to join')
+      }
+      setJoinNote(null)
+    } catch (err) {
+      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
+    } finally {
+      setJoinBusy(false)
+    }
+  }, [bridge, t])
+
+  const handleCancelJoin = useCallback(() => {
+    setJoinPreview(null)
+  }, [])
+  const handleConfirmJoin = useCallback(() => {
+    if (joinPreview === null) return
+    const targetInput = joinPreview.input
+    const token = joinPreview.confirmationToken
+    setJoinPreview(null)
+    void completeJoin(targetInput, true, token)
+  }, [completeJoin, joinPreview])
+  const handleCancelLeaveOrg = useCallback(() => {
+    setLeaveOrgModalOpen(false)
+  }, [])
+  const handleConfirmLeaveOrg = useCallback(() => {
+    setLeaveBusy(true)
+    void bridge.connection.enterpriseAction('sign-out-confirmed').then(
+      (res) => {
+        if (!res.ok) {
+          setJoinNote({ text: res.error ?? 'Operation failed', isError: true })
+        }
+      },
+      (err: unknown) => {
+        setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
+      },
+    ).finally(() => {
+      setLeaveBusy(false)
+      setLeaveOrgModalOpen(false)
+    })
+  }, [bridge])
+
   if (status === null) {
     return (
       <div className="dsh_wb_page">
@@ -915,31 +987,6 @@ export function PersonalDesktopPage({
     }
   }
 
-  const completeJoin = async (targetInput: string, confirmed: boolean, confirmationToken?: string): Promise<void> => {
-    setJoinBusy(true)
-    setJoinNote({ text: t('set.org.joining'), isError: false })
-    try {
-      const res = await bridge.connection.joinOrganisation(
-        targetInput,
-        confirmed
-          ? { confirmed: true, ...(confirmationToken !== undefined ? { confirmationToken } : {}) }
-          : undefined,
-      )
-      if (!res.saved) {
-        if (res.cancelled === true) {
-          setJoinNote(null)
-          return
-        }
-        throw new Error(res.error ?? 'Failed to join')
-      }
-      setJoinNote(null)
-    } catch (err) {
-      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
-    } finally {
-      setJoinBusy(false)
-    }
-  }
-
   const handleJoin = async (): Promise<void> => {
     if (typeof bridge.connection.previewJoinOrganisation !== 'function') {
       await completeJoin(joinUrl, false)
@@ -964,21 +1011,6 @@ export function PersonalDesktopPage({
     } catch (err) {
       setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
       setJoinBusy(false)
-    }
-  }
-
-  const confirmLeaveFromPersonal = async (): Promise<void> => {
-    setLeaveBusy(true)
-    try {
-      const res = await bridge.connection.enterpriseAction('sign-out-confirmed')
-      if (!res.ok) {
-        setJoinNote({ text: res.error ?? 'Operation failed', isError: true })
-      }
-    } catch (err) {
-      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
-    } finally {
-      setLeaveBusy(false)
-      setLeaveOrgModalOpen(false)
     }
   }
 
@@ -1120,6 +1152,8 @@ export function PersonalDesktopPage({
               </div>
 
               <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
+              <SecurityGuardrailsSection mode="personal" chinese={chinese} t={t} bridge={bridge} />
 
               <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
             </>
@@ -1303,14 +1337,8 @@ export function PersonalDesktopPage({
         confirmLabel={t('modal.join.confirm')}
         cancelLabel={t('modal.cancel')}
         busy={joinBusy}
-        onCancel={() => { setJoinPreview(null) }}
-        onConfirm={() => {
-          if (joinPreview === null) return
-          const targetInput = joinPreview.input
-          const token = joinPreview.confirmationToken
-          setJoinPreview(null)
-          void completeJoin(targetInput, true, token)
-        }}
+        onCancel={handleCancelJoin}
+        onConfirm={handleConfirmJoin}
       />
 
       <ConfirmModal
@@ -1322,8 +1350,8 @@ export function PersonalDesktopPage({
         confirmLabel={t('modal.leave.confirm')}
         cancelLabel={t('modal.cancel')}
         busy={leaveBusy}
-        onCancel={() => { setLeaveOrgModalOpen(false) }}
-        onConfirm={() => { void confirmLeaveFromPersonal() }}
+        onCancel={handleCancelLeaveOrg}
+        onConfirm={handleConfirmLeaveOrg}
       />
 
 

@@ -39,6 +39,7 @@ export function installProPreload(): void {
       changeEnterprisePassword: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseChangePassword, payload),
       enterpriseSkillSubmissions: () => ipcRenderer.invoke(PRO_IPC.enterpriseSkillSubmissions),
       submitEnterpriseSkill: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSubmitSkill, payload),
+      withdrawEnterpriseSkillSubmission: (id: string) => ipcRenderer.invoke(PRO_IPC.enterpriseWithdrawSkillSubmission, id),
       setNetworkProxy: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.connectionSetNetworkProxy, payload),
       setPluginRegistry: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.connectionSetPluginRegistry, payload),
       setBundledMarketEnabled: (enabled: boolean) => ipcRenderer.invoke(PRO_IPC.connectionSetBundledMarket, enabled),
@@ -62,6 +63,11 @@ export function installProPreload(): void {
       preview: (options?: unknown) => ipcRenderer.invoke(PRO_IPC.diagnosticsPreview, options),
       copySummary: (options?: unknown) => ipcRenderer.invoke(PRO_IPC.diagnosticsCopySummary, options),
       exportBundle: (options?: unknown) => ipcRenderer.invoke(PRO_IPC.diagnosticsExportBundle, options),
+    },
+    security: {
+      getState: () => ipcRenderer.invoke(PRO_IPC.securityGetState),
+      updateLocal: (patch: unknown) => ipcRenderer.invoke(PRO_IPC.securityUpdateLocal, patch),
+      clearLocalAudit: () => ipcRenderer.invoke(PRO_IPC.securityClearLocalAudit),
     },
     update: {
       getStatus: () => ipcRenderer.invoke(PRO_IPC.updateGetStatus),

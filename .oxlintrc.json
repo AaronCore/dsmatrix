@@ -1,19 +1,110 @@
 {
   "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
   "plugins": ["typescript", "react"],
+  "options": {
+    "reportUnusedDisableDirectives": "warn"
+  },
   "rules": {
-    "typescript/no-unused-vars": "error",
+    "no-var": "error",
+    "prefer-const": "error",
+    "no-unused-expressions": "error",
+    "no-useless-constructor": "error",
+    "no-unused-vars": [
+      "error",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_",
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ],
+    "typescript/no-unused-vars": [
+      "error",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_",
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ],
     "typescript/unbound-method": "error",
     "typescript/no-non-null-assertion": "error",
+    "typescript/no-non-null-asserted-optional-chain": "error",
     "typescript/switch-exhaustiveness-check": "error",
     "typescript/no-unnecessary-condition": "error",
     "typescript/no-dynamic-delete": "error",
     "typescript/no-confusing-void-expression": "error",
     "typescript/no-meaningless-void-operator": "error",
     "typescript/require-await": "error",
-    "no-unused-vars": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/ban-ts-comment": [
+      "error",
+      {
+        "minimumDescriptionLength": 10
+      }
+    ],
+    "typescript/no-require-imports": "error",
+    "typescript/prefer-as-const": "error",
+    "typescript/no-duplicate-type-constituents": "error",
     "react/jsx-no-target-blank": "error",
-    "react/no-unknown-property": "error"
+    "react/no-unknown-property": "error",
+    "react/forward-ref-uses-ref": "error",
+    "react/jsx-key": "error",
+    "react/jsx-no-comment-textnodes": "error",
+    "react/jsx-no-script-url": "error",
+    "react/jsx-props-no-spread-multi": "error",
+    "react/no-danger-with-children": "error",
+    "react/no-direct-mutation-state": "error",
+    "react/no-namespace": "error",
+    "react/no-this-in-sfc": "error",
+    "react/style-prop-object": "error",
+    "react/void-dom-elements-no-children": "error"
   },
-  "ignorePatterns": ["dist/**", ".build/**", "node_modules/**", "shots/**", "apps/server/office-skills/**", "apps/server/preset-skills/**"]
+  "overrides": [
+    {
+      "files": [
+        "apps/console/**/*.{js,ts,tsx}",
+        "src/workbench-plugin/client/**/*.{ts,tsx}",
+        "packages/knowledge-plugin/src/client/**/*.{ts,tsx}",
+        "src/pro/shell-pages/**/*.{ts,tsx}"
+      ],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "crypto",
+            "property": "randomUUID",
+            "message": "浏览器在非安全上下文（如局域网 HTTP 部署）下不提供 crypto.randomUUID，请使用兼容的随机 ID 生成函数"
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/*.cjs"],
+      "rules": {
+        "typescript/no-require-imports": "off"
+      }
+    },
+    {
+      "files": [
+        "src/workbench-plugin/client/**/*.{ts,tsx}",
+        "packages/knowledge-plugin/src/client/**/*.{ts,tsx}"
+      ],
+      "plugins": ["react-perf"],
+      "rules": {
+        "react-perf/jsx-no-new-function-as-prop": [
+          "error",
+          {
+            "nativeAllowList": "all"
+          }
+        ]
+      }
+    }
+  ],
+  "ignorePatterns": [
+    "dist/**",
+    ".build/**",
+    "node_modules/**",
+    "shots/**",
+    "apps/server/office-skills/**",
+    "apps/server/preset-skills/**"
+  ]
 }

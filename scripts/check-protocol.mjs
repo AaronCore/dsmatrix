@@ -218,8 +218,50 @@ assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
 assert.equal(validateProfileSpec(arMerged).ok, true)
 console.log('✓ agentRuntime policy validation and profile merge rules verified')
 
-// Knowledge space validation & protocol v10 content-addressed skill bundles
-assert.equal(PROTOCOL_VERSION, 10)
+// Knowledge space validation & protocol v10/v11/v12 extensions
+assert.equal(PROTOCOL_VERSION, 12)
+const v11Doc = validateDesiredState({
+  ...base,
+  mcpPolicy: { allowUserDefined: false },
+  tools: {
+    deny: ['bash', 'mcp__GitHub__get-Issue'],
+    denyCapabilities: ['desktop-automation', 'host-control'],
+    denyMcp: [{ server: 'github', tool: 'admin.reset' }, { server: 'jira' }],
+    message: 'Disabled by policy',
+  },
+  security: {
+    locked: true,
+    profile: 'strict',
+    disallowDangerFullAccess: true,
+    disablePtcNodeApi: true,
+    files: { protectSensitiveRead: true, protectEnvFiles: true },
+    commands: { enabled: true, optionalHardening: { wsl: true, osascript: false } },
+    network: { egress: { allowIntranetHttp: false, remoteHttpEffect: 'deny', denyDomains: ['*.evil.example'] } },
+    dlp: { enabled: true, action: 'redact', excludePublicExamples: true },
+    gatewayDlpSummary: { enabled: true, action: 'block' },
+  },
+})
+assert.equal(v11Doc.ok, true, 'protocol v11 desired state with security, mcpPolicy, denyCapabilities, and mixed-case MCP tool names must validate')
+assert.equal(validateDesiredState({
+  ...base,
+  tools: { denyCapabilities: ['unknown-cap'] },
+}).ok, false, 'unknown tool capability must be rejected')
+const v11ProfileA = validateProfileSpec({
+  tools: { denyCapabilities: ['desktop-automation'], denyMcp: [{ server: 'jira' }] },
+  mcpPolicy: { allowUserDefined: true },
+  securityProfile: 'relaxed',
+})
+const v11ProfileB = validateProfileSpec({
+  tools: { denyCapabilities: ['host-control', 'desktop-automation'], denyMcp: [{ server: 'jira' }, { server: 'github', tool: 'delete' }] },
+  mcpPolicy: { allowUserDefined: false },
+  securityProfile: 'strict',
+})
+assert.equal(v11ProfileA.ok && v11ProfileB.ok, true)
+const v11Merged = mergeProfiles([v11ProfileA.value, v11ProfileB.value])
+assert.deepEqual(v11Merged.tools.denyCapabilities, ['desktop-automation', 'host-control'])
+assert.deepEqual(v11Merged.tools.denyMcp, [{ server: 'jira' }, { server: 'github', tool: 'delete' }])
+assert.equal(v11Merged.mcpPolicy.allowUserDefined, false, 'false allowUserDefined wins monotonically')
+assert.equal(v11Merged.securityProfile, 'strict', 'strictest securityProfile wins on merge')
 const bundleDoc = validateDesiredState({
   ...base,
   skills: [{ name: 'bundled-skill', bundle: { sha256: 'a'.repeat(64), fileCount: 2, totalBytes: 128 } }],
@@ -239,12 +281,22 @@ const kbDoc = validateDesiredState({
     serverUrl: 'https://kb.example',
     credential: 'DSMATRIX_KB_TOKEN',
     spaces: [
-      { id: 'kbs_1', slug: 'specs', name: 'Specs', permission: 'read', syncPolicy: 'auto', subscribed: true },
-      { id: 'kbs_2', slug: 'docs', name: 'Docs', permission: 'read', syncPolicy: 'auto', subscribed: true },
+      { id: 'kbs_1', slug: 'specs', name: 'Specs', spaceType: 'department', isManager: true, permission: 'maintain', syncPolicy: 'auto', subscribed: true },
+      { id: 'kbs_2', slug: 'docs', name: 'Docs', spaceType: 'project', isManager: false, permission: 'read', syncPolicy: 'auto', subscribed: true },
     ],
   },
 })
 assert.equal(kbDoc.ok, true)
+assert.equal(validateDesiredState({
+  ...base,
+  knowledge: {
+    serverUrl: 'https://kb.example',
+    credential: 'DSMATRIX_KB_TOKEN',
+    spaces: [
+      { id: 'kbs_1', slug: 'specs', name: 'Specs', spaceType: 'invalid', permission: 'read', syncPolicy: 'auto', subscribed: true },
+    ],
+  },
+}).ok, false, 'invalid spaceType must be rejected')
 const kbDownloadRejected = validateDesiredState({
   ...base,
   knowledge: {

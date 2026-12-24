@@ -1,0 +1,153 @@
+import { lstatSync, realpathSync } from 'node:fs'
+import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path'
+
+export type PathPlatform = NodeJS.Platform
+
+const EMBEDDED_DRIVE_RE = /(?:^|[\\/])[A-Za-z]:[\\/]/u
+
+export function normalizePathForCompare(rawPath: string, platform: PathPlatform = process.platform): string {
+  let normalized = rawPath.replace(/\\/gu, '/').replace(/\/+/gu, '/')
+  if (normalized.length > 1 && normalized.endsWith('/') && !/^[A-Za-z]:\/$/u.test(normalized)) {
+    normalized = normalized.slice(0, -1)
+  }
+  if (platform === 'darwin') {
+    if (normalized === '/private/var' || normalized.startsWith('/private/var/')) {
+      normalized = normalized.slice('/private'.length)
+    } else if (normalized === '/private/tmp' || normalized.startsWith('/private/tmp/')) {
+      normalized = normalized.slice('/private'.length)
+    }
+  }
+  if (platform === 'win32' || platform === 'darwin') {
+    normalized = normalized.toLowerCase()
+  }
+  return normalized
+}
+
+export interface ResolvedSafePath {
+  ok: true
+  resolved: string
+  normalizedForCompare: string
+  crossedSymlink: boolean
+}
+
+export interface InvalidSafePath {
+  ok: false
+  reason: 'empty' | 'null_byte' | 'embedded_drive' | 'invalid_path'
+}
+
+export type SafePathResult = ResolvedSafePath | InvalidSafePath
+
+function realpathNative(target: string): string {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(target) : realpathSync(target)
+}
+
+function hasEmbeddedDriveLetter(raw: string): boolean {
+  const trimmed = raw.trim()
+  const afterLeadingDrive = /^[A-Za-z]:[\\/]/u.test(trimmed) ? trimmed.slice(3) : trimmed
+  return EMBEDDED_DRIVE_RE.test(afterLeadingDrive)
+}
+
+export function resolvePathWithNonExistentTail(
+  targetPath: string,
+  baseDir: string,
+  options: { platform?: PathPlatform; homeDir?: string; clientHome?: string } = {},
+): SafePathResult {
+  const platform = options.platform ?? process.platform
+  const trimmed = targetPath.trim()
+  if (trimmed === '') return { ok: false, reason: 'empty' }
+  if (trimmed.includes('\0')) return { ok: false, reason: 'null_byte' }
+  if (hasEmbeddedDriveLetter(trimmed)) return { ok: false, reason: 'embedded_drive' }
+
+  let expanded = trimmed
+  if (expanded === '~' && options.homeDir !== undefined) {
+    expanded = options.homeDir
+  } else if ((expanded.startsWith('~/') || expanded.startsWith('~\\')) && options.homeDir !== undefined) {
+    expanded = join(options.homeDir, expanded.slice(2))
+  } else if (expanded.startsWith('<clientHome>/') && options.clientHome !== undefined) {
+    expanded = join(options.clientHome, expanded.slice('<clientHome>/'.length))
+  }
+
+  const absCandidate = isAbsolute(expanded) || /^[A-Za-z]:[\\/]/u.test(expanded)
+    ? normalize(expanded)
+    : resolve(baseDir, expanded)
+
+  const missingSegments: string[] = []
+  let probe = absCandidate
+  let crossedSymlink = false
+  const parsedRoot = parse(absCandidate).root
+
+  while (true) {
+    try {
+      const stat = lstatSync(probe)
+      if (stat.isSymbolicLink()) crossedSymlink = true
+      const realBase = realpathNative(probe)
+      if (normalizePathForCompare(realBase, platform) !== normalizePathForCompare(probe, platform)) {
+        crossedSymlink = true
+      }
+      const reconstructed = missingSegments.length === 0
+        ? realBase
+        : join(realBase, ...missingSegments.reverse())
+      return {
+        ok: true,
+        resolved: reconstructed,
+        normalizedForCompare: normalizePathForCompare(reconstructed, platform),
+        crossedSymlink,
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ELOOP' || code === 'EINVAL' || code === 'ENAMETOOLONG') {
+        return { ok: false, reason: 'invalid_path' }
+      }
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        const reconstructed = missingSegments.length === 0
+          ? probe
+          : join(probe, ...missingSegments.reverse())
+        return {
+          ok: true,
+          resolved: reconstructed,
+          normalizedForCompare: normalizePathForCompare(reconstructed, platform),
+          crossedSymlink,
+        }
+      }
+      const parent = dirname(probe)
+      if (parent === probe || probe === parsedRoot) {
+        const reconstructed = missingSegments.length === 0
+          ? probe
+          : join(probe, ...missingSegments.reverse())
+        return {
+          ok: true,
+          resolved: reconstructed,
+          normalizedForCompare: normalizePathForCompare(reconstructed, platform),
+          crossedSymlink,
+        }
+      }
+      const segment = probe.slice(parent.length).replace(/^[\\/]+/u, '')
+      if (segment !== '') missingSegments.push(segment)
+      probe = parent
+    }
+  }
+}
+
+export function isPathInsideRoot(
+  root: string,
+  candidate: string,
+  platform: PathPlatform = process.platform,
+): boolean {
+  const normRoot = normalizePathForCompare(root, platform)
+  const normCandidate = normalizePathForCompare(candidate, platform)
+  if (normCandidate === normRoot) return true
+  const rootWithSlash = normRoot.endsWith('/') ? normRoot : `${normRoot}/`
+  return normCandidate.startsWith(rootWithSlash)
+}
+
+export function relativeNormalizedPath(
+  root: string,
+  candidate: string,
+  platform: PathPlatform = process.platform,
+): string | undefined {
+  if (!isPathInsideRoot(root, candidate, platform)) return undefined
+  const rel = relative(root, candidate)
+  if (rel === '' || rel === '.') return ''
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return undefined
+  return rel.replace(/\\/gu, '/')
+}

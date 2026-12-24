@@ -4,8 +4,11 @@ import type {
   TranslateFn,
   WorkbenchKnowledgeActions,
   WorkbenchKnowledgeDocument,
+  WorkbenchKnowledgeFolderPermission,
   WorkbenchKnowledgePreview,
   WorkbenchKnowledgeSpace,
+  WorkbenchKnowledgeSpaceMember,
+  WorkbenchKnowledgeSubmission,
 } from '../types.ts'
 import { filterTabbableElements } from './ConfirmModal.tsx'
 
@@ -18,7 +21,10 @@ export interface WorkbenchKbTreeNode {
   totalDocCount: number
 }
 
-export function buildWorkbenchKbTree(docs: readonly WorkbenchKnowledgeDocument[]): {
+export function buildWorkbenchKbTree(
+  docs: readonly WorkbenchKnowledgeDocument[],
+  explicitFolders: readonly string[] = [],
+): {
   root: WorkbenchKbTreeNode
   nodesByPath: Map<string, WorkbenchKbTreeNode>
   ancestorPaths: (rawPath: string) => string[]
@@ -55,6 +61,10 @@ export function buildWorkbenchKbTree(docs: readonly WorkbenchKnowledgeDocument[]
     return parent
   }
 
+  for (const folder of explicitFolders) {
+    ensureFolder(folder)
+  }
+
   for (const doc of docs) {
     const parts = doc.relPath.split('/').map(s => s.trim()).filter(Boolean)
     const parentPath = parts.length > 1 ? parts.slice(0, -1).join('/') : ''
@@ -89,6 +99,39 @@ function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
   return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function normalizeKbPrefix(input: string): string {
+  return input.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '').toLowerCase()
+}
+
+function canMaintainWorkbenchPath(
+  space: WorkbenchKnowledgeSpace | null,
+  relPath: string,
+  knownFilePaths?: ReadonlySet<string>,
+): boolean {
+  if (space === null) return false
+  if (space.isManager === true) return true
+  const prefixes = space.maintainPrefixes ?? (space.permission === 'maintain' ? [''] : [])
+  const normalizedTarget = normalizeKbPrefix(relPath)
+  return prefixes.some((raw) => {
+    const prefix = normalizeKbPrefix(raw)
+    if (prefix === '') return true
+    if (normalizedTarget === prefix) return true
+    if (knownFilePaths?.has(prefix) === true) return false
+    return normalizedTarget.startsWith(prefix + '/')
+  })
+}
+
+function canUploadToWorkbenchFolder(
+  space: WorkbenchKnowledgeSpace | null,
+  folderPath: string,
+  knownFilePaths?: ReadonlySet<string>,
+): boolean {
+  if (space === null) return false
+  const clean = normalizeKbPrefix(folderPath)
+  const probe = clean === '' ? '.upload-probe' : `${clean}/.upload-probe`
+  return canMaintainWorkbenchPath(space, probe, knownFilePaths) || space.allowContributions === true
 }
 
 const CSV_PREVIEW_MAX_ROWS = 500
@@ -374,8 +417,24 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewData, setPreviewData] = useState<WorkbenchKnowledgePreview | null>(null)
   const [previewSpaceId, setPreviewSpaceId] = useState<string | null>(null)
+  const [previewSubmissionId, setPreviewSubmissionId] = useState<string | null>(null)
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null)
   const [syncBusy, setSyncBusy] = useState(false)
+
+  const [viewMode, setViewMode] = useState<'files' | 'reviews' | 'mine'>('files')
+  const [uploading, setUploading] = useState(false)
+  const [folderPerms, setFolderPerms] = useState<WorkbenchKnowledgeFolderPermission[]>([])
+  const [submissions, setSubmissions] = useState<WorkbenchKnowledgeSubmission[]>([])
+  const [submissionsLoading, setSubmissionsLoading] = useState(false)
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({})
+  const [busySubActionId, setBusySubActionId] = useState<string | null>(null)
+
+  const [newFolderOpen, setNewFolderOpen] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [renameDialog, setRenameDialog] = useState<{ kind: 'folder'; fromPath: string; value: string } | { kind: 'doc'; docId: string; fromPath: string; value: string } | null>(null)
+  const [deleteDialog, setDeleteDialog] = useState<{ kind: 'doc'; docId: string; name: string } | { kind: 'folder'; path: string; recursive: boolean } | null>(null)
+  const [sharersDialog, setSharersDialog] = useState<{ pathPrefix: string; members: WorkbenchKnowledgeSpaceMember[]; selectedIds: Set<string>; query: string; loading: boolean } | null>(null)
+  const [dialogBusy, setDialogBusy] = useState(false)
 
   const mountedRef = useRef(true)
   const previewRequestIdRef = useRef(0)
@@ -384,7 +443,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
   const pdfBlobUrlRef = useRef<string | null>(null)
   const shouldInitExpandRef = useRef(true)
   const modalRef = useRef<HTMLDivElement | null>(null)
+  const manageModalRef = useRef<HTMLDivElement | null>(null)
   const treeRef = useRef<HTMLDivElement | null>(null)
+  const uploadInputRef = useRef<HTMLInputElement | null>(null)
 
   const revokePdfBlob = () => {
     if (pdfBlobUrlRef.current !== null) {
@@ -427,6 +488,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     setPreviewError(null)
     setPreviewData(null)
     setPreviewSpaceId(null)
+    setPreviewSubmissionId(null)
   }
 
   useEffect(() => {
@@ -439,6 +501,13 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
       setSearchInput('')
       setSearch('')
       setVisibleCount(LIST_PAGE_SIZE)
+      setViewMode('files')
+      setFolderPerms([])
+      setSubmissions([])
+      setNewFolderOpen(false)
+      setRenameDialog(null)
+      setDeleteDialog(null)
+      setSharersDialog(null)
       shouldInitExpandRef.current = true
       closePreview()
     }
@@ -589,7 +658,112 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     return () => { window.removeEventListener('keydown', onKeyDown) }
   }, [previewOpen])
 
-  const tree = useMemo(() => buildWorkbenchKbTree(docs), [docs])
+  const activeFolders = activeSpace?.folders
+  const activeManageDialogKey = newFolderOpen
+    ? 'newFolder'
+    : renameDialog !== null
+      ? `rename:${renameDialog.kind}:${renameDialog.fromPath}`
+      : deleteDialog !== null
+        ? `delete:${deleteDialog.kind}`
+        : sharersDialog !== null
+          ? `sharers:${sharersDialog.pathPrefix}`
+          : null
+
+  useEffect(() => {
+    if (activeManageDialogKey === null) return undefined
+    const container = manageModalRef.current
+    if (container !== null && typeof container.querySelector === 'function') {
+      const target = container.querySelector('[data-modal-autofocus]')
+        ?? container.querySelector('input:not([type="hidden"]):not([disabled]), button:not([disabled])')
+      if (target !== null && 'focus' in target && typeof target.focus === 'function') {
+        target.focus()
+      } else if (typeof container.focus === 'function') {
+        container.focus()
+      }
+    }
+    if (typeof window === 'undefined') return undefined
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || dialogBusy) return
+      event.preventDefault()
+      setNewFolderOpen(false)
+      setRenameDialog(null)
+      setDeleteDialog(null)
+      setSharersDialog(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [activeManageDialogKey, dialogBusy])
+
+  const tree = useMemo(() => buildWorkbenchKbTree(docs, activeFolders ?? []), [docs, activeFolders])
+  const knownFilePaths = useMemo(
+    () => new Set(docs.map(doc => normalizeKbPrefix(doc.relPath))),
+    [docs],
+  )
+  const sharersCountByFolder = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const perm of folderPerms) {
+      if (perm.targetType !== 'user' || perm.permission !== 'maintain') continue
+      const key = normalizeKbPrefix(perm.pathPrefix)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return counts
+  }, [folderPerms])
+
+  const activeIsManager = activeSpace?.isManager === true
+  const activeCanMaintain = activeSpace !== null && (activeSpace.isManager === true || activeSpace.permission === 'maintain')
+  const canCreateInCurrentFolder = activeSpace !== null
+    && actions?.createFolder !== undefined
+    && canMaintainWorkbenchPath(activeSpace, selectedFolder === '' ? '.folder-probe' : `${selectedFolder}/.folder-probe`, knownFilePaths)
+  const canUploadInCurrentFolder = activeSpace !== null
+    && actions?.uploadFile !== undefined
+    && canUploadToWorkbenchFolder(activeSpace, selectedFolder, knownFilePaths)
+  const uploadCurrentIsDirect = activeSpace !== null
+    && canMaintainWorkbenchPath(activeSpace, selectedFolder === '' ? '.upload-probe' : `${selectedFolder}/.upload-probe`, knownFilePaths)
+
+  useEffect(() => {
+    if (activeSpaceId === null || !activeIsManager || actions?.listFolderPermissions === undefined || hasAuthError) {
+      setFolderPerms([])
+      return
+    }
+    let alive = true
+    void actions.listFolderPermissions(activeSpaceId).then((res) => {
+      if (!alive) return
+      if (res.ok && res.permissions !== undefined) setFolderPerms(res.permissions)
+    }).catch(() => undefined)
+    return () => { alive = false }
+  }, [activeSpaceId, activeIsManager, actions, hasAuthError, syncEpoch])
+
+  const reloadSubmissions = async (modeOverride?: 'reviews' | 'mine') => {
+    if (actions?.listSubmissions === undefined || activeSpace === null) return
+    const target = modeOverride ?? (viewMode === 'reviews' ? 'reviews' : 'mine')
+    setSubmissionsLoading(true)
+    try {
+      const res = await actions.listSubmissions(target === 'reviews' ? activeSpace.id : undefined)
+      if (!mountedRef.current) return
+      if (res.ok) setSubmissions(res.submissions ?? [])
+      else setFeedback({ text: res.error ?? t('wb.kb.opFail'), isError: true })
+    } finally {
+      if (mountedRef.current) setSubmissionsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (viewMode === 'files' || activeSpace === null || actions?.listSubmissions === undefined) return
+    let alive = true
+    setSubmissionsLoading(true)
+    const spaceFilter = viewMode === 'reviews' ? activeSpace.id : undefined
+    void actions.listSubmissions(spaceFilter).then((res) => {
+      if (!alive) return
+      if (res.ok) setSubmissions(res.submissions ?? [])
+      else setFeedback({ text: res.error ?? t('wb.kb.opFail'), isError: true })
+      setSubmissionsLoading(false)
+    }).catch((err: unknown) => {
+      if (!alive) return
+      setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
+      setSubmissionsLoading(false)
+    })
+    return () => { alive = false }
+  }, [viewMode, activeSpace, actions, syncEpoch, t])
 
   useEffect(() => {
     if (!shouldInitExpandRef.current) return
@@ -698,6 +872,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     setPreviewError(null)
     setPreviewData(null)
     setPreviewSpaceId(spaceId)
+    setPreviewSubmissionId(null)
     try {
       const res = await actions.previewDocument(spaceId, doc.relPath)
       if (!mountedRef.current || reqId !== previewRequestIdRef.current) return
@@ -711,6 +886,278 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
       setPreviewError(err instanceof Error ? err.message : String(err))
     } finally {
       if (mountedRef.current && reqId === previewRequestIdRef.current) setPreviewLoading(false)
+    }
+  }
+
+  const handlePreviewSubmission = async (sub: WorkbenchKnowledgeSubmission) => {
+    if (actions?.previewSubmission === undefined) return
+    const reqId = (previewRequestIdRef.current ?? 0) + 1
+    previewRequestIdRef.current = reqId
+    setPreviewOpen(true)
+    setPreviewLoading(true)
+    setPreviewError(null)
+    setPreviewData(null)
+    setPreviewSpaceId(null)
+    setPreviewSubmissionId(sub.id)
+    try {
+      const res = await actions.previewSubmission(sub.id)
+      if (!mountedRef.current || reqId !== previewRequestIdRef.current) return
+      if (!res.ok || res.preview === undefined) {
+        setPreviewError(res.error ?? t('wb.kb.previewFail'))
+      } else {
+        setPreviewData(res.preview)
+      }
+    } catch (err) {
+      if (!mountedRef.current || reqId !== previewRequestIdRef.current) return
+      setPreviewError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mountedRef.current && reqId === previewRequestIdRef.current) setPreviewLoading(false)
+    }
+  }
+
+  const handleDownloadSubmission = async (submissionId: string) => {
+    if (actions?.downloadSubmission === undefined || busyDownloadPath !== null) return
+    setBusyDownloadPath(`sub:${submissionId}`)
+    setFeedback(null)
+    try {
+      const res = await actions.downloadSubmission(submissionId)
+      if (!mountedRef.current) return
+      if (!res.ok || res.file === undefined) {
+        setFeedback({ text: res.error ?? t('wb.kb.downloadFail'), isError: true })
+        return
+      }
+      triggerBrowserDownload(res.file.fileName, res.file.base64, res.file.mimeType)
+    } catch (err) {
+      if (!mountedRef.current) return
+      setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
+    } finally {
+      if (mountedRef.current) setBusyDownloadPath(null)
+    }
+  }
+
+  const handleUploadFiles = async (fileList: FileList | null) => {
+    if (actions?.uploadFile === undefined || activeSpace === null || fileList === null || fileList.length === 0 || uploading) return
+    const files = Array.from(fileList)
+    setUploading(true)
+    setFeedback(null)
+    let okCount = 0
+    let directCount = 0
+    let firstError: string | undefined
+    try {
+      for (const file of files) {
+        const targetPath = selectedFolder !== '' ? `${selectedFolder}/${file.name}` : file.name
+        const direct = canMaintainWorkbenchPath(activeSpace, targetPath, knownFilePaths)
+        const res = await actions.uploadFile(activeSpace.id, targetPath, file)
+        if (!mountedRef.current) return
+        if (res.ok) {
+          okCount += 1
+          if (direct) directCount += 1
+        } else {
+          firstError ??= res.error ?? t('wb.kb.uploadFail')
+        }
+      }
+      if (directCount > 0) {
+        await actions.syncNow()
+        if (!mountedRef.current) return
+        loadedSpaceKeyRef.current = ''
+        setSyncEpoch(n => n + 1)
+      }
+      if (firstError !== undefined && okCount === 0) {
+        setFeedback({ text: firstError, isError: true })
+      } else if (okCount > 0) {
+        const key = directCount === okCount ? 'wb.kb.uploadOk' : 'wb.kb.submitOk'
+        setFeedback({ text: t(key, { count: okCount }), isError: false })
+      }
+    } finally {
+      if (mountedRef.current) setUploading(false)
+    }
+  }
+
+  const handleCreateFolderSubmit = async () => {
+    if (actions?.createFolder === undefined || activeSpace === null || dialogBusy) return
+    const raw = newFolderName.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+    if (raw === '') return
+    const fullPath = selectedFolder !== '' ? `${selectedFolder}/${raw}` : raw
+    setDialogBusy(true)
+    setFeedback(null)
+    try {
+      const res = await actions.createFolder(activeSpace.id, fullPath)
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setFeedback({ text: res.error ?? t('wb.kb.folderCreateFail'), isError: true })
+        return
+      }
+      setNewFolderOpen(false)
+      setNewFolderName('')
+      loadedSpaceKeyRef.current = ''
+      setSyncEpoch(n => n + 1)
+      setFeedback({ text: t('wb.kb.folderCreated', { path: res.path ?? fullPath }), isError: false })
+    } finally {
+      if (mountedRef.current) setDialogBusy(false)
+    }
+  }
+
+  const handleRenameSubmit = async () => {
+    if (renameDialog === null || activeSpace === null || dialogBusy) return
+    const nextPath = renameDialog.value.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+    if (nextPath === '' || nextPath === renameDialog.fromPath) {
+      setRenameDialog(null)
+      return
+    }
+    setDialogBusy(true)
+    setFeedback(null)
+    try {
+      const res = renameDialog.kind === 'folder'
+        ? await actions?.renameFolder?.(activeSpace.id, renameDialog.fromPath, nextPath)
+        : await actions?.moveDocument?.(activeSpace.id, renameDialog.docId, nextPath)
+      if (!mountedRef.current) return
+      if (res === undefined || !res.ok) {
+        setFeedback({ text: res?.error ?? t('wb.kb.opFail'), isError: true })
+        return
+      }
+      const kind = renameDialog.kind
+      const fromPath = renameDialog.fromPath
+      if (kind === 'folder') {
+        setSelectedFolder((prev) => {
+          if (prev === fromPath) return nextPath
+          if (prev.startsWith(`${fromPath}/`)) return `${nextPath}${prev.slice(fromPath.length)}`
+          return prev
+        })
+      }
+      setRenameDialog(null)
+      loadedSpaceKeyRef.current = ''
+      setSyncEpoch(n => n + 1)
+      setFeedback({ text: kind === 'folder' ? t('wb.kb.renameFolderOk') : t('wb.kb.moveDocOk'), isError: false })
+    } finally {
+      if (mountedRef.current) setDialogBusy(false)
+    }
+  }
+
+  const handleDeleteConfirm = async () => {
+    if (deleteDialog === null || activeSpace === null || dialogBusy) return
+    setDialogBusy(true)
+    setFeedback(null)
+    try {
+      const res = deleteDialog.kind === 'doc'
+        ? await actions?.deleteDocument?.(activeSpace.id, deleteDialog.docId)
+        : await actions?.deleteFolder?.(activeSpace.id, deleteDialog.path, deleteDialog.recursive)
+      if (!mountedRef.current) return
+      if (res === undefined || !res.ok) {
+        setFeedback({ text: res?.error ?? t('wb.kb.opFail'), isError: true })
+        return
+      }
+      const kind = deleteDialog.kind
+      if (kind === 'folder') {
+        const deletedPath = deleteDialog.path
+        const parentPath = deletedPath.includes('/') ? deletedPath.slice(0, deletedPath.lastIndexOf('/')) : ''
+        setSelectedFolder((prev) => (prev === deletedPath || prev.startsWith(`${deletedPath}/`) ? parentPath : prev))
+      } else {
+        await actions?.syncNow()
+      }
+      setDeleteDialog(null)
+      loadedSpaceKeyRef.current = ''
+      setSyncEpoch(n => n + 1)
+      setFeedback({ text: kind === 'doc' ? t('wb.kb.deleteDocOk') : t('wb.kb.deleteFolderOk'), isError: false })
+    } finally {
+      if (mountedRef.current) setDialogBusy(false)
+    }
+  }
+
+  const openSharersDialog = async (pathPrefix: string) => {
+    if (activeSpace === null || actions?.listSpaceMembers === undefined || actions?.listFolderPermissions === undefined) return
+    setSharersDialog({ pathPrefix, members: [], selectedIds: new Set<string>(), query: '', loading: true })
+    try {
+      const [membersRes, permsRes] = await Promise.all([
+        actions.listSpaceMembers(activeSpace.id),
+        actions.listFolderPermissions(activeSpace.id),
+      ])
+      if (!mountedRef.current) return
+      if (!membersRes.ok || !permsRes.ok) {
+        setSharersDialog(null)
+        setFeedback({ text: membersRes.error ?? permsRes.error ?? t('wb.kb.sharersLoadFail'), isError: true })
+        return
+      }
+      const perms = permsRes.permissions ?? []
+      setFolderPerms(perms)
+      const normPrefix = normalizeKbPrefix(pathPrefix)
+      const selectedIds = new Set<string>()
+      for (const p of perms) {
+        if (p.targetType === 'user' && p.permission === 'maintain' && normalizeKbPrefix(p.pathPrefix) === normPrefix) {
+          selectedIds.add(p.targetId)
+        }
+      }
+      setSharersDialog({
+        pathPrefix,
+        members: membersRes.members ?? [],
+        selectedIds,
+        query: '',
+        loading: false,
+      })
+    } catch (err) {
+      if (!mountedRef.current) return
+      setSharersDialog(null)
+      setFeedback({ text: err instanceof Error ? err.message : t('wb.kb.sharersLoadFail'), isError: true })
+    }
+  }
+
+  const handleSaveSharers = async () => {
+    if (sharersDialog === null || activeSpace === null || actions?.setFolderSharers === undefined || dialogBusy) return
+    setDialogBusy(true)
+    setFeedback(null)
+    try {
+      const res = await actions.setFolderSharers(activeSpace.id, sharersDialog.pathPrefix, [...sharersDialog.selectedIds])
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setFeedback({ text: res.error ?? t('wb.kb.opFail'), isError: true })
+        return
+      }
+      setSharersDialog(null)
+      setSyncEpoch(n => n + 1)
+      setFeedback({ text: t('wb.kb.sharersSaved'), isError: false })
+    } finally {
+      if (mountedRef.current) setDialogBusy(false)
+    }
+  }
+
+  const handleReviewSubmission = async (sub: WorkbenchKnowledgeSubmission, decision: 'approve' | 'reject') => {
+    if (actions?.reviewSubmission === undefined || busySubActionId !== null) return
+    setBusySubActionId(sub.id)
+    setFeedback(null)
+    const note = (reviewNotes[sub.id] ?? '').trim()
+    try {
+      const res = await actions.reviewSubmission(sub.id, decision, note !== '' ? note : undefined)
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setFeedback({ text: res.error ?? t('wb.kb.opFail'), isError: true })
+        return
+      }
+      if (decision === 'approve') {
+        await actions.syncNow()
+        loadedSpaceKeyRef.current = ''
+        setSyncEpoch(n => n + 1)
+      }
+      setFeedback({ text: decision === 'approve' ? t('wb.kb.approvedOk') : t('wb.kb.rejectedOk'), isError: false })
+      await reloadSubmissions('reviews')
+    } finally {
+      if (mountedRef.current) setBusySubActionId(null)
+    }
+  }
+
+  const handleWithdrawSubmission = async (sub: WorkbenchKnowledgeSubmission) => {
+    if (actions?.withdrawSubmission === undefined || busySubActionId !== null) return
+    setBusySubActionId(sub.id)
+    setFeedback(null)
+    try {
+      const res = await actions.withdrawSubmission(sub.id)
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setFeedback({ text: res.error ?? t('wb.kb.opFail'), isError: true })
+        return
+      }
+      setFeedback({ text: t('wb.kb.withdrawOk'), isError: false })
+      await reloadSubmissions('mine')
+    } finally {
+      if (mountedRef.current) setBusySubActionId(null)
     }
   }
 
@@ -905,6 +1352,18 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
                       <span className="dsh_wb_mono">{space.slug}</span>
                       <span>{t(`wb.kb.status.${space.status}`)}</span>
                     </div>
+                    <div className="dsh_wb_kb_spaceTags">
+                      <span className="dsh_wb_badge">
+                        {space.spaceType === 'project' ? t('wb.kb.spaceType.project') : t('wb.kb.spaceType.department')}
+                      </span>
+                      <span className={`dsh_wb_badge ${space.isManager === true ? 'is-ok' : ''}`}>
+                        {space.isManager === true
+                          ? t('wb.kb.role.manager')
+                          : space.permission === 'maintain'
+                            ? t('wb.kb.role.maintain')
+                            : t('wb.kb.role.read')}
+                      </span>
+                    </div>
                   </button>
                   {space.syncPolicy === 'optional' && (
                     <div className="dsh_wb_kb_spaceFoot">
@@ -932,117 +1391,339 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
         </aside>
 
         <section className="dsh_wb_kb_main">
-          <div className="dsh_wb_kb_toolbar">
-            <nav className="dsh_wb_kb_crumbs" aria-label={t('wb.kb.currentFolder')}>
-              {breadcrumbs.map((crumb, idx) => (
-                <span key={crumb.path || 'root'} className="dsh_wb_kb_crumbSeg">
-                  {idx > 0 && <span className="dsh_wb_kb_crumbSep">/</span>}
-                  {idx === breadcrumbs.length - 1
-                    ? <span className="dsh_wb_kb_crumbCurrent">{crumb.label}</span>
-                    : (
-                      <button type="button" className="dsh_wb_kb_crumbBtn" onClick={() => { selectFolder(crumb.path, false) }}>
-                        {crumb.label}
-                      </button>
-                    )}
-                </span>
-              ))}
-            </nav>
-            <div className="dsh_wb_searchWrap dsh_wb_kb_search">
-              <span className="dsh_wb_searchIcon"><SearchIcon size={14} /></span>
-              <input
-                type="search"
-                className="dsh_wb_input has-icon"
-                value={searchInput}
-                placeholder={t('wb.kb.searchPlaceholder')}
-                aria-label={t('wb.kb.searchPlaceholder')}
-                onChange={(e) => { setSearchInput(e.target.value) }}
-              />
-            </div>
-          </div>
+          <input
+            ref={uploadInputRef}
+            type="file"
+            multiple
+            className="dsh_wb_hiddenInput"
+            onChange={(e) => {
+              const files = e.target.files
+              void handleUploadFiles(files)
+              e.target.value = ''
+            }}
+          />
 
-          {docsError !== null && (
-            <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
-              <span>{docsError}</span>
+          <div className="dsh_wb_kb_viewBar">
+            <div className="dsh_wb_kb_viewTabs" role="tablist">
               <button
                 type="button"
-                className="dsh_wb_btn"
-                onClick={() => {
-                  loadedSpaceKeyRef.current = ''
-                  setSyncEpoch(n => n + 1)
-                }}
+                role="tab"
+                aria-selected={viewMode === 'files' ? 'true' : 'false'}
+                className={`dsh_wb_filterPill ${viewMode === 'files' ? 'is-active' : ''}`}
+                onClick={() => { setViewMode('files') }}
               >
-                {t('wb.kb.retry')}
+                {t('wb.kb.viewMode.files')}
               </button>
+              {activeCanMaintain && actions?.listSubmissions !== undefined && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === 'reviews' ? 'true' : 'false'}
+                  className={`dsh_wb_filterPill ${viewMode === 'reviews' ? 'is-active' : ''}`}
+                  onClick={() => { setViewMode('reviews') }}
+                >
+                  {t('wb.kb.viewMode.reviews')}
+                </button>
+              )}
+              {actions?.listSubmissions !== undefined && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === 'mine' ? 'true' : 'false'}
+                  className={`dsh_wb_filterPill ${viewMode === 'mine' ? 'is-active' : ''}`}
+                  onClick={() => { setViewMode('mine') }}
+                >
+                  {t('wb.kb.viewMode.mine')}
+                </button>
+              )}
             </div>
-          )}
-
-          {docsLoading ? (
-            <div className="dsh_wb_empty">{t('wb.kpi.loading')}</div>
-          ) : visibleEntries.folders.length === 0 && visibleEntries.files.length === 0 ? (
-            <div className="dsh_wb_empty">{search.trim() !== '' ? t('wb.kb.noSearchMatch') : t('wb.kb.emptyFolder')}</div>
-          ) : (
-            <div className="dsh_wb_kb_list">
-              {visibleEntries.folders.map(folder => (
-                <div key={`row-dir:${folder.path}`} className="dsh_wb_kb_row">
-                  <button
-                    type="button"
-                    className="dsh_wb_kb_rowMainBtn"
-                    onClick={() => { selectFolder(folder.path, true) }}
-                  >
-                    <span className="dsh_wb_kb_rowIcon"><FolderGlyph /></span>
-                    <div className="dsh_wb_kb_rowMain">
-                      <span className="dsh_wb_kb_rowTitle">{folder.name}</span>
-                      <span className="dsh_wb_kb_rowSub">{t('wb.kb.fileCount', { n: folder.totalDocCount })}</span>
-                    </div>
-                    <ChevronGlyph expanded={false} />
-                  </button>
-                </div>
-              ))}
-              {visibleEntries.files.slice(0, visibleCount).map(doc => (
-                <div key={`row-doc:${doc.id}:${doc.relPath}`} className="dsh_wb_kb_row">
-                  <button
-                    type="button"
-                    className="dsh_wb_kb_rowMainBtn"
-                    onClick={() => { if (activeSpace !== null) void handleOpenPreview(activeSpace.id, doc) }}
-                  >
-                    <span className="dsh_wb_kb_rowIcon"><FileGlyph /></span>
-                    <div className="dsh_wb_kb_rowMain">
-                      <span className="dsh_wb_kb_rowTitle">{doc.title}</span>
-                      <span className="dsh_wb_kb_rowSub dsh_wb_mono">
-                        {search.trim() !== '' ? doc.relPath : doc.name} · v{doc.version} · {formatBytes(doc.sizeBytes)}
-                      </span>
-                    </div>
-                  </button>
-                  <div className="dsh_wb_kb_rowActions">
-                    <button
-                      type="button"
-                      className="dsh_wb_btn"
-                      onClick={() => { if (activeSpace !== null) void handleOpenPreview(activeSpace.id, doc) }}
-                    >
-                      {t('wb.kb.view')}
-                    </button>
-                    <button
-                      type="button"
-                      className="dsh_wb_btn"
-                      disabled={busyDownloadPath === doc.relPath}
-                      onClick={() => { if (activeSpace !== null) void handleDownload(activeSpace.id, doc.relPath) }}
-                    >
-                      {busyDownloadPath === doc.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {visibleEntries.files.length > visibleCount && (
-                <div className="dsh_wb_kb_row">
+            {viewMode === 'files' && (
+              <div className="dsh_wb_kb_toolbarBtns">
+                {canCreateInCurrentFolder && (
                   <button
                     type="button"
                     className="dsh_wb_btn"
-                    onClick={() => { setVisibleCount(prev => prev + LIST_PAGE_SIZE) }}
+                    onClick={() => {
+                      setNewFolderName('')
+                      setNewFolderOpen(true)
+                    }}
                   >
-                    {t('wb.kb.showMore', { shown: visibleCount, total: visibleEntries.files.length })}
+                    {t('wb.kb.newFolder')}
+                  </button>
+                )}
+                {canUploadInCurrentFolder && (
+                  <button
+                    type="button"
+                    className="dsh_wb_btn is-primary"
+                    disabled={uploading}
+                    onClick={() => { uploadInputRef.current?.click() }}
+                  >
+                    {uploading ? t('wb.kb.uploading') : (uploadCurrentIsDirect ? t('wb.kb.upload') : t('wb.kb.submitUpload'))}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {viewMode === 'files' ? (
+            <>
+              <div className="dsh_wb_kb_toolbar">
+                <nav className="dsh_wb_kb_crumbs" aria-label={t('wb.kb.currentFolder')}>
+                  {breadcrumbs.map((crumb, idx) => (
+                    <span key={crumb.path || 'root'} className="dsh_wb_kb_crumbSeg">
+                      {idx > 0 && <span className="dsh_wb_kb_crumbSep">/</span>}
+                      {idx === breadcrumbs.length - 1
+                        ? <span className="dsh_wb_kb_crumbCurrent">{crumb.label}</span>
+                        : (
+                          <button type="button" className="dsh_wb_kb_crumbBtn" onClick={() => { selectFolder(crumb.path, false) }}>
+                            {crumb.label}
+                          </button>
+                        )}
+                    </span>
+                  ))}
+                </nav>
+                <div className="dsh_wb_searchWrap dsh_wb_kb_search">
+                  <span className="dsh_wb_searchIcon"><SearchIcon size={14} /></span>
+                  <input
+                    type="search"
+                    className="dsh_wb_input has-icon"
+                    value={searchInput}
+                    placeholder={t('wb.kb.searchPlaceholder')}
+                    aria-label={t('wb.kb.searchPlaceholder')}
+                    onChange={(e) => { setSearchInput(e.target.value) }}
+                  />
+                </div>
+              </div>
+
+              {docsError !== null && (
+                <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
+                  <span>{docsError}</span>
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    onClick={() => {
+                      loadedSpaceKeyRef.current = ''
+                      setSyncEpoch(n => n + 1)
+                    }}
+                  >
+                    {t('wb.kb.retry')}
                   </button>
                 </div>
               )}
+
+              {docsLoading ? (
+                <div className="dsh_wb_empty">{t('wb.kpi.loading')}</div>
+              ) : visibleEntries.folders.length === 0 && visibleEntries.files.length === 0 ? (
+                <div className="dsh_wb_empty">{search.trim() !== '' ? t('wb.kb.noSearchMatch') : t('wb.kb.emptyFolder')}</div>
+              ) : (
+                <div className="dsh_wb_kb_list">
+                  {visibleEntries.folders.map((folder) => {
+                    const folderMaintained = canMaintainWorkbenchPath(activeSpace, folder.path, knownFilePaths)
+                    const sharerCount = sharersCountByFolder.get(normalizeKbPrefix(folder.path)) ?? 0
+                    return (
+                      <div key={`row-dir:${folder.path}`} className="dsh_wb_kb_row">
+                        <button
+                          type="button"
+                          className="dsh_wb_kb_rowMainBtn"
+                          onClick={() => { selectFolder(folder.path, true) }}
+                        >
+                          <span className="dsh_wb_kb_rowIcon"><FolderGlyph /></span>
+                          <div className="dsh_wb_kb_rowMain">
+                            <span className="dsh_wb_kb_rowTitle">{folder.name}</span>
+                            <span className="dsh_wb_kb_rowSub">{t('wb.kb.fileCount', { n: folder.totalDocCount })}</span>
+                          </div>
+                          <ChevronGlyph expanded={false} />
+                        </button>
+                        {(activeIsManager || folderMaintained) && (
+                          <div className="dsh_wb_kb_rowActions">
+                            {activeIsManager && actions?.setFolderSharers !== undefined && (
+                              <button
+                                type="button"
+                                className="dsh_wb_btn"
+                                onClick={() => { void openSharersDialog(folder.path) }}
+                              >
+                                {sharerCount > 0 ? t('wb.kb.sharersCount', { n: sharerCount }) : t('wb.kb.sharers')}
+                              </button>
+                            )}
+                            {folderMaintained && actions?.renameFolder !== undefined && (
+                              <button
+                                type="button"
+                                className="dsh_wb_btn"
+                                onClick={() => { setRenameDialog({ kind: 'folder', fromPath: folder.path, value: folder.path }) }}
+                              >
+                                {t('wb.kb.rename')}
+                              </button>
+                            )}
+                            {folderMaintained && actions?.deleteFolder !== undefined && (
+                              <button
+                                type="button"
+                                className="dsh_wb_btn is-danger"
+                                onClick={() => { setDeleteDialog({ kind: 'folder', path: folder.path, recursive: folder.totalDocCount > 0 || folder.children.length > 0 }) }}
+                              >
+                                {t('wb.kb.delete')}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {visibleEntries.files.slice(0, visibleCount).map((doc) => {
+                    const docMaintained = canMaintainWorkbenchPath(activeSpace, doc.relPath, knownFilePaths)
+                    return (
+                      <div key={`row-doc:${doc.id}:${doc.relPath}`} className="dsh_wb_kb_row">
+                        <button
+                          type="button"
+                          className="dsh_wb_kb_rowMainBtn"
+                          onClick={() => { if (activeSpace !== null) void handleOpenPreview(activeSpace.id, doc) }}
+                        >
+                          <span className="dsh_wb_kb_rowIcon"><FileGlyph /></span>
+                          <div className="dsh_wb_kb_rowMain">
+                            <span className="dsh_wb_kb_rowTitle">{doc.title}</span>
+                            <span className="dsh_wb_kb_rowSub dsh_wb_mono">
+                              {search.trim() !== '' ? doc.relPath : doc.name} · v{doc.version} · {formatBytes(doc.sizeBytes)}
+                            </span>
+                          </div>
+                        </button>
+                        <div className="dsh_wb_kb_rowActions">
+                          <button
+                            type="button"
+                            className="dsh_wb_btn"
+                            onClick={() => { if (activeSpace !== null) void handleOpenPreview(activeSpace.id, doc) }}
+                          >
+                            {t('wb.kb.view')}
+                          </button>
+                          <button
+                            type="button"
+                            className="dsh_wb_btn"
+                            disabled={busyDownloadPath === doc.relPath}
+                            onClick={() => { if (activeSpace !== null) void handleDownload(activeSpace.id, doc.relPath) }}
+                          >
+                            {busyDownloadPath === doc.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
+                          </button>
+                          {docMaintained && actions?.moveDocument !== undefined && (
+                            <button
+                              type="button"
+                              className="dsh_wb_btn"
+                              onClick={() => { setRenameDialog({ kind: 'doc', docId: doc.id, fromPath: doc.relPath, value: doc.relPath }) }}
+                            >
+                              {t('wb.kb.move')}
+                            </button>
+                          )}
+                          {docMaintained && actions?.deleteDocument !== undefined && (
+                            <button
+                              type="button"
+                              className="dsh_wb_btn is-danger"
+                              onClick={() => { setDeleteDialog({ kind: 'doc', docId: doc.id, name: doc.relPath }) }}
+                            >
+                              {t('wb.kb.delete')}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                  {visibleEntries.files.length > visibleCount && (
+                    <div className="dsh_wb_kb_row">
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        onClick={() => { setVisibleCount(prev => prev + LIST_PAGE_SIZE) }}
+                      >
+                        {t('wb.kb.showMore', { shown: visibleCount, total: visibleEntries.files.length })}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : submissionsLoading ? (
+            <div className="dsh_wb_empty">{t('wb.kpi.loading')}</div>
+          ) : submissions.length === 0 ? (
+            <div className="dsh_wb_empty">
+              {viewMode === 'reviews' ? t('wb.kb.reviewsEmpty') : t('wb.kb.mySubmissionsEmpty')}
+            </div>
+          ) : (
+            <div className="dsh_wb_kb_list">
+              {submissions.map((sub) => {
+                const badgeCls = sub.status === 'approved' ? 'is-ok' : sub.status === 'rejected' ? 'is-err' : ''
+                return (
+                  <div key={sub.id} className="dsh_wb_kb_subCard">
+                    <div className="dsh_wb_kb_subHead">
+                      <span className="dsh_wb_kb_subTitle">{sub.title}</span>
+                      <span className={`dsh_wb_badge ${badgeCls}`}>{t(`wb.kb.subStatus.${sub.status}`)}</span>
+                    </div>
+                    <div className="dsh_wb_kb_rowSub dsh_wb_mono">
+                      {[sub.spaceName, sub.relPath, formatBytes(sub.sizeBytes), sub.userName].filter(Boolean).join(' · ')}
+                    </div>
+                    {sub.note !== undefined && sub.note !== '' && (
+                      <div className="dsh_wb_cardDesc">{sub.note}</div>
+                    )}
+                    {sub.reviewNote !== undefined && sub.reviewNote !== '' && (
+                      <div className="dsh_wb_cardDesc">{t('wb.kb.subReviewNote', { note: sub.reviewNote })}</div>
+                    )}
+                    <div className="dsh_wb_kb_rowActions">
+                      {actions?.previewSubmission !== undefined && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          onClick={() => { void handlePreviewSubmission(sub) }}
+                        >
+                          {t('wb.kb.view')}
+                        </button>
+                      )}
+                      {actions?.downloadSubmission !== undefined && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyDownloadPath === `sub:${sub.id}`}
+                          onClick={() => { void handleDownloadSubmission(sub.id) }}
+                        >
+                          {busyDownloadPath === `sub:${sub.id}` ? t('wb.kb.downloading') : t('wb.kb.download')}
+                        </button>
+                      )}
+                      {viewMode === 'mine' && sub.status === 'pending' && actions?.withdrawSubmission !== undefined && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn is-danger"
+                          disabled={busySubActionId !== null}
+                          onClick={() => { void handleWithdrawSubmission(sub) }}
+                        >
+                          {t('wb.kb.withdraw')}
+                        </button>
+                      )}
+                    </div>
+                    {viewMode === 'reviews' && sub.status === 'pending' && actions?.reviewSubmission !== undefined && (
+                      <div className="dsh_wb_kb_subReviewRow">
+                        <input
+                          type="text"
+                          className="dsh_wb_input"
+                          value={reviewNotes[sub.id] ?? ''}
+                          placeholder={t('wb.kb.reviewNotePlaceholder')}
+                          aria-label={t('wb.kb.reviewNotePlaceholder')}
+                          onChange={(e) => { setReviewNotes(prev => ({ ...prev, [sub.id]: e.target.value })) }}
+                        />
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busySubActionId !== null}
+                          onClick={() => { void handleReviewSubmission(sub, 'reject') }}
+                        >
+                          {t('wb.kb.reject')}
+                        </button>
+                        <button
+                          type="button"
+                          className="dsh_wb_btn is-primary"
+                          disabled={busySubActionId !== null}
+                          onClick={() => { void handleReviewSubmission(sub, 'approve') }}
+                        >
+                          {t('wb.kb.approve')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           )}
         </section>
@@ -1169,8 +1850,198 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
                   {busyDownloadPath === previewData.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
                 </button>
               )}
+              {previewData !== null && previewSubmissionId !== null && actions?.downloadSubmission !== undefined && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn is-primary"
+                  disabled={busyDownloadPath === `sub:${previewSubmissionId}`}
+                  onClick={() => { void handleDownloadSubmission(previewSubmissionId) }}
+                >
+                  {busyDownloadPath === `sub:${previewSubmissionId}` ? t('wb.kb.downloading') : t('wb.kb.download')}
+                </button>
+              )}
               <button type="button" className="dsh_wb_btn" onClick={closePreview}>
                 {t('wb.kb.close')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {newFolderOpen && (
+        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setNewFolderOpen(false) }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+            <div className="dsh_wb_modalHeader">
+              <h3 className="dsh_wb_modalTitle">{t('wb.kb.newFolder')}</h3>
+            </div>
+            <div className="dsh_wb_modalBody">
+              <p className="dsh_wb_cardDesc">{t('wb.kb.newFolderPrompt')}</p>
+              <input
+                type="text"
+                className="dsh_wb_input"
+                value={newFolderName}
+                placeholder={t('wb.kb.folderNamePlaceholder')}
+                data-modal-autofocus="true"
+                onChange={(e) => { setNewFolderName(e.target.value) }}
+                onKeyDown={(e) => { if (e.key === 'Enter') void handleCreateFolderSubmit() }}
+              />
+            </div>
+            <div className="dsh_wb_modalActions">
+              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setNewFolderOpen(false) }}>
+                {t('wb.kb.cancel')}
+              </button>
+              <button type="button" className="dsh_wb_btn is-primary" disabled={dialogBusy || newFolderName.trim() === ''} onClick={() => { void handleCreateFolderSubmit() }}>
+                {t('wb.kb.create')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renameDialog !== null && (
+        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setRenameDialog(null) }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+            <div className="dsh_wb_modalHeader">
+              <h3 className="dsh_wb_modalTitle">
+                {renameDialog.kind === 'folder' ? t('wb.kb.renameFolderTitle') : t('wb.kb.moveDocTitle')}
+              </h3>
+            </div>
+            <div className="dsh_wb_modalBody">
+              <input
+                type="text"
+                className="dsh_wb_input"
+                value={renameDialog.value}
+                placeholder={renameDialog.kind === 'folder' ? t('wb.kb.folderNamePlaceholder') : t('wb.kb.moveDocPlaceholder')}
+                data-modal-autofocus="true"
+                onChange={(e) => { setRenameDialog(prev => (prev !== null ? { ...prev, value: e.target.value } : null)) }}
+                onKeyDown={(e) => { if (e.key === 'Enter') void handleRenameSubmit() }}
+              />
+            </div>
+            <div className="dsh_wb_modalActions">
+              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setRenameDialog(null) }}>
+                {t('wb.kb.cancel')}
+              </button>
+              <button type="button" className="dsh_wb_btn is-primary" disabled={dialogBusy || renameDialog.value.trim() === ''} onClick={() => { void handleRenameSubmit() }}>
+                {t('wb.kb.save')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteDialog !== null && (
+        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setDeleteDialog(null) }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+            <div className="dsh_wb_modalHeader">
+              <h3 className="dsh_wb_modalTitle">{t('wb.kb.delete')}</h3>
+            </div>
+            <div className="dsh_wb_modalBody">
+              <p className="dsh_wb_cardDesc">
+                {deleteDialog.kind === 'doc'
+                  ? t('wb.kb.deleteDocConfirm', { name: deleteDialog.name })
+                  : t('wb.kb.deleteFolderConfirm', { path: deleteDialog.path })}
+              </p>
+              {deleteDialog.kind === 'folder' && (
+                <label className="dsh_wb_kb_checkRow">
+                  <input
+                    type="checkbox"
+                    checked={deleteDialog.recursive}
+                    onChange={(e) => { setDeleteDialog(prev => (prev !== null && prev.kind === 'folder' ? { ...prev, recursive: e.target.checked } : prev)) }}
+                  />
+                  <span>{t('wb.kb.deleteFolderRecursive')}</span>
+                </label>
+              )}
+            </div>
+            <div className="dsh_wb_modalActions">
+              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setDeleteDialog(null) }}>
+                {t('wb.kb.cancel')}
+              </button>
+              <button type="button" className="dsh_wb_btn is-danger" disabled={dialogBusy} onClick={() => { void handleDeleteConfirm() }}>
+                {t('wb.kb.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sharersDialog !== null && (
+        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+            <div className="dsh_wb_modalHeader dsh_wb_kb_modalHead">
+              <div className="dsh_wb_kb_modalTitleWrap">
+                <h3 className="dsh_wb_modalTitle">{t('wb.kb.sharersModalTitle')}</h3>
+                <span className="dsh_wb_kb_modalSub dsh_wb_mono">{sharersDialog.pathPrefix}</span>
+              </div>
+              <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
+                <CloseGlyph />
+              </button>
+            </div>
+            <div className="dsh_wb_modalBody">
+              <p className="dsh_wb_cardDesc">{t('wb.kb.sharersModalDesc')}</p>
+              <input
+                type="search"
+                className="dsh_wb_input"
+                value={sharersDialog.query}
+                placeholder={t('wb.kb.sharersSearchPlaceholder')}
+                data-modal-autofocus="true"
+                onChange={(e) => { setSharersDialog(prev => (prev !== null ? { ...prev, query: e.target.value } : null)) }}
+              />
+              {sharersDialog.loading ? (
+                <div className="dsh_wb_empty">{t('wb.kpi.loading')}</div>
+              ) : (
+                <div className="dsh_wb_kb_memberList">
+                  {(() => {
+                    const q = sharersDialog.query.trim().toLowerCase()
+                    const visible = sharersDialog.members.filter((m) => {
+                      if (q === '') return true
+                      const hay = `${m.name} ${m.email ?? ''} ${m.departmentName ?? ''}`.toLowerCase()
+                      return hay.includes(q)
+                    })
+                    if (visible.length === 0) {
+                      return <div className="dsh_wb_empty">{t('wb.kb.sharersEmpty')}</div>
+                    }
+                    return visible.map((member) => {
+                      const isSpaceMaintainer = member.spacePermission === 'manage' || member.spacePermission === 'maintain'
+                      const checked = isSpaceMaintainer || sharersDialog.selectedIds.has(member.id)
+                      return (
+                        <label key={member.id} className="dsh_wb_kb_memberRow">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={isSpaceMaintainer}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked
+                              setSharersDialog((prev) => {
+                                if (prev === null) return null
+                                const nextSet = new Set(prev.selectedIds)
+                                if (nextChecked) nextSet.add(member.id)
+                                else nextSet.delete(member.id)
+                                return { ...prev, selectedIds: nextSet }
+                              })
+                            }}
+                          />
+                          <div className="dsh_wb_kb_memberInfo">
+                            <span className="dsh_wb_kb_memberName">{member.name}</span>
+                            <span className="dsh_wb_kb_memberSub">
+                              {[member.departmentName, member.email].filter(Boolean).join(' · ')}
+                            </span>
+                          </div>
+                          {isSpaceMaintainer && (
+                            <span className="dsh_wb_badge is-ok">{t('wb.kb.sharersManagerHint')}</span>
+                          )}
+                        </label>
+                      )
+                    })
+                  })()}
+                </div>
+              )}
+            </div>
+            <div className="dsh_wb_modalActions">
+              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setSharersDialog(null) }}>
+                {t('wb.kb.cancel')}
+              </button>
+              <button type="button" className="dsh_wb_btn is-primary" disabled={dialogBusy || sharersDialog.loading} onClick={() => { void handleSaveSharers() }}>
+                {t('wb.kb.save')}
               </button>
             </div>
           </div>

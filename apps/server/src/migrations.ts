@@ -605,6 +605,40 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'ALTER TABLE tenants ADD COLUMN client_download_total_rate_limit_mbps INTEGER',
     ],
   },
+  {
+    id: 32,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS tenant_security_policies (
+        tenant_id TEXT PRIMARY KEY,
+        gateway_dlp_enabled INTEGER NOT NULL DEFAULT 0,
+        gateway_dlp_action TEXT NOT NULL DEFAULT 'audit',
+        gateway_dlp_config_json TEXT NOT NULL DEFAULT '{}',
+        client_guardrails_json TEXT NOT NULL DEFAULT '{}',
+        overrides_json TEXT NOT NULL DEFAULT '{}',
+        dlp_hmac_key_sealed TEXT,
+        updated_at BIGINT NOT NULL,
+        updated_by TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS audit_events_action_at ON audit_events (tenant_id, action, at)',
+    ],
+  },
+  {
+    id: 33,
+    statements: [
+      "ALTER TABLE kb_spaces ADD COLUMN space_type TEXT NOT NULL DEFAULT 'department'",
+      `CREATE TABLE IF NOT EXISTS kb_folders (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        path_lower TEXT NOT NULL,
+        created_by TEXT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL)`,
+      'CREATE UNIQUE INDEX IF NOT EXISTS kb_folders_unique ON kb_folders (tenant_id, space_id, path_lower)',
+      'CREATE INDEX IF NOT EXISTS kb_folders_space ON kb_folders (tenant_id, space_id)',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {

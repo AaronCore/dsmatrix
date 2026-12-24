@@ -7,24 +7,34 @@ import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { extname, join, normalize, sep } from 'node:path'
-import { createHash, createPublicKey, type KeyObject } from 'node:crypto'
+import { createHash, createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
-  API, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
   validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
+import {
+  BUILTIN_DLP_RULES,
+  buildEffectiveDlpRules,
+  compileDlpEngine,
+  TOOL_CAPABILITY_CATALOG,
+  TOOL_QUICK_TEMPLATES,
+  type DlpPolicyConfig,
+  type TenantSecurityPolicyDoc,
+} from '@dsmatrix/security-policy'
 import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { changePasswordPage, detectVisitorPlatform, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
-import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, type Composer } from './compose.ts'
+import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
 import { csvCell, parseCsv, sendCsv } from './csv.ts'
 import { createRevisionNotifier, isSerializationFailure, retryTransaction, type Db } from './db.ts'
 import { createGateway } from './gateway.ts'
+import { isEmergencyDlpBypassEnabled } from './gateway-dlp.ts'
 import { identityConfigFingerprint } from './identity/fingerprint.ts'
 import { createIdentitySources } from './identity/index.ts'
 import { IdentityError } from './identity/types.ts'
@@ -50,6 +60,7 @@ import {
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
 import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.ts'
+import { createSecurityStore, validateSecurityPolicyUpdate, type SecurityStore } from './security-store.ts'
 import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientDownloadPortal, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
@@ -104,6 +115,7 @@ export interface App {
   clientReleases: ClientReleaseStore
   auth: Auth
   composer: Composer
+  securityStore: SecurityStore
   /** The upstream directory sync, when DSMATRIX_DIRECTORY is set. */
   directory: DirectorySync | undefined
   signInSummary(): Promise<StartupSignInSummary>
@@ -350,6 +362,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     res.end(html)
   }
   const knowledgeStore = createKnowledgeStore(store, config, sealer)
+  const securityStore = createSecurityStore(store, sealer)
+  if (isEmergencyDlpBypassEnabled()) {
+    await store.audit({
+      actorType: 'system',
+      action: 'gateway.dlp.emergency_bypass',
+      target: store.tenantId,
+      detail: { reason: 'env_DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS_enabled_at_startup' },
+    })
+  }
   await market.sealMcpConfigsAtRest()
   const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments())
   const composer = createComposer(
@@ -363,6 +384,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       : undefined,
     () => clientReleases.publishedVersion(),
     knowledgeStore,
+    securityStore,
   )
   const router = createRouter()
   /** The server's own address, named on browser pages so people can see who serves them. */
@@ -480,9 +502,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     return Number.isInteger(version) && version >= 1 && version <= 99 ? version : fallback
   }
 
-  /** MCP arrived in protocol 3; branding in protocol 4; model capabilities in protocol 5; agent runtime in protocol 6; mandatory client updates in protocol 7; plugin install policies in protocol 8; enterprise knowledge base in protocol 9; content-addressed skill bundles in protocol 10. Older clients reject unknown keys. */
-  function composeCapabilities(protocol: number): { mcp: boolean; branding: boolean; modelCapabilities: boolean; agentRuntime: boolean; forceUpdates: boolean; pluginPolicies: boolean; knowledge: boolean; skillBlobs: boolean } {
-    return { mcp: protocol >= 3, branding: protocol >= 4, modelCapabilities: protocol >= 5, agentRuntime: protocol >= 6, forceUpdates: protocol >= 7, pluginPolicies: protocol >= 8, knowledge: protocol >= 9, skillBlobs: protocol >= 10 }
+  /** Capability gate per negotiated protocol version. */
+  function composeCapabilities(protocol: number) {
+    return resolveComposeCapabilities(protocol)
   }
 
   router.get(API.discovery, async ({ req, res }) => {
@@ -1315,6 +1337,36 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
+  function sanitizeClientAuditDetail(raw: unknown): Record<string, string | number | boolean> | undefined {
+    if (raw === undefined) return undefined
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new HttpError(400, 'invalid_audit_detail', 'Audit event detail must be a plain object.')
+    }
+    const proto = Object.getPrototypeOf(raw)
+    if (proto !== Object.prototype && proto !== null) {
+      throw new HttpError(400, 'invalid_audit_detail', 'Audit event detail must be a plain object.')
+    }
+    const entries = Object.entries(raw as Record<string, unknown>)
+    if (entries.length > 16) {
+      throw new HttpError(400, 'invalid_audit_detail', 'Audit event detail cannot exceed 16 keys.')
+    }
+    const clean: Record<string, string | number | boolean> = {}
+    for (const [k, v] of entries) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+        throw new HttpError(400, 'invalid_audit_detail', 'Audit event detail contains forbidden key.')
+      }
+      if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+        clean[k] = v
+      } else {
+        throw new HttpError(400, 'invalid_audit_detail', 'Audit event detail values must be scalar string, number, or boolean.')
+      }
+    }
+    if (Buffer.byteLength(JSON.stringify(clean), 'utf8') > 2048) {
+      throw new HttpError(400, 'invalid_audit_detail', 'Audit event detail exceeds 2048 bytes.')
+    }
+    return clean
+  }
+
   router.post(API.audit, async (ctx) => {
     const { person, deviceId, body } = await device(ctx)
     const batch = body as Partial<AuditBatch>
@@ -1324,11 +1376,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     for (const event of events) {
       if (typeof event.action !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(event.action)) continue
       if (event.action === 'mode.personal') switchedPersonal = true
+      const detail = sanitizeClientAuditDetail(event.detail)
       const at = Date.parse(String(event.at))
       toWrite.push({
         actorType: 'user', actorId: person.id, action: 'client.' + event.action, source: 'client', target: typeof event.target === 'string' ? event.target.slice(0, 200) : deviceId,
         ...Number.isFinite(at) && { at },
-        ...event.detail !== undefined && typeof event.detail === 'object' && { detail: event.detail },
+        ...detail !== undefined && { detail },
       })
     }
     if (switchedPersonal) {
@@ -2588,6 +2641,10 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.post('/admin/api/profiles', async (ctx) => {
     const me = await admin(ctx)
     const body = await readJson(ctx.req) as { name?: unknown; description?: unknown; spec?: unknown }
+    if (body.spec !== undefined && typeof body.spec === 'object' && body.spec !== null && !Array.isArray(body.spec)) {
+      const checked = validateProfileSpec(body.spec)
+      if (checked.ok) await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
+    }
     const profile = await store.createProfile({ name: str(body.name, 'name'), ...typeof body.description === 'string' && { description: body.description }, spec: body.spec ?? {} }, me.id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.created', target: profile.id })
     sendJson(ctx.res, 200, profile)
@@ -2605,6 +2662,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (body.baseVersion !== undefined && (typeof body.baseVersion !== 'number' || !Number.isInteger(body.baseVersion) || body.baseVersion < 1)) {
       throw new HttpError(400, 'invalid_base_version')
     }
+    if (body.spec !== undefined && typeof body.spec === 'object' && body.spec !== null && !Array.isArray(body.spec)) {
+      const checked = validateProfileSpec(body.spec)
+      if (checked.ok) await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
+    }
     const profile = await store.updateProfile(ctx.params['id'] ?? '', {
       spec: body.spec ?? {}, ...typeof body.note === 'string' && { note: body.note.slice(0, 500) },
       ...typeof body.name === 'string' && { name: body.name }, ...typeof body.description === 'string' && { description: body.description },
@@ -2620,6 +2681,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const versions = await store.profileVersions(ctx.params['id'] ?? '')
     const target = versions.find(entry => entry.version === body.version)
     if (target === undefined) throw new HttpError(404, 'version_not_found')
+    await knowledgeStore.assertProfileKnowledgeAllowed(target.spec.knowledgeLibrary)
     const profile = await store.updateProfile(ctx.params['id'] ?? '', { spec: target.spec, note: 'rollback to v' + String(target.version) }, me.id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.rolled-back', target: profile.id, detail: { to: target.version, version: profile.current_version } })
     sendJson(ctx.res, 200, profile)
@@ -3918,6 +3980,19 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
     sendJson(ctx.res, 201, { submission: clientSkillSubmission(created) })
   })
+  router.delete(API.skillSubmissions + '/:id', async (ctx) => {
+    const { person, deviceId, channel } = await authenticateSkillAccess(ctx)
+    const id = ctx.params['id'] ?? ''
+    const withdrawn = await market.withdrawSkillSubmission(id, person.id)
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'skill.submission.withdrawn',
+      target: withdrawn.skillId,
+      detail: { submissionId: withdrawn.id, title: withdrawn.title, device: deviceId, channel },
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
 
   router.get(API.mcp, async (ctx) => {
     const { person } = await device(ctx, { touchActivity: true })
@@ -5136,9 +5211,112 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true })
   })
 
+  // ---------- enterprise security policy & DLP admin API ----------
+
+  router.get('/admin/api/security/policy', async (ctx) => {
+    await requireFullRead(ctx)
+    const policy = await securityStore.getPolicy()
+    sendJson(ctx.res, 200, {
+      policy,
+      builtinRules: BUILTIN_DLP_RULES.map(rule => ({
+        id: rule.id,
+        name: rule.name,
+        confidence: rule.confidence,
+        allowedActions: rule.allowedActions,
+        defaultAction: rule.action,
+      })),
+      capabilities: TOOL_CAPABILITY_CATALOG,
+      templates: TOOL_QUICK_TEMPLATES,
+      gatewayKind: config.gateway.kind,
+      emergencyBypass: isEmergencyDlpBypassEnabled(),
+    })
+  })
+
+  router.put('/admin/api/security/policy', async (ctx) => {
+    const me = await requireSecurityWrite(ctx)
+    const body = await readJsonObject(ctx.req) as Partial<TenantSecurityPolicyDoc>
+    const err = validateSecurityPolicyUpdate(body)
+    if (err !== undefined) throw new HttpError(400, 'invalid_security_policy', err)
+    const policy = await securityStore.updatePolicy(body, me.id)
+    sendJson(ctx.res, 200, { policy })
+  })
+
+  router.post('/admin/api/security/rotate-hmac-key', async (ctx) => {
+    const me = await requireSecurityWrite(ctx)
+    const result = await securityStore.rotateHmacKey(me.id)
+    sendJson(ctx.res, 200, result)
+  })
+
+  router.get('/admin/api/security/dlp-stats', async (ctx) => {
+    const { caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only', 'This account only has access to the knowledge base.')
+    if (!caps.canManageSecurity && !caps.canViewAudit) {
+      throw new HttpError(403, 'security_or_audit_role_required', 'Security administrator or auditor permission is required.')
+    }
+    const days = parseBoundedInt(ctx.url.searchParams.get('days'), 7, 1, 90)
+    const stats = await securityStore.dlpStats(days)
+    sendJson(ctx.res, 200, stats)
+  })
+
+  router.post('/admin/api/security/dlp-test', async (ctx) => {
+    await requireFullRead(ctx)
+    const body = await readJsonObject(ctx.req) as { sample?: unknown; config?: unknown }
+    if (typeof body.sample !== 'string') throw new HttpError(400, 'invalid_sample', 'sample must be a string')
+    if (body.sample.length > 64_000) throw new HttpError(400, 'sample_too_large', 'sample exceeds 64KB limit')
+    const current = await securityStore.getPolicy()
+    const testConfig: DlpPolicyConfig = body.config !== null && typeof body.config === 'object' && !Array.isArray(body.config)
+      ? { ...current.gatewayDlp, ...(body.config as Partial<DlpPolicyConfig>), enabled: true }
+      : { ...current.gatewayDlp, enabled: true }
+    const err = validateSecurityPolicyUpdate({ gatewayDlp: testConfig })
+    if (err !== undefined) throw new HttpError(400, 'invalid_security_policy', err)
+    // Read-only preview: never persist a new HMAC key to the database on behalf of read-only callers.
+    const hmacKey = (await securityStore.peekHmacKey()) ?? randomBytes(32).toString('hex')
+    const engine = compileDlpEngine(buildEffectiveDlpRules(testConfig))
+    const result = engine.scanText(body.sample, {
+      hmacKey,
+      excludePublicExamples: testConfig.excludePublicExamples !== false,
+    })
+    sendJson(ctx.res, 200, {
+      matches: result.matches.map(m => ({
+        ruleId: m.ruleId,
+        ruleName: m.ruleName,
+        confidence: m.confidence,
+        action: m.action,
+        hmacFingerprint: m.hmacFingerprint,
+        placeholder: m.placeholder,
+      })),
+      redactedText: result.redactedText,
+      highestAction: result.highestAction,
+      timedOut: result.timedOut,
+    })
+  })
+
+  router.get('/admin/api/security/effective/:userId', async (ctx) => {
+    await requireFullRead(ctx)
+    const userId = ctx.params['userId'] ?? ''
+    const person = await store.user(userId)
+    if (person === undefined) throw new HttpError(404, 'user_not_found')
+    const layers = await store.profilesFor(person)
+    const allProfiles = await store.profiles()
+    const profileNames = new Map(allProfiles.map(p => [p.id, p.name]))
+    const merged = mergeProfiles(layers.map(layer => layer.spec))
+    const effective = await securityStore.effectiveClientSecurity(person, merged.securityProfile)
+    const gatewayDlp = await securityStore.effectiveGatewayDlp(person)
+    const composed = await composer.compose(person, undefined, resolveComposeCapabilities(PROTOCOL_VERSION))
+    sendJson(ctx.res, 200, {
+      user: { id: person.id, name: person.name, email: person.email, departmentId: person.department_id },
+      profiles: layers.map(l => ({ id: l.id, name: profileNames.get(l.id) ?? l.id, version: l.version, securityProfile: l.spec.securityProfile ?? null })),
+      security: composed.security ?? effective.security,
+      tools: composed.tools ?? {},
+      mcpPolicy: composed.mcpPolicy ?? { allowUserDefined: effective.mcpAllowUserDefined },
+      gatewayDlp: { enabled: gatewayDlp.enabled, action: gatewayDlp.action },
+      sources: effective.sources,
+    })
+  })
+
   const sharedGatewayBudget = createSharedGatewayBudget(config.gateway)
-  installProxy(router, store, config, fetchImpl, metering, auth, sharedGatewayBudget)
-  installMcpProxy(router, store, config, fetchImpl, metering, market, auth, sharedGatewayBudget)
+  installProxy(router, store, config, fetchImpl, metering, auth, sharedGatewayBudget, securityStore)
+  installMcpProxy(router, store, config, fetchImpl, metering, market, auth, sharedGatewayBudget, securityStore)
 
   // ---------- enterprise knowledge base API (client + console) ----------
 
@@ -5539,6 +5717,173 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
   })
 
+  router.get(API.knowledgeSubmissions + '/:id/preview', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const id = ctx.params['id'] ?? ''
+    const sub = await knowledgeStore.getSubmission(id)
+    if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    if (!await knowledgeStore.canAccessSubmission(person, sub)) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: id, detail: { reason: 'submission_preview_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
+    }
+    ctx.res.setHeader('x-kb-rel-path', encodeURIComponent(sub.rel_path))
+    ctx.res.setHeader('x-kb-size-bytes', String(Number(sub.size_bytes)))
+    ctx.res.setHeader('x-kb-mime-type', sub.mime_type || 'application/octet-stream')
+    await serveDocumentPreview(ctx, sub.sha256, sub.rel_path)
+  })
+
+  router.get(API.knowledgeSubmissions + '/:id/download', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const id = ctx.params['id'] ?? ''
+    const sub = await knowledgeStore.getSubmission(id)
+    if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
+    if (!await knowledgeStore.canAccessSubmission(person, sub)) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: id, detail: { reason: 'submission_download_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'access to submission denied')
+    }
+    const fileName = sub.rel_path.split('/').at(-1) ?? sub.title
+    ctx.res.setHeader('x-kb-rel-path', encodeURIComponent(sub.rel_path))
+    ctx.res.setHeader('x-kb-size-bytes', String(Number(sub.size_bytes)))
+    ctx.res.setHeader('x-kb-mime-type', sub.mime_type || 'application/octet-stream')
+    await knowledgeStore.streamBlob(ctx.req, ctx.res, sub.sha256, {
+      contentType: sub.mime_type || 'application/octet-stream',
+      contentDisposition: formatRfc5987Attachment(fileName),
+      frameOptions: 'DENY',
+      csp: "default-src 'none'; sandbox",
+    })
+  })
+
+  router.delete(API.knowledgeSubmissions + '/:id', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const id = ctx.params['id'] ?? ''
+    const withdrawn = await knowledgeStore.withdrawSubmission(id, person.id)
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.submission.withdrawn',
+      target: withdrawn.id,
+      detail: { spaceId: withdrawn.space_id, relPath: withdrawn.rel_path },
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  async function requireClientSpaceManager(person: User, spaceId: string): Promise<void> {
+    const managed = await knowledgeStore.managedSpaceIds(person)
+    if (!managed.has(spaceId)) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'space_manager_required' } })
+      throw new HttpError(403, 'kb_forbidden', 'space manager permission required')
+    }
+  }
+
+  router.post(API.knowledgeSpaces + '/:spaceId/folders', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const rawPath = typeof body['path'] === 'string' ? body['path'] : ''
+    const cleanPath = normalizeFolderPrefix(rawPath)
+    if (cleanPath === '') throw new HttpError(400, 'invalid_kb_folder_path', 'folder path is required')
+    try {
+      await knowledgeStore.assertPathPermission(person, spaceId, cleanPath, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      throw error
+    }
+    const created = await knowledgeStore.createFolder(spaceId, cleanPath, person.id)
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.folder.created', target: truncateAuditTarget(spaceId), detail: { spaceId, path: created.path } })
+    sendJson(ctx.res, created.created ? 201 : 200, created)
+  })
+
+  router.post(API.knowledgeSpaces + '/:spaceId/folders/rename', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    if (typeof body['fromPrefix'] !== 'string' || typeof body['toPrefix'] !== 'string') {
+      throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix are required')
+    }
+    const fromPrefix = normalizeFolderPrefix(body['fromPrefix'])
+    const toPrefix = normalizeFolderPrefix(body['toPrefix'])
+    if (fromPrefix === '' || toPrefix === '') {
+      throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix must be non-empty')
+    }
+    try {
+      await knowledgeStore.assertPathPermission(person, spaceId, fromPrefix, 'maintain')
+      await knowledgeStore.assertPathPermission(person, spaceId, toPrefix, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      throw error
+    }
+    const result = await knowledgeStore.renameFolder(spaceId, fromPrefix, toPrefix, person.id)
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.folder.renamed', target: truncateAuditTarget(spaceId), detail: { spaceId, ...result } })
+    sendJson(ctx.res, 200, result)
+  })
+
+  router.delete(API.knowledgeSpaces + '/:spaceId/folders', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const rawPath = ctx.url.searchParams.get('path') ?? ''
+    const cleanPath = normalizeFolderPrefix(rawPath)
+    if (cleanPath === '') throw new HttpError(400, 'invalid_kb_folder_path', 'folder path is required')
+    const recursive = ctx.url.searchParams.get('recursive') === '1' || ctx.url.searchParams.get('recursive') === 'true'
+    try {
+      await knowledgeStore.assertPathPermission(person, spaceId, cleanPath, 'maintain')
+    } catch (error) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      throw error
+    }
+    const result = await knowledgeStore.deleteFolder(spaceId, cleanPath, { recursive })
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.folder.deleted', target: truncateAuditTarget(spaceId), detail: { spaceId, ...result, recursive } })
+    sendJson(ctx.res, 200, result)
+  })
+
+  router.get(API.knowledgeSpaces + '/:spaceId/members', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    await requireClientSpaceManager(person, spaceId)
+    const members = await knowledgeStore.listSpaceMembers(spaceId)
+    sendJson(ctx.res, 200, { members })
+  })
+
+  router.get(API.knowledgeSpaces + '/:spaceId/folder-permissions', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    await requireClientSpaceManager(person, spaceId)
+    const permissions = await knowledgeStore.listFolderPermissions(spaceId)
+    sendJson(ctx.res, 200, { permissions })
+  })
+
+  router.put(API.knowledgeSpaces + '/:spaceId/folder-permissions', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    await requireClientSpaceManager(person, spaceId)
+    const body = await readJsonObject(ctx.req)
+    const rawPrefix = typeof body['pathPrefix'] === 'string' ? body['pathPrefix'] : ''
+    const pathPrefix = normalizeFolderPrefix(rawPrefix)
+    if (pathPrefix === '') throw new HttpError(400, 'invalid_kb_folder_path', 'pathPrefix is required')
+    if (!Array.isArray(body['userIds']) || !body['userIds'].every(item => typeof item === 'string')) {
+      throw new HttpError(400, 'invalid_kb_permission', 'userIds must be an array of user ids')
+    }
+    const rules: KbPermissionInput[] = body['userIds'].map(userId => ({
+      targetType: 'user',
+      targetId: userId,
+      permission: 'maintain',
+      pathPrefix,
+    }))
+    await knowledgeStore.replacePermissions(spaceId, rules, person.id, pathPrefix, {
+      actor: person,
+      isGlobalSecurityAdmin: true,
+      source: 'client_folder',
+    })
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.permissions.updated',
+      target: truncateAuditTarget(spaceId),
+      detail: { scopePathPrefix: pathPrefix, sharerCount: rules.length, source: 'client' },
+    })
+    const permissions = await knowledgeStore.listFolderPermissions(spaceId)
+    sendJson(ctx.res, 200, { permissions })
+  })
+
   // Admin console API (/admin/api/kb/*)
   router.get('/admin/api/kb/org-picker', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
@@ -5633,6 +5978,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         slug: body['slug'],
         name: body['name'],
         description: body['description'],
+        spaceType: body['spaceType'],
         syncPolicy: body['syncPolicy'],
         allowContributions: body['allowContributions'],
         ...(body['quotaBytes'] !== undefined ? { quotaBytes: body['quotaBytes'] } : {}),
@@ -5641,7 +5987,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       me.id,
       isSelfCreator ? { autoGrantManagerUserId: me.id, maxSpacesForCreator: tenant.kb_max_spaces_per_creator } : undefined,
     )
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name, selfCreated: isSelfCreator } })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.space.created', target: created.id, detail: { slug: created.slug, name: created.name, spaceType: created.space_type, selfCreated: isSelfCreator } })
     const all = await knowledgeStore.listSpacesAdmin(true, new Set([created.id]))
     sendJson(ctx.res, 201, all[0] ?? created)
   })
@@ -5668,9 +6014,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     const all = await knowledgeStore.listSpacesAdmin(true, new Set([spaceId]))
     const space = all[0]
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
-    const [permissions, allDepts] = await Promise.all([
+    const [permissions, allDepts, foldersBySpace] = await Promise.all([
       knowledgeStore.listPermissions(spaceId),
       store.departments(),
+      knowledgeStore.listFoldersBySpace([spaceId]),
     ])
     const activeDocPaths = await knowledgeStore.existingDocPaths(spaceId, permissions.map(p => normalizeFolderPrefix(p.path_prefix ?? '')))
     const userIds = [...new Set(permissions.filter(p => p.target_type === 'user').map(p => p.target_id))]
@@ -5680,6 +6027,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const isAuditor = me.role === 'auditor'
     sendJson(ctx.res, 200, {
       ...space,
+      folders: foldersBySpace.get(spaceId) ?? [],
       canManage: canManageKbSpaceContent(me, caps, spaceId),
       canManagePermissions: !isAuditor && (caps.canManageSecurity || isSpaceManager),
       canDelegateManagers: !isAuditor && caps.canManageSecurity,
@@ -5799,6 +6147,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const saved = await knowledgeStore.replacePermissions(spaceId, rules, me.id, scopePathPrefix, {
       actor: me.person,
       isGlobalSecurityAdmin: caps.canManageSecurity,
+      source: 'console',
     })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.permissions.updated', target: spaceId, detail: { rules: saved.length, scopePathPrefix: scopePathPrefix ?? null } })
     sendJson(ctx.res, 200, saved.map(p => ({ id: p.id, targetType: p.target_type, targetId: p.target_id, permission: p.permission, pathPrefix: p.path_prefix ?? '' })))
@@ -6279,7 +6628,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.requestTimeout = 300_000
 
   return {
-    server, store, metering, market, runtimePacks, clientReleases, auth, composer,
+    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore,
     get directory() { return directory },
     signInSummary: async () => {
       const [tenant, bootstrapOpen] = await Promise.all([store.tenant(), auth.bootstrapOpen()])

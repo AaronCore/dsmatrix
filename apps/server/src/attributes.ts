@@ -17,7 +17,6 @@ export const MAX_IDENTITY_HEADERS = 20
 // eslint-disable-next-line no-control-regex
 export const CONTROL_CHARS_RE = /[\x00-\x1F\x7F]/
 // Non-ASCII characters cannot be placed directly into HTTP Headers in Node/Fetch.
-// eslint-disable-next-line no-control-regex
 const NON_ASCII_RE = /[^\x20-\x7E]/
 
 export const FORBIDDEN_IDENTITY_HEADERS = new Set([

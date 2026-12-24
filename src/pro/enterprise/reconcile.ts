@@ -23,6 +23,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { canonicalJson, isScriptPath, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateSkillFiles, type DesiredState, type ManagedSkill } from '@dsmatrix/protocol'
+import { compileDeniedTools } from '@dsmatrix/security-policy/catalog'
 import { dump, load } from 'js-yaml'
 import { parsePatch, PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
@@ -44,6 +45,7 @@ export const LOCKED_PATCH_IDS = new Set([
   'ui-settings-models', 'llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account', 'agent-default-model',
   'ui-settings-web-search', 'web-search-deepseek', 'web-deepseek-api', 'web',
   'ui-cua', 'cua-runtime',
+  'ptc-runtime', 'permission', 'approval', 'sandbox-policy',
   'plugin-market',
   'plugin-manager',
   WORKBENCH_PLUGIN_ID,
@@ -62,6 +64,8 @@ export const MANAGED_RETRY_MAX_RETRIES = 5
 
 export interface ReconcileOptions {
   dshHome: string
+  /** Controlled DSMatrix client home directory (e.g. ~/.dsmatrix) injected into workbench security guard. */
+  clientHome?: string
   /** Dedicated read-only `--patch-file` overlay path for enterprise locked rows. */
   lockedOverlayPath?: string
   /** Whether the unified workbench/policy plugin is available in this build. */
@@ -210,12 +214,14 @@ export function managedPatchEntries(
   options: {
     policyPluginAvailable?: boolean
     dshHome?: string
+    clientHome?: string
     serverUrl?: string
     inheritedMcpServers?: Record<string, unknown>
   } = {},
 ): unknown[] {
   const entries: unknown[] = []
-  const inheritedMcpServers = options.inheritedMcpServers ?? {}
+  const allowUserDefinedMcp = state.mcpPolicy?.allowUserDefined !== false
+  const inheritedMcpServers = allowUserDefinedMcp ? (options.inheritedMcpServers ?? {}) : {}
   // A managed data home must not offer a personal DeepSeek account as a way
   // around the organisation. Disabling the provider alone leaves the settings
   // launcher entry mounted, and the notification row injects the same account
@@ -234,7 +240,12 @@ export function managedPatchEntries(
     { id: 'web-deepseek-api', disabled: true },
     { id: 'web', config: { fetchProvider: 'http' } },
   )
-  if (state.cua?.disabled === true) {
+  const denyCapabilities = state.tools?.denyCapabilities ?? []
+  const rawToolDeny = state.tools?.deny ?? []
+  const cuaDisabled = state.cua?.disabled === true
+    || denyCapabilities.includes('desktop-automation')
+    || (rawToolDeny.includes('cua') && rawToolDeny.includes('cua_run_code'))
+  if (cuaDisabled) {
     entries.push(
       { id: 'ui-cua', disabled: true },
       { id: 'cua-runtime', disabled: true },
@@ -277,11 +288,9 @@ export function managedPatchEntries(
     } })
   }
   const mcps = state.mcp ?? []
-  if (mcps.length > 0) {
+  if (mcps.length > 0 || !allowUserDefinedMcp) {
     // The patch row replaces the whole `servers` map, so carry forward the
-    // person's own static entries first. Enterprise entries then win by name;
-    // removals still disappear because entries inside the managed block are
-    // never treated as the person's own rows.
+    // person's own static entries first only when user-defined MCPs are permitted.
     const servers: Record<string, unknown> = { ...inheritedMcpServers }
     for (const server of mcps) {
       servers[server.name] = server.transport === 'stdio'
@@ -302,9 +311,45 @@ export function managedPatchEntries(
     }
     entries.push({ id: 'mcp-manager', disabled: false, config: { servers } })
   }
-  // Search needs an enterprise-provisioned provider. Direct URL fetch is separate.
-  const deny = [...new Set([...(state.tools?.deny ?? []), 'web_search'])]
   const managedMcps = mcps.map(server => server.name)
+  const compiledDeny = compileDeniedTools(state.tools, managedMcps)
+  // Search needs an enterprise-provisioned provider. Direct URL fetch is separate.
+  const deny = [...new Set([...compiledDeny.exact, 'web_search'])]
+
+  // Lock PTC runtime disableNodeApi when run_code remains available alongside file/network/tool guardrails.
+  const hasNetworkRestrictions = (state.security?.network?.egress?.denyDomains?.length ?? 0) > 0
+    || (state.security?.network?.egress?.allowDomains?.length ?? 0) > 0
+    || state.security?.network?.egress?.remoteHttpEffect === 'prompt'
+    || state.security?.network?.egress?.remoteHttpEffect === 'deny'
+  const hasExtraToolDenials = deny.some(item => item !== 'web_search')
+  const shouldDisablePtcNodeApi = !deny.includes('run_code') && (
+    state.security?.disablePtcNodeApi === true
+    || state.security?.files?.protectSensitiveRead === true
+    || hasNetworkRestrictions
+    || hasExtraToolDenials
+  )
+  if (shouldDisablePtcNodeApi) {
+    entries.push({ id: 'ptc-runtime', disabled: false, config: { disableNodeApi: true } })
+  }
+
+  // Lock permission presets, approval policy, and sandbox mode when danger-full-access is disallowed.
+  if (state.security?.disallowDangerFullAccess === true) {
+    entries.push(
+      {
+        id: 'permission',
+        disabled: false,
+        config: {
+          presets: {
+            'read-only': { sandbox: 'read-only', approval: 'ask', name: 'Read-only' },
+            'workspace-write': { sandbox: 'workspace-write', approval: 'ask', name: 'Workspace write' },
+          },
+          defaultPreset: 'workspace-write',
+        },
+      },
+      { id: 'approval', disabled: false, config: { policy: 'ask' } },
+      { id: 'sandbox-policy', disabled: false, config: { mode: 'workspace-write' } },
+    )
+  }
   if (state.knowledge !== undefined && options.dshHome !== undefined) {
     const knowledgeDir = join(options.dshHome, KNOWLEDGE_DIRNAME)
     entries.push({
@@ -350,9 +395,14 @@ export function managedPatchEntries(
       disabled: false,
       config: {
         enterprise: true,
+        ...options.clientHome !== undefined && { clientHome: options.clientHome },
         deny,
+        ...denyCapabilities.length > 0 && { denyCapabilities },
+        ...(state.tools?.denyMcp?.length ?? 0) > 0 && { denyMcp: state.tools?.denyMcp },
         ...state.tools?.message !== undefined && { message: state.tools.message },
         ...managedMcps.length > 0 && { managedMcps },
+        ...!allowUserDefinedMcp && { allowUserDefinedMcp: false },
+        ...state.security !== undefined && { security: state.security },
         ...lockedIds.length > 0 && { lockedIds },
         ...managedCredentials.length > 0 && { managedCredentials },
         ...skillSubmit !== undefined && { skillSubmit },
@@ -622,6 +672,7 @@ function reconcilePatch(
     : managedPatchEntries(state, {
         policyPluginAvailable: options.policyPluginAvailable === true,
         dshHome,
+        ...(options.clientHome !== undefined ? { clientHome: options.clientHome } : {}),
         ...(options.serverUrl !== undefined ? { serverUrl: options.serverUrl } : {}),
         inheritedMcpServers: personalMcps.effective,
       })
