@@ -1017,6 +1017,8 @@ try {
               id: 'sp-1',
               slug: 'product-c1',
               name: '产品材料',
+              spaceType: 'project',
+              isManager: true,
               permission: 'maintain',
               syncPolicy: 'auto',
               subscribed: true,
@@ -1099,8 +1101,19 @@ try {
             return text
           }
           const snapshot = { enabled: true, knowledgeDir: '/kb', syncing: false, spaces, updatedAt: 1 }
-          const rpcCounts = { listEntries: 0, listSpaceDocuments: 0, searchFiles: 0, abortUpload: 0 }
+          const rpcCounts = { listEntries: 0, listSpaceDocuments: 0, searchFiles: 0, abortUpload: 0, setFolderSharers: 0 }
           window.__kbRpcCounts = rpcCounts
+          window.__kbLastSharersPayload = null
+          let failNextSetSharers = true
+          let folderPermsState = [
+            { id: 'fp-stale', pathPrefix: '国标', targetType: 'user', targetId: 'u-removed', permission: 'maintain' },
+            { id: 'fp-promoted', pathPrefix: '国标', targetType: 'user', targetId: 'u-mnt', permission: 'maintain' },
+          ]
+          const spaceMembersFixture = [
+            { id: 'u-mgr', name: '王五', email: 'wang@test.local', departmentId: 'd-1', departmentName: '产品部', spacePermission: 'manage' },
+            { id: 'u-mnt', name: '李四', email: 'li@test.local', departmentId: 'd-1', departmentName: '产品部', spacePermission: 'maintain' },
+            { id: 'u-mem', name: '张三', email: 'zhang@test.local', departmentId: 'd-2', departmentName: '研发部', spacePermission: 'read' },
+          ]
           const remote = {
             getSnapshot: async () => ({ ok: true, value: snapshot }),
             watch: async function* () { yield snapshot },
@@ -1118,6 +1131,27 @@ try {
               }
             },
             listSubmissions: async () => ({ ok: true, value: [] }),
+            listSpaceMembers: async () => ({ ok: true, value: spaceMembersFixture }),
+            listFolderPermissions: async () => ({ ok: true, value: folderPermsState }),
+            setFolderSharers: async (spaceId, pathPrefix, userIds) => {
+              rpcCounts.setFolderSharers += 1
+              window.__kbLastSharersPayload = { spaceId, pathPrefix, userIds: [...userIds] }
+              if (failNextSetSharers) {
+                failNextSetSharers = false
+                return { ok: false, error: { code: 'kb_save_conflict', message: '目录分享人保存冲突' } }
+              }
+              folderPermsState = [
+                ...folderPermsState.filter(p => p.pathPrefix !== pathPrefix),
+                ...userIds.map((uid, idx) => ({
+                  id: 'fp-' + idx,
+                  pathPrefix,
+                  targetType: 'user',
+                  targetId: uid,
+                  permission: 'maintain',
+                })),
+              ]
+              return { ok: true, value: { ok: true } }
+            },
             abortUpload: async () => {
               rpcCounts.abortUpload += 1
               return { ok: true, value: true }
@@ -1329,8 +1363,45 @@ app.whenReady().then(() => {
       assert.equal(await page.locator('[data-kb-panel-row]').count(), 2)
       assert.equal(await page.locator('[data-kb-section-count]').textContent(), '2')
 
-      // Right sidebar KnowledgePanel: expand 国标, verify folder upload button & quick-attach GB 45438-2025 -> rolls up all 3 files under 国标 into 1 directory ref
+      // Right sidebar KnowledgePanel: verify project space & manager role badges, folder sharer modal, expand 国标, and quick-attach
       const rightbar = page.locator('.host-rightbar')
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '项目空间' }).waitFor()
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge.is-ok', { hasText: '空间管理员' }).waitFor()
+      const dirSharersBtn = rightbar.getByRole('button', { name: '配置分享人（已指定 2 人）: 国标' })
+      await dirSharersBtn.waitFor()
+      await dirSharersBtn.click()
+      const sharersModal = page.getByRole('dialog', { name: '配置文件夹分享人' })
+      await sharersModal.waitFor()
+      assert.equal(
+        await sharersModal.evaluate(el => el.closest('.host-rightbar') === null && el.parentElement?.parentElement === document.body),
+        true,
+        'sharers modal must mount into document.body via createPortal outside rightbar stacking context',
+      )
+      await sharersModal.getByText('王五').waitFor()
+      await sharersModal.locator('.dsh_kb_badge.is-ok', { hasText: '空间管理员' }).waitFor()
+      await sharersModal.locator('.dsh_kb_badge', { hasText: '整空间维护' }).waitFor()
+      assert.equal(
+        await sharersModal.locator('.dsh_kb_footerSummary').textContent(),
+        '已选 0 项',
+        'stale/removed and promoted space-maintainer IDs must be filtered out from selectedIds',
+      )
+      // First save fails -> error renders visibly inside modal alert without closing dialog
+      const memberCb = sharersModal.locator('label.dsh_kb_memberRow', { hasText: '张三' }).locator('input[type="checkbox"]')
+      await memberCb.check()
+      await sharersModal.getByRole('button', { name: '保存' }).click()
+      await sharersModal.getByRole('alert').filter({ hasText: '目录分享人保存冲突' }).waitFor()
+      assert.equal(await sharersModal.isVisible(), true, 'sharers modal stays open when save fails')
+      // Retry save succeeds -> payload only contains active read-only member u-mem
+      await sharersModal.getByRole('button', { name: '保存' }).click()
+      await sharersModal.waitFor({ state: 'hidden' })
+      await rightbar.locator('[data-kb-panel-node="dir:sp-1:国标"] .dsh_kb_sharerCount', { hasText: '1' }).waitFor()
+      assert.equal(await page.evaluate(() => window.__kbRpcCounts.setFolderSharers), 2, 'KnowledgePanel sharers modal retries setFolderSharers')
+      assert.deepEqual(
+        await page.evaluate(() => window.__kbLastSharersPayload),
+        { spaceId: 'sp-1', pathPrefix: '国标', userIds: ['u-mem'] },
+        'setFolderSharers must submit target spaceId and filtered selectable userIds only',
+      )
+
       await rightbar.locator('[data-kb-panel-node="dir:sp-1:国标"]').getByRole('button', { name: '国标', exact: true }).click()
       const folderUploadBtn = rightbar.getByRole('button', { name: '上传到此目录: 国标' })
       await folderUploadBtn.waitFor()
@@ -1368,9 +1439,12 @@ app.whenReady().then(() => {
       await rightbar.getByRole('button', { name: '清空搜索' }).click()
       await searchToggleBtn.click()
 
-      // Verify maintainPrefixes-only read space (sp-2) still exposes toolbar upload button and multiple file selection
+      // Verify maintainPrefixes-only read space (sp-2) shows department + read badges, exposes toolbar upload button, and hides folder sharers
       await rightbar.getByRole('tab', { name: '研发规范' }).click()
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '部门空间' }).waitFor()
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '只读' }).waitFor()
       await rightbar.getByRole('button', { name: '上传文档' }).waitFor()
+      assert.equal(await rightbar.getByRole('button', { name: /配置分享人/ }).count(), 0, 'non-manager space must not render folder sharers button')
       const fileInputMultiple = await rightbar.locator('input[type="file"]').getAttribute('multiple')
       assert.notEqual(fileInputMultiple, null, 'knowledge panel file input must allow multiple files')
 

@@ -108,39 +108,43 @@ export function assertDistributionContract() {
   const read = relative => readFileSync(join(APP_DIR, relative), 'utf8')
   const has = (text, needle) => text.toLowerCase().includes(needle.toLowerCase())
 
-  const banned = [
-    ['README.md', ['商业授权', '企业专属功能']],
-    ['README_EN.md', ['commercial licensing', 'custom enterprise features']],
-    ['docs/enterprise.zh.md', ['商业授权', '企业专属功能']],
-    ['docs/enterprise.md', ['commercial licensing', 'custom enterprise features']],
-  ]
-  for (const [relative, needles] of banned) {
-    let text
-    try { text = read(relative) } catch (error) {
-      failures.push(relative + ' is unreadable: ' + (error instanceof Error ? error.message : String(error)))
-      continue
+  try {
+    const licenseEn = read('LICENSE')
+    const licenseZh = read('LICENSE.zh.md')
+    if (!licenseEn.includes('DSMatrix Open Source License') || !licenseEn.includes('Apache License')) {
+      failures.push('LICENSE must contain DSMatrix Open Source License and Apache License text')
     }
-    for (const needle of needles) {
-      if (has(text, needle)) failures.push(relative + ' still offers ' + needle)
+    if (!licenseZh.includes('DSMatrix 开源许可证')) {
+      failures.push('LICENSE.zh.md must contain DSMatrix 开源许可证')
     }
+  } catch (error) {
+    failures.push('LICENSE files are unreadable: ' + (error instanceof Error ? error.message : String(error)))
   }
 
   try {
     const zh = read('README.md')
     const en = read('README_EN.md')
-    if (!zh.includes('付费支持')) failures.push('README.md FAQ must describe 付费支持')
-    if (!has(en, 'paid support')) failures.push('README_EN.md FAQ must describe paid support')
+    if (!zh.includes('商业授权') || !zh.includes('付费支持')) {
+      failures.push('README.md FAQ must describe 商业授权 and 付费支持')
+    }
+    if (!has(en, 'commercial licensing') || !has(en, 'paid support')) {
+      failures.push('README_EN.md FAQ must describe commercial licensing and paid support')
+    }
   } catch (error) {
     failures.push('README is unreadable: ' + (error instanceof Error ? error.message : String(error)))
   }
 
   try {
     const docker = read('apps/server/Dockerfile')
-    if (!/COPY\s+LICENSE\s+NOTICE\b/.test(docker)) {
-      failures.push('apps/server/Dockerfile must COPY LICENSE NOTICE into the image')
+    if (!/COPY\s+LICENSE\s+NOTICE\s+LICENSE\.zh\.md\b/.test(docker)) {
+      failures.push('apps/server/Dockerfile must COPY LICENSE NOTICE LICENSE.zh.md into the image')
+    }
+    const dockerignore = read('.dockerignore')
+    if (!/^!LICENSE\.zh\.md$/m.test(dockerignore)) {
+      failures.push('.dockerignore must whitelist !LICENSE.zh.md for apps/server/Dockerfile')
     }
   } catch (error) {
-    failures.push('apps/server/Dockerfile is unreadable: ' + (error instanceof Error ? error.message : String(error)))
+    failures.push('apps/server/Dockerfile or .dockerignore is unreadable: ' + (error instanceof Error ? error.message : String(error)))
   }
 
   try {
@@ -150,7 +154,7 @@ export function assertDistributionContract() {
       failures.push('apps/console/package.json name: ' + String(consolePkg.name))
     }
     if (consolePkg.private !== true) failures.push('apps/console/package.json must be private')
-    if (consolePkg.license !== 'Apache-2.0') {
+    if (consolePkg.license !== 'SEE LICENSE IN LICENSE') {
       failures.push('apps/console/package.json license: ' + String(consolePkg.license))
     }
     if (consolePkg.type !== 'module') {

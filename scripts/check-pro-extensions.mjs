@@ -1828,7 +1828,7 @@ try {
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(runtimeDshDir, { recursive: true })
   const runtimeAnchor = join(runtimeDshDir, 'package.json')
-  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.4' }), 'utf8')
+  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.5' }), 'utf8')
 
   const pluginFixtureDir = join(scratch, 'dsh-market-pro-src')
   mkdirSync(pluginFixtureDir, { recursive: true })
@@ -1980,7 +1980,7 @@ try {
     join(pmSeatSrc, 'package.json'),
     JSON.stringify({
       name: 'dsh-market-pro',
-      version: '1.29.1',
+      version: '1.31.0',
       description: 'Market Pro',
       dsh: { bundle: { patch: './cordis.patch.yml' } },
       peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' },
@@ -2002,7 +2002,7 @@ try {
   writeFileSync(join(pmProfileDir, 'pnpm-workspace.yaml'), 'packages: [.]\nnodeLinker: hoisted\nautoInstallPeers: false\n')
   const pmMarket = join(pmProfileDir, 'node_modules', 'dsh-market-pro')
   cpSync(pmSeatSrc, pmMarket, { recursive: true })
-  writeFileSync(join(pmMarket, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.29.1' }))
+  writeFileSync(join(pmMarket, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.31.0' }))
   const pmSeatOutcome = marketMod.seatBundledMarketForDesktop({
     dshHome: pmHome,
     profileName: 'desktop',
@@ -2064,7 +2064,7 @@ try {
       assert.equal(market.installed, true)
       assert.equal(market.enabled, true)
       assert.equal(market.error, undefined)
-      assert.equal(market.version, '1.29.1')
+      assert.equal(market.version, '1.31.0')
       assert.equal(appBootMod.resolveBundleDir('dsh', market.name, pmInstallAnchor, pmProfileDir), pmMarket)
     }
 
@@ -2079,7 +2079,7 @@ try {
       join(pmSeatSrc, 'package.json'),
       JSON.stringify({
         name: 'dsh-market-pro',
-        version: '1.28.4',
+        version: '1.31.1',
         description: 'Market Pro',
         dsh: { bundle: { patch: './cordis.patch.yml' } },
         peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' },
@@ -2093,11 +2093,11 @@ try {
       runtimeAnchor,
     })
     assert.equal(upgradeDisabledOutcome.seated, false)
-    assert.equal(marketMod.inspectBundledMarketInstallation({ dshHome: pmHome, profileName: 'desktop' }).version, '1.28.4')
+    assert.equal(marketMod.inspectBundledMarketInstallation({ dshHome: pmHome, profileName: 'desktop' }).version, '1.31.1')
 
-    const inspectDisabledRes = await pmInstance.inspect('dsh-market-pro@1.29.1')
+    const inspectDisabledRes = await pmInstance.inspect('dsh-market-pro@1.31.0')
     assert.deepEqual(inspectDisabledRes, { status: 'refused', problem: 'already-installed', reason: 'dsh-market-pro is already installed' })
-    const installDisabledRes = await pmInstance.installBundle('dsh-market-pro@1.29.1')
+    const installDisabledRes = await pmInstance.installBundle('dsh-market-pro@1.31.0')
     assert.equal(installDisabledRes.error?.code, 'already-installed')
 
     const listedDisabled = await pmInstance.listBundles({ names: ['dsh-market-pro'] })
@@ -2372,7 +2372,7 @@ try {
     secrets: () => Promise.reject(new kcCombined.MacKeychainAccessError('keychain denied', { restartRequired: true })),
     openBrowser: async () => undefined,
     runPluginCommand: async () => ({ ok: true, output: '' }),
-    dshVersion: () => '0.3.0-rc.4',
+    dshVersion: () => '0.3.0-rc.5',
     log: () => undefined,
   })
   assert.equal(kcController.needsStartupSecrets(), false, 'needsStartupSecrets is false without session.json')
@@ -2413,7 +2413,7 @@ try {
       secrets: () => Promise.reject(new kcCombined.CredentialEncryptionError('dpapi unavailable')),
       openBrowser: async () => undefined,
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.3.0-rc.4',
+      dshVersion: () => '0.3.0-rc.5',
       log: () => undefined,
     })
     const genericReadiness = await genericController.prepare(false)

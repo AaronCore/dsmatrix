@@ -1051,8 +1051,8 @@ export function createProExtension(): ProExtensionHooks {
     const productName = resolveBrandName()
     const zh = isChineseLocale()
     const copyright = zh
-      ? '基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台（Apache-2.0）。'
-      : 'Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (dsh) (Apache-2.0).'
+      ? '基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台（DSMatrix 开源许可证，修改版 Apache-2.0）。'
+      : 'Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (dsh) (DSMatrix Open Source License, modified Apache-2.0).'
     const versionLine = zh
       ? `版本 v${desktopVersion}（内置 DeepSeek Harness v${activeBundledDshVersion}）`
       : `Version v${desktopVersion} (Bundled DeepSeek Harness v${activeBundledDshVersion})`

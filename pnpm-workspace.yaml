@@ -7,7 +7,7 @@ injectWorkspacePackages: true
 
 minimumReleaseAgeExclude:
   - '@deepseek-ai/*'
-  - dsh-market-pro@1.29.1
+  - dsh-market-pro@1.31.0
 
 overrides:
   "@electron/get": 3.1.0

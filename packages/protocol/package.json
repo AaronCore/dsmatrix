@@ -4,7 +4,7 @@
   "description": "Desired-state, enrollment and signing contract shared by DSMatrix and its management server",
   "private": true,
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "exports": {
     ".": "./src/index.ts",
     "./skill-package": "./src/skill-package.ts"

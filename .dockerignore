@@ -5,6 +5,7 @@
 !pnpm-workspace.yaml
 !LICENSE
 !NOTICE
+!LICENSE.zh.md
 !patches
 !dsh-runtime/package.json
 !packages/protocol

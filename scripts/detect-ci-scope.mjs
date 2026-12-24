@@ -13,6 +13,7 @@ const DOCS_FILES = new Set([
   'apps/console/CHANGELOG.md',
   'CONTRIBUTING.md',
   'LICENSE',
+  'LICENSE.zh.md',
   '.gitattributes',
 ])
 

@@ -327,3 +327,25 @@ export function EyeIcon({ size = 14, className }: IconProps) {
     </svg>
   )
 }
+
+export function UsersIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.35}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle vectorEffect="non-scaling-stroke" cx="6" cy="5.25" r="2.25" />
+      <path vectorEffect="non-scaling-stroke" d="M1.75 13c.45-2.1 2.05-3.25 4.25-3.25S9.8 10.9 10.25 13" />
+      <circle vectorEffect="non-scaling-stroke" cx="11.25" cy="6" r="1.65" />
+      <path vectorEffect="non-scaling-stroke" d="M11.25 9.75c1.55.15 2.65 1.15 3 2.75" />
+    </svg>
+  )
+}

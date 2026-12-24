@@ -778,16 +778,39 @@ export async function renderList(ctx) {
   let mainPanel
   if (view === 'spaces') {
     let spaceSearch = ''
+    let spaceTypeFilter = 'all'
     const tableHost = h('div')
     const countLabel = h('span', { class: 'result' })
+    const typeFilterBtns = [
+      ['all', t('全部')],
+      ['department', t('部门空间')],
+      ['project', t('项目空间')],
+    ].map(([value, label]) => h('button', {
+      type: 'button',
+      class: value === 'all' ? 'active' : null,
+      'aria-pressed': value === 'all' ? 'true' : 'false',
+      'data-space-type-filter': value,
+      onclick: () => {
+        if (spaceTypeFilter === value) return
+        spaceTypeFilter = value
+        for (const btn of typeFilterBtns) {
+          const active = btn.getAttribute('data-space-type-filter') === spaceTypeFilter
+          btn.classList.toggle('active', active)
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false')
+        }
+        renderSpaces()
+      },
+    }, label))
     const renderSpaces = () => {
       const q = spaceSearch.trim().toLowerCase()
-      const filtered = q === ''
-        ? spaces
-        : spaces.filter(s =>
-          s.name.toLowerCase().includes(q)
+      const filtered = spaces.filter((s) => {
+        const type = s.spaceType === 'project' ? 'project' : 'department'
+        if (spaceTypeFilter !== 'all' && type !== spaceTypeFilter) return false
+        if (q === '') return true
+        return s.name.toLowerCase().includes(q)
           || s.slug.toLowerCase().includes(q)
-          || (s.description ?? '').toLowerCase().includes(q))
+          || (s.description ?? '').toLowerCase().includes(q)
+      })
       countLabel.textContent = tf('{n} 个空间', { n: filtered.length })
       tableHost.replaceChildren(table([
         { label: t('空间名称'), cell: (space) => h('div', { class: 'kb-space-cell' },
@@ -819,7 +842,7 @@ export async function renderList(ctx) {
           : empty({
             iconName: 'search',
             title: t('没有匹配的知识空间'),
-            text: t('调整搜索关键词后再试'),
+            text: t('调整筛选条件或搜索关键词后再试'),
           }),
       }))
     }
@@ -828,8 +851,9 @@ export async function renderList(ctx) {
       title: t('知识空间'),
       flush: true,
       body: [
-        spaces.length > 3 && h('div', { class: 'toolbar' },
-          searchBox(t('搜索知识空间（名称、标识、简介）'), (val) => { spaceSearch = val; renderSpaces() }),
+        spaces.length > 0 && h('div', { class: 'toolbar' },
+          h('div', { class: 'segmented small', role: 'group', 'aria-label': t('空间类型筛选') }, ...typeFilterBtns),
+          spaces.length > 3 && searchBox(t('搜索知识空间（名称、标识、简介）'), (val) => { spaceSearch = val; renderSpaces() }),
           h('span', { class: 'spacer' }),
           countLabel),
         tableHost,
@@ -2029,6 +2053,15 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           ctx.refresh()
         }) })] : [],
         body: [
+          field(
+            t('空间类型'),
+            h('div', { class: 'title-line' },
+              badge(space.spaceType === 'project' ? t('项目空间') : t('部门空间'), space.spaceType === 'project' ? 'accent plain' : 'plain'),
+              h('span', { class: 'muted' }, space.spaceType === 'project'
+                ? t('按显式项目成员池授权，不随部门组织变更扩张，不参与场景包关联')
+                : t('按部门/成员/全员只读授权，支持通过场景包按岗位自动分发'))),
+            t('创建后不可更改空间类型'),
+          ),
           field(t('空间名称'), nameInput),
           field(t('空间标识（slug）'), h('div', { class: 'mono muted' }, space.slug)),
           field(t('简介'), descInput),

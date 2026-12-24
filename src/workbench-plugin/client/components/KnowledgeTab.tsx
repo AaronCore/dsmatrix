@@ -11,6 +11,7 @@ import type {
   WorkbenchKnowledgeSubmission,
 } from '../types.ts'
 import { filterTabbableElements } from './ConfirmModal.tsx'
+import { Tooltip } from './Tooltip.tsx'
 
 export interface WorkbenchKbTreeNode {
   path: string
@@ -373,6 +374,17 @@ function CloseGlyph() {
     <svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M18 6 6 18" />
       <path d="m6 6 12 12" />
+    </svg>
+  )
+}
+
+function UsersGlyph() {
+  return (
+    <svg width={13} height={13} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.35} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="6" cy="5.25" r="2.25" />
+      <path d="M1.75 13c.45-2.1 2.05-3.25 4.25-3.25S9.8 10.9 10.25 13" />
+      <circle cx="11.25" cy="6" r="1.65" />
+      <path d="M11.25 9.75c1.55.15 2.65 1.15 3 2.75" />
     </svg>
   )
 }
@@ -1258,6 +1270,27 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
         ) : <span className="dsh_wb_kb_toggleGap" />}
         <FolderGlyph open={hasChildren && isExpanded} />
         <span className="dsh_wb_kb_treeLabel" title={node.path || label}>{label}</span>
+        {node.path !== '' && activeIsManager && actions?.setFolderSharers !== undefined && (() => {
+          const count = sharersCountByFolder.get(normalizeKbPrefix(node.path)) ?? 0
+          const tooltipLabel = count > 0 ? t('wb.kb.sharersCount', { n: count }) : t('wb.kb.sharers')
+          const ariaLabel = `${tooltipLabel}: ${node.path}`
+          return (
+            <Tooltip label={tooltipLabel} side="top">
+              <button
+                type="button"
+                className={`dsh_wb_kb_treeAction ${count > 0 ? 'has-count' : ''}`}
+                aria-label={ariaLabel}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void openSharersDialog(node.path)
+                }}
+              >
+                <UsersGlyph />
+                {count > 0 && <span>{count}</span>}
+              </button>
+            </Tooltip>
+          )
+        })()}
         <span className="dsh_wb_kb_treeCount">{node.totalDocCount}</span>
       </div>,
     ]
@@ -1439,6 +1472,18 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
             </div>
             {viewMode === 'files' && (
               <div className="dsh_wb_kb_toolbarBtns">
+                {selectedFolder !== '' && activeIsManager && actions?.setFolderSharers !== undefined && (() => {
+                  const currentSharerCount = sharersCountByFolder.get(normalizeKbPrefix(selectedFolder)) ?? 0
+                  return (
+                    <button
+                      type="button"
+                      className="dsh_wb_btn"
+                      onClick={() => { void openSharersDialog(selectedFolder) }}
+                    >
+                      {currentSharerCount > 0 ? t('wb.kb.sharersCount', { n: currentSharerCount }) : t('wb.kb.sharers')}
+                    </button>
+                  )
+                })()}
                 {canCreateInCurrentFolder && (
                   <button
                     type="button"
@@ -2027,7 +2072,11 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
                             </span>
                           </div>
                           {isSpaceMaintainer && (
-                            <span className="dsh_wb_badge is-ok">{t('wb.kb.sharersManagerHint')}</span>
+                            <span className={`dsh_wb_badge ${member.spacePermission === 'manage' ? 'is-ok' : ''}`}>
+                              {member.spacePermission === 'manage'
+                                ? t('wb.kb.sharersManagerHint')
+                                : t('wb.kb.sharersMaintainerHint')}
+                            </span>
                           )}
                         </label>
                       )

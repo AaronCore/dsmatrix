@@ -1754,6 +1754,53 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-tertiary);
 }
+.dsh_wb_kb_treeAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.dsh_wb_kb_treeAction.has-count {
+  color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
+}
+@media (hover: hover) {
+  .dsh_wb_kb_treeRow .dsh_wb_kb_treeAction:not(.has-count) {
+    opacity: 0;
+  }
+  .dsh_wb_kb_treeRow:hover .dsh_wb_kb_treeAction,
+  .dsh_wb_kb_treeRow:focus-within .dsh_wb_kb_treeAction,
+  .dsh_wb_kb_treeRow.is-active .dsh_wb_kb_treeAction {
+    opacity: 1;
+  }
+  .dsh_wb_kb_treeAction:hover {
+    background: var(--dsw-alias-interactive-bg-active);
+    color: var(--dsw-alias-label-primary);
+  }
+  .dsh_wb_kb_treeAction.has-count:hover {
+    background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
+    color: var(--dsw-alias-state-business-primary);
+  }
+}
+.dsh_wb_kb_treeAction:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+  opacity: 1;
+}
 .dsh_wb_kb_main {
   display: flex;
   flex-direction: column;
@@ -2289,6 +2336,30 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   font-family: var(--ds-font-family-code, ui-monospace, monospace);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.dsh_wb_tooltipAnchor {
+  display: inline-flex;
+  align-items: center;
+}
+.dsh_wb_tooltip {
+  position: fixed;
+  z-index: 1100;
+  top: var(--wb-tip-top, 0px);
+  left: var(--wb-tip-left, 0px);
+  padding: 3px 7px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-tooltip-bg);
+  color: var(--dsw-alias-tooltip-label);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--dsw-elevation-prominent);
+}
+.dsh_wb_tooltip.is-measuring {
+  visibility: hidden;
 }
 @media (max-width: 720px) {
   .dsh_wb_skillFileSplit {

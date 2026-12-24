@@ -1,3 +1,49 @@
+# DSMatrix Open Source License
+
+Copyright (c) 2026 bruc3van. All rights reserved.
+
+DSMatrix is licensed under a modified version of the Apache License, Version 2.0
+("Apache-2.0"), subject to the additional conditions below. In case of any
+conflict, these additional conditions prevail. This License applies only to code
+and assets maintained by DSMatrix; upstream `deepseek-harness` (MIT) and other
+third-party components listed in `NOTICE` remain governed by their own licenses.
+
+1. Commercial Use and Conditions Requiring a Commercial License
+
+   DSMatrix may be used commercially free of charge for Personal Mode and for
+   internal single-organization deployment. A commercial license from the
+   producer is required before any of the following:
+
+   a. Brand, LOGO, and Emblem Replacement: Removing, hiding, or replacing the
+      DSMatrix product name, LOGO, icon, or copyright attribution in any
+      console, portal, or client interface, or uploading or enabling any custom
+      LOGO, emblem, or white-label branding. Only entering your organization's
+      name in the designated organization-name field is permitted without a
+      commercial license.
+
+   b. Multi-Tenant Service or OEM Resale: Operating a multi-tenant / hosted
+      service for external organizations, or rebranding, bundling, or reselling
+      DSMatrix as an OEM or third-party commercial product.
+
+   c. Commercial Modules: Using separately distributed commercial modules or
+      officially signed commercial editions, which are governed by their own
+      commercial license agreements.
+
+   For Brand/White-Label Licenses, Commercial Modules, or OEM inquiries,
+   contact: brucevan@foxmail.com | https://dsmatrix.app
+
+2. Stability and Contributions
+
+   a. Any future license adjustment applies only to newly released versions and
+      does not revoke rights granted for previously released versions.
+   b. Contributors agree that submitted contributions may be used by the
+      producer under this License and in commercial editions or services.
+
+Apart from the conditions above, all other rights and restrictions follow the
+Apache License, Version 2.0 (attached below and available at
+http://www.apache.org/licenses/LICENSE-2.0).
+
+---
 
                                  Apache License
                            Version 2.0, January 2004

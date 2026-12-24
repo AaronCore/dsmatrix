@@ -37,6 +37,14 @@ declare namespace React {
     preventDefault(): void
     stopPropagation(): void
   }
+  interface FocusEvent<T = Element> {
+    target: EventTarget | null
+    currentTarget: T
+  }
+  interface PointerEvent<T = Element> {
+    target: EventTarget | null
+    currentTarget: T
+  }
   interface HTMLAttributes<T> {
     key?: React.Key
     ref?: RefObject<T | null>
@@ -53,6 +61,12 @@ declare namespace React {
     onClick?: (event: MouseEvent<T>) => void
     onContextMenu?: (event: MouseEvent<T>) => void
     onKeyDown?: (event: KeyboardEvent<T>) => void
+    onMouseEnter?: (event: MouseEvent<T>) => void
+    onMouseLeave?: (event: MouseEvent<T>) => void
+    onFocus?: (event: FocusEvent<T>) => void
+    onBlur?: (event: FocusEvent<T>) => void
+    onPointerDown?: (event: PointerEvent<T>) => void
+    'data-side'?: 'top' | 'bottom'
     'aria-label'?: string
     'aria-hidden'?: boolean | 'true' | 'false'
     'aria-selected'?: boolean | 'true' | 'false'
@@ -176,6 +190,10 @@ declare module 'react' {
     subscribe: (onStoreChange: () => void) => () => void,
     getSnapshot: () => T,
   ): T
+}
+
+declare module 'react-dom' {
+  export function createPortal(children: React.ReactNode, container: Element, key?: string | null): React.ReactNode
 }
 
 declare module 'react/jsx-runtime' {

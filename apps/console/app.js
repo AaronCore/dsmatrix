@@ -259,7 +259,7 @@ function aboutDialog() {
       body: [
         me?.serverVersion && h('p', { class: 'help mono' }, 'DSMatrix Console & Server v' + me.serverVersion),
         h('p', {}, t('基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台。支持飞书/钉钉/企微/OIDC 接入、模型与 MCP 服务端代理、统一额度、场景包分发（插件/Skill/工具权限）、离线 Python、内网更新托管与防篡改审计；无企业配置时同一安装包可直接作为个人桌面端使用。')),
-        h('p', { class: 'help' }, t('基于 Apache-2.0 协议开源。')),
+        h('p', { class: 'help' }, t('基于 DSMatrix 开源许可证（修改版 Apache-2.0）开源。')),
       ],
       actions: [
         h('a', { class: 'btn', href: REPO_URL, target: '_blank', rel: 'noreferrer' }, t('查看 GitHub 仓库')),
@@ -902,7 +902,7 @@ async function login(prefetchedInfo) {
             h('div', { class: 'login-pillar-title' }, title),
             h('div', { class: 'login-pillar-desc' }, desc)))))),
     h('div', { class: 'login-stage-foot' },
-      h('span', {}, 'Apache-2.0'),
+      h('span', {}, 'DSMatrix License'),
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer' }, t('部署指南'))))
 
   const mainPane = h('section', { class: 'login-main' },

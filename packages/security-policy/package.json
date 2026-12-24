@@ -4,7 +4,7 @@
   "description": "Shared security guardrails, capability catalog, DLP, file, command, and network policy engine for DSMatrix",
   "private": true,
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "exports": {
     ".": "./src/index.ts",
     "./catalog": "./src/catalog.ts"

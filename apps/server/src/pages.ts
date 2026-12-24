@@ -521,7 +521,7 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
     + '</div>'
     + '<div class="login-stage-foot">'
     + '<span class="login-stage-foot-host">' + LOCK + '<span>' + escapeHtml(hostLabel) + '</span></span>'
-    + '<span>Apache-2.0</span>'
+    + '<span>DSMatrix License</span>'
     + '</div>'
     + '</aside>'
 

@@ -1052,19 +1052,24 @@ const CSS = `
   flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 6px 12px 6px 14px;
   border-bottom: 0.5px solid var(--dsw-alias-border-l2);
 }
-.dsh_kb_spaceMetaText {
+.dsh_kb_spaceMetaBadges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+.dsh_kb_spaceMetaCount {
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .dsh_kb_spaceMetaActions {
   display: inline-flex;
@@ -1512,6 +1517,80 @@ const CSS = `
   width: 100%;
   height: 220px;
   border: 0;
+}
+.dsh_kb_sharerCount {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.dsh_kb_memberList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dsh_kb_memberRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+.dsh_kb_memberRow.is-disabled {
+  cursor: default;
+}
+.dsh_kb_memberRow.is-disabled .dsh_kb_checkboxWrap {
+  cursor: not-allowed;
+}
+@media (hover: hover) {
+  .dsh_kb_memberRow:not(.is-disabled):hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+.dsh_kb_memberInfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.dsh_kb_memberName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh_kb_memberSub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh_kb_checkboxInput:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.dsh_kb_checkboxInput:disabled + .dsh_kb_checkboxMark {
+  opacity: 0.4;
 }
 `
 

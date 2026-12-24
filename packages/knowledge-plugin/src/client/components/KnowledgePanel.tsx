@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import {
   canMaintainKnowledgePath,
   canUploadToKnowledgePrefix,
@@ -9,12 +10,15 @@ import {
   type KnowledgeAttachmentRef,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
+  type KnowledgeFolderPermissionItem,
+  type KnowledgeSpaceMemberItem,
   type KnowledgeSpaceState,
   type KnowledgeSubmissionView,
 } from '../../shared/types.ts'
 import { depthStyle, formatRemoteError, formatSize, formatText, parentDirOf } from '../format.ts'
 import {
   BookIcon,
+  CheckIcon,
   ChevronRightIcon,
   CloseIcon,
   EyeIcon,
@@ -28,6 +32,7 @@ import {
   SlidersIcon,
   TrashIcon,
   UploadIcon,
+  UsersIcon,
 } from '../icons.tsx'
 import {
   getNodeCheckState,
@@ -65,6 +70,7 @@ const CHUNK_BYTES = 256 * 1024
 const BASE64_SLICE = 8192
 const SEARCH_DEBOUNCE_MS = 150
 const NOOP_UNSUB = () => {}
+const MODAL_FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 function remoteErrorMessage(error: { code?: string; message?: string }, fallback: string, t: TranslateFn): string {
   return formatRemoteError(error, fallback, t)
@@ -115,15 +121,31 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const [dropTargetPrefix, setDropTargetPrefix] = useState<string | null>(null)
   const [panelDragActive, setPanelDragActive] = useState(false)
   const [knownFilePathsBySpace, setKnownFilePathsBySpace] = useState<Record<string, ReadonlySet<string>>>({})
+  const [folderPerms, setFolderPerms] = useState<KnowledgeFolderPermissionItem[]>([])
+  const [sharersDialog, setSharersDialog] = useState<{
+    spaceId: string
+    pathPrefix: string
+    members: KnowledgeSpaceMemberItem[]
+    selectedIds: Set<string>
+    query: string
+    loading: boolean
+    error: string | null
+  } | null>(null)
+  const [sharersSaving, setSharersSaving] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const sharerModalRef = useRef<HTMLDivElement | null>(null)
+  const sharerBackdropPointerDownRef = useRef(false)
   const activeUploadIdRef = useRef<string | null>(null)
   const uploadTargetPrefixRef = useRef<string>('')
   const searchSeqRef = useRef(0)
   const panelDragDepthRef = useRef(0)
   const reviewsSeqRef = useRef(0)
   const previewSubSeqRef = useRef(0)
+  const sharersSeqRef = useRef(0)
+  const sharersSavingRef = useRef(false)
+  sharersSavingRef.current = sharersSaving
   const mountedRef = useRef(true)
 
   const subscribeMounted = useCallback((listener: () => void) => {
@@ -140,6 +162,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
 
   const activeSpace: KnowledgeSpaceState | undefined = snap.spaces.find(s => s.id === selectedSpaceId) ?? snap.spaces[0]
   const activeSpaceSynced = activeSpace !== undefined && (activeSpace.syncPolicy === 'auto' || activeSpace.subscribed)
+  const activeIsManager = activeSpace?.isManager === true
   const syncedSpacesKey = useMemo(
     () => snap.spaces.filter(s => s.syncPolicy === 'auto' || s.subscribed).map(s => s.id).sort().join('\0'),
     [snap.spaces],
@@ -187,6 +210,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   }, [ctx, t])
 
   const activeSpaceId = activeSpace?.id
+  const activeSpaceIdRef = useRef<string | undefined>(activeSpaceId)
+  activeSpaceIdRef.current = activeSpaceId
   const activeSpaceHasScopedMaintain = activeSpace !== undefined
     && (activeSpace.maintainPrefixes ?? []).some(p => normalizePrefixKey(p) !== '')
   const activeSpaceContentKey = activeSpace === undefined
@@ -216,6 +241,107 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     })
     return () => { alive = false }
   }, [activeSpaceContentKey, activeSpaceHasScopedMaintain, activeSpaceId, activeSpaceSynced, ctx])
+
+  useEffect(() => {
+    const remote = ctx.remote.knowledge
+    if (
+      activeSpaceId === undefined
+      || !activeIsManager
+      || typeof remote?.listFolderPermissions !== 'function'
+      || (typeof snap.authError === 'string' && snap.authError !== '')
+    ) {
+      setFolderPerms([])
+      return
+    }
+    let alive = true
+    void remote.listFolderPermissions(activeSpaceId).then((res) => {
+      if (!alive) return
+      if (res.ok) setFolderPerms(res.value)
+    }).catch((_err: unknown) => {
+      // Folder sharer badge counts are best-effort; opening the modal reloads and surfaces errors explicitly.
+    })
+    return () => { alive = false }
+  }, [activeIsManager, activeSpaceContentKey, activeSpaceId, ctx, snap.authError])
+
+  const closeSharersDialog = useCallback(() => {
+    if (sharersSavingRef.current) return
+    sharersSeqRef.current += 1
+    sharerBackdropPointerDownRef.current = false
+    setSharersDialog(null)
+  }, [])
+
+  const sharersDialogKey = sharersDialog === null ? null : `${sharersDialog.spaceId}\0${sharersDialog.pathPrefix}`
+  useEffect(() => {
+    if (sharersDialogKey === null) return undefined
+    const previousFocus = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+    const container = sharerModalRef.current
+    if (container !== null) {
+      const target = container.querySelector('[data-modal-autofocus]')
+        ?? container.querySelector(MODAL_FOCUSABLE_SELECTOR)
+      if (target instanceof HTMLElement) {
+        target.focus()
+      } else {
+        container.focus()
+      }
+    }
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (sharersSavingRef.current) return
+        event.preventDefault()
+        closeSharersDialog()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const card = sharerModalRef.current
+      if (card === null) return
+      const focusables = Array.from(card.querySelectorAll(MODAL_FOCUSABLE_SELECTOR))
+        .filter((el): el is HTMLElement => el instanceof HTMLElement)
+      if (focusables.length === 0) {
+        event.preventDefault()
+        card.focus()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
+      if (event.shiftKey) {
+        if (active === first || active === null || !focusables.includes(active)) {
+          event.preventDefault()
+          last?.focus()
+        }
+        return
+      }
+      if (active === last || active === null || !focusables.includes(active)) {
+        event.preventDefault()
+        first?.focus()
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onKeyDown)
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onKeyDown)
+      }
+      if (previousFocus !== null && previousFocus.isConnected) {
+        previousFocus.focus()
+      }
+    }
+  }, [closeSharersDialog, sharersDialogKey])
+
+  const sharersCountByFolder = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const perm of folderPerms) {
+      if (perm.targetType !== 'user' || perm.permission !== 'maintain') continue
+      const key = normalizePrefixKey(perm.pathPrefix)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return counts
+  }, [folderPerms])
 
   const activeKnownFilePaths = useMemo(() => {
     if (activeSpaceId === undefined) return undefined
@@ -302,6 +428,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       mountedRef.current = false
       reviewsSeqRef.current += 1
       previewSubSeqRef.current += 1
+      sharersSeqRef.current += 1
       const uploadId = activeUploadIdRef.current
       if (uploadId !== null) {
         activeUploadIdRef.current = null
@@ -709,6 +836,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const selectSpace = (spaceId: string) => {
     reviewsSeqRef.current += 1
     previewSubSeqRef.current += 1
+    sharersSeqRef.current += 1
+    sharerBackdropPointerDownRef.current = false
     if (spaceId !== selectedSpaceId) {
       setExpandedDirs(new Set())
       setEntriesByNode({})
@@ -723,6 +852,118 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     setPreviewingSubId(null)
     setSubPreview(null)
     setSubPreviewLoading(false)
+    setFolderPerms([])
+    setSharersDialog(null)
+    setSharersSaving(false)
+  }
+
+  const openSharersDialog = async (pathPrefix: string) => {
+    const remote = ctx.remote.knowledge
+    if (
+      activeSpace === undefined
+      || typeof remote?.listSpaceMembers !== 'function'
+      || typeof remote?.listFolderPermissions !== 'function'
+    ) {
+      return
+    }
+    const spaceId = activeSpace.id
+    const seq = ++sharersSeqRef.current
+    sharerBackdropPointerDownRef.current = false
+    setErrorMsg(null)
+    setSharersDialog({
+      spaceId,
+      pathPrefix,
+      members: [],
+      selectedIds: new Set<string>(),
+      query: '',
+      loading: true,
+      error: null,
+    })
+    try {
+      const [membersRes, permsRes] = await Promise.all([
+        remote.listSpaceMembers(spaceId),
+        remote.listFolderPermissions(spaceId),
+      ])
+      if (!mountedRef.current || seq !== sharersSeqRef.current || activeSpaceIdRef.current !== spaceId) return
+      if (!membersRes.ok || !permsRes.ok) {
+        setSharersDialog(null)
+        const err = !membersRes.ok ? membersRes.error : (!permsRes.ok ? permsRes.error : {})
+        setErrorMsg(remoteErrorMessage(err, t('panel.sharersLoadFail'), t))
+        return
+      }
+      setFolderPerms(permsRes.value)
+      const normPrefix = normalizePrefixKey(pathPrefix)
+      const selectableMemberIds = new Set(
+        membersRes.value
+          .filter(member => member.spacePermission === 'read')
+          .map(member => member.id),
+      )
+      const selectedIds = new Set<string>()
+      for (const perm of permsRes.value) {
+        if (
+          perm.targetType === 'user'
+          && perm.permission === 'maintain'
+          && normalizePrefixKey(perm.pathPrefix) === normPrefix
+          && selectableMemberIds.has(perm.targetId)
+        ) {
+          selectedIds.add(perm.targetId)
+        }
+      }
+      setSharersDialog({
+        spaceId,
+        pathPrefix,
+        members: membersRes.value,
+        selectedIds,
+        query: '',
+        loading: false,
+        error: null,
+      })
+    } catch (error) {
+      if (!mountedRef.current || seq !== sharersSeqRef.current || activeSpaceIdRef.current !== spaceId) return
+      setSharersDialog(null)
+      setErrorMsg(error instanceof Error ? error.message : t('panel.sharersLoadFail'))
+    }
+  }
+
+  const handleSaveSharers = async () => {
+    const remote = ctx.remote.knowledge
+    if (
+      sharersDialog === null
+      || sharersDialog.loading
+      || typeof remote?.setFolderSharers !== 'function'
+      || sharersSavingRef.current
+    ) {
+      return
+    }
+    const spaceId = sharersDialog.spaceId
+    const targetPrefix = sharersDialog.pathPrefix
+    const userIds = [...sharersDialog.selectedIds]
+    const seq = sharersSeqRef.current
+    setSharersSaving(true)
+    setSharersDialog(prev => (prev !== null ? { ...prev, error: null } : null))
+    try {
+      const res = await remote.setFolderSharers(spaceId, targetPrefix, userIds)
+      if (!mountedRef.current || seq !== sharersSeqRef.current) return
+      if (!res.ok) {
+        const msg = remoteErrorMessage(res.error, t('browse.saveFail'), t)
+        setSharersDialog(prev => (prev !== null ? { ...prev, error: msg } : null))
+        return
+      }
+      setSharersDialog(null)
+      setNotice(t('panel.sharersSaved'))
+      if (typeof remote.listFolderPermissions === 'function') {
+        const refreshed = await remote.listFolderPermissions(spaceId)
+        if (mountedRef.current && activeSpaceIdRef.current === spaceId && refreshed.ok) {
+          setFolderPerms(refreshed.value)
+        }
+      }
+    } catch (error) {
+      if (!mountedRef.current || seq !== sharersSeqRef.current) return
+      const msg = error instanceof Error ? error.message : t('browse.saveFail')
+      setSharersDialog(prev => (prev !== null ? { ...prev, error: msg } : null))
+    } finally {
+      if (mountedRef.current) setSharersSaving(false)
+    }
   }
 
   const defaultUploadPrefix = activeSpaceSynced && knownFilesReadyForUpload
@@ -795,6 +1036,11 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       const confirmingDelete = pendingDeleteKey === rowKey
 
       if (entry.kind === 'directory') {
+        const canManageSharers = space.isManager === true && typeof ctx.remote.knowledge?.setFolderSharers === 'function'
+        const sharerCount = canManageSharers ? (sharersCountByFolder.get(normalizePrefixKey(entry.relPath)) ?? 0) : 0
+        const sharerTooltip = sharerCount > 0
+          ? formatText(t, 'panel.sharersCount', { count: sharerCount })
+          : t('panel.sharers')
         return (
           <div key={rowKey}>
             <div
@@ -836,8 +1082,28 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 </span>
                 <span className="dsh_kb_treeName" title={entry.relPath}>{entry.name}</span>
               </button>
-              {(canUploadDir || activeSessionId !== undefined) && (
+              {sharerCount > 0 && (
+                <span className="dsh_kb_panelRowMeta">
+                  <span className="dsh_kb_sharerCount" aria-hidden="true">{sharerCount}</span>
+                </span>
+              )}
+              {(canManageSharers || canUploadDir || activeSessionId !== undefined) && (
                 <div className="dsh_kb_panelRowActions">
+                  {canManageSharers && (
+                    <Tooltip label={sharerTooltip} side="top">
+                      <button
+                        type="button"
+                        className={`dsh_kb_rowActBtn ${sharerCount > 0 ? 'is-active' : ''}`}
+                        aria-label={`${sharerTooltip}: ${entry.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void openSharersDialog(entry.relPath)
+                        }}
+                      >
+                        <UsersIcon size={13} />
+                      </button>
+                    </Tooltip>
+                  )}
                   {canUploadDir && (
                     <Tooltip label={t('panel.uploadToFolder')} side="top">
                       <button
@@ -1399,13 +1665,21 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
 
       {activeSpace !== undefined && (
         <div className="dsh_kb_spaceMeta">
-          <span className="dsh_kb_spaceMetaText">
-            {[
-              activeSpace.spaceType === 'project' ? t('panel.spaceTypeProject') : t('panel.spaceTypeDepartment'),
-              t(`perm.${activeSpace.permission}`),
-              formatText(t, 'attach.fileCount', { count: activeSpace.fileCount }),
-            ].join(' · ')}
-          </span>
+          <div className="dsh_kb_spaceMetaBadges">
+            <span className="dsh_kb_badge">
+              {activeSpace.spaceType === 'project' ? t('panel.spaceTypeProject') : t('panel.spaceTypeDepartment')}
+            </span>
+            <span className={`dsh_kb_badge ${activeIsManager ? 'is-ok' : ''}`}>
+              {activeIsManager
+                ? t('perm.manager')
+                : activeSpace.permission === 'maintain'
+                  ? t('perm.maintain')
+                  : t('perm.read')}
+            </span>
+            <span className="dsh_kb_spaceMetaCount">
+              {formatText(t, 'attach.fileCount', { count: activeSpace.fileCount })}
+            </span>
+          </div>
           <div className="dsh_kb_spaceMetaActions">
             {activeSpaceSynced && activeSessionId !== undefined && (
               <button
@@ -1584,6 +1858,180 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       >
         {renderContent()}
       </div>
+
+      {sharersDialog !== null && (() => {
+        const modalNode = (
+          <div
+            className="dsh_kb_modalBackdrop"
+            role="presentation"
+            onPointerDown={(e) => {
+              sharerBackdropPointerDownRef.current = e.target === e.currentTarget
+            }}
+            onClick={(e) => {
+              if (sharerBackdropPointerDownRef.current && e.target === e.currentTarget) {
+                closeSharersDialog()
+              }
+              sharerBackdropPointerDownRef.current = false
+            }}
+          >
+            <div
+              ref={sharerModalRef}
+              tabIndex={-1}
+              role="dialog"
+              aria-modal="true"
+              aria-label={t('panel.sharersModalTitle')}
+              className="dsh_kb_modalCard"
+              onClick={(e) => { e.stopPropagation() }}
+            >
+              <div className="dsh_kb_modalHeader">
+                <div className="dsh_kb_modalTitleWrap">
+                  <h3 className="dsh_kb_modalTitle">{t('panel.sharersModalTitle')}</h3>
+                  <p className="dsh_kb_modalSubtitle dsh_kb_mono">{sharersDialog.pathPrefix}</p>
+                </div>
+                <Tooltip label={t('attach.close')} side="bottom">
+                  <button
+                    type="button"
+                    className="dsh_kb_iconClose"
+                    aria-label={t('attach.close')}
+                    disabled={sharersSaving}
+                    onClick={closeSharersDialog}
+                  >
+                    <CloseIcon size={14} />
+                  </button>
+                </Tooltip>
+              </div>
+              <div className="dsh_kb_modalControls">
+                <p className="dsh_kb_modalSubtitle">{t('panel.sharersModalDesc')}</p>
+                <div className="dsh_kb_searchWrap">
+                  <span className="dsh_kb_searchIcon" aria-hidden="true">
+                    <SearchIcon size={14} />
+                  </span>
+                  <input
+                    type="text"
+                    className="dsh_kb_searchInput"
+                    value={sharersDialog.query}
+                    placeholder={t('panel.sharersSearchPlaceholder')}
+                    aria-label={t('panel.sharersSearchPlaceholder')}
+                    data-modal-autofocus="true"
+                    onChange={(e) => {
+                      const nextQuery = e.target.value
+                      setSharersDialog(prev => (prev !== null ? { ...prev, query: nextQuery } : null))
+                    }}
+                  />
+                  {sharersDialog.query !== '' && (
+                    <button
+                      type="button"
+                      className="dsh_kb_searchClear"
+                      aria-label={t('attach.clearSearch')}
+                      onClick={() => {
+                        setSharersDialog(prev => (prev !== null ? { ...prev, query: '' } : null))
+                      }}
+                    >
+                      <CloseIcon size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+              {sharersDialog.error !== null && (
+                <div className="dsh_kb_inlineError" role="alert">
+                  <span className="dsh_kb_inlineErrorText">{sharersDialog.error}</span>
+                </div>
+              )}
+              <div className="dsh_kb_treeScroll">
+                {sharersDialog.loading ? (
+                  <div className="dsh_kb_emptyState">{t('panel.sharersLoading')}</div>
+                ) : (
+                  <div className="dsh_kb_memberList">
+                    {(() => {
+                      const q = sharersDialog.query.trim().toLowerCase()
+                      const visible = sharersDialog.members.filter((member) => {
+                        if (q === '') return true
+                        const hay = `${member.name} ${member.email ?? ''} ${member.departmentName ?? ''}`.toLowerCase()
+                        return hay.includes(q)
+                      })
+                      if (visible.length === 0) {
+                        return <div className="dsh_kb_emptyState">{t('panel.sharersEmpty')}</div>
+                      }
+                      return visible.map((member) => {
+                        const isSpaceMaintainer = member.spacePermission === 'manage' || member.spacePermission === 'maintain'
+                        const checked = isSpaceMaintainer || sharersDialog.selectedIds.has(member.id)
+                        const roleHint = member.spacePermission === 'manage'
+                          ? t('panel.sharersManagerHint')
+                          : member.spacePermission === 'maintain'
+                            ? t('panel.sharersMaintainerHint')
+                            : null
+                        return (
+                          <label
+                            key={member.id}
+                            className={`dsh_kb_memberRow ${isSpaceMaintainer ? 'is-disabled' : ''}`}
+                          >
+                            <span className="dsh_kb_checkboxWrap">
+                              <input
+                                type="checkbox"
+                                className="dsh_kb_checkboxInput"
+                                checked={checked}
+                                disabled={isSpaceMaintainer || sharersSaving}
+                                onChange={(e) => {
+                                  const nextChecked = e.target.checked
+                                  setSharersDialog((prev) => {
+                                    if (prev === null) return null
+                                    const nextSet = new Set(prev.selectedIds)
+                                    if (nextChecked) nextSet.add(member.id)
+                                    else nextSet.delete(member.id)
+                                    return { ...prev, selectedIds: nextSet, error: null }
+                                  })
+                                }}
+                              />
+                              <span className="dsh_kb_checkboxMark" aria-hidden="true">
+                                <CheckIcon size={10} />
+                              </span>
+                            </span>
+                            <span className="dsh_kb_memberInfo">
+                              <span className="dsh_kb_memberName">{member.name}</span>
+                              <span className="dsh_kb_memberSub">
+                                {[member.departmentName, member.email].filter(Boolean).join(' · ')}
+                              </span>
+                            </span>
+                            {roleHint !== null && (
+                              <span className={`dsh_kb_badge ${member.spacePermission === 'manage' ? 'is-ok' : ''}`}>
+                                {roleHint}
+                              </span>
+                            )}
+                          </label>
+                        )
+                      })
+                    })()}
+                  </div>
+                )}
+              </div>
+              <div className="dsh_kb_modalFooter">
+                <span className="dsh_kb_footerSummary">
+                  {formatText(t, 'attach.selectedCount', { count: sharersDialog.selectedIds.size })}
+                </span>
+                <div className="dsh_kb_modalActions">
+                  <button
+                    type="button"
+                    className="dsh_kb_actionBtn is-outline"
+                    disabled={sharersSaving}
+                    onClick={closeSharersDialog}
+                  >
+                    {t('attach.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh_kb_actionBtn is-primary"
+                    disabled={sharersSaving || sharersDialog.loading}
+                    onClick={() => { void handleSaveSharers() }}
+                  >
+                    {sharersSaving ? t('panel.saving') : t('panel.save')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+        return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode
+      })()}
     </div>
   )
 }

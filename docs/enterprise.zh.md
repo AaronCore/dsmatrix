@@ -4,7 +4,7 @@
 
 这份指南写给 IT 管理员：怎样让公司员工装好 **DSMatrix（DS矩阵）** 就能直接用，模型、插件、Skill 和工具权限都由 IT 统一配置。
 
-DSMatrix 基于 DeepSeek Harness（`dsh`）构建，企业功能全部开源（Apache-2.0），没有付费版，也不限人数。
+DSMatrix 基于 DeepSeek Harness（`dsh`）构建，采用 [DSMatrix 开源许可证](../LICENSE)（[中文版](../LICENSE.zh.md)，基于 Apache-2.0 附加商业条款）：单一组织在保留 DSMatrix 品牌与 Logo 的前提下可免费内部私有化部署且不限人数；如需品牌/Logo/徽标白标替换、多租户或 OEM 转售、或使用商业模块，须另行获取商业授权。
 
 ## 两种管理方式
 

@@ -287,6 +287,9 @@ try {
         useRef: (v) => ({ current: v }),
       }
     }
+    if (id === 'react-dom') {
+      return { createPortal: (node) => node }
+    }
     if (id === 'react/jsx-runtime') {
       return { jsx: jsxStub, jsxs: jsxStub, Fragment: Symbol('Fragment') }
     }
@@ -1466,15 +1469,17 @@ try {
     platform: 'node',
     format: 'esm',
     jsx: 'automatic',
-    external: ['react', 'react/jsx-runtime'],
+    external: ['react', 'react-dom', 'react/jsx-runtime'],
     plugins: [{
       name: 'stub-react-kb',
       setup(pluginBuild) {
-        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react-kb' }))
+        pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-kb' }))
         pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-kb' }, args => ({
           contents: args.path === 'react/jsx-runtime'
             ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
-            : `
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node) => node;'
+              : `
               export const useEffect = () => {};
               export const useRef = (v) => ({ current: v });
               export const useMemo = (fn) => fn();
@@ -1528,6 +1533,40 @@ try {
   assert.ok(listJson.includes('Secret Guide') && listJson.includes('"wb.kb.download"'), 'non-empty row renders doc and download button')
   const modalJson = renderKbWithState(true)
   assert.ok(modalJson.includes('role":"dialog"') && modalJson.includes('"wb.kb.download"'), 'preview modal renders dialog role and download button')
+
+  // Verify manager project space renders tree-node sharers button and current-folder toolbar sharers button
+  globalThis.__kbStateIdx = 0
+  globalThis.__kbStatePresets = {
+    1: [{
+      id: 'kbd_g1', spaceId: 'kbs_proj', slug: 'proj-x', relPath: 'guides/intro.md', name: 'intro.md',
+      title: 'Intro', sizeBytes: 128, version: 1, mimeType: 'text/markdown',
+      sha256: 'b'.repeat(64), updatedAt: '2026-12-24T00:00:00Z', tags: [],
+    }],
+    4: 'guides',
+    5: new Set(['', 'guides']),
+    23: [{ id: 'kbp_1', pathPrefix: 'guides', targetType: 'user', targetId: 'u_1', permission: 'maintain' }],
+  }
+  let managerKbJson = ''
+  try {
+    managerKbJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+      available: true,
+      syncing: false,
+      authError: null,
+      spaces: [{
+        id: 'kbs_proj', slug: 'proj-x', name: 'Project X', spaceType: 'project', isManager: true,
+        permission: 'maintain', syncPolicy: 'auto', subscribed: true, status: 'synced',
+        fileCount: 1, totalBytes: 128, syncedFiles: 1, folders: ['guides'],
+      }],
+      actions: mainProps.knowledgeActions,
+      t: (k, p) => (p && 'n' in p ? `${k}:${p.n}` : k),
+    })))
+  } finally {
+    delete globalThis.__kbStateIdx
+    delete globalThis.__kbStatePresets
+  }
+  assert.ok(managerKbJson.includes('wb.kb.spaceType.project') && managerKbJson.includes('wb.kb.role.manager'), 'workbench renders project space and space manager role badges')
+  assert.ok(managerKbJson.includes('dsh_wb_tooltipAnchor') && managerKbJson.includes('dsh_wb_kb_treeAction has-count'), 'workbench directory tree renders folder sharers shortcut wrapped in Tooltip with count')
+  assert.ok(managerKbJson.includes('"wb.kb.sharersCount:1"'), 'workbench current-folder toolbar renders folder sharers button with count')
 
   // Verify authError renders localized wb.kb.authError copy and docsError includes retry button
   globalThis.__kbStateIdx = 0

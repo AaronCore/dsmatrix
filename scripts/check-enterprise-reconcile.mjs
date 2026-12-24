@@ -1760,19 +1760,19 @@ try {
     const seatCompatDir = home()
     const seatCompatPkgDir = join(seatCompatDir, 'profiles', 'desktop', 'node_modules', 'dsh-market-pro')
     mkdirSync(seatCompatPkgDir, { recursive: true })
-    writeFileSync(join(seatCompatPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.29.1' }))
-    writeFileSync(join(seatCompatPkgDir, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.29.1' }))
+    writeFileSync(join(seatCompatPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.31.0' }))
+    writeFileSync(join(seatCompatPkgDir, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.31.0' }))
     const seatCompatManifestPath = join(seatCompatDir, 'profiles', 'desktop', 'package.json')
     const seatCompatManifest = JSON.parse(readFileSync(seatCompatManifestPath, 'utf8'))
     seatCompatManifest.dsh = { profile: { bundles: ['dsh-market-pro'] } }
     writeFileSync(seatCompatManifestPath, JSON.stringify(seatCompatManifest, null, 2))
     const seatLocalState = readLocalInstalledPlugins(seatCompatDir).get('dsh-market-pro')
     assert.equal(seatLocalState?.bundledSeat, true)
-    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.29.1', policy: 'exact' }, seatLocalState), true)
+    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.31.0', policy: 'exact' }, seatLocalState), true)
     assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.28.0', policy: 'min' }, seatLocalState), true)
-    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.29.1', policy: 'seed' }, seatLocalState), true)
+    assert.equal(isPluginPolicySatisfied({ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.31.0', policy: 'seed' }, seatLocalState), true)
     assert.deepEqual(
-      planPluginSync({ ...base, revision: 1, plugins: { required: [{ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.29.1', policy: 'exact' }] } }, seatCompatDir),
+      planPluginSync({ ...base, revision: 1, plugins: { required: [{ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.31.0', policy: 'exact' }] } }, seatCompatDir),
       { install: [], remove: [] },
     )
     const seatRemoveRes = await removeSinglePlugin('dsh-market-pro', seatCompatDir, simRunner)
@@ -1915,8 +1915,8 @@ try {
     const blockedSeatDir = home()
     const seatPkgDir = join(blockedSeatDir, 'profiles', 'desktop', 'node_modules', 'dsh-market-pro')
     mkdirSync(seatPkgDir, { recursive: true })
-    writeFileSync(join(seatPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.29.1' }))
-    writeFileSync(join(seatPkgDir, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.29.1' }))
+    writeFileSync(join(seatPkgDir, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.31.0' }))
+    writeFileSync(join(seatPkgDir, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.31.0' }))
     await syncManagedPluginsDetailed({ ...base, revision: 1, plugins: { blocked: ['dsh-market-pro'] } }, blockedSeatDir, simRunner)
     assert.equal(existsSync(seatPkgDir), false, 'blocking plugin removes bundled-seat directory even without dependencies entry')
 

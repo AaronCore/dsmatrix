@@ -1,8 +1,11 @@
 DSMatrix
 Copyright 2026 bruc3van
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-Releases up to and including 0.5.29 were published under the MIT License.
+This product is licensed under the DSMatrix Open Source License (a modified
+Apache License, Version 2.0; see LICENSE and LICENSE.zh.md).
+Releases up to and including 0.5.29 were published under the MIT License;
+releases from 0.6.0 up to and including 2.1.0 were published under the
+unmodified Apache License, Version 2.0.
 
 DSMatrix is an independent community project and is not affiliated with,
 endorsed by, or sponsored by DeepSeek. "DeepSeek" and "DeepSeek Harness" are

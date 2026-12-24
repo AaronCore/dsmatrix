@@ -22,9 +22,9 @@ You are welcome to open [Issues](https://github.com/bruc3van/dsmatrix/issues) fo
 
 ## 许可证与开发参考 / License & Developer Reference
 
-本项目按 [Apache License 2.0](LICENSE) 授权。若后续经 Issue 讨论并由维护者明确确认协作提交代码，所有提交需同意按同一许可证授权并附带 [Developer Certificate of Origin 1.1](https://developercertificate.org/) 的 `Signed-off-by` 行（通过 `git commit -s` 自动添加）。
+本项目按 [DSMatrix 开源许可证](LICENSE)（[中文版](LICENSE.zh.md)，基于 Apache-2.0 附加商业条款）授权。若后续经 Issue 讨论并由维护者明确确认协作提交代码，所有提交需同意按同一许可证授权（含贡献可用于商业版本与商业服务的条款）并附带 [Developer Certificate of Origin 1.1](https://developercertificate.org/) 的 `Signed-off-by` 行（通过 `git commit -s` 自动添加）。
 
-This project is licensed under [Apache License 2.0](LICENSE). If a code change is explicitly coordinated with maintainers in an Issue, every commit must be licensed under the same terms and include a `Signed-off-by` line certifying [Developer Certificate of Origin 1.1](https://developercertificate.org/) (via `git commit -s`).
+This project is licensed under the [DSMatrix Open Source License](LICENSE) (modified Apache-2.0; [中文版](LICENSE.zh.md)). If a code change is explicitly coordinated with maintainers in an Issue, every commit must be licensed under the same terms (including commercial use by the producer as specified in `LICENSE`) and include a `Signed-off-by` line certifying [Developer Certificate of Origin 1.1](https://developercertificate.org/) (via `git commit -s`).
 
 本地构建、测试与检查脚本见[开发指南](docs/development.zh.md)（[English](docs/development.md)）。
 

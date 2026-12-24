@@ -8,11 +8,11 @@ FROM node:24-alpine
 LABEL org.opencontainers.image.title="DSMatrix Management Server" \
   org.opencontainers.image.description="Open-source self-hosted management server and console for DeepSeek Harness (dsh): SSO, LLM & MCP proxies, unified quotas, scene-pack distribution, hosted updates, and tamper-evident audit." \
   org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
-  org.opencontainers.image.licenses="Apache-2.0"
+  org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
 WORKDIR /repo
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY LICENSE NOTICE ./
+COPY LICENSE NOTICE LICENSE.zh.md ./
 COPY packages/protocol packages/protocol
 COPY packages/security-policy packages/security-policy
 COPY apps/server apps/server

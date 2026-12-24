@@ -12,7 +12,7 @@
     "type": "git",
     "url": "https://github.com/bruc3van/dsmatrix.git"
   },
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },

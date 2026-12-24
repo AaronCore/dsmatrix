@@ -11,8 +11,8 @@ const DEFAULT_DEST_DIR = join(ROOT_DIR, '.build', 'bundled-plugins', 'dsh-market
 
 const BUNDLED_MARKET_SPEC = {
   name: 'dsh-market-pro',
-  version: '1.29.1',
-  integrity: 'sha512-+8k7EQdgQyzbdvWLlLrmfbmn1hgq0KiURgl2/HR9C4tkJqJvqikDJ5p2sgxlQagmcCgrpvsl+sRxisYvvNA9ZA==',
+  version: '1.31.0',
+  integrity: 'sha512-DwV1YviLWZCFvuVbYp6dbnhTXvRNxF3wDKSkUOLGDv4qG2zk9Qa/wyhd6dT7FA4VIgPnGVJzdoGnUd+w2JTmeA==',
 }
 
 function registryBaseUrl() {

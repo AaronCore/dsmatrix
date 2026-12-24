@@ -4,7 +4,7 @@ English | [中文](enterprise.zh.md)
 
 For IT administrators: make **DSMatrix** work the moment it is installed, with models, plugins, skills and tool permissions set centrally.
 
-DSMatrix is built on DeepSeek Harness (`dsh`). All enterprise features are open source (Apache-2.0); there is no paid edition and no seat limit.
+DSMatrix is built on DeepSeek Harness (`dsh`) and licensed under the [DSMatrix Open Source License](../LICENSE) (modified Apache-2.0; [中文版](../LICENSE.zh.md)): internal single-organisation self-hosting with DSMatrix branding intact is free with no seat limit; brand/logo white-labeling, multi-tenant or OEM resale, and commercial modules require a commercial license.
 
 ## Two ways to manage
 

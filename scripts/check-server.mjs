@@ -2306,7 +2306,7 @@ if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
         await fetch(loc)
       },
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.3.0-rc.4',
+      dshVersion: () => '0.3.0-rc.5',
       log: () => undefined,
     })
 
@@ -2399,7 +2399,7 @@ if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
       secrets: () => ({ encrypted: true, seal: (s) => s, open: (s) => s }),
       openBrowser: async () => undefined,
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.3.0-rc.4',
+      dshVersion: () => '0.3.0-rc.5',
       onTlsCaChanged: (state) => mdmCaChanges.push(state),
       log: () => undefined,
     })

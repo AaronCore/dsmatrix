@@ -4,7 +4,7 @@
   "description": "DSMatrix management server for DeepSeek Harness (dsh): SSO, LLM & MCP proxy gateways, unified quotas, scene-pack distribution, hosted updates, and tamper-evident audit",
   "private": true,
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "main": "src/main.ts",
   "scripts": {
     "start": "node src/main.ts"
