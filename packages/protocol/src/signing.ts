@@ -48,6 +48,7 @@ export function canonicalJson(value: unknown): string {
 
 /** A key id derived from the public key itself, so it can never be mislabelled. */
 export function keyIdFor(publicKey: KeyObject): string {
+  if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('organisation keys must be Ed25519')
   const der = publicKey.export({ type: 'spki', format: 'der' })
   return 'ed25519:' + createHash('sha256').update(der).digest('base64url').slice(0, 16)
 }
@@ -136,6 +137,9 @@ export function verifyDocument(value: unknown, trusted: readonly PublicKeyRecord
     publicKey = createPublicKey({ key: Buffer.from(pinned.publicKey, 'base64'), format: 'der', type: 'spki' })
   } catch {
     return { ok: false, path: '$.signature.keyId', reason: 'the pinned key is not a valid public key' }
+  }
+  if (publicKey.asymmetricKeyType !== 'ed25519') {
+    return { ok: false, path: '$.signature.keyId', reason: 'the pinned key must be Ed25519' }
   }
   if (keyIdFor(publicKey) !== pinned.keyId) return { ok: false, path: '$.signature.keyId', reason: 'the pinned key does not match its id' }
   let valid = false

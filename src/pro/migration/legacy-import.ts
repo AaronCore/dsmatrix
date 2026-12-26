@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isValidPluginPackageName } from '@dsmatrix/protocol'
 import yaml from 'js-yaml'
 import type { LegacyImportDetection, LegacyImportScope, LegacySourceCandidate, LegacySourceKind, RemovedLegacyPluginEntry } from '../../shared/legacy-import.ts'
+import { removeSymlinkOnly, writeAtomicFile } from '../atomic-file.ts'
 import { migrateWebProfileToDesktop } from './web-to-desktop.ts'
 import { LOCKED_PATCH_IDS, POLICY_PLUGIN_ID, WORKBENCH_PLUGIN_ID } from '../enterprise/reconcile.ts'
 import { createClientSettingsStore, type ClientSettings } from '../client-settings.ts'
@@ -352,6 +353,10 @@ function rewriteYamlPaths(node: unknown, sourcePrefixes: readonly string[], targ
 
 type CopiedLinkKind = 'file' | 'junction'
 
+function normalizeRealDirKey(realDir: string): string {
+  return process.platform === 'win32' ? realDir.toLowerCase() : realDir
+}
+
 async function copyDirectoryFiltered(
   sourceDir: string,
   targetDir: string,
@@ -360,7 +365,17 @@ async function copyDirectoryFiltered(
   linkTargetRoot: string,
   log?: (message: string) => void,
   linkKinds?: Map<string, CopiedLinkKind>,
+  visitedRealDirs: ReadonlySet<string> = new Set(),
 ): Promise<void> {
+  const currentRealDir = await realpath(sourceDir).catch(() => resolve(sourceDir))
+  const currentDirKey = normalizeRealDirKey(currentRealDir)
+  if (visitedRealDirs.has(currentDirKey)) {
+    log?.(`[legacy-import] skipped cyclic directory reference: ${sourceDir}`)
+    return
+  }
+  const nextVisited = new Set(visitedRealDirs)
+  nextVisited.add(currentDirKey)
+
   await mkdir(targetDir, { recursive: true, mode: 0o700 })
   const entries = await readdir(sourceDir, { withFileTypes: true })
   for (const entry of entries) {
@@ -420,7 +435,12 @@ async function copyDirectoryFiltered(
         if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
           log?.(`[legacy-import] symlink permission denied on Windows, copying target instead: ${src}`)
           if (targetInfo.isDirectory()) {
-            await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, linkTargetRoot, log, linkKinds)
+            const targetKey = normalizeRealDirKey(realTarget)
+            if (nextVisited.has(targetKey)) {
+              log?.(`[legacy-import] skipped cyclic directory symlink: ${src}`)
+            } else {
+              await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, linkTargetRoot, log, linkKinds, nextVisited)
+            }
           } else if (targetInfo.isFile()) {
             await copyFile(src, dst)
           }
@@ -432,7 +452,7 @@ async function copyDirectoryFiltered(
     }
 
     if (info.isDirectory()) {
-      await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, linkTargetRoot, log, linkKinds)
+      await copyDirectoryFiltered(src, dst, [...relParts, entry.name], sourceRoots, linkTargetRoot, log, linkKinds, nextVisited)
       continue
     }
 
@@ -467,7 +487,7 @@ async function rewriteStagingSymlinks(
           const followed = await stat(path).catch(() => null)
           linkKind = followed?.isDirectory() === true ? 'junction' : 'file'
         }
-        await rm(path, { force: true })
+        await removeSymlinkOnly(path)
         try {
           await symlink(nextTarget, path, linkKind)
         } catch (error) {
@@ -611,6 +631,8 @@ async function sanitizeCredentialsFile(stagingDir: string, managedKeys: Readonly
         if (linkedPath !== null && linkedInfo?.isFile() === true && insideStaging) {
           await writeFile(linkedPath, '', { mode: 0o600 })
         }
+        await removeSymlinkOnly(credPath)
+        return
       }
       await rm(credPath, { force: true })
       return
@@ -723,7 +745,11 @@ async function sanitizeStaging(
       if (existsSync(join(skillPath, LEGACY_SKILL_MARKER))) {
         // A link may point at a shared directory; remove only the skill link,
         // never the target behind it. A real directory is removed recursively.
-        await rm(skillPath, skill.isSymbolicLink() ? { force: true } : { recursive: true, force: true })
+        if (skill.isSymbolicLink()) {
+          await removeSymlinkOnly(skillPath)
+        } else {
+          await rm(skillPath, { recursive: true, force: true })
+        }
       }
     }
   }
@@ -828,15 +854,7 @@ function formatBackupTimestamp(now: Date): string {
 
 export function writeAtomicJsonSync(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-  const tmp = `${filePath}.${String(process.pid)}.tmp`
-  const payload = `${JSON.stringify(data, null, 2)}\n`
-  writeFileSync(tmp, payload, { mode: 0o600 })
-  try {
-    renameSync(tmp, filePath)
-  } catch (error) {
-    rmSync(tmp, { force: true })
-    throw error
-  }
+  writeAtomicFile(filePath, `${JSON.stringify(data, null, 2)}\n`)
 }
 
 export function writePendingLegacyImport(clientHome: string, task: Omit<PendingLegacyImport, 'requestedAt'> = { scope: 'personal' }): void {

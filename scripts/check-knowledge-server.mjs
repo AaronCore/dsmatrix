@@ -17,6 +17,7 @@ import { verifyAudit } from '../apps/server/src/audit.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { createKnowledgeStore } from '../apps/server/src/knowledge-store.ts'
+import { extractSearchableTextFromBuffer, MAX_SEARCH_BODY_BYTES } from '../apps/server/src/kb-text-extract.ts'
 import { createSealer } from '../apps/server/src/crypto.ts'
 import { createStore } from '../apps/server/src/store.ts'
 
@@ -967,12 +968,15 @@ try {
     assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
       permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'manage' }],
     })).status, 200)
-    // S5-2: secadmin cannot self-delegate manage or read/download/write KB content even if department holds manage.
-    const secSelfDelegate = await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
-      permissions: [{ targetType: 'user', targetId: secUser.id, permission: 'manage' }],
-    })
-    assert.equal(secSelfDelegate.status, 403)
-    assert.equal(secSelfDelegate.body.error, 'kb_self_delegation_forbidden')
+    // S5-2 / M10-2: secadmin cannot self-grant read/maintain/manage, cannot grant manage to own department,
+    // and cannot read/download/write/search KB content via console or client API even if department holds manage.
+    for (const perm of ['read', 'maintain', 'manage']) {
+      const secSelfGrant = await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+        permissions: [{ targetType: 'user', targetId: secUser.id, permission: perm }],
+      })
+      assert.equal(secSelfGrant.status, 403, `secadmin self-grant ${perm} must be refused`)
+      assert.equal(secSelfGrant.body.error, 'kb_self_delegation_forbidden')
+    }
     const sysDocRes = await fetch(base + `/admin/api/kb/spaces/${selfSpace.body.id}/documents`, {
       method: 'POST',
       headers: {
@@ -990,12 +994,25 @@ try {
     assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}/download`)).status, 403, 'secadmin cannot download KB documents')
     assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}/preview`)).status, 403, 'secadmin cannot preview KB documents')
     assert.equal((await callAs(secCookie, 'GET', '/admin/api/kb/submissions')).status, 403, 'secadmin cannot list KB submissions')
+    // M10-11: Sec-Fetch-Site: same-site must be rejected on cookie-authenticated downloads.
+    const sameSiteDl = await fetch(base + `/admin/api/kb/documents/${sysDoc.id}/download`, {
+      headers: { cookie: sysCookie, 'sec-fetch-site': 'same-site' },
+    })
+    assert.equal(sameSiteDl.status, 403, 'same-site download navigation must be blocked')
+    assert.equal((await sameSiteDl.json()).error, 'cross_site_request')
     const secDept = (await callAs(sysCookie, 'POST', '/admin/api/departments', { name: 'SecDept' })).body
     assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { departmentId: secDept.id })).status, 200)
-    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
+    const secOwnDeptManage = await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${selfSpace.body.id}/permissions`, {
       pathPrefix: '',
       permissions: [{ targetType: 'department', targetId: secDept.id, permission: 'manage', pathPrefix: '' }],
-    })).status, 200)
+    })
+    assert.equal(secOwnDeptManage.status, 403, 'secadmin cannot delegate manage to own department')
+    assert.equal(secOwnDeptManage.body.error, 'kb_self_delegation_forbidden')
+    // Even if a pre-existing department manage row exists in DB, secadmin stays isolated across console, store, compose, and client APIs.
+    await db.run(
+      "INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, 'department', $4, '', '', 'manage', $5)",
+      ['kbp_sec_dept_inherited', tenantId, selfSpace.body.id, secDept.id, Date.now()],
+    )
     const secWriteAttempt = await fetch(base + `/admin/api/kb/spaces/${selfSpace.body.id}/documents`, {
       method: 'POST',
       headers: {
@@ -1007,6 +1024,24 @@ try {
     })
     assert.equal(secWriteAttempt.status, 403, 'secadmin cannot upload KB documents even with inherited department manage')
     assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/documents/${sysDoc.id}/download`)).status, 403, 'secadmin cannot download KB documents even with inherited department manage')
+    // M10-3: Single space detail must also hide folders for secadmin.
+    const secSpaceDetail = await callAs(secCookie, 'GET', `/admin/api/kb/spaces/${selfSpace.body.id}`)
+    assert.equal(secSpaceDetail.status, 200)
+    assert.deepEqual(secSpaceDetail.body.folders, [], 'secadmin GET /admin/api/kb/spaces/:id must receive empty folders array')
+    // M10-2: secadmin content isolation in knowledgeStore & compose & client /v1/knowledge/*.
+    const secPerson = await app.store.user(secUser.id)
+    const secStoreCheck = createKnowledgeStore(app.store, cfg, createSealer(secret))
+    assert.deepEqual(await secStoreCheck.resolveUserSpaces(secPerson), [], 'secadmin must receive empty spaces')
+    assert.equal(await secStoreCheck.canReadBlob(secPerson, sysDoc.sha256), false, 'secadmin cannot read blobs')
+    assert.equal((await secStoreCheck.managedSpaceIds(secPerson)).size, 0, 'secadmin has no managed spaces')
+    assert.deepEqual((await secStoreCheck.searchDocuments(secPerson, { query: 'confidential' })).results, [], 'secadmin search returns empty')
+    const secComposed = await app.composer.compose(secPerson, undefined, { knowledge: true, knowledgeWorkspace: true })
+    assert.equal(secComposed.knowledge, undefined, 'secadmin desired state must omit knowledge section')
+    const secClientDev = await enrollDevice(base, 'sec@kb.test')
+    const secKbTok = await secStoreCheck.ensureDeviceToken(secClientDev.deviceId, secUser.id)
+    assert.equal((await fetch(base + API.knowledgeSpaces, { headers: { authorization: 'Bearer ' + secKbTok.token } })).status, 403, 'secadmin client /v1/knowledge/spaces must return 403')
+    assert.equal((await fetch(base + `${API.knowledgeSearch}?q=confidential`, { headers: { authorization: 'Bearer ' + secKbTok.token } })).status, 403, 'secadmin client /v1/knowledge/search must return 403')
+    assert.equal((await fetch(base + `${API.knowledgeBlobs}/${sysDoc.sha256}`, { headers: { authorization: 'Bearer ' + secKbTok.token } })).status, 403, 'secadmin client /v1/knowledge/blobs must return 403')
     // S2-3: sysadmin cannot mutate secadmin email or privileged attributes.
     assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { email: 'evil@kb.test' })).status, 403)
     assert.equal((await callAs(sysCookie, 'PATCH', `/admin/api/users/${secUser.id}`, { attributes: { employee_id: 'E-HIJACK' } })).status, 403)
@@ -1175,6 +1210,27 @@ try {
     const peerBPerson = await app.store.user(peerB.id)
     assert.ok(sysPerson && auditorPerson && peerBPerson)
     assert.equal(await gcStore.canReadBlob(auditorPerson, sysDoc.sha256), true, 'authorized member can read blob')
+    assert.equal((await gcStore.managedSpaceIds(auditorPerson)).size, 0, 'auditor has no managed spaces even with department manage')
+    // M10-2: Auditor retains read-only access on client /v1/knowledge/* but is rejected on all write endpoints.
+    const audClientDev = await enrollDevice(base, 'auditor@kb.test')
+    const audKbTok = await gcStore.ensureDeviceToken(audClientDev.deviceId, auditor.id)
+    assert.equal((await fetch(base + API.knowledgeSpaces, { headers: { authorization: 'Bearer ' + audKbTok.token } })).status, 200, 'auditor can read /v1/knowledge/spaces')
+    const audClientUpload = await fetch(base + `${API.knowledgeSpaces}/${selfSpace.body.id}/documents`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + audKbTok.token,
+        'content-type': 'application/octet-stream',
+        'X-KB-Rel-Path': encodeURIComponent('secret/auditor-write.txt'),
+      },
+      body: Buffer.from('blocked'),
+    })
+    assert.equal(audClientUpload.status, 403, 'auditor must be blocked from client document upload')
+    const audClientFolder = await fetch(base + `${API.knowledgeSpaces}/${selfSpace.body.id}/folders`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + audKbTok.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'aud-folder' }),
+    })
+    assert.equal(audClientFolder.status, 403, 'auditor must be blocked from client folder creation')
     assert.equal(await gcStore.canReadBlob(peerBPerson, sysDoc.sha256), false, 'unauthorized member cannot read blob')
     assert.equal(await gcStore.canReadBlob(sysPerson, '0'.repeat(64)), false, 'unknown sha256 returns false')
 
@@ -1738,6 +1794,103 @@ try {
       headers: { authorization: 'Bearer ' + projMemberToken },
     })).json()
     assert.equal(postPurgeChanges.incremental, false, 'sinceRevision behind min_incremental_revision must downgrade to incremental=false')
+
+    // M10-5: Ahead-of-server sinceRevision downgrades to full sync (incremental=false).
+    const aheadChanges = await (await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=999999`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(aheadChanges.incremental, false, 'sinceRevision > manifestRevision must downgrade to full sync')
+    assert.ok(aheadChanges.documents.length > 0)
+
+    // M10-4: Permission expansion advances min_incremental_revision so prefix-scoped user sees pre-existing docs on next /changes.
+    const aclExpSpace = (await adminCall('POST', '/admin/api/kb/spaces', {
+      name: 'ACL Expand Space',
+      slug: 'acl-expand-space',
+      syncPolicy: 'optional',
+    })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${aclExpSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: projMgr.id, permission: 'manage' }],
+    })).status, 200)
+    const expDocPub = await fetch(base + `/admin/api/kb/spaces/${aclExpSpace.id}/documents`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'text/plain', 'X-KB-Rel-Path': encodeURIComponent('public/a.txt') },
+      body: Buffer.from('pub'),
+    })
+    assert.equal(expDocPub.status, 201)
+    const expDocPriv = await fetch(base + `/admin/api/kb/spaces/${aclExpSpace.id}/documents`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'text/plain', 'X-KB-Rel-Path': encodeURIComponent('private/b.txt') },
+      body: Buffer.from('priv'),
+    })
+    assert.equal(expDocPriv.status, 201)
+    await db.run(
+      "INSERT INTO kb_permissions (id, tenant_id, space_id, target_type, target_id, path_prefix, path_prefix_lower, permission, created_at) VALUES ($1, $2, $3, 'user', $4, 'public', 'public', 'read', $5)",
+      ['kbp_exp_pub_only', tenantId, aclExpSpace.id, projMember.id, Date.now()],
+    )
+    const beforeExp = await (await fetch(base + `${API.knowledgeSpaces}/${aclExpSpace.id}/changes?sinceRevision=0`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(beforeExp.documents.length, 1)
+    // Expand member to full space access via replacePermissions -> min_incremental_revision advances!
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${aclExpSpace.id}/permissions`, {
+      permissions: [
+        { targetType: 'user', targetId: projMgr.id, permission: 'manage' },
+        { targetType: 'user', targetId: projMember.id, permission: 'read' },
+      ],
+    })).status, 200)
+    const afterExp = await (await fetch(base + `${API.knowledgeSpaces}/${aclExpSpace.id}/changes?sinceRevision=${beforeExp.manifestRevision}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(afterExp.incremental, false, 'ACL expansion must advance min_incremental_revision to trigger full sync')
+    assert.equal(afterExp.documents.length, 2, 'expanded user must receive pre-existing private/b.txt')
+
+    // M10-7: NUL bytes in cursor/spaceId/pathPrefix/admin q/prefix return 400 (not 500), and pathPrefix normalizes backslashes.
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=0&cursor=${encodeURIComponent('v1:1:abc\0def')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).status, 400, 'cursor with NUL byte must return 400')
+    assert.equal((await fetch(base + `${API.knowledgeSearch}?q=test&spaceId=${encodeURIComponent('sp\0x')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).status, 400, 'spaceId with NUL byte must return 400')
+    assert.equal((await fetch(base + `${API.knowledgeSearch}?q=test&pathPrefix=${encodeURIComponent('dir\0sub')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).status, 400, 'pathPrefix with NUL byte must return 400')
+    assert.equal((await fetch(base + `/admin/api/kb/spaces/${searchSpace.id}/documents?q=${encodeURIComponent('a\0b')}`, {
+      headers: { cookie },
+    })).status, 400, 'admin documents q with NUL byte must return 400')
+    assert.equal((await fetch(base + `/admin/api/kb/spaces/${searchSpace.id}/documents?prefix=${encodeURIComponent('a\0b')}`, {
+      headers: { cookie },
+    })).status, 400, 'admin documents prefix with NUL byte must return 400')
+
+    // M10-1: 2MB unclosed XML tags in OpenXML must finish linearly in well under 500ms (no O(N^2) ReDoS).
+    const redosXmlA = '<w:br '.repeat(300_000)
+    const redosDocx = makeZip([['word/document.xml', redosXmlA]])
+    const t0 = performance.now()
+    await extractSearchableTextFromBuffer(redosDocx, 'redos.docx')
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 500, `2MB unclosed XML tag extraction must complete linearly (< 500ms), took ${elapsedMs.toFixed(1)}ms`)
+
+    // M10-9: Plain text > 512KB with a 3-byte UTF-8 character straddling the 512KB boundary must not emit trailing U+FFFD.
+    const cjkPad = Buffer.concat([Buffer.alloc(MAX_SEARCH_BODY_BYTES - 1, 0x61), Buffer.from('中', 'utf8'), Buffer.from('tail', 'utf8')])
+    const extractedBoundary = await extractSearchableTextFromBuffer(cjkPad, 'boundary.txt')
+    assert.equal(extractedBoundary.includes('\uFFFD'), false, '512KB boundary cut inside multi-byte UTF-8 must not produce U+FFFD')
+    assert.equal(extractedBoundary.length, MAX_SEARCH_BODY_BYTES - 1)
+
+    // M10-12: Renaming a .bin document to .md resets indexed_sha256 so backfill extracts its body text.
+    const binUpload = await fetch(base + `/admin/api/kb/spaces/${aclExpSpace.id}/documents`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/octet-stream', 'X-KB-Rel-Path': encodeURIComponent('rename-ext/data.bin') },
+      body: Buffer.from('UniqueRenamedMarkdownBodyToken9988'),
+    })
+    assert.equal(binUpload.status, 201)
+    const binDoc = await binUpload.json()
+    assert.equal((await adminCall('PATCH', `/admin/api/kb/documents/${binDoc.id}`, { relPath: 'rename-ext/data.md' })).status, 200)
+    const afterRenameRow = await db.get('SELECT indexed_sha256 FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2', [tenantId, binDoc.id])
+    assert.equal(afterRenameRow?.indexed_sha256, '', 'renaming across file extensions must reset indexed_sha256')
+    await ksBackfill.backfillSearchIndexBatch(50)
+    const afterRenameSearch = await (await fetch(base + `${API.knowledgeSearch}?q=UniqueRenamedMarkdownBodyToken9988`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.ok(afterRenameSearch.results.some(hit => hit.documentId === binDoc.id), 'backfill after .bin->.md rename must index text body')
 
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { deflateRawSync, gzipSync } from 'node:zlib'
 import { build } from 'esbuild'
 import { verifySandboxedPreloadBundle } from './lib/verify-sandboxed-preload.mjs'
 
@@ -56,8 +57,11 @@ try {
   mkdirSync(resolveRoot, { recursive: true })
   assert.equal(
     dataHomeMod.resolveClientHome({ DSMATRIX_HOME: '/custom/pro-home' }, resolveRoot),
-    '/custom/pro-home',
+    resolve('/custom/pro-home'),
   )
+  const relHomeResolved = dataHomeMod.resolveClientHome({ DSMATRIX_HOME: './rel-home' }, resolveRoot)
+  assert.equal(isAbsolute(relHomeResolved), true, 'M2-6: relative DSMATRIX_HOME must be resolved to an absolute path')
+  assert.equal(relHomeResolved, resolve('./rel-home'))
   const resolvedDefaultHome = dataHomeMod.resolveClientHome({}, resolveRoot)
   assert.equal(resolvedDefaultHome, join(resolveRoot, '.dsmatrix'))
 
@@ -3110,7 +3114,7 @@ run().catch((err) => {
 
     const debHookSrc = readFileSync(join(ROOT_DIR, 'resources', 'deb-after-install.sh'), 'utf8').replace(/\r\n/gu, '\n')
     assert.equal(
-      debHookSrc.includes('apparmor_parser --replace --write-cache --skip-read-cache "$profile_target" >/dev/null 2>&1; then\n            chmod 0755'),
+      debHookSrc.includes('apparmor_parser --replace --write-cache --skip-read-cache "$profile_target" >/dev/null 2>&1; then\n            if [ -f \'/opt/DSMatrix/chrome-sandbox\' ]; then\n                chmod 0755 \'/opt/DSMatrix/chrome-sandbox\'\n            fi\n            apparmor_loaded=1'),
       true,
       'deb-after-install.sh must strip chrome-sandbox SUID only after AppArmor profile successfully loads',
     )
@@ -3324,6 +3328,646 @@ run().catch((err) => {
     winEmitter.emit('closed')
     winEmitter2.emit('closed')
     assert.equal(winEmitter.listenerCount('page-title-updated'), 0)
+
+    // M2-1, M2-5, M2-7: shell page inline JSON XSS escape, strict CSP with matching SHA-256 script hashes, manual install re-enable
+    const xssPayload = 'https://evil.example/</script><script>alert(1)</script>&\u2028\u2029'
+    const xssEnterpriseHtml = shellMod.renderEnterpriseLoginHtml({
+      chinese: true,
+      dark: false,
+      lockedServer: true,
+      serverUrl: xssPayload,
+    })
+    const scriptMatches = [...xssEnterpriseHtml.matchAll(/<script>([\s\S]*?)<\/script>/gu)]
+    assert.equal(scriptMatches.length, 1, 'M2-1: enterprise login page must contain exactly one <script> tag even with </script> payload')
+    assert.equal(xssEnterpriseHtml.includes('</script><script>alert(1)'), false, 'M2-1: unescaped </script> must not appear in HTML')
+    assert.ok(shellMod.safeInlineJson(xssPayload).includes('\\u003c/script\\u003e'))
+
+    const allShellPages = [
+      { name: 'onboarding', html: shellMod.renderOnboardingHtml({ chinese: true, dark: false }), hasScript: true },
+      { name: 'error', html: shellMod.renderErrorHtml({ chinese: false, dark: true, message: 'boom' }), hasScript: true },
+      { name: 'enterprise', html: xssEnterpriseHtml, hasScript: true },
+      {
+        name: 'update',
+        html: shellMod.renderUpdateDialogHtml({
+          chinese: true,
+          dark: false,
+          currentVersion: '2.0.0',
+          availableVersion: '2.1.0',
+          phase: 'restartRequired',
+          manualInstallReason: 'linux',
+        }),
+        hasScript: true,
+      },
+      {
+        name: 'splash',
+        html: shellMod.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '2.1.0' }),
+        hasScript: false,
+      },
+    ]
+    for (const page of allShellPages) {
+      const csp = shellMod.extractShellPageCsp(page.html)
+      assert.ok(typeof csp === 'string' && csp.includes("default-src 'none'"), `M2-7: ${page.name} must declare strict CSP meta`)
+      if (page.hasScript) {
+        const scriptBody = /<script>([\s\S]*?)<\/script>/u.exec(page.html)?.[1]
+        assert.ok(scriptBody !== undefined, `${page.name} should include inline script`)
+        const expectedDigest = createHash('sha256').update(scriptBody, 'utf8').digest('base64')
+        assert.ok(csp.includes(`'sha256-${expectedDigest}'`), `M2-7: ${page.name} CSP script-src hash must match inline script`)
+      } else {
+        assert.equal(csp, "default-src 'none'; style-src 'unsafe-inline'", 'M2-7: boot splash CSP forbids scripts')
+      }
+    }
+    const manualUpdateHtml = allShellPages.find(p => p.name === 'update').html
+    assert.ok(manualUpdateHtml.includes('.finally(') && manualUpdateHtml.includes('installBtn.disabled = false'), 'M2-5: manual install button must re-enable after invoke')
+
+    // M2-3 & M2-2: pure Node atomic-file writeAtomicFile & safe symlink/junction removal
+    const atomicMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'atomic-file.ts')).href)
+    const atomicDir = join(scratch, 'atomic-file-test')
+    mkdirSync(atomicDir, { recursive: true })
+    const atomicTarget = join(atomicDir, 'config.json')
+    atomicMod.writeAtomicFile(atomicTarget, '{"v":1}\n')
+    assert.equal(readFileSync(atomicTarget, 'utf8'), '{"v":1}\n')
+    atomicMod.writeAtomicFile(atomicTarget, '{"v":2}\n')
+    assert.equal(readFileSync(atomicTarget, 'utf8'), '{"v":2}\n')
+    assert.deepEqual(readdirSync(atomicDir), ['config.json'], 'M2-3: writeAtomicFile must leave no stray temp or backup files')
+    const dirCollision = join(atomicDir, 'existing-dir')
+    mkdirSync(dirCollision, { recursive: true })
+    writeFileSync(join(dirCollision, 'keep.txt'), 'safe')
+    assert.throws(() => atomicMod.writeAtomicFile(dirCollision, 'cannot-overwrite-dir'))
+    assert.equal(readFileSync(join(dirCollision, 'keep.txt'), 'utf8'), 'safe', 'M2-3: failed writeAtomicFile must never remove existing target')
+
+    const linkTargetDir = join(atomicDir, 'real-target-dir')
+    mkdirSync(linkTargetDir, { recursive: true })
+    writeFileSync(join(linkTargetDir, 'stay.txt'), 'intact')
+    const testLink1 = join(atomicDir, 'link-sync')
+    const testLink2 = join(atomicDir, 'link-async')
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir'
+    symlinkSync(linkTargetDir, testLink1, dirLinkType)
+    symlinkSync(linkTargetDir, testLink2, dirLinkType)
+    atomicMod.removeSymlinkOnlySync(linkTargetDir)
+    assert.equal(existsSync(join(linkTargetDir, 'stay.txt')), true, 'removeSymlinkOnlySync must never delete a real directory')
+    atomicMod.removeSymlinkOnlySync(testLink1)
+    assert.equal(lstatSync(testLink1, { throwIfNoEntry: false }), undefined, 'removeSymlinkOnlySync removes symlink/junction')
+    await atomicMod.removeSymlinkOnly(testLink2)
+    assert.equal(lstatSync(testLink2, { throwIfNoEntry: false }), undefined, 'removeSymlinkOnly removes symlink/junction asynchronously')
+    assert.equal(existsSync(join(linkTargetDir, 'stay.txt')), true, 'link removal preserves target directory contents')
+
+    // M2-8: macOS keychain denial escalates to restartRequired: true on second consecutive denial
+    const doubleDenyCodec = secretCodecMod.createPlatformSecretCodecManager({
+      platform: 'darwin',
+      isEncryptionAvailable: () => false,
+      encryptString: (plain) => Buffer.from(plain),
+      decryptString: (buf) => buf.toString(),
+      applicationName: 'DSMatrix',
+      chinese: () => false,
+      confirmAuthorization: async () => 1,
+      openKeychain: () => ({
+        silently: (fn) => fn(),
+        needsAuthorization: () => false,
+      }),
+    })
+    await assert.rejects(
+      () => Promise.resolve(doubleDenyCodec()),
+      (error) => error instanceof secretCodecMod.MacKeychainAccessError && error.restartRequired === false,
+      'M2-8: first keychain denial allows in-process retry',
+    )
+    await assert.rejects(
+      () => Promise.resolve(doubleDenyCodec()),
+      (error) => error instanceof secretCodecMod.MacKeychainAccessError && error.restartRequired === true,
+      'M2-8: second consecutive denial must escalate to restartRequired: true',
+    )
+
+    // M2-9, M2-10, M2-12: host-overlays assembly, tracker restart detection, packaged guard path resolution, extension wiring
+    const overlaysMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'host-overlays.ts')).href)
+    const { writeLocalSecurityGuardrails } = await import(pathToFileURL(join(ROOT_DIR, 'src', 'workbench-plugin', 'host', 'security', 'policy-store.ts')).href)
+    const overlayHome = join(scratch, 'overlay-test')
+    const overlayDsh = join(overlayHome, 'dsh')
+    const overlayProfile = join(overlayDsh, 'profiles', 'desktop')
+    mkdirSync(overlayProfile, { recursive: true })
+    const overlayBaseInput = {
+      clientHome: overlayHome,
+      dshHome: overlayDsh,
+      profileDir: overlayProfile,
+      enterpriseActive: false,
+      requiredPluginNames: [],
+      lockedOverlayPath: join(overlayHome, 'enterprise', 'enterprise-locked.patch.yml'),
+      workbenchPluginEntry: '/fake/workbench.mjs',
+    }
+    const overlayTracker = new overlaysMod.HostOverlayTracker()
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, promptRemotePlaintextHttp: false })
+    const ov1 = overlaysMod.assembleHostOverlays(overlayBaseInput)
+    overlayTracker.recordLaunched(ov1.contentHash)
+    assert.equal(overlayTracker.needsRestart(ov1.contentHash), false)
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: true })
+    const ov2 = overlaysMod.assembleHostOverlays(overlayBaseInput)
+    assert.equal(overlayTracker.needsRestart(ov2.contentHash), true, 'M2-10: toggling protectSensitiveRead must change overlay hash and require restart')
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false })
+    const ov3 = overlaysMod.assembleHostOverlays(overlayBaseInput)
+    assert.equal(overlayTracker.needsRestart(ov3.contentHash), false, 'M2-10: toggling back restores original overlay hash')
+
+    // BUG-3: syncDesktopPluginsOverlay leaves desktop-runtime-network.patch.yml untouched and removes empty plugins overlay
+    const netOverlayPath = join(overlayHome, 'desktop-runtime-network.patch.yml')
+    const pluginsOverlayPath = join(overlayHome, 'desktop-plugins-overlay.patch.yml')
+    writeFileSync(netOverlayPath, '# user-updated-registry\n- id: plugin-manager\n')
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: true })
+    overlaysMod.syncDesktopPluginsOverlay({
+      clientHome: overlayHome,
+      dshHome: overlayDsh,
+      profileDir: overlayProfile,
+      enterpriseActive: false,
+      requiredPluginNames: [],
+      workbenchPluginEntry: '/fake/workbench.mjs',
+    })
+    assert.equal(readFileSync(netOverlayPath, 'utf8'), '# user-updated-registry\n- id: plugin-manager\n', 'BUG-3: syncDesktopPluginsOverlay must not overwrite desktop-runtime-network.patch.yml')
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, promptRemotePlaintextHttp: false })
+    const emptyOverlayPath = overlaysMod.syncDesktopPluginsOverlay({
+      clientHome: overlayHome,
+      dshHome: overlayDsh,
+      profileDir: overlayProfile,
+      enterpriseActive: false,
+      requiredPluginNames: [],
+    })
+    assert.equal(emptyOverlayPath, undefined, 'BUG-3: empty plugins overlay returns undefined')
+    assert.equal(existsSync(pluginsOverlayPath), false, 'BUG-3: empty plugins overlay removes stale file')
+
+    // SUG-3: removeSymlinkOnly must propagate non-ENOENT lstat errors (e.g. ENOTDIR)
+    const notDirBase = join(overlayHome, 'not-a-dir')
+    writeFileSync(notDirBase, 'file')
+    if (process.platform !== 'win32') {
+      await assert.rejects(
+        () => atomicMod.removeSymlinkOnly(join(notDirBase, 'child')),
+        (err) => err?.code === 'ENOTDIR',
+        'SUG-3: POSIX must rethrow ENOTDIR from lstat',
+      )
+    } else {
+      await atomicMod.removeSymlinkOnly(join(overlayHome, 'missing-symlink'))
+    }
+
+    // BUG-1, NIT-6, BUG-5: tar PAX multibyte offset, strict pax size, zip64 offset bounds, symlink deflate cap
+    const makeTarHeader = (name, typeFlag, size) => {
+      const h = Buffer.alloc(512)
+      Buffer.from(name, 'utf8').copy(h, 0)
+      Buffer.from('0000755\0', 'ascii').copy(h, 100)
+      Buffer.from('0000000\0', 'ascii').copy(h, 108)
+      Buffer.from('0000000\0', 'ascii').copy(h, 116)
+      Buffer.from(size.toString(8).padStart(11, '0') + '\0', 'ascii').copy(h, 124)
+      Buffer.from('00000000000\0', 'ascii').copy(h, 136)
+      h.fill(0x20, 148, 156)
+      h[156] = typeFlag.charCodeAt(0)
+      Buffer.from('ustar\0', 'ascii').copy(h, 257)
+      Buffer.from('00', 'ascii').copy(h, 263)
+      let sum = 0
+      for (let i = 0; i < 512; i += 1) sum += h[i]
+      Buffer.from(sum.toString(8).padStart(6, '0') + '\0 ', 'ascii').copy(h, 148)
+      return h
+    }
+    const padTarBlock = (buf) => {
+      const rem = buf.length % 512
+      return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem)])
+    }
+    const makePaxRecord = (key, val) => {
+      const body = Buffer.from(` ${key}=${val}\n`, 'utf8')
+      let len = body.length + String(body.length).length
+      while (String(len).length + body.length !== len) len = String(len).length + body.length
+      return Buffer.concat([Buffer.from(String(len), 'ascii'), body])
+    }
+    const installArchiveForCheck = async (archiveBuf, ext) => {
+      const sha = createHash('sha256').update(archiveBuf).digest('hex')
+      await runtimeMod.installEnterpriseCustomRuntime({
+        clientHome: join(scratch, `archive-check-${sha.slice(0, 8)}`),
+        version: '1.0.0',
+        url: `https://example.invalid/runtime.${ext}`,
+        sha256: sha,
+        fetchFn: async () => new Response(archiveBuf, { status: 200 }),
+      })
+    }
+
+    const paxEscapePayload = Buffer.concat([
+      makePaxRecord('path', '中文目录/链接'),
+      makePaxRecord('linkpath', '../../escape'),
+    ])
+    const paxEscapeTarGz = gzipSync(Buffer.concat([
+      makeTarHeader('PaxHeaders/link', 'x', paxEscapePayload.length),
+      padTarBlock(paxEscapePayload),
+      makeTarHeader('link', '2', 0),
+      Buffer.alloc(1024),
+    ]))
+    await assert.rejects(
+      () => installArchiveForCheck(paxEscapeTarGz, 'tar.gz'),
+      /escapes staging directory/i,
+      'BUG-1: multibyte PAX record must not shift subsequent linkpath offset',
+    )
+
+    const badPaxSizePayload = makePaxRecord('size', '100abc')
+    const badPaxSizeTarGz = gzipSync(Buffer.concat([
+      makeTarHeader('PaxHeaders/file', 'x', badPaxSizePayload.length),
+      padTarBlock(badPaxSizePayload),
+      makeTarHeader('file.txt', '0', 0),
+      Buffer.alloc(1024),
+    ]))
+    await assert.rejects(
+      () => installArchiveForCheck(badPaxSizeTarGz, 'tar.gz'),
+      /invalid pax entry size/i,
+      'NIT-6: non-numeric PAX size must be rejected',
+    )
+
+    const badZip64 = Buffer.alloc(42)
+    badZip64.writeUInt32LE(0x07064b50, 0) // ZIP64 EOCD locator
+    badZip64.writeBigUInt64LE(BigInt(999_999), 8) // out-of-bounds offset
+    badZip64.writeUInt32LE(0x06054b50, 20) // EOCD
+    badZip64.writeUInt32LE(0xffffffff, 32)
+    badZip64.writeUInt32LE(0xffffffff, 36)
+    await assert.rejects(
+      () => installArchiveForCheck(badZip64, 'zip'),
+      /zip64 EOCD offset out of bounds/i,
+      'BUG-5: out-of-bounds zip64EocdOffset must be rejected',
+    )
+
+    // High-compression DEFLATE symlink target (> 16 KiB uncompressed)
+    const linkName = Buffer.from('sym', 'utf8')
+    const bigTargetCompressed = deflateRawSync(Buffer.alloc(64 * 1024, 'a'))
+    assert.ok(bigTargetCompressed.length <= 4096)
+    const localHeader = Buffer.alloc(30)
+    localHeader.writeUInt32LE(0x04034b50, 0)
+    localHeader.writeUInt16LE(8, 8)
+    localHeader.writeUInt32LE(bigTargetCompressed.length, 18)
+    localHeader.writeUInt32LE(64 * 1024, 22)
+    localHeader.writeUInt16LE(linkName.length, 26)
+    const cdEntry = Buffer.alloc(46)
+    cdEntry.writeUInt32LE(0x02014b50, 0)
+    cdEntry.writeUInt16LE(8, 10)
+    cdEntry.writeUInt32LE(bigTargetCompressed.length, 20)
+    cdEntry.writeUInt32LE(64 * 1024, 24)
+    cdEntry.writeUInt16LE(linkName.length, 28)
+    cdEntry.writeUInt32LE((0o120777 << 16) >>> 0, 38)
+    cdEntry.writeUInt32LE(0, 42)
+    const cdOffset = localHeader.length + linkName.length + bigTargetCompressed.length
+    const cdSize = cdEntry.length + linkName.length
+    const eocd = Buffer.alloc(22)
+    eocd.writeUInt32LE(0x06054b50, 0)
+    eocd.writeUInt16LE(1, 8)
+    eocd.writeUInt16LE(1, 10)
+    eocd.writeUInt32LE(cdSize, 12)
+    eocd.writeUInt32LE(cdOffset, 16)
+    const zipBombSymlink = Buffer.concat([localHeader, linkName, bigTargetCompressed, cdEntry, linkName, eocd])
+    await assert.rejects(
+      () => installArchiveForCheck(zipBombSymlink, 'zip'),
+      /output length|maxOutputLength|Cannot create a Buffer|ERR_BUFFER_TOO_LARGE/i,
+      'BUG-5: inflateRawSync must enforce maxOutputLength for zip symlinks',
+    )
+    assert.equal(
+      overlaysMod.resolvePluginManagerGuardPath(import.meta.url, join(scratch, 'nonexistent-resources'), true),
+      undefined,
+      'M2-9: packaged resolvePluginManagerGuardPath must only trust resourcesPath',
+    )
+    assert.ok(extSrc.includes("Reflect.deleteProperty(baseEnv, 'DSH_PRO_PLUGIN_MANAGER_GUARD')"), 'M2-9: extension must strip inherited guard env var when unavailable')
+    assert.ok(extSrc.includes('brandName: () => resolveBrandName()'), 'M2-12: extension brandName hook must delegate to resolveBrandName()')
+    assert.ok(extSrc.includes("app.off('open-url', openUrlListener)"), 'M2-12: extension dispose() must unbind open-url listener')
+    assert.ok(extSrc.includes("'content-security-policy': csp"), 'M2-7: dsh-app://shell must emit matching CSP response header')
+
+    // M2-4: shell modal-controller dispose() race & post-dispose open() rejection
+    const modalStubState = { createdWindows: 0, handlers: new Map() }
+    const modalMod = await bundleAndImport('src/pro/shell-pages/modal-controller.ts', 'modal-controller-dispose', {
+      external: [],
+      plugins: [{
+        name: 'electron-stub-modal',
+        setup(buildCtx) {
+          buildCtx.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'electron-stub-modal' }))
+          buildCtx.onLoad({ filter: /.*/, namespace: 'electron-stub-modal' }, () => ({
+            contents: `
+              import { EventEmitter } from 'node:events';
+              export const app = { isPackaged: false };
+              export const nativeTheme = { shouldUseDarkColors: false };
+              export const shell = { showItemInFolder() {}, openExternal: async () => {} };
+              export const ipcMain = {
+                handle(ch, fn) { globalThis.__modalTestState.handlers.set(ch, fn); },
+                removeHandler(ch) { globalThis.__modalTestState.handlers.delete(ch); },
+              };
+              export class BrowserWindow extends EventEmitter {
+                constructor() {
+                  super();
+                  globalThis.__modalTestState.createdWindows += 1;
+                  this._destroyed = false;
+                  this.webContents = Object.assign(new EventEmitter(), {
+                    id: globalThis.__modalTestState.createdWindows,
+                    mainFrame: {},
+                    setWindowOpenHandler() {},
+                  });
+                }
+                isDestroyed() { return this._destroyed; }
+                removeMenu() {}
+                setContentSize() {}
+                loadURL() { return Promise.resolve(); }
+                close() {
+                  if (this._destroyed) return;
+                  this._destroyed = true;
+                  setTimeout(() => this.emit('closed'), 10);
+                }
+              }
+            `,
+            loader: 'js',
+          }))
+        },
+      }],
+    })
+    globalThis.__modalTestState = modalStubState
+    try {
+      const modalHome = join(scratch, 'modal-dispose-home')
+      const modalCtrl = modalMod.createShellModalController({
+        clientHome: modalHome,
+        preloadImportMetaUrl: import.meta.url,
+        enterprise: { active: () => false, personalOption: () => undefined, prepare: async () => ({ kind: 'ready' }), choosePersonal: async () => true },
+        updater: { getState: () => ({ phase: 'idle' }), getDownloadedFile: () => undefined, dismiss() {} },
+        isChineseLocale: () => false,
+        resolveBrandName: () => 'DSMatrix',
+        hasBridgeContext: () => true,
+        getMainWindow: () => undefined,
+        acquireBootKeepAlive: () => {},
+        bringWindowToFront: () => {},
+        setCreatingInternalWindow: () => {},
+        renderShellRouteHtml: () => '<html></html>',
+        getActiveShellError: () => ({}),
+        getActiveShellEnterprise: () => ({}),
+        setActiveShellEnterprise: () => {},
+        patchSettings: () => {},
+        loadSettings: () => ({}),
+        applyProxyToAllSessions: async () => undefined,
+        setResolvedSystemProxy: () => {},
+        handleJoinOrganisation: async () => ({ saved: false }),
+        disableThirdPartyPluginsSafely: () => {},
+        openShellConfirmModal: async () => 0,
+        exportEnterpriseDiagnostics: async () => ({}),
+        restoreWindowsAfterUpdateFailure: () => {},
+        relaunchClient: () => {},
+        quitClient: () => {},
+      })
+      const firstOpen = modalCtrl.open('onboarding')
+      await new Promise((r) => setTimeout(r, 5))
+      assert.equal(modalStubState.createdWindows, 1)
+      const replaceOpen = modalCtrl.open('error', { replace: true })
+      await Promise.resolve()
+      modalCtrl.dispose()
+      assert.equal(await firstOpen, 'replaced')
+      assert.equal(await replaceOpen, null, 'M2-4: in-flight replace open aborted by dispose() must return null without creating orphan window')
+      assert.equal(modalStubState.createdWindows, 1, 'M2-4: no orphan window created after dispose()')
+      assert.equal(modalStubState.handlers.size, 0, 'M2-4: all modal IPC handlers removed on dispose()')
+      assert.equal(await modalCtrl.open('onboarding'), null, 'M2-4: open() after dispose() returns null')
+      assert.equal(modalStubState.handlers.size, 0, 'M2-4: open() after dispose() does not re-register IPC handlers')
+    } finally {
+      Reflect.deleteProperty(globalThis, '__modalTestState')
+    }
+
+    // M3-1: watch-loop abort() mid-watch does not throw undefined.signal and prevents duplicate concurrent run()
+    let abortableStopped = false
+    let watchAttempt = 0
+    const abortableRunner = watchMod.createWatchLoopRunner({
+      isStopped: () => abortableStopped,
+      isRetired: () => false,
+      getServerSession: () => ({
+        isSignedIn: () => true,
+        watch: async (_rev, signal) => {
+          watchAttempt += 1
+          if (watchAttempt === 1) {
+            abortableRunner.abort()
+            assert.equal(signal.aborted, true)
+            throw new Error('transient network error after abort')
+          }
+          abortableStopped = true
+          return { changed: false }
+        },
+      }),
+      getCachedRevision: () => 1,
+      isOffline: () => false,
+      hasUsableServerCache: () => true,
+      triggerMissingSession: async () => {},
+      onBackOnline: () => {},
+      onWentOffline: () => {},
+      onChecked: () => {},
+      uploadDenials: async () => {},
+      offlineRetryBaseMs: 1,
+      watchMinIntervalMs: 1,
+    })
+    const run1 = abortableRunner.run(async () => 'unchanged', async () => {})
+    const run2 = abortableRunner.run(async () => 'unchanged', async () => {})
+    assert.equal(run1, run2, 'M3-1: concurrent run() calls must share one active watch loop')
+    await run1
+    assert.equal(watchAttempt, 2, 'M3-1: abort() mid-watch must not crash reading watchAbort.signal')
+
+    // M3-8: plugin-policy-cache keyHex validation & plugin-manager-guard seat name restriction
+    assert.throws(
+      () => policyCacheMod.computeDesktopPluginPolicyHmac({ available: true, blocked: [], required: [], lockedIds: [] }, 'short-key'),
+      /64-character hex/,
+      'M3-8: computeDesktopPluginPolicyHmac must reject invalid keyHex',
+    )
+    assert.equal(
+      policyCacheMod.verifyDesktopPluginPolicyHmac({ available: true, blocked: [], required: [], lockedIds: [], hmac: 'a'.repeat(64) }, 'short-key'),
+      false,
+      'M3-8: verifyDesktopPluginPolicyHmac must reject invalid keyHex',
+    )
+    await assert.rejects(() => guardMod.detachBundledSeat(scratch, '../escape'), /bundled market seat/)
+    await assert.rejects(() => guardMod.removeBundledSeat(scratch, 'other-plugin'), /bundled market seat/)
+
+    // M4-2 & M4-4: sanitizeSubprocessEnv, safe archive metadata validation, and installEnterpriseCustomRuntime hardening
+    const cleanSubEnv = runtimeMod.sanitizeSubprocessEnv({
+      PATH: '/usr/bin',
+      HOME: '/tmp/home',
+      DSH_DESKTOP_PLUGIN_POLICY_KEY: 'a'.repeat(64),
+      OPENAI_API_KEY: 'sk-secret',
+      MY_CUSTOM_SECRET: 's1',
+      AUTH_TOKEN: 't1',
+      PROXY_PASSWORD: 'p1',
+    })
+    assert.equal(cleanSubEnv.PATH, '/usr/bin')
+    assert.equal(cleanSubEnv.DSH_DESKTOP_PLUGIN_POLICY_KEY, undefined)
+    assert.equal(cleanSubEnv.OPENAI_API_KEY, undefined)
+    assert.equal(cleanSubEnv.MY_CUSTOM_SECRET, undefined)
+    assert.equal(cleanSubEnv.AUTH_TOKEN, undefined)
+    assert.equal(cleanSubEnv.PROXY_PASSWORD, undefined)
+
+    runtimeMod.assertSafeArchiveMetadata([
+      { path: 'dependencies/python/bin/python3.12', kind: 'file', size: 100 },
+      { path: 'dependencies/python/bin/python3', kind: 'symlink', linkTarget: 'python3.12' },
+    ])
+    assert.throws(() => runtimeMod.assertSafeArchiveMetadata([
+      { path: 'hard', kind: 'hardlink', linkTarget: 'runtime.json' },
+    ]), /hardlink/)
+    assert.throws(() => runtimeMod.assertSafeArchiveMetadata([
+      { path: 'escape', kind: 'symlink', linkTarget: '../outside' },
+    ]), /escapes staging/)
+    assert.throws(() => runtimeMod.assertSafeArchiveMetadata([
+      { path: 'dir-link', kind: 'symlink', linkTarget: 'real-dir' },
+      { path: 'dir-link/payload.txt', kind: 'file', size: 10 },
+    ]), /traverses symlink parent/)
+
+    const buildTarGz = (entries) => {
+      const blocks = []
+      for (const entry of entries) {
+        const header = Buffer.alloc(512)
+        const payload = entry.data !== undefined ? Buffer.from(entry.data) : Buffer.alloc(0)
+        header.write(entry.name, 0, 100, 'utf8')
+        header.write('0000755\0', 100, 8, 'ascii')
+        header.write('0000000\0', 108, 8, 'ascii')
+        header.write('0000000\0', 116, 8, 'ascii')
+        header.write(payload.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii')
+        header.write('00000000000\0', 136, 12, 'ascii')
+        header.fill(0x20, 148, 156)
+        header.write(entry.typeFlag ?? '0', 156, 1, 'ascii')
+        if (entry.linkName) header.write(entry.linkName, 157, 100, 'utf8')
+        header.write('ustar\0', 257, 6, 'ascii')
+        header.write('00', 263, 2, 'ascii')
+        let sum = 0
+        for (let i = 0; i < 512; i += 1) sum += header[i]
+        header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+        blocks.push(header)
+        if (payload.length > 0) {
+          blocks.push(payload)
+          const pad = (512 - (payload.length % 512)) % 512
+          if (pad > 0) blocks.push(Buffer.alloc(pad))
+        }
+      }
+      blocks.push(Buffer.alloc(1024))
+      return gzipSync(Buffer.concat(blocks))
+    }
+
+    const rtHome = join(scratch, 'custom-rt-home')
+    mkdirSync(rtHome, { recursive: true })
+    await assert.rejects(() => runtimeMod.installEnterpriseCustomRuntime({
+      clientHome: rtHome,
+      version: '../escape',
+      url: 'https://corp.example/rt.tar.gz',
+      sha256: 'a'.repeat(64),
+    }), /invalid custom agent runtime version/)
+
+    const outsideMarker = join(rtHome, 'runtimes', 'outside-escape-target')
+    mkdirSync(outsideMarker, { recursive: true })
+    const evilTar = buildTarGz([
+      { name: 'escape', typeFlag: '2', linkName: '../../outside-escape-target' },
+      { name: 'escape/pwned.txt', typeFlag: '0', data: 'evil' },
+    ])
+    const evilSha = createHash('sha256').update(evilTar).digest('hex')
+    await assert.rejects(() => runtimeMod.installEnterpriseCustomRuntime({
+      clientHome: rtHome,
+      version: '1.0.0',
+      url: 'https://corp.example/evil.tar.gz',
+      sha256: evilSha,
+      fetchFn: async () => new Response(evilTar, { status: 200 }),
+    }), /escapes staging|traverses symlink parent/)
+    assert.equal(existsSync(join(outsideMarker, 'pwned.txt')), false, 'M4-4: pre-extraction validation must prevent TOCTOU write outside stagingDir')
+
+    // M4-3, M4-8, M4-9: updater dismiss during checking, same-version mirror missing sha256 fallback, intranet HTTP binding enforcement, pending-install validation
+    const pendingInvalidDir = join(scratch, 'pending-m4-9')
+    mkdirSync(pendingInvalidDir, { recursive: true })
+    const fakeInstallerSubdir = join(pendingInvalidDir, 'subdir-not-file')
+    mkdirSync(fakeInstallerSubdir, { recursive: true })
+    updaterHelpers.writePendingInstall(pendingInvalidDir, {
+      targetVersion: 'not-a-semver',
+      fromVersion: '2.1.0',
+      installerFile: join(pendingInvalidDir, 'setup.exe'),
+      fileName: 'setup.exe',
+      startedAt: 1_700_000_000_000,
+    })
+    assert.equal(updaterHelpers.readPendingInstall(pendingInvalidDir), undefined, 'M4-9: non-semver targetVersion must be rejected')
+    updaterHelpers.writePendingInstall(pendingInvalidDir, {
+      targetVersion: '2.2.0',
+      fromVersion: '2.1.0',
+      installerFile: fakeInstallerSubdir,
+      fileName: 'subdir-not-file',
+      startedAt: 1_700_000_000_000,
+    })
+    assert.equal(
+      updaterHelpers.evaluatePendingInstall({ downloadDir: pendingInvalidDir, currentVersion: '2.1.0', now: 1_700_000_060_000 }).kind,
+      'cleared',
+      'M4-9: directory installer target must be rejected',
+    )
+
+    let releaseSecondCheck
+    const secondCheckGate = new Promise((r) => { releaseSecondCheck = r })
+    let checkFetchCount = 0
+    let updaterPersisted = {}
+    const platformKeyNow = updaterMod.platformFeedKey(process.platform, process.arch, undefined)
+    const validSha = 'b'.repeat(64)
+    const dismissUpdater = new updaterHelpers.ProUpdater({
+      currentVersion: '2.0.0',
+      downloadDir: join(scratch, 'updater-dismiss-dl'),
+      chinese: () => false,
+      loadPersistence: () => updaterPersisted,
+      savePersistence: (next) => { updaterPersisted = next },
+      fetchImpl: async (url) => {
+        checkFetchCount += 1
+        const href = String(url)
+        if (checkFetchCount === 1) {
+          return new Response(JSON.stringify({
+            version: '2.1.0',
+            platforms: { [platformKeyNow]: { url: 'https://downloads.dsmatrix.app/desktop/dsmatrix-2.1.0.exe', sha256: validSha } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        await secondCheckGate
+        if (href.includes('downloads.dsmatrix.app')) {
+          // Same version 2.1.0 but missing sha256 on mirror -> must fall back to GitHub with valid sha256
+          return new Response(JSON.stringify({
+            version: '2.1.0',
+            platforms: { [platformKeyNow]: { url: 'https://downloads.dsmatrix.app/desktop/dsmatrix-2.1.0.exe' } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({
+          version: '2.1.0',
+          platforms: { [platformKeyNow]: { url: 'https://github.com/bruc3van/dsmatrix/releases/download/v2.1.0/dsmatrix-2.1.0.exe', sha256: validSha } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    const firstState = await dismissUpdater.checkForUpdates(false)
+    assert.equal(firstState.phase, 'available')
+    const secondCheckPromise = dismissUpdater.checkForUpdates(false)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(dismissUpdater.getState().phase, 'checking')
+    dismissUpdater.dismiss()
+    releaseSecondCheck()
+    const afterDismissCheck = await secondCheckPromise
+    assert.equal(afterDismissCheck.phase, 'available', 'M4-3: dismiss() during checking must not stall state machine in checking')
+    assert.equal(afterDismissCheck.dismissed, true, 'M4-3: dismiss intent must be preserved after check settles')
+    assert.equal(afterDismissCheck.info?.sha256, validSha, 'M4-8: same-version mirror lacking SHA-256 must fall back to GitHub feed with valid SHA-256')
+
+    // M4-9: intranet HTTP feed missing revision/server/organizationId rejected when trust requires them
+    const { generateOrganizationKey, signClientUpdateFeed } = await import('@dsmatrix/protocol')
+    const feedOrgKey = generateOrganizationKey()
+    const missingRevFeed = signClientUpdateFeed({
+      version: '2.5.0',
+      platforms: { [platformKeyNow]: { url: 'http://intranet.corp.local/dsmatrix-2.5.0.exe', sha256: validSha } },
+    }, feedOrgKey.privateKeyPem, feedOrgKey.record.keyId)
+    const intranetUpdater = new updaterHelpers.ProUpdater({
+      currentVersion: '2.0.0',
+      downloadDir: join(scratch, 'updater-intranet-dl'),
+      chinese: () => false,
+      loadPersistence: () => ({}),
+      savePersistence: () => {},
+      managedPolicy: () => ({ feedUrl: 'http://intranet.corp.local/update.json' }),
+      managedUpdateTrust: () => ({
+        serverOrigin: 'http://intranet.corp.local',
+        organizationId: 'org-acme',
+        keys: [feedOrgKey.record],
+        minRevision: 5,
+      }),
+      fetchImpl: async () => new Response(JSON.stringify(missingRevFeed), { status: 200, headers: { 'content-type': 'application/json' } }),
+    })
+    const intranetState = await intranetUpdater.checkForUpdates(false)
+    assert.equal(intranetState.phase, 'error', 'M4-9: intranet HTTP feed missing revision when trust.minRevision is set must be rejected')
+    assert.match(intranetState.error ?? '', /revision/i)
+
+    // M4-11: bundled-market handles corrupt package.json gracefully and quotes YAML special chars in URL
+    const corruptMarketDir = join(scratch, 'corrupt-market-pkg')
+    const corruptMarketHome = join(scratch, 'corrupt-market-home')
+    mkdirSync(corruptMarketDir, { recursive: true })
+    mkdirSync(join(corruptMarketHome, 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(corruptMarketDir, 'package.json'), '{not-valid-json')
+    writeFileSync(join(corruptMarketHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ dsh: { profile: { bundles: [] } } }))
+    const corruptMarketOut = marketMod.seatBundledMarketForDesktop({
+      dshHome: corruptMarketHome,
+      pluginDir: corruptMarketDir,
+      runtimeAnchor: import.meta.url,
+    })
+    assert.equal(corruptMarketOut.seated, false)
+    assert.equal(corruptMarketOut.error, 'invalid bundled market manifest', 'M4-11: corrupt bundled market package.json returns structured error')
+    const specialYamlPatch = marketMod.patchWithMarketRow('[]\n', 'https://idx.example/path?a=1#frag:special')
+    assert.ok(specialYamlPatch !== undefined && specialYamlPatch.includes('"https://idx.example/path?a=1#frag:special"'), 'M4-11: patchWithMarketRow must JSON-quote URL')
   }
 
   console.log('✓ check-pro-extensions ok')

@@ -57,15 +57,17 @@ function parseSignature(raw: unknown): ClientUpdateFeedSignature {
 }
 
 function parseFeedPayload(raw: Record<string, unknown>): ClientUpdateFeedPayload {
+  onlyKeys(raw, '$', ['version', 'pubDate', 'notes', 'platforms', 'server', 'organizationId', 'revision', 'issuedAt'])
   const version = string(raw['version'], '$.version', { max: 64 })
   const platformsRaw = record(raw['platforms'], '$.platforms')
   const platforms: Record<string, ClientUpdateFeedPlatformEntry> = {}
   for (const [key, entryRaw] of Object.entries(platformsRaw)) {
     const entry = record(entryRaw, '$.platforms.' + key)
-    const entryUrl = string(entry['url'], '$.platforms.' + key + '.url', { max: 2048 })
+    onlyKeys(entry, '$.platforms.' + key, ['url', 'sha256'])
+    const entryUrl = httpUrl(entry['url'], '$.platforms.' + key + '.url')
     const entrySha = entry['sha256'] === undefined
       ? undefined
-      : string(entry['sha256'], '$.platforms.' + key + '.sha256', { max: 128 })
+      : string(entry['sha256'], '$.platforms.' + key + '.sha256', { max: 64, pattern: /^[0-9a-f]{64}$/iu }).toLowerCase()
     platforms[key] = entrySha === undefined ? { url: entryUrl } : { url: entryUrl, sha256: entrySha }
   }
   const result: ClientUpdateFeedPayload = { version, platforms }
@@ -120,6 +122,9 @@ export function verifyClientUpdateFeed(
     publicKey = createPublicKey({ key: Buffer.from(pinned.publicKey, 'base64'), format: 'der', type: 'spki' })
   } catch {
     return { ok: false, path: '$.signature.keyId', reason: 'the pinned key is not a valid public key' }
+  }
+  if (publicKey.asymmetricKeyType !== 'ed25519') {
+    return { ok: false, path: '$.signature.keyId', reason: 'the pinned key must be Ed25519' }
   }
   if (keyIdFor(publicKey) !== pinned.keyId) return { ok: false, path: '$.signature.keyId', reason: 'the pinned key does not match its id' }
   let valid = false

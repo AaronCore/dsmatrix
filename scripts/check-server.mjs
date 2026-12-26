@@ -112,7 +112,7 @@ try {
   assert.equal(isRetryable({ code: '40001' }), true)
   assert.equal(isRetryable({ code: '23505' }), true)
   assert.equal(isRetryable({ code: '23503' }), false)
-  assert.equal(isRetryable({ code: '40P01' }), false)
+  assert.equal(isRetryable({ code: '40P01' }), true)
   assert.equal(isRetryable(new Error('busy')), false)
   // ---- administration ----
   assert.equal((await admin('GET', '/admin/api/me', undefined, '')).status, 401)
@@ -2505,7 +2505,20 @@ test('malformed URI/Cookie rejection and multi-batch verifyAudit (>1,000 events)
     const badRes = await verifyAudit(edgeDb, edgeApp.store.tenantId)
     assert.equal(badRes.ok, false, 'verifyAudit must detect tampering in second keyset batch')
     assert.equal(badRes.brokenAt, 1025)
-    console.log('✓ malformed URI/Cookie return safe errors and multi-batch verifyAudit detects tampering beyond seq 1000')
+
+    // M1-2: Protocol < 8 strips `cua` even when desktop-automation is denied; protocol >= 8 retains `cua`.
+    const cuaUser = await edgeApp.store.createUser({ name: 'CuaUser', email: 'cua@edge.example', role: 'member' })
+    const cuaProf = await edgeApp.store.createProfile({
+      name: 'DenyCua',
+      spec: { tools: { denyCapabilities: ['desktop-automation'] }, cua: { disabled: true } },
+    }, 'boot')
+    await edgeApp.store.bind({ profileId: cuaProf.id, targetType: 'tenant' }, 'boot')
+    const { resolveComposeCapabilities } = await import('../apps/server/src/compose.ts')
+    const v6State = await edgeApp.composer.compose(cuaUser, undefined, resolveComposeCapabilities(6))
+    assert.equal('cua' in v6State, false, 'protocol v6 desired state must omit cua field')
+    const v8State = await edgeApp.composer.compose(cuaUser, undefined, resolveComposeCapabilities(8))
+    assert.deepEqual(v8State.cua, { disabled: true }, 'protocol v8 desired state must include cua field')
+    console.log('✓ malformed URI/Cookie return safe errors, multi-batch verifyAudit works, and M1-2 protocol cua gating verified')
   } finally {
     await edgeApp.close()
     rmSync(edgeWork, { recursive: true, force: true })

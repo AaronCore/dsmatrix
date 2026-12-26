@@ -6,7 +6,7 @@
  *   node scripts/write-update-feed.mjs --dir assets --version 0.1.7 --out assets/dsmatrix-latest.json
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArtifactName, requiredPlatformKeys } from './release-artifacts.mjs'
 
@@ -70,6 +70,7 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
 
   const result = buildUpdateFeed({ dir, version, repo, notes, allowIncomplete })
   if (!result.written) {
+    rmSync(out, { force: true })
     console.log('skipped writing ' + out + ' (incomplete platform assets; missing ' + result.missing.join(', ') + '; found ' + (result.found.join(', ') || 'nothing') + ')')
   } else {
     writeFileSync(out, JSON.stringify(result.feed, null, 2) + '\n')

@@ -198,9 +198,23 @@ describe('console full-route browser smoke (18 page modules)', () => {
       })
 
       // 7. page-market.js (approved, blocked, sources, settings)
-      for (const marketRoute of ['#/market', '#/market/blocked', '#/market/sources', '#/market/settings']) {
-        await navigateAndVerify(marketRoute, '能力中心')
-      }
+      await navigateAndVerify('#/market', '能力中心', async () => {
+        await page.locator('.tabs a.active[href="#/market"]').waitFor()
+        await page.getByRole('group', { name: '插件状态筛选', exact: true }).getByRole('button', { name: /已上架/, pressed: true }).waitFor()
+        await page.getByText('暂无已上架插件', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/market/blocked', '能力中心', async () => {
+        await page.getByRole('group', { name: '插件状态筛选', exact: true }).getByRole('button', { name: /已禁用/, pressed: true }).waitFor()
+        await page.getByText('暂无禁用插件', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/market/sources', '能力中心', async () => {
+        await page.getByRole('group', { name: '来源与镜像设置', exact: true }).locator('a.active[href="#/market/sources"]').waitFor()
+        await page.getByText('暂无插件来源', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/market/settings', '能力中心', async () => {
+        await page.getByRole('group', { name: '来源与镜像设置', exact: true }).locator('a.active[href="#/market/settings"]').waitFor()
+        await page.getByRole('button', { name: '保存设置', exact: true }).waitFor()
+      })
 
       // 8. page-knowledge.js (list + detail)
       await navigateAndVerify('#/knowledge', '知识库', async () => {
@@ -222,10 +236,16 @@ describe('console full-route browser smoke (18 page modules)', () => {
       await navigateAndVerify(`#/members/${memberId}`, '李明')
 
       // 10. page-identity.js
-      await navigateAndVerify('#/identity', '成员与身份')
+      await navigateAndVerify('#/identity', '成员与身份', async () => {
+        await page.locator('.tabs a.active[href="#/identity"]').waitFor()
+        await page.getByText('当前生效的登录方式', { exact: true }).waitFor()
+      })
 
       // 11. page-devices.js
-      await navigateAndVerify('#/devices', '设备与分发')
+      await navigateAndVerify('#/devices', '设备与分发', async () => {
+        await page.locator('.tabs a.active[href="#/devices"]').waitFor()
+        await page.getByText('暂无已接入设备', { exact: true }).waitFor()
+      })
 
       // 12. page-settings.js (#/distribution)
       await navigateAndVerify('#/distribution', '设备与分发', async () => {
@@ -238,16 +258,38 @@ describe('console full-route browser smoke (18 page modules)', () => {
       })
 
       // 14. page-security.js (all 4 tabs)
-      for (const secRoute of ['#/security', '#/security/dlp', '#/security/client', '#/security/governance']) {
-        await navigateAndVerify(secRoute, '安全防护')
-      }
+      await navigateAndVerify('#/security', '安全防护', async () => {
+        await page.locator('.tabs a.active[href="#/security"]').waitFor()
+        await page.getByText('近 7 天无敏感信息命中', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/security/dlp', '安全防护', async () => {
+        await page.locator('.tabs a.active[href="#/security/dlp"]').waitFor()
+        await page.getByText('云端防泄漏（网关检测）', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/security/client', '安全防护', async () => {
+        await page.locator('.tabs a.active[href="#/security/client"]').waitFor()
+        await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/security/governance', '安全防护', async () => {
+        await page.locator('.tabs a.active[href="#/security/governance"]').waitFor()
+        await page.getByText('单人同时在线设备上限', { exact: true }).waitFor()
+      })
 
       // 15. page-usage.js (LLM & MCP usage)
-      await navigateAndVerify('#/usage', '用量与额度')
-      await navigateAndVerify('#/usage/mcp', '用量与额度')
+      await navigateAndVerify('#/usage', '用量与额度', async () => {
+        await page.locator('.tabs a.active[href="#/usage"]').waitFor()
+        await page.getByText('暂无请求记录', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/usage/mcp', '用量与额度', async () => {
+        await page.locator('.tabs a.active[href="#/usage/mcp"]').waitFor()
+        await page.getByText('暂无 MCP 调用记录', { exact: true }).waitFor()
+      })
 
       // 16. page-quotas.js
-      await navigateAndVerify('#/quotas', '用量与额度')
+      await navigateAndVerify('#/quotas', '用量与额度', async () => {
+        await page.locator('.tabs a.active[href="#/quotas"]').waitFor()
+        await page.getByText('推荐起步配置', { exact: true }).waitFor()
+      })
 
       // 17. page-audit.js (including real browser hash-chain verification)
       await navigateAndVerify('#/audit', '审计日志', async () => {
@@ -310,26 +352,71 @@ describe('console full-route browser smoke (18 page modules)', () => {
         await navigateAndVerify(enRoute, enHeading)
       }
 
+      // Verify persistent shell mainNode focus restoration & busy/inert cleanup on in-page route transition.
+      await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包')
+      const crumbLink = page.locator('nav.crumbs a[href="#/profiles"]')
+      await crumbLink.focus()
+      await crumbLink.click()
+      await page.getByRole('heading', { level: 1, name: 'Profiles', exact: true }).waitFor()
+      const mainState = await page.evaluate(() => {
+        const mainEl = document.querySelector('main.content')
+        return {
+          tabIndex: mainEl?.getAttribute('tabindex'),
+          ariaBusy: mainEl?.getAttribute('aria-busy'),
+          inert: mainEl?.inert === true,
+          focusedMain: document.activeElement === mainEl,
+        }
+      })
+      assert.equal(mainState.tabIndex, '-1', 'main.content must set tabindex="-1" for programmatic focus restoration')
+      assert.equal(mainState.ariaBusy, null, 'main.content must clear aria-busy after navigation')
+      assert.equal(mainState.inert, false, 'main.content must clear inert after navigation')
+      assert.equal(mainState.focusedMain, true, 'focus must move to main.content when detached breadcrumb link leaves focus on document.body')
+
       assert.deepEqual(
         pageErrors,
         [],
         `console emitted uncaught pageerror(s): ${pageErrors.map((e) => e.message).join('; ')}`,
       )
+      assert.deepEqual(
+        consoleErrors,
+        [],
+        `console emitted unexpected console.error(s): ${consoleErrors.join('; ')}`,
+      )
 
-      // Browser-level verification for 401 audit export: invalidating session and clicking Export CSV returns cleanly to login without error toast
+      // Browser-level verification for 401 audit export: invalidating session and clicking Export CSV
+      // must synchronously unmount the stale persistent .shell before /admin/api/bootstrap resolves,
+      // then return cleanly to login without error toast duplication or pageerror.
       await page.evaluate(async () => {
         localStorage.setItem('dsmatrix-console-lang', 'zh')
         location.hash = '#/audit'
       })
       await page.reload()
       await page.getByRole('heading', { level: 1, name: '审计日志', exact: true }).waitFor()
-      // Clear the HttpOnly admin session cookie via same-origin logout API without reloading tab, then click Export CSV
       const logoutStatus = await page.evaluate(async () => {
         const res = await fetch('/admin/api/logout', { method: 'POST', credentials: 'same-origin' })
         return res.status
       })
       assert.equal(logoutStatus, 200)
+      let releaseBootstrap
+      const bootstrapHeld = new Promise((resolveHold) => { releaseBootstrap = resolveHold })
+      let markBootstrapDone
+      const bootstrapDone = new Promise((resolveDone) => { markBootstrapDone = resolveDone })
+      await page.route('**/admin/api/bootstrap', async (intercepted) => {
+        await bootstrapHeld
+        try {
+          await intercepted.continue()
+        } catch (_routeClosed) {
+          // Request may already be aborted by navigation/unroute teardown.
+        } finally {
+          markBootstrapDone()
+        }
+      })
       await page.getByRole('button', { name: '导出 CSV', exact: true }).click()
+      await page.locator('.shell').waitFor({ state: 'detached' })
+      assert.equal(await page.locator('.shell').count(), 0, 'stale persistent .shell must be synchronously unmounted before /admin/api/bootstrap resolves')
+      releaseBootstrap()
+      await bootstrapDone
+      await page.unroute('**/admin/api/bootstrap')
       await page.locator('main.login').waitFor()
       await page.locator('.toast.bad', { hasText: '登录状态已过期，请重新登录' }).waitFor()
       assert.equal(await page.locator('.toast.bad').count(), 1, '401 audit export must emit only the single session-expired toast without duplicate export toast')

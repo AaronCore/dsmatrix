@@ -103,11 +103,43 @@ try {
   await simDialog.locator('.dialog-foot').getByRole('button', { name: '关闭' }).click()
   await simDialog.waitFor({ state: 'hidden' })
 
-  // 3. Toggle Cloud DLP on, set mode to 自动脱敏, switch default protection level to 严格, save and verify persistence across reload
+  // 3. Toggle Cloud DLP on, set mode to 自动脱敏, verify duplicate custom DLP rule ID guard & dirty scope across hashchange, then save
   const gwEnableSwitch = page.getByRole('switch', { name: '启用云端防泄漏' })
   assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'false')
   await gwEnableSwitch.click()
   await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).click()
+
+  // Verify openAddCustomRuleDialog blocks duplicate rule IDs and focuses the ID input (M11-5)
+  await page.getByRole('button', { name: '新增自定义规则' }).click()
+  const customRuleDialog1 = page.locator('dialog[open]')
+  await customRuleDialog1.waitFor()
+  await customRuleDialog1.getByPlaceholder('corp-secret-token').fill('corp-tok-1')
+  await customRuleDialog1.getByPlaceholder('CORP-TOK-[0-9A-Z]{16}').fill('CORP-TOK-[0-9A-Z]{16}')
+  await customRuleDialog1.getByRole('button', { name: '添加规则' }).click()
+  await customRuleDialog1.waitFor({ state: 'hidden' })
+
+  await page.getByRole('button', { name: '新增自定义规则' }).click()
+  const customRuleDialog2 = page.locator('dialog[open]')
+  await customRuleDialog2.waitFor()
+  const dupIdInput = customRuleDialog2.getByPlaceholder('corp-secret-token')
+  await dupIdInput.fill('corp-tok-1')
+  await customRuleDialog2.getByPlaceholder('CORP-TOK-[0-9A-Z]{16}').fill('CORP-TOK-[0-9A-Z]{16}')
+  await customRuleDialog2.getByRole('button', { name: '添加规则' }).click()
+  await customRuleDialog2.getByText('已存在相同规则 ID，请使用其他标识', { exact: true }).waitFor()
+  assert.equal(await dupIdInput.getAttribute('aria-invalid'), 'true', 'duplicate custom DLP rule ID must mark ID input invalid')
+  assert.equal(await dupIdInput.evaluate(el => el === document.activeElement), true, 'duplicate custom DLP rule ID must focus ID input')
+  await customRuleDialog2.getByRole('button', { name: '取消' }).click()
+  await customRuleDialog2.waitFor({ state: 'detached' })
+
+  // Verify dirty scope '#/security' survives hashchange navigation inside #/security/* without leave prompt
+  await page.evaluate(() => { location.hash = '#/security/overview' })
+  await page.getByText('近 7 天无敏感信息命中', { exact: true }).waitFor()
+  await page.locator('.savebar').waitFor()
+  assert.equal(await page.locator('dialog[open]').count(), 0, 'in-scope #/security hashchange must not trigger leave confirmation')
+  await page.evaluate(() => { location.hash = '#/security/dlp' })
+  await page.getByText('云端防泄漏（网关检测）', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).getAttribute('aria-checked'), 'true', 'unsaved DLP draft must survive #/security hashchange')
+
   await page.locator('.tabs a', { hasText: '客户端规则' }).click()
   await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
   await page.getByText('显式拒绝优先于白名单；填 evil.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.evil.com', { exact: true }).waitFor()

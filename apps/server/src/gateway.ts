@@ -73,7 +73,7 @@ function direct(db: Db, tenantId: string): GatewayAdapter {
       return { key }
     },
     async revoke(key) {
-      await db.run('DELETE FROM proxy_keys WHERE key_hash = $1', [sha256(key)])
+      await db.run('DELETE FROM proxy_keys WHERE key_hash = $1 AND tenant_id = $2', [sha256(key), tenantId])
     },
   }
 }

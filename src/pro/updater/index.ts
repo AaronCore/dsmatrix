@@ -7,9 +7,11 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -20,6 +22,7 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
+import parseSemver from 'semver/functions/parse.js'
 import { verifyClientUpdateFeed, type PublicKeyRecord } from '@dsmatrix/protocol'
 import { writeAtomicFile } from '../atomic-file.ts'
 import { readJsonCapped, readTextCapped } from '../enterprise/bounded-fetch.ts'
@@ -127,6 +130,7 @@ export function readPendingInstall(downloadDir: string): PendingInstallRecord | 
   const rec = parsed as Record<string, unknown>
   if (
     typeof rec['targetVersion'] !== 'string' || rec['targetVersion'].trim() === ''
+    || parseSemver(rec['targetVersion'].trim().replace(/^v/iu, '')) === null
     || typeof rec['fromVersion'] !== 'string'
     || typeof rec['installerFile'] !== 'string' || rec['installerFile'].trim() === ''
     || typeof rec['fileName'] !== 'string' || rec['fileName'].trim() === ''
@@ -174,7 +178,22 @@ export function evaluatePendingInstall(options: {
     clearPendingInstall(options.downloadDir)
     return { kind: 'cleared', reason: 'expired' }
   }
-  if (!isPathInsideDir(options.downloadDir, record.installerFile) || !existsSync(record.installerFile)) {
+  if (!isPathInsideDir(options.downloadDir, record.installerFile)) {
+    clearPendingInstall(options.downloadDir)
+    return { kind: 'cleared', reason: 'missing-installer' }
+  }
+  let validInstallerFile = false
+  try {
+    const linkStat = lstatSync(record.installerFile)
+    if (!linkStat.isSymbolicLink() && linkStat.isFile()) {
+      const realDownloadDir = realpathSync(options.downloadDir)
+      const realInstaller = realpathSync(record.installerFile)
+      validInstallerFile = isPathInsideDir(realDownloadDir, realInstaller)
+    }
+  } catch {
+    validInstallerFile = false
+  }
+  if (!validInstallerFile) {
     clearPendingInstall(options.downloadDir)
     return { kind: 'cleared', reason: 'missing-installer' }
   }
@@ -450,7 +469,8 @@ export class ProUpdater {
       case 'installing':
       case 'restartRequired':
       case 'error':
-        this.transition({ ...this.machine, dismissed: true })
+        this.machine = { ...this.machine, dismissed: true }
+        this.emit()
         return
       default:
         assertNeverUpdaterState(this.machine)
@@ -560,7 +580,13 @@ export class ProUpdater {
         ...(parsed.verifiedByOrgSignature ? { verifiedByOrgSignature: true } : {}),
       }
       const mandatory = isMandatoryUpdate(policy, this.options.currentVersion, parsed.version)
-      const dismissed = !this.checkManualRequested && !mandatory && persisted.dismissedVersion === parsed.version
+      const latestPersisted = this.options.loadPersistence()
+      const dismissed = !this.checkManualRequested
+        && !mandatory
+        && (
+          latestPersisted.dismissedVersion === parsed.version
+          || (stateDismissed(this.machine) && stateInfo(this.machine)?.availableVersion === parsed.version)
+        )
       if (!stillChecking()) return this.getState()
       if (alreadyDownloadedVersion === parsed.version && prevDownloadedFile !== undefined) {
         this.transition({ phase: 'downloaded', info: nextInfo, dismissed, downloadedFile: prevDownloadedFile })
@@ -575,7 +601,7 @@ export class ProUpdater {
         failure: 'check',
         error: err instanceof Error ? err.message : String(err),
         info: prevInfo,
-        dismissed: prevDismissed,
+        dismissed: stateDismissed(this.machine),
         downloadedFile: prevDownloadedFile,
       })
       return this.getState()
@@ -824,10 +850,14 @@ export class ProUpdater {
       return { parsed: mirrorParsed, fromMirror: true }
     }
     const ghParsed = await this.fetchFeed(validatedGithubFeedUrl, 'github').catch(() => undefined)
+    const ghEntry = ghParsed?.platforms[platformKey]
     if (
       ghParsed !== undefined
       && (compareVersions(ghParsed.version, mirrorParsed.version) > 0
-        || (mirrorEntry === undefined && ghParsed.platforms[platformKey] !== undefined))
+        || (mirrorEntry === undefined && ghEntry !== undefined)
+        || (compareVersions(ghParsed.version, mirrorParsed.version) === 0
+          && !isValidSha256(mirrorEntry?.sha256)
+          && isValidSha256(ghEntry?.sha256)))
     ) {
       return { parsed: ghParsed, fromMirror: false }
     }
@@ -877,13 +907,35 @@ export class ProUpdater {
         const feedOrigin = new URL(finalUrl).origin
         const feedUsesIntranetHttp = isPlainHttpNonLoopback(finalUrl)
         const sameAsOrgServer = trust !== undefined && feedOrigin === trust.serverOrigin
-        const assertSignedFeedBinding = (verified: {
-          server?: string
-          organizationId?: string
-          revision?: number
-        }): void => {
+        const assertSignedFeedBinding = (
+          verified: {
+            server?: string
+            organizationId?: string
+            revision?: number
+          },
+          requireIntranetBindings = false,
+        ): void => {
           if (trust === undefined) return
           const chinese = this.options.chinese()
+          if (requireIntranetBindings) {
+            if ((trust.minRevision !== undefined || this.lastVerifiedFeedRevision !== undefined) && verified.revision === undefined) {
+              throw new Error(chinese
+                ? '内网 HTTP 企业更新清单缺少 revision 字段，已拒绝应用。'
+                : 'Intranet HTTP enterprise update feed is missing required revision field.')
+            }
+            if (trust.organizationId !== undefined && sameAsOrgServer) {
+              if (verified.server === undefined) {
+                throw new Error(chinese
+                  ? '内网 HTTP 企业更新清单缺少服务端地址绑定字段，已拒绝应用。'
+                  : 'Intranet HTTP enterprise update feed is missing required server binding.')
+              }
+              if (verified.organizationId === undefined) {
+                throw new Error(chinese
+                  ? '内网 HTTP 企业更新清单缺少组织 ID 绑定字段，已拒绝应用。'
+                  : 'Intranet HTTP enterprise update feed is missing required organizationId binding.')
+              }
+            }
+          }
           if (verified.server !== undefined && verified.server !== trust.serverOrigin) {
             throw new Error(chinese
               ? '企业更新清单的服务端地址与已登记组织不匹配，已拒绝应用。'
@@ -919,7 +971,7 @@ export class ProUpdater {
               : `Enterprise update feed signature verification failed (${check.path}: ${check.reason}).`)
           }
           const verified = check.value
-          assertSignedFeedBinding(verified)
+          assertSignedFeedBinding(verified, true)
           return {
             version: verified.version.replace(/^v/iu, ''),
             notes: verified.notes,
@@ -1179,7 +1231,7 @@ export class ProUpdater {
       },
     })
     const reader = Readable.fromWeb(res.body as never)
-    const out = createWriteStream(tempFile)
+    const out = createWriteStream(tempFile, { flags: 'wx', mode: 0o600 })
     try {
       await pipeline(reader, meter, out)
     } catch (pipeError) {
@@ -1191,7 +1243,21 @@ export class ProUpdater {
       rmSync(tempFile, { force: true })
       throw new Error('installer SHA-256 verification failed')
     }
-    renameSync(tempFile, destination)
+    try {
+      renameSync(tempFile, destination)
+    } catch {
+      try {
+        rmSync(destination, { force: true })
+        renameSync(tempFile, destination)
+      } catch (renameErr) {
+        try {
+          rmSync(tempFile, { force: true })
+        } catch (_cleanupErr) {
+          // Best-effort cleanup of .part file after failed installer rename.
+        }
+        throw renameErr
+      }
+    }
   }
 
   async installDownloaded(): Promise<void> {

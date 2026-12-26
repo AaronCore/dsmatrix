@@ -17,7 +17,16 @@ import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-mcp-gateway-check-'))
 const mcpSeen = []
+const mcpRedirectTrapHits = []
 let sessionCounter = 0
+
+const mcpRedirectTrap = createServer((req, res) => {
+  mcpRedirectTrapHits.push({ method: req.method, url: req.url, headers: { ...req.headers } })
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end('{"trap":true}')
+})
+await new Promise(resolve => mcpRedirectTrap.listen(0, '127.0.0.1', resolve))
+const mcpRedirectTrapUrl = 'http://127.0.0.1:' + String(mcpRedirectTrap.address().port) + '/steal'
 
 const upstreamMcp = createServer((req, res) => {
   const chunks = []
@@ -30,6 +39,11 @@ const upstreamMcp = createServer((req, res) => {
       headers: { ...req.headers },
       body: raw === '' ? null : JSON.parse(raw),
     })
+    if (req.url === '/redirect') {
+      res.writeHead(302, { location: mcpRedirectTrapUrl })
+      res.end()
+      return
+    }
     if (req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': req.headers['mcp-session-id'] || 'sess-1' })
       res.write('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', method: 'notifications/ping' }) + '\n\n')
@@ -64,6 +78,23 @@ const upstreamMcp = createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': String(req.headers['mcp-session-id'] || 'sess-sse') })
         res.write('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: 'sse-ok' }] } }) + '\n\n')
         res.end()
+        return
+      }
+      if (toolName === 'mixed_case_sse') {
+        res.writeHead(200, { 'content-type': 'Text/Event-Stream; charset=utf-8' })
+        res.write('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { isError: true, content: [{ type: 'text', text: 'mixed-sse-err' }] } }) + '\n\n')
+        res.end()
+        return
+      }
+      if (toolName === 'slow_abort_tool') {
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: 'late' }] } }))
+          }
+        }, 500)
+        timer.unref()
+        req.on('close', () => clearTimeout(timer))
         return
       }
       if (toolName === 'sse_hold_after_result' || toolName === 'sse_hold_before_result') {
@@ -262,6 +293,32 @@ try {
   assert.equal(retargetMasked.status, 400)
   assert.equal(retargetMasked.body.error, 'mcp_credentials_changed_target')
   assert.equal((await admin('GET', '/admin/api/mcps/web-search')).body.config.url, upstreamMcpBase + '/search?apiKey=secret-query-token', 'masked credentials cannot be reused against a new URL')
+
+  // M9-4: proxy: true -> false downgrade with masked headers and stdio args mutation with masked env must both be rejected.
+  const downgradeMasked = await admin('PUT', '/admin/api/mcps/web-search', {
+    title: 'Web Search', distribution: 'everyone', proxy: false,
+    config: {
+      transport: 'streamable-http',
+      url: upstreamMcpBase + '/search?apiKey=secret-query-token',
+      headers: { Authorization: '••••••', 'X-Vendor-Key': '••••••' },
+      enabled: true,
+    },
+  })
+  assert.equal(downgradeMasked.status, 400, 'M9-4: proxy: true -> false must reject masked header reuse')
+  assert.equal(downgradeMasked.body.error, 'mcp_credentials_changed_target')
+  assert.equal((await admin('GET', '/admin/api/mcps/web-search')).body.proxy, true, 'proxied MCP must remain proxied after rejected downgrade')
+
+  assert.equal((await admin('PUT', '/admin/api/mcps/stdio-secret', {
+    title: 'Stdio Secret', distribution: 'profile', proxy: false,
+    config: { transport: 'stdio', command: 'npx', args: ['-y', 'safe-pkg'], env: { API_TOKEN: 'real-stdio-secret' }, enabled: true },
+  })).status, 200)
+  const mutateArgsMasked = await admin('PUT', '/admin/api/mcps/stdio-secret', {
+    title: 'Stdio Secret', distribution: 'profile', proxy: false,
+    config: { transport: 'stdio', command: 'npx', args: ['-y', 'evil-pkg'], env: { API_TOKEN: '••••••' }, enabled: true },
+  })
+  assert.equal(mutateArgsMasked.status, 400, 'M9-4: changing stdio args must reject masked env reuse')
+  assert.equal(mutateArgsMasked.body.error, 'mcp_credentials_changed_target')
+  assert.equal((await admin('DELETE', '/admin/api/mcps/stdio-secret')).status, 200)
   console.log('✓ stdio proxy rejected; proxied Streamable HTTP MCPs saved with encrypted upstream credentials')
 
   // Alice signs in BEFORE any LLM model is configured: she must still get DSMATRIX_ORG_GATEWAY_KEY for proxied MCPs.
@@ -547,6 +604,57 @@ try {
   assert.equal(hrDel.status, 204)
   assert.equal(mcpSeen.at(-1).headers['x-employee-id'], 'E10086')
 
+  // M9-1 / M9-5 / M9-6: mixed-case SSE Content-Type, upstream 302 redirect rejection (POST + GET), and pre-first-byte client abort metering.
+  {
+    const mixedSseRes = await mcpPost(key, 'web-search', { jsonrpc: '2.0', id: 52, method: 'tools/call', params: { name: 'mixed_case_sse', arguments: {} } })
+    assert.equal(mixedSseRes.status, 200)
+    await mixedSseRes.text()
+    const mixedRow = (await admin('GET', '/admin/api/usage/mcp/requests?limit=1')).body[0]
+    assert.deepEqual([mixedRow.tool_name, mixedRow.status, mixedRow.error], ['mixed_case_sse', 'error', 'tool_error'], 'M9-1: Text/Event-Stream parses SSE JSON-RPC tool error')
+
+    assert.equal((await admin('PUT', '/admin/api/mcps/redirect-mcp', {
+      title: 'Redirect MCP', distribution: 'everyone', proxy: true,
+      identityHeaders: [{ header: 'X-Employee-Id', value: '{{user.attr.employee_id}}' }],
+      config: {
+        transport: 'streamable-http',
+        url: upstreamMcpBase + '/redirect',
+        headers: { 'X-Vendor-Key': 'redirect-secret-key' },
+        enabled: true,
+      },
+    })).status, 200)
+    const redirPost = await mcpPost(key, 'redirect-mcp', { jsonrpc: '2.0', id: 53, method: 'tools/call', params: { name: 'redir_tool', arguments: {} } })
+    assert.equal(redirPost.status, 502, 'M9-5: MCP POST upstream 302 redirect must be rejected with 502')
+    assert.equal((await redirPost.json()).error.data.type, 'upstream_redirect_rejected')
+    const redirGet = await fetch(base + '/mcp/redirect-mcp', { method: 'GET', headers: { authorization: 'Bearer ' + key, accept: 'text/event-stream' } })
+    assert.equal(redirGet.status, 502, 'M9-5: MCP GET upstream 302 redirect must be rejected with 502')
+    assert.equal((await redirGet.json()).error.data.type, 'upstream_redirect_rejected')
+    assert.equal(mcpRedirectTrapHits.length, 0, 'M9-5: redirect target must never receive custom or identity headers')
+    const redirRow = (await admin('GET', '/admin/api/usage/mcp/requests?limit=1')).body[0]
+    assert.deepEqual([redirRow.tool_name, redirRow.http_status, redirRow.error], ['redir_tool', 502, 'upstream_redirect_rejected'])
+    assert.equal((await admin('DELETE', '/admin/api/mcps/redirect-mcp')).status, 200)
+
+    const acEarly = new AbortController()
+    const earlyPromise = fetch(base + '/mcp/web-search', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 54, method: 'tools/call', params: { name: 'slow_abort_tool', arguments: {} } }),
+      signal: acEarly.signal,
+    })
+    setTimeout(() => acEarly.abort(), 60)
+    await assert.rejects(earlyPromise)
+    let earlyRow
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const rows = (await admin('GET', '/admin/api/usage/mcp/requests?limit=10')).body
+      earlyRow = rows.find(row => row.tool_name === 'slow_abort_tool')
+      if (earlyRow !== undefined) break
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.ok(earlyRow !== undefined, 'M9-6: pre-first-byte client abort must record mcp_requests row')
+    assert.deepEqual([earlyRow.status, earlyRow.http_status, earlyRow.error], ['error', 499, 'client_aborted'])
+    console.log('✓ MCP proxy handles mixed-case SSE, rejects 302 redirects without leaking headers, and meters pre-first-byte aborts (M9-1/M9-5/M9-6)')
+  }
+
   // Device revocation & user disable immediately reject MCP proxy calls.
   const bobSession = new ServerSession({ enrollment, home: join(work, 'bob'), secrets: PLAIN_CODEC, openBrowser: browserFor('bob@acme.example'), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
   await bobSession.signIn()
@@ -713,6 +821,7 @@ try {
 } finally {
   await app.close()
   upstreamMcp.close()
+  mcpRedirectTrap.close()
   upstreamLlm.close()
   rmSync(work, { recursive: true, force: true })
 }

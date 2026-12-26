@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -8,9 +8,11 @@ import { inflateRawSync } from 'node:zlib'
 import { parseSkillZip } from '../packages/protocol/src/skill-package.ts'
 import {
   DiagnosticsRecorder,
+  LINUX_SANDBOX_FALLBACK_ENV,
   buildDiagnosticsZipBundle,
   collectDiagnostics,
   createDeflatedZip,
+  readLinuxSandboxFallbackStatus,
   runConnectivityProbes,
   createRedactor,
   scanKnowledgeDirBytes,
@@ -493,6 +495,131 @@ async function main() {
     disposeRecorder.dispose()
     const disposedContent = readFileSync(syncDisposePath, 'utf8')
     assert.ok(disposedContent.includes('persisted on dispose'), 'dispose synchronously flushes pending log lines')
+
+    // M4-1: kb-dsmatrix-*, compound keys/KVs, colonless PAT/socks5/git+https URLs, and URL fragments
+    const m4Redactor = createRedactor({ privacyLevel: 'anonymous', userHome: tempRoot })
+    const kbToken = 'kb-dsmatrix-998877665544'
+    const patToken = 'ghp_SuperSecretPatToken123456'
+    const customApiKey = 'corp-custom-deepseek-key-987654'
+    const fragSecret = 'fragSecretJoinKey999'
+    const fragAccess = 'fragAccessTok888'
+    const compositeText = [
+      `token leak ${kbToken}`,
+      `DSMATRIX_KB_TOKEN=${kbToken}`,
+      `DEEPSEEK_API_KEY=${customApiKey}`,
+      `https://${patToken}@git.corp/org/plugin.git`,
+      `git+https://${patToken}@git.corp/org/plugin.git`,
+      `socks5://alice:${SECRET_PROXY_PASS}@proxy.corp:1080`,
+      `https://join.example/#key=${fragSecret}&access_token=${fragAccess}`,
+    ].join('\n')
+    const redactedComposite = m4Redactor.redactString(compositeText)
+    for (const secret of [kbToken, patToken, customApiKey, SECRET_PROXY_PASS, fragSecret, fragAccess]) {
+      assert.equal(redactedComposite.includes(secret), false, `redactor must scrub ${secret}`)
+    }
+    const redactedObj = m4Redactor.redactRecord({
+      DSMATRIX_KB_TOKEN: 'raw-kb-val',
+      OPENAI_API_KEY: 'raw-openai-val',
+      proxyPassword: 'raw-proxy-pass',
+      'x-api-key': 'raw-header-key',
+      safeField: 'safe-value',
+    })
+    assert.equal(redactedObj.DSMATRIX_KB_TOKEN, '<REDACTED_SECRET>')
+    assert.equal(redactedObj.OPENAI_API_KEY, '<REDACTED_SECRET>')
+    assert.equal(redactedObj.proxyPassword, '<REDACTED_SECRET>')
+    assert.equal(redactedObj['x-api-key'], '<REDACTED_SECRET>')
+    assert.equal(redactedObj.safeField, 'safe-value')
+
+    // M4-7: non-.jsonl rotation, meta disk redaction, and async close()
+    const nonJsonlPath = join(tempRoot, 'non-jsonl', 'diagnostics.log')
+    const nonJsonlPrevPath = `${nonJsonlPath}.prev`
+    const metaRecorder = new DiagnosticsRecorder({
+      logFilePath: nonJsonlPath,
+      maxLogFileBytes: 350,
+      flushIntervalMs: 10_000,
+      enableEventLoopMonitor: false,
+    })
+    for (let i = 0; i < 6; i += 1) {
+      metaRecorder.record({
+        category: 'network',
+        level: 'warn',
+        code: `meta_${String(i)}`,
+        message: `sync failed ${kbToken} https://${patToken}@git.corp/repo.git #key=${fragSecret} ` + 'x'.repeat(60),
+        meta: {
+          DSMATRIX_KB_TOKEN: 'meta-raw-kb-secret',
+          note: `inline ${kbToken}`,
+          count: i,
+        },
+      })
+    }
+    await metaRecorder.close()
+    assert.ok(statSync(nonJsonlPath).size > 0, 'non-.jsonl active log file must not be deleted on rotation')
+    assert.ok(statSync(nonJsonlPrevPath).size > 0, 'non-.jsonl log rotates to .prev file')
+    const metaDiskContent = readFileSync(nonJsonlPrevPath, 'utf8') + '\n' + readFileSync(nonJsonlPath, 'utf8')
+    for (const secret of [kbToken, patToken, fragSecret, 'meta-raw-kb-secret']) {
+      assert.equal(metaDiskContent.includes(secret), false, `disk log must not contain ${secret}`)
+    }
+
+    // M4-6: collector passes input.env to readLinuxSandboxFallbackStatus & index re-exports linux-sandbox helpers
+    assert.equal(readLinuxSandboxFallbackStatus({ [LINUX_SANDBOX_FALLBACK_ENV]: 'appimage-userns' }), 'appimage-userns')
+    const sandboxBundle = await collectDiagnostics({
+      ...commonInput,
+      includeProbes: false,
+      env: { [LINUX_SANDBOX_FALLBACK_ENV]: 'appimage-userns' },
+    })
+    assert.equal(sandboxBundle.snapshot.environment.linuxSandboxFallback, 'appimage-userns')
+    assert.ok(
+      sandboxBundle.snapshot.health.highlights.some(h => h.includes('apparmor_parser')),
+      'linux sandbox fallback highlight mentions apparmor_parser',
+    )
+
+    // M4-10: ZIP rejects path traversal / NUL bytes; probes omit credentials and ignore non-http(s) fallbackUrl
+    assert.throws(() => createDeflatedZip([{ name: '../escape.txt', data: 'bad' }]), /Invalid ZIP entry name/)
+    assert.throws(() => createDeflatedZip([{ name: 'logs/bad\0.txt', data: 'bad' }]), /NUL byte/)
+    const observedProbeCalls = []
+    const fallbackProbeResults = await runConnectivityProbes({
+      targets: [
+        {
+          target: 'enterprise-server',
+          url: `http://127.0.0.1:${String(server.address().port)}/not-found`,
+          fallbackUrl: 'file:///etc/passwd',
+          method: 'GET',
+        },
+      ],
+      fetchImpl: async (url, init) => {
+        observedProbeCalls.push({ url: String(url), credentials: init?.credentials })
+        return new Response('not found', { status: 404 })
+      },
+      redactor: m4Redactor,
+    })
+    assert.equal(observedProbeCalls.length, 1, 'non-http(s) fallbackUrl must not be fetched')
+    assert.equal(observedProbeCalls[0]?.credentials, 'omit', 'probes must set credentials: omit')
+    assert.equal(fallbackProbeResults[0]?.httpStatus, 404)
+
+    // BUG-6: concurrent flushSync() interleaved with writeBatchAsync() preserves all lines and rotation consistency
+    const raceLogPath = join(tempRoot, 'race.jsonl')
+    const racePrevPath = join(tempRoot, 'race.prev.jsonl')
+    const raceRecorder = new DiagnosticsRecorder({
+      logFilePath: raceLogPath,
+      maxLogFileBytes: 700,
+      flushIntervalMs: 0,
+      enableEventLoopMonitor: false,
+    })
+    for (let i = 0; i < 4; i += 1) {
+      raceRecorder.record({ category: 'lifecycle', level: 'info', code: `async_${String(i)}`, message: `pad-${'a'.repeat(50)}-${String(i)}` })
+      if (i === 1) {
+        raceRecorder.record({ category: 'lifecycle', level: 'info', code: 'sync_mid', message: `pad-${'b'.repeat(50)}` })
+        raceRecorder.flushSync()
+      }
+    }
+    await raceRecorder.close()
+    const raceLines = [
+      ...(existsSync(racePrevPath) ? readFileSync(racePrevPath, 'utf8').split('\n').filter(Boolean) : []),
+      ...(existsSync(raceLogPath) ? readFileSync(raceLogPath, 'utf8').split('\n').filter(Boolean) : []),
+    ]
+    const raceCodes = new Set(raceLines.map(line => JSON.parse(line).code))
+    for (const expected of ['async_0', 'async_1', 'sync_mid', 'async_2', 'async_3']) {
+      assert.ok(raceCodes.has(expected), `concurrent flushSync/async flush must preserve ${expected}`)
+    }
 
     console.log('✓ diagnostics collector, connectivity probes, ring buffer, ZIP cap, and Fail-Closed redaction checks passed')
   } finally {

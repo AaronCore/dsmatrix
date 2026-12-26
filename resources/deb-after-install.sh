@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+PATH="/usr/sbin:/sbin:$PATH"
+export PATH
+
+case "${1:-configure}" in
+    configure) ;;
+    *) exit 0 ;;
+esac
+
 # This hook runs as root; the application itself always runs as the desktop user.
 update-alternatives --install /usr/bin/dsmatrix dsmatrix '/opt/DSMatrix/dsmatrix' 100
 
@@ -13,9 +21,11 @@ apparmor_loaded=0
 # application profile actually loaded; otherwise ensure 4755 SUID sandbox fallback.
 if [ -f "$profile_source" ] && command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug "$profile_source" >/dev/null 2>&1; then
     install -m 0644 "$profile_source" "$profile_target"
-    if apparmor_status --enabled >/dev/null 2>&1 && ! ischroot; then
+    if apparmor_status --enabled >/dev/null 2>&1 && command -v ischroot >/dev/null 2>&1 && ! ischroot; then
         if apparmor_parser --replace --write-cache --skip-read-cache "$profile_target" >/dev/null 2>&1; then
-            chmod 0755 '/opt/DSMatrix/chrome-sandbox'
+            if [ -f '/opt/DSMatrix/chrome-sandbox' ]; then
+                chmod 0755 '/opt/DSMatrix/chrome-sandbox'
+            fi
             apparmor_loaded=1
         fi
     fi

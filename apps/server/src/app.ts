@@ -267,20 +267,32 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...row.oidc_sealed !== null && { oidc: JSON.parse(sealer.open(row.oidc_sealed)) as OidcConfig },
     }
   }
-  async function saveStoredIdentity(next: StoredIdentity): Promise<void> {
-    const dirSealed = next.directory === undefined ? null : sealer.seal(JSON.stringify(next.directory))
-    const oidcSealed = next.oidc === undefined ? null : sealer.seal(JSON.stringify(next.oidc))
+  async function saveStoredDirectory(nextDir: DirectoryConfig | undefined): Promise<void> {
+    const dirSealed = nextDir === undefined ? null : sealer.seal(JSON.stringify(nextDir))
     const now = Date.now()
     await db.run(
-      `INSERT INTO identity_settings (tenant_id, directory_sealed, oidc_sealed, updated_at) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (tenant_id) DO UPDATE SET directory_sealed = $2, oidc_sealed = $3, updated_at = $4`,
-      [store.tenantId, dirSealed, oidcSealed, now],
+      `INSERT INTO identity_settings (tenant_id, directory_sealed, oidc_sealed, updated_at) VALUES ($1, $2, NULL, $3)
+       ON CONFLICT (tenant_id) DO UPDATE SET directory_sealed = $2, updated_at = $3`,
+      [store.tenantId, dirSealed, now],
+    )
+  }
+  async function saveStoredOidc(nextOidc: OidcConfig | undefined): Promise<void> {
+    const oidcSealed = nextOidc === undefined ? null : sealer.seal(JSON.stringify(nextOidc))
+    const now = Date.now()
+    await db.run(
+      `INSERT INTO identity_settings (tenant_id, directory_sealed, oidc_sealed, updated_at) VALUES ($1, NULL, $2, $3)
+       ON CONFLICT (tenant_id) DO UPDATE SET oidc_sealed = $2, updated_at = $3`,
+      [store.tenantId, oidcSealed, now],
     )
   }
 
   let storedIdentity = await loadStoredIdentity()
   const activeDirectoryConfig = (): DirectoryConfig | undefined => storedIdentity.directory ?? config.directory
   const activeOidcConfig = (): OidcConfig | undefined => storedIdentity.oidc ?? config.oidc
+  const directoryFingerprintOf = (dirCfg: DirectoryConfig | undefined): string => (
+    dirCfg === undefined ? '' : dirCfg.kind + ':' + identityConfigFingerprint(config.secret, dirCfg)
+  )
+  let activeDirectoryFingerprint = directoryFingerprintOf(activeDirectoryConfig())
   const effectiveIdentityConfig = (): ServerConfig => ({
     ...config,
     directory: activeDirectoryConfig(),
@@ -438,30 +450,43 @@ export async function createApp(options: AppOptions): Promise<App> {
     return run
   }
 
-  async function reloadIdentity(startTimer = true): Promise<void> {
-    await directory?.stop()
-    const next = createIdentitySources(effectiveIdentityConfig(), fetchImpl)
+  async function reloadIdentity(nextStored: StoredIdentity = storedIdentity, startTimer = true): Promise<void> {
+    const nextDirCfg = nextStored.directory ?? config.directory
+    const nextOidcCfg = nextStored.oidc ?? config.oidc
+    // Construct new connectors before touching live state or stopping the existing directory worker.
+    const next = createIdentitySources({ ...config, directory: nextDirCfg, oidc: nextOidcCfg }, fetchImpl)
+    const nextDirFp = directoryFingerprintOf(nextDirCfg)
+    const dirChanged = nextDirFp !== activeDirectoryFingerprint || (next.directory !== undefined && directory === undefined) || (next.directory === undefined && directory !== undefined)
+    storedIdentity = nextStored
     auth.setConnectors(next.signIn)
-    directory = next.directory === undefined ? undefined
-      : createDirectorySync({
-        db, store, connector: next.directory, config: config.directorySync,
-        onDisabled: userId => offboard(userId),
-        onTopologyChanged: async () => { await knowledgeStore.pruneUnauthorizedSubscriptions() },
-      })
-    if (startTimer && !shuttingDown) directory?.start()
+    if (dirChanged) {
+      await directory?.stop()
+      directory = next.directory === undefined ? undefined
+        : createDirectorySync({
+          db, store, connector: next.directory, config: config.directorySync,
+          onDisabled: userId => offboard(userId),
+          onTopologyChanged: async () => { await knowledgeStore.pruneUnauthorizedSubscriptions() },
+        })
+      activeDirectoryFingerprint = nextDirFp
+      if (startTimer && !shuttingDown) directory?.start()
+    }
   }
 
-  /** Persist before committing process state; roll the write back if the new connectors cannot be loaded. */
-  async function commitIdentity(nextIdentity: StoredIdentity): Promise<void> {
-    const previous = storedIdentity
-    await saveStoredIdentity(nextIdentity)
-    storedIdentity = nextIdentity
+  /** Persist only the modified identity column before committing process state; roll back that column on failure. */
+  async function commitIdentityColumn(
+    column: 'directory' | 'oidc',
+    previousStored: StoredIdentity,
+    nextStored: StoredIdentity,
+  ): Promise<void> {
+    const saveColumn = (target: StoredIdentity): Promise<void> => (
+      column === 'directory' ? saveStoredDirectory(target.directory) : saveStoredOidc(target.oidc)
+    )
+    await saveColumn(nextStored)
     try {
-      await reloadIdentity(true)
+      await reloadIdentity(nextStored, true)
     } catch (error) {
-      storedIdentity = previous
-      await saveStoredIdentity(previous).catch(() => undefined)
-      await reloadIdentity(true).catch(() => undefined)
+      await saveColumn(previousStored).catch(() => undefined)
+      await reloadIdentity(previousStored, true).catch(() => undefined)
       throw error
     }
     await revisionNotifier.notify('identity')
@@ -473,11 +498,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     ? revisionNotifier.subscribe((reason, meta) => {
       if (!meta.remote) return
       store.invalidateCache()
-      if (reason === 'identity' || reason === 'reconnect') {
+      if (reason === 'identity' || reason === 'reconnect' || reason === 'connect') {
         void mutateIdentity(async () => {
           if (shuttingDown) return
-          storedIdentity = await loadStoredIdentity()
-          await reloadIdentity(true)
+          const fresh = await loadStoredIdentity()
+          await reloadIdentity(fresh, true)
         }).catch((error: unknown) => {
           console.error('[identity] failed to hot-reload identity settings after notification:', error)
         })
@@ -522,7 +547,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const isAdminClientDownload = /^\/admin\/api\/client-updates\/releases\/[^/]+\/assets\/[^/]+\/download$/.test(pathname)
     if (!isKbDownload && !isAdminClientDownload && pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
     const site = req.headers['sec-fetch-site']
-    return typeof site === 'string' && site === 'cross-site'
+    return typeof site === 'string' && site !== 'same-origin' && site !== 'none'
   }
 
   // ---------- client API ----------
@@ -586,8 +611,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendHtml(res, 200, signInPage({ organization: tenant.name, ...branding !== undefined && { branding }, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'client', lang, host: host() }))
   })
 
-  router.get('/v1/auth/start/:idp', async ({ res, url, params }) => {
-    redirect(res, await auth.redirectTo(params['idp'] ?? '', await auth.flow(url.searchParams.get('flow') ?? '')))
+  router.get('/v1/auth/start/:idp', async (ctx) => {
+    const flowId = ctx.url.searchParams.get('flow') ?? ''
+    assertFlowCookie(ctx, flowId)
+    redirect(ctx.res, await auth.redirectTo(ctx.params['idp'] ?? '', await auth.flow(flowId)))
   })
 
   async function finishLogin(ctx: Context, done: Awaited<ReturnType<Auth['callback']>>, options?: { closeBootstrap?: boolean }): Promise<void> {
@@ -607,7 +634,10 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   // Each identity source returns here: `/v1/auth/<idp>/callback` is the address to register with it.
-  router.get('/v1/auth/:idp/callback', async (ctx) => { await finishLogin(ctx, await auth.callback(ctx.params['idp'] ?? '', ctx.url.searchParams)) })
+  router.get('/v1/auth/:idp/callback', async (ctx) => {
+    assertFlowCookie(ctx, ctx.url.searchParams.get('state') ?? '')
+    await finishLogin(ctx, await auth.callback(ctx.params['idp'] ?? '', ctx.url.searchParams))
+  })
   router.post('/v1/auth/dev', async (ctx) => {
     const form = await readForm(ctx.req)
     await finishLogin(ctx, await auth.devLogin(form.get('flow') ?? '', str(form.get('email'), 'email')), { closeBootstrap: false })
@@ -765,7 +795,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       throw new HttpError(401, 'invalid_device_proof')
     }
-    const proofHash = createHash('sha256').update(proof).digest('base64url')
+    const proofParts = proof.split('.')
+    const canonicalProof = proofParts.length === 3
+      ? (proofParts[0] ?? '') + '.' + (proofParts[1] ?? '') + '.' + Buffer.from(proofParts[2] ?? '', 'base64').toString('base64')
+      : proof
+    const proofHash = createHash('sha256').update(canonicalProof).digest('base64url')
     pruneUsedProofs(now)
     if ((usedProofs.get(proofHash) ?? 0) > now) throw new HttpError(401, 'replayed_device_proof')
     if (usedProofs.size >= MAX_USED_PROOFS) {
@@ -881,7 +915,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           [store.tenantId, existing.id, sessionId],
         )
         for (const prior of priorSessions) {
-          await tx.run('DELETE FROM access_tokens WHERE session_id = $1', [prior.id])
+          await tx.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, prior.id])
         }
         await tx.run('UPDATE sessions SET device_id = $1 WHERE tenant_id = $2 AND id = $3', [existing.id, store.tenantId, sessionId])
         return { kind: 'reused' as const, deviceId: existing.id }
@@ -908,7 +942,7 @@ export async function createApp(options: AppOptions): Promise<App> {
             [store.tenantId, victim.id],
           )
           for (const vs of victimSessions) {
-            await tx.run('DELETE FROM access_tokens WHERE session_id = $1', [vs.id])
+            await tx.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, vs.id])
           }
           evictedIds.push(victim.id)
         }
@@ -921,7 +955,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           [store.tenantId, person.id, sessionId],
         )
         for (const ls of legacySessions) {
-          await tx.run('DELETE FROM access_tokens WHERE session_id = $1', [ls.id])
+          await tx.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, ls.id])
         }
       }
 
@@ -2536,11 +2570,17 @@ export async function createApp(options: AppOptions): Promise<App> {
     const credentials: Array<{ name: string; email: string; password: string }> = []
     const existingUsersByEmail = new Map<string, User>(byEmail)
     const departmentCache = new Map<string, string | null>()
-    const resolveDepartmentId = async (path: string): Promise<string | null> => {
-      if (departmentCache.has(path)) return departmentCache.get(path) ?? null
-      const id = await store.departmentByPath(path)
+    const resolveDepartmentId = async (path: string): Promise<{ ok: true; id: string | null } | { ok: false }> => {
+      if (departmentCache.has(path)) {
+        const cached = departmentCache.get(path) ?? null
+        return caps.canManageSystem || cached !== null ? { ok: true, id: cached } : { ok: false }
+      }
+      const id = caps.canManageSystem
+        ? await store.departmentByPath(path)
+        : await store.findDepartmentByPath(path)
       departmentCache.set(path, id)
-      return id
+      if (!caps.canManageSystem && id === null) return { ok: false }
+      return { ok: true, id }
     }
     try {
       for (const [index, row] of rows.slice(1).entries()) {
@@ -2579,7 +2619,15 @@ export async function createApp(options: AppOptions): Promise<App> {
           if (tenant.three_admin_mode !== 0 && role === 'admin') {
             throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
           }
-          const departmentId = rawDept !== '' ? await resolveDepartmentId(rawDept) : null
+          let departmentId: string | null = null
+          if (rawDept !== '') {
+            const resolvedDept = await resolveDepartmentId(rawDept)
+            if (!resolvedDept.ok) {
+              errors.push('row ' + String(index + 2) + ': department not found (system administrator permission required to create departments)')
+              continue
+            }
+            departmentId = resolvedDept.id
+          }
           const plainPassword = generatePasswords ? generateInitialPassword() : undefined
           const passwordHash = plainPassword !== undefined ? await hashPassword(plainPassword) : undefined
           const createdUser = await store.createUser({
@@ -2612,8 +2660,12 @@ export async function createApp(options: AppOptions): Promise<App> {
           if (existing.source === null) {
             if (name !== '' && name !== existing.name) patch.name = name
             if (rawDept !== '') {
-              const departmentId = await resolveDepartmentId(rawDept)
-              if (departmentId !== existing.department_id) patch.departmentId = departmentId
+              const resolvedDept = await resolveDepartmentId(rawDept)
+              if (!resolvedDept.ok) {
+                errors.push('row ' + String(index + 2) + ': department not found (system administrator permission required to create departments)')
+                continue
+              }
+              if (resolvedDept.id !== existing.department_id) patch.departmentId = resolvedDept.id
             }
           }
           if (Object.keys(rowAttrs).length > 0) {
@@ -2705,45 +2757,84 @@ export async function createApp(options: AppOptions): Promise<App> {
     const versions = await store.profileVersions(profile.id)
     sendJson(ctx.res, 200, { ...profile, versions: versions.map(version => ({ ...version, spec: redactProfileSpec(version.spec) })) })
   })
+  function profileKnowledgeSpaceIds(spec: ProfileSpec | undefined): string[] {
+    if (spec?.knowledgeLibrary === undefined) return []
+    return spec.knowledgeLibrary.map(entry => typeof entry === 'string' ? entry : entry.spaceId)
+  }
+
+  async function currentProfileSpec(profileId: string): Promise<ProfileSpec | undefined> {
+    const row = await db.get<{ spec: string }>(
+      'SELECT v.spec FROM profiles p JOIN profile_versions v ON v.tenant_id = p.tenant_id AND v.profile_id = p.id AND v.version = p.current_version WHERE p.tenant_id = $1 AND p.id = $2',
+      [store.tenantId, profileId],
+    )
+    return row === undefined ? undefined : JSON.parse(row.spec) as ProfileSpec
+  }
+
   router.put('/admin/api/profiles/:id', async (ctx) => {
     const me = await admin(ctx)
+    const profileId = ctx.params['id'] ?? ''
     const body = await readJson(ctx.req) as { spec?: unknown; note?: unknown; name?: unknown; description?: unknown; baseVersion?: unknown }
     if (body.baseVersion !== undefined && (typeof body.baseVersion !== 'number' || !Number.isInteger(body.baseVersion) || body.baseVersion < 1)) {
       throw new HttpError(400, 'invalid_base_version')
     }
+    let nextKnowledgeLibrary: ProfileSpec['knowledgeLibrary']
     if (body.spec !== undefined && typeof body.spec === 'object' && body.spec !== null && !Array.isArray(body.spec)) {
       const checked = validateProfileSpec(body.spec)
-      if (checked.ok) await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
+      if (checked.ok) {
+        await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
+        nextKnowledgeLibrary = checked.value.knowledgeLibrary
+      }
     }
-    const profile = await store.updateProfile(ctx.params['id'] ?? '', {
+    const prevSpec = await currentProfileSpec(profileId)
+    const profile = await store.updateProfile(profileId, {
       spec: body.spec ?? {}, ...typeof body.note === 'string' && { note: body.note.slice(0, 500) },
       ...typeof body.name === 'string' && { name: body.name }, ...typeof body.description === 'string' && { description: body.description },
       ...body.baseVersion !== undefined && { baseVersion: body.baseVersion },
     }, me.id, { restoreMcpCredentials: true })
+    if (JSON.stringify(prevSpec?.knowledgeLibrary ?? []) !== JSON.stringify(nextKnowledgeLibrary ?? [])) {
+      const affectedSpaceIds = [
+        ...profileKnowledgeSpaceIds(prevSpec),
+        ...profileKnowledgeSpaceIds(nextKnowledgeLibrary !== undefined ? { knowledgeLibrary: nextKnowledgeLibrary } : undefined),
+      ]
+      await knowledgeStore.bumpMinIncrementalRevisions(affectedSpaceIds)
+    }
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.updated', target: profile.id, detail: { version: profile.current_version } })
     sendJson(ctx.res, 200, profile)
   })
   /** Rollback writes the chosen version's spec as a new version: history stays linear. */
   router.post('/admin/api/profiles/:id/rollback', async (ctx) => {
     const me = await admin(ctx)
+    const profileId = ctx.params['id'] ?? ''
     const body = await readJson(ctx.req) as { version?: unknown }
-    const versions = await store.profileVersions(ctx.params['id'] ?? '')
+    const [prevSpec, versions] = await Promise.all([currentProfileSpec(profileId), store.profileVersions(profileId)])
     const target = versions.find(entry => entry.version === body.version)
     if (target === undefined) throw new HttpError(404, 'version_not_found')
     await knowledgeStore.assertProfileKnowledgeAllowed(target.spec.knowledgeLibrary)
-    const profile = await store.updateProfile(ctx.params['id'] ?? '', { spec: target.spec, note: 'rollback to v' + String(target.version) }, me.id)
+    const profile = await store.updateProfile(profileId, { spec: target.spec, note: 'rollback to v' + String(target.version) }, me.id)
+    if (JSON.stringify(prevSpec?.knowledgeLibrary ?? []) !== JSON.stringify(target.spec.knowledgeLibrary ?? [])) {
+      await knowledgeStore.bumpMinIncrementalRevisions([
+        ...profileKnowledgeSpaceIds(prevSpec),
+        ...profileKnowledgeSpaceIds(target.spec),
+      ])
+    }
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.rolled-back', target: profile.id, detail: { to: target.version, version: profile.current_version } })
     sendJson(ctx.res, 200, profile)
   })
   router.post('/admin/api/profiles/:id/archive', async (ctx) => {
     const me = await admin(ctx)
-    const profile = await store.archiveProfile(ctx.params['id'] ?? '')
+    const profileId = ctx.params['id'] ?? ''
+    const prevSpec = await currentProfileSpec(profileId)
+    const profile = await store.archiveProfile(profileId)
+    await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(prevSpec))
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.archived', target: profile.id, detail: { name: profile.name } })
     sendJson(ctx.res, 200, profile)
   })
   router.post('/admin/api/profiles/:id/restore', async (ctx) => {
     const me = await admin(ctx)
-    const profile = await store.restoreProfile(ctx.params['id'] ?? '')
+    const profileId = ctx.params['id'] ?? ''
+    const profile = await store.restoreProfile(profileId)
+    const restoredSpec = await currentProfileSpec(profileId)
+    await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(restoredSpec))
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.restored', target: profile.id, detail: { name: profile.name } })
     sendJson(ctx.res, 200, profile)
   })
@@ -2758,10 +2849,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     const me = await admin(ctx)
     const body = await readJson(ctx.req) as { profileId?: unknown; targetType?: unknown; targetId?: unknown; priority?: unknown }
     const target = bindingTarget(body.targetType, body.targetId)
+    const profileId = str(body.profileId, 'profile')
     const binding = await store.bind({
-      profileId: str(body.profileId, 'profile'), targetType: target.type, targetId: target.id,
+      profileId, targetType: target.type, targetId: target.id,
       ...typeof body.priority === 'number' && { priority: body.priority },
     }, me.id)
+    const spec = await currentProfileSpec(profileId)
+    await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(spec))
     sendJson(ctx.res, 200, binding)
   })
   router.put('/admin/api/bindings', async (ctx) => {
@@ -2775,17 +2869,39 @@ export async function createApp(options: AppOptions): Promise<App> {
         ? { target: bindingTarget(body.target?.type, body.target?.id), profileIds: body.profileIds.map(id => str(id, 'profile')) }
         : undefined
     if (selection === undefined) throw new HttpError(400, 'invalid_bindings')
+    const affectedProfileIds = new Set<string>()
+    if (selection.profileId !== undefined) {
+      affectedProfileIds.add(selection.profileId)
+    } else {
+      for (const pid of selection.profileIds) affectedProfileIds.add(pid)
+      const currentBindings = await store.bindings()
+      for (const b of currentBindings) {
+        if (b.target_type === selection.target.type && b.target_id === selection.target.id) affectedProfileIds.add(b.profile_id)
+      }
+    }
     try {
       await store.replaceBindings(selection, baseIds, me.id)
     } catch (error) {
       if (isSerializationFailure(error)) throw new HttpError(409, 'binding_conflict')
       throw error
     }
+    const affectedSpaces: string[] = []
+    for (const pid of affectedProfileIds) {
+      const spec = await currentProfileSpec(pid)
+      affectedSpaces.push(...profileKnowledgeSpaceIds(spec))
+    }
+    await knowledgeStore.bumpMinIncrementalRevisions(affectedSpaces)
     sendJson(ctx.res, 200, { ok: true })
   })
   router.delete('/admin/api/bindings/:id', async (ctx) => {
     const me = await admin(ctx)
-    await store.unbind(ctx.params['id'] ?? '', me.id)
+    const bindingId = ctx.params['id'] ?? ''
+    const existingBinding = (await store.bindings()).find(b => b.id === bindingId)
+    await store.unbind(bindingId, me.id)
+    if (existingBinding !== undefined) {
+      const spec = await currentProfileSpec(existingBinding.profile_id)
+      await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(spec))
+    }
     sendJson(ctx.res, 200, { ok: true })
   })
 
@@ -2846,7 +2962,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         whereSql += ` AND (LOWER(COALESCE(d.hostname, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(u.name, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(u.email, '')) LIKE ${p} ESCAPE '!')`
       }
     }
-    const baseSelect = 'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE ' + whereSql
+    const baseSelect = 'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id AND u.tenant_id = d.tenant_id WHERE ' + whereSql
     let rawRows: Array<Record<string, unknown>>
     let totalCount = 0
     let precomputedExpected: Map<string, string> | undefined
@@ -2873,7 +2989,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           paged ? `${baseSelect} ORDER BY d.last_seen_at DESC, d.id ASC LIMIT ${String(limit)} OFFSET ${String(offset)}` : `${baseSelect} ORDER BY d.last_seen_at DESC`,
           params,
         ),
-        paged ? db.get<{ n: number }>('SELECT COUNT(*) AS n FROM devices d LEFT JOIN users u ON u.id = d.user_id WHERE ' + whereSql, params) : Promise.resolve(undefined),
+        paged ? db.get<{ n: number }>('SELECT COUNT(*) AS n FROM devices d LEFT JOIN users u ON u.id = d.user_id AND u.tenant_id = d.tenant_id WHERE ' + whereSql, params) : Promise.resolve(undefined),
       ])
       rawRows = fetchedRows
       totalCount = paged ? Number(countRow?.n ?? 0) : fetchedRows.length
@@ -3331,41 +3447,47 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.put('/admin/api/identity/directory', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
     const body = await readJsonObject(ctx.req)
-    const nextDir = parseDirectoryPayload(body, activeDirectoryConfig())
-    const kind = nextDir.kind
-    // Switching providers is not a configuration edit: external ids and department
-    // trees do not translate automatically. Refuse it while legacy rows exist;
-    // otherwise the first sync of the new source can duplicate the whole organisation.
-    const legacy = await db.get<{ count: number }>(
-      'SELECT (SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) + (SELECT COUNT(*) FROM departments WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) AS count',
-      [store.tenantId, kind])
-    if ((legacy?.count ?? 0) > 0) {
-      throw new HttpError(409, 'identity_provider_switch', 'Refusing to switch directory provider while members or departments managed by the previous provider still exist.')
-    }
+    let savedDir!: DirectoryConfig
     await mutateIdentity(async () => {
+      const fresh = await loadStoredIdentity()
+      const nextDir = parseDirectoryPayload(body, fresh.directory ?? config.directory)
+      const kind = nextDir.kind
+      // Switching providers is not a configuration edit: external ids and department
+      // trees do not translate automatically. Refuse it while legacy rows exist;
+      // otherwise the first sync of the new source can duplicate the whole organisation.
+      const legacy = await db.get<{ count: number }>(
+        'SELECT (SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) + (SELECT COUNT(*) FROM departments WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) AS count',
+        [store.tenantId, kind])
+      if ((legacy?.count ?? 0) > 0) {
+        throw new HttpError(409, 'identity_provider_switch', 'Refusing to switch directory provider while members or departments managed by the previous provider still exist.')
+      }
+      const nextOidc = fresh.oidc ?? config.oidc
       await assertVerifiedSsoContinuity({
         directory: nextDir,
-        oidc: activeOidcConfig(),
+        oidc: nextOidc,
         passwordLoginMode: passwordLoginModeOf(await store.tenant()),
       })
       // Construct once before persisting, so malformed settings cannot leave the
       // database ahead of the connectors actually in use.
-      createIdentitySources({ ...config, directory: nextDir, oidc: activeOidcConfig() }, fetchImpl)
-      await commitIdentity({ ...storedIdentity, directory: nextDir })
+      createIdentitySources({ ...config, directory: nextDir, oidc: nextOidc }, fetchImpl)
+      await commitIdentityColumn('directory', fresh, { ...fresh, directory: nextDir })
+      savedDir = nextDir
     })
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.saved', target: kind })
-    sendJson(ctx.res, 200, { ok: true, directory: safeDirectorySummary(nextDir, false) })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.saved', target: savedDir.kind })
+    sendJson(ctx.res, 200, { ok: true, directory: safeDirectorySummary(savedDir, false) })
   })
   router.delete('/admin/api/identity/directory', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
-    const prevKind = storedIdentity.directory?.kind ?? config.directory?.kind ?? ''
+    let prevKind = ''
     await mutateIdentity(async () => {
+      const fresh = await loadStoredIdentity()
+      prevKind = fresh.directory?.kind ?? config.directory?.kind ?? ''
       await assertFormalLoginRemains({
         directory: config.directory,
-        oidc: activeOidcConfig(),
+        oidc: fresh.oidc ?? config.oidc,
         passwordLoginMode: passwordLoginModeOf(await store.tenant()),
       })
-      await commitIdentity({ ...storedIdentity, directory: undefined })
+      await commitIdentityColumn('directory', fresh, { ...fresh, directory: undefined })
     })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.directory.removed', target: prevKind })
     sendJson(ctx.res, 200, { ok: true })
@@ -3388,35 +3510,40 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.put('/admin/api/identity/oidc', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
     const body = await readJsonObject(ctx.req)
-    const nextOidc = parseOidcPayload(body, activeOidcConfig())
+    let savedOidc!: OidcConfig
     await mutateIdentity(async () => {
+      const fresh = await loadStoredIdentity()
+      const nextOidc = parseOidcPayload(body, fresh.oidc ?? config.oidc)
+      const nextDir = fresh.directory ?? config.directory
       await assertVerifiedSsoContinuity({
-        directory: activeDirectoryConfig(),
+        directory: nextDir,
         oidc: nextOidc,
         passwordLoginMode: passwordLoginModeOf(await store.tenant()),
       })
-      createIdentitySources({ ...config, directory: activeDirectoryConfig(), oidc: nextOidc }, fetchImpl)
-      await commitIdentity({ ...storedIdentity, oidc: nextOidc })
+      createIdentitySources({ ...config, directory: nextDir, oidc: nextOidc }, fetchImpl)
+      await commitIdentityColumn('oidc', fresh, { ...fresh, oidc: nextOidc })
+      savedOidc = nextOidc
     })
     await store.audit({
-      actorType: 'admin', actorId: me.id, action: 'identity.oidc.saved', target: nextOidc.issuer,
+      actorType: 'admin', actorId: me.id, action: 'identity.oidc.saved', target: savedOidc.issuer,
       detail: {
-        scopes: nextOidc.scopes, fetchUserInfo: nextOidc.fetchUserInfo, captureExtraClaims: nextOidc.captureExtraClaims === true,
-        ...nextOidc.claimMappings !== undefined && Object.keys(nextOidc.claimMappings).length > 0 && { mappedAttributes: Object.keys(nextOidc.claimMappings).sort() },
-        ...nextOidc.matchAttribute !== undefined && { matchAttribute: nextOidc.matchAttribute },
+        scopes: savedOidc.scopes, fetchUserInfo: savedOidc.fetchUserInfo, captureExtraClaims: savedOidc.captureExtraClaims === true,
+        ...savedOidc.claimMappings !== undefined && Object.keys(savedOidc.claimMappings).length > 0 && { mappedAttributes: Object.keys(savedOidc.claimMappings).sort() },
+        ...savedOidc.matchAttribute !== undefined && { matchAttribute: savedOidc.matchAttribute },
       },
     })
-    sendJson(ctx.res, 200, { ok: true, oidc: safeOidcSummary(nextOidc, false) })
+    sendJson(ctx.res, 200, { ok: true, oidc: safeOidcSummary(savedOidc, false) })
   })
   router.delete('/admin/api/identity/oidc', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
     await mutateIdentity(async () => {
+      const fresh = await loadStoredIdentity()
       await assertFormalLoginRemains({
-        directory: activeDirectoryConfig(),
+        directory: fresh.directory ?? config.directory,
         oidc: config.oidc,
         passwordLoginMode: passwordLoginModeOf(await store.tenant()),
       })
-      await commitIdentity({ ...storedIdentity, oidc: undefined })
+      await commitIdentityColumn('oidc', fresh, { ...fresh, oidc: undefined })
     })
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'identity.oidc.removed', target: 'oidc' })
     sendJson(ctx.res, 200, { ok: true })
@@ -4524,6 +4651,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     let portalPolicy: ReturnType<typeof tenantClientDownloadPortal> | undefined
     let releaseSlot: (() => void) | undefined
     let fh: Awaited<ReturnType<typeof open>> | undefined
+    let throttle: ReturnType<typeof downloadLimiter.createThrottleStream> | undefined
     let closedByStream = false
     try {
       if (options.applyLimits && ctx.method !== 'HEAD') {
@@ -4588,16 +4716,21 @@ export async function createApp(options: AppOptions): Promise<App> {
         ctx.res.end()
         return
       }
-      const throttle = portalPolicy !== undefined
-        ? downloadLimiter.createThrottleStream({
-          perConnectionMbPerSec: portalPolicy.rateLimitMbPerSec,
-          totalMbPerSec: portalPolicy.totalRateLimitMbPerSec,
-        })
-        : undefined
       ctx.res.writeHead(parsedRange.kind === 'partial' ? 206 : 200, baseHeaders)
       const readStream = parsedRange.kind === 'partial'
         ? fh.createReadStream({ start: parsedRange.start, end: parsedRange.end })
         : fh.createReadStream()
+      try {
+        throttle = portalPolicy !== undefined
+          ? downloadLimiter.createThrottleStream({
+            perConnectionMbPerSec: portalPolicy.rateLimitMbPerSec,
+            totalMbPerSec: portalPolicy.totalRateLimitMbPerSec,
+          })
+          : undefined
+      } catch (err) {
+        readStream.destroy()
+        throw err
+      }
       closedByStream = true
       if (throttle !== undefined) {
         await pipeline(readStream, throttle, ctx.res)
@@ -4611,6 +4744,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         console.warn('[server] client installer stream error:', err instanceof Error ? err.message : String(err))
       }
     } finally {
+      if (throttle !== undefined && !throttle.destroyed) throttle.destroy()
       if (releaseSlot !== undefined) {
         ctx.res.off('finish', releaseSlot)
         releaseSlot()
@@ -5250,7 +5384,19 @@ export async function createApp(options: AppOptions): Promise<App> {
     const input = await readJsonObject(ctx.req)
     const createOnly = input['createOnly'] === true
     if (!createOnly) {
-      restoreMaskedMcpSecrets(input['config'], (await market.mcp(id))?.config)
+      const currentMcp = await market.mcp(id)
+      if (currentMcp !== undefined) {
+        const rawConfig = input['config'] !== null && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+          ? input['config'] as Record<string, unknown>
+          : undefined
+        let nextProxy = currentMcp.proxy
+        if (typeof input['proxy'] === 'boolean') nextProxy = input['proxy']
+        else if (rawConfig?.['transport'] === 'stdio') nextProxy = false
+        restoreMaskedMcpSecrets(input['config'], currentMcp.config, false, {
+          currentProxy: currentMcp.proxy,
+          nextProxy,
+        })
+      }
     }
     const result = await market.saveMcp(id, input, me.id, { createOnly })
     await store.bumpRevision()
@@ -5382,26 +5528,42 @@ export async function createApp(options: AppOptions): Promise<App> {
     return target.length > 200 ? target.slice(0, 200) : target
   }
 
-  async function authenticateKnowledgeToken(ctx: Context, touchActivity: boolean): Promise<{ deviceId: string; userId: string; person: User }> {
+  async function authenticateKnowledgeToken(
+    ctx: Context,
+    touchActivity: boolean,
+    options?: { write?: boolean; resumeOnReject?: boolean },
+  ): Promise<{ deviceId: string; userId: string; person: User }> {
+    const fail = (error: HttpError): HttpError => {
+      if (options?.resumeOnReject === true) ctx.req.resume()
+      return error
+    }
     const raw = bearer(ctx.req)
     if (raw === undefined || !raw.startsWith(KB_TOKEN_PREFIX)) {
-      throw new HttpError(401, 'unauthorized', 'valid knowledge base token required')
+      throw fail(new HttpError(401, 'unauthorized', 'valid knowledge base token required'))
     }
     const authResult = await knowledgeStore.authenticateToken(raw)
     if (authResult === undefined) {
-      throw new HttpError(401, 'unauthorized', 'knowledge base token invalid or revoked')
+      throw fail(new HttpError(401, 'unauthorized', 'knowledge base token invalid or revoked'))
+    }
+    if (authResult.person.role === 'secadmin') {
+      await store.audit({ actorType: 'user', actorId: authResult.userId, action: 'kb.access.denied', target: truncateAuditTarget(ctx.url.pathname), detail: { reason: 'secadmin_isolated' } })
+      throw fail(new HttpError(403, 'kb_forbidden', 'security administrators cannot access knowledge base content'))
+    }
+    if (options?.write === true && authResult.person.role === 'auditor') {
+      await store.audit({ actorType: 'user', actorId: authResult.userId, action: 'kb.access.denied', target: truncateAuditTarget(ctx.url.pathname), detail: { reason: 'auditor_read_only' } })
+      throw fail(new HttpError(403, 'read_only', 'auditors have read-only access to the knowledge base'))
     }
     if (touchActivity) {
       const status = await auth.verifyAndTouchDeviceSession(authResult.deviceId, authResult.userId)
       if (status !== 'ok') {
         await store.audit({ actorType: 'device', actorId: authResult.userId, action: 'kb.access.denied', target: truncateAuditTarget(ctx.url.pathname), detail: { reason: status } })
-        throw new HttpError(401, status === 'idle_expired' ? 'session_idle_expired' : 'unauthorized')
+        throw fail(new HttpError(401, status === 'idle_expired' ? 'session_idle_expired' : 'unauthorized'))
       }
     } else {
       const active = await auth.isDeviceSessionActive(authResult.deviceId, authResult.userId)
       if (!active) {
         await store.audit({ actorType: 'device', actorId: authResult.userId, action: 'kb.access.denied', target: truncateAuditTarget(ctx.url.pathname), detail: { reason: 'session_inactive' } })
-        throw new HttpError(401, 'unauthorized', 'device session expired or idle')
+        throw fail(new HttpError(401, 'unauthorized', 'device session expired or idle'))
       }
     }
     return authResult
@@ -5556,6 +5718,9 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(400, 'invalid_limit', 'limit must be a positive integer')
     }
     const cursor = ctx.url.searchParams.get('cursor') ?? undefined
+    if (cursor !== undefined && (cursor.includes('\0') || cursor.length > 256)) {
+      throw new HttpError(400, 'invalid_cursor', 'invalid changes cursor')
+    }
     try {
       const changes = await knowledgeStore.getSpaceChanges(spaceId, {
         sinceRevision: parsedSince,
@@ -5575,18 +5740,27 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get(API.knowledgeSearch, async (ctx) => {
     const { person } = await authenticateKnowledgeToken(ctx, false)
     const rawQuery = ctx.url.searchParams.get('q') ?? ''
-    if (rawQuery.includes('\0')) {
-      throw new HttpError(400, 'invalid_query', 'search query contains invalid NUL byte')
+    if (rawQuery.includes('\0') || rawQuery.length > 1024) {
+      throw new HttpError(400, 'invalid_query', 'search query is invalid or too long')
     }
     const query = rawQuery.trim().slice(0, 256)
-    const spaceId = ctx.url.searchParams.get('spaceId') ?? undefined
-    const pathPrefix = ctx.url.searchParams.get('pathPrefix') ?? undefined
+    const rawSpaceId = ctx.url.searchParams.get('spaceId') ?? undefined
+    if (rawSpaceId !== undefined && (rawSpaceId.includes('\0') || rawSpaceId.length > 128)) {
+      throw new HttpError(400, 'invalid_space_id', 'spaceId is invalid or too long')
+    }
+    const rawPathPrefix = ctx.url.searchParams.get('pathPrefix') ?? undefined
+    if (rawPathPrefix !== undefined && (rawPathPrefix.includes('\0') || rawPathPrefix.length > 512)) {
+      throw new HttpError(400, 'invalid_path_prefix', 'pathPrefix is invalid or too long')
+    }
+    const pathPrefix = rawPathPrefix !== undefined && rawPathPrefix.trim() !== ''
+      ? normalizeFolderPrefix(rawPathPrefix)
+      : undefined
     const rawLimit = ctx.url.searchParams.get('limit')
     const parsedLimit = rawLimit !== null && rawLimit !== '' ? Number.parseInt(rawLimit, 10) : 20
     const limit = Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 ? Math.min(50, parsedLimit) : 20
     const payload = await knowledgeStore.searchDocuments(person, {
       query,
-      ...(spaceId !== undefined && spaceId !== '' ? { spaceId } : {}),
+      ...(rawSpaceId !== undefined && rawSpaceId !== '' ? { spaceId: rawSpaceId } : {}),
       ...(pathPrefix !== undefined && pathPrefix !== '' ? { pathPrefix } : {}),
       limit,
     })
@@ -5607,7 +5781,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.knowledgeSpaces + '/:spaceId/documents', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true, resumeOnReject: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     const relPath = decodeKbHeader(ctx.req.headers['x-kb-rel-path']) ?? ctx.url.searchParams.get('relPath') ?? ''
     try {
@@ -5652,7 +5826,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.patch(API.knowledgeSpaces + '/:spaceId/documents/:docId', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     const docId = ctx.params['docId'] ?? ''
     const body = await readJsonObject(ctx.req)
@@ -5689,7 +5863,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.delete(API.knowledgeSpaces + '/:spaceId/documents/:docId', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     const docId = ctx.params['docId'] ?? ''
     const existing = await knowledgeStore.getDocument(docId)
@@ -5719,7 +5893,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.knowledgeSubmissions, async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true, resumeOnReject: true })
     const spaceId = decodeKbHeader(ctx.req.headers['x-kb-space-id']) ?? ctx.url.searchParams.get('spaceId') ?? ''
     const relPath = decodeKbHeader(ctx.req.headers['x-kb-rel-path']) ?? ctx.url.searchParams.get('relPath') ?? ''
     const title = decodeKbHeader(ctx.req.headers['x-kb-title']) ?? ctx.url.searchParams.get('title') ?? undefined
@@ -5791,7 +5965,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.knowledgeSubmissions + '/:id/review', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const submissionId = ctx.params['id'] ?? ''
     const existing = await knowledgeStore.getSubmission(submissionId)
     if (existing === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
@@ -5863,7 +6037,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.delete(API.knowledgeSubmissions + '/:id', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const id = ctx.params['id'] ?? ''
     const withdrawn = await knowledgeStore.withdrawSubmission(id, person.id)
     await store.audit({
@@ -5885,7 +6059,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   router.post(API.knowledgeSpaces + '/:spaceId/folders', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     const body = await readJsonObject(ctx.req)
     const rawPath = typeof body['path'] === 'string' ? body['path'] : ''
@@ -5903,7 +6077,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.knowledgeSpaces + '/:spaceId/folders/rename', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     const body = await readJsonObject(ctx.req)
     if (typeof body['fromPrefix'] !== 'string' || typeof body['toPrefix'] !== 'string') {
@@ -5927,7 +6101,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.delete(API.knowledgeSpaces + '/:spaceId/folders', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     const rawPath = ctx.url.searchParams.get('path') ?? ''
     const cleanPath = normalizeFolderPrefix(rawPath)
@@ -5961,7 +6135,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.put(API.knowledgeSpaces + '/:spaceId/folder-permissions', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
     const spaceId = ctx.params['spaceId'] ?? ''
     await requireClientSpaceManager(person, spaceId)
     const body = await readJsonObject(ctx.req)
@@ -6123,12 +6297,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     const all = await knowledgeStore.listSpacesAdmin(true, new Set([spaceId]))
     const space = all[0]
     if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const canReadContent = canReadKbSpaceContent(me, caps, spaceId)
     const [permissions, allDepts, foldersBySpace] = await Promise.all([
       knowledgeStore.listPermissions(spaceId),
       store.departments(),
-      knowledgeStore.listFoldersBySpace([spaceId]),
+      canReadContent ? knowledgeStore.listFoldersBySpace([spaceId]) : Promise.resolve(new Map<string, string[]>()),
     ])
-    const activeDocPaths = await knowledgeStore.existingDocPaths(spaceId, permissions.map(p => normalizeFolderPrefix(p.path_prefix ?? '')))
+    const activeDocPaths = canReadContent
+      ? await knowledgeStore.existingDocPaths(spaceId, permissions.map(p => normalizeFolderPrefix(p.path_prefix ?? '')))
+      : new Set<string>()
     const userIds = [...new Set(permissions.filter(p => p.target_type === 'user').map(p => p.target_id))]
     const users = userIds.length === 0 ? [] : await store.usersByIds(userIds)
     const userById = new Map(users.map(u => [u.id, u]))
@@ -6294,8 +6471,16 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (!canReadKbSpaceContent(me, caps, spaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
     }
-    const search = ctx.url.searchParams.get('q') ?? undefined
-    const prefix = ctx.url.searchParams.get('prefix') ?? undefined
+    const rawSearch = ctx.url.searchParams.get('q') ?? undefined
+    if (rawSearch !== undefined && (rawSearch.includes('\0') || rawSearch.length > 1024)) {
+      throw new HttpError(400, 'invalid_query', 'search query is invalid or too long')
+    }
+    const rawPrefix = ctx.url.searchParams.get('prefix') ?? undefined
+    if (rawPrefix !== undefined && (rawPrefix.includes('\0') || rawPrefix.length > 512)) {
+      throw new HttpError(400, 'invalid_path_prefix', 'prefix is invalid or too long')
+    }
+    const search = rawSearch !== undefined ? rawSearch.slice(0, 256) : undefined
+    const prefix = rawPrefix
     if (ctx.url.searchParams.get('paged') === '1') {
       const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 500)
       const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 1_000_000)

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArchitectureCliArgs } from './check-architecture-boundaries.mjs'
-import { classifyChangedFiles, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
+import { classifyChangedFiles, CROSS_BOUNDARY_SERVER_FILES, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
 import { artifactName, RELEASE_TARGETS } from './release-artifacts.mjs'
 import { readExpectedFingerprint, readPinnedFingerprint } from './sign-mac.mjs'
@@ -18,13 +18,15 @@ import {
   parseCliArgs as parseRunCiArgs,
   parsePgConnectionTemplate,
   POSTGRES_TASK_SPECS,
+  resolvePgAdminCandidates,
   runTask,
   SERVER_ONLY_CHECK_SCRIPTS,
   SERVER_TASKS,
   STANDALONE_CHECK_SCRIPTS,
+  STATIC_TASKS,
 } from './run-ci-checks.mjs'
 import { parseDockerSmokeArgs, parseDockerMappedPort } from './smoke-server-docker.mjs'
-import { assertMachOArch, readAsarHeader, readAsarText, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
+import { assertMachOArch, assertProOverlayDisabledEntries, readAsarHeader, readAsarText, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
 import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
@@ -94,6 +96,56 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
     'shared check-protocol.mjs must still trigger client contracts',
   )
 
+  // M12-1: check scripts that directly import apps/server/ must be covered by STATIC_TASKS/SERVER_TASKS
+  // or explicitly accounted for via cross-boundary server files that trigger run_client_contracts.
+  const serverAndStaticScripts = new Set(
+    [...STATIC_TASKS, ...SERVER_TASKS].map((task) => task.relScript).filter(Boolean),
+  )
+  assert.ok(serverAndStaticScripts.has('scripts/check-security-controls.mjs'), 'SERVER_TASKS must include check-security-controls.mjs')
+  assert.ok(serverAndStaticScripts.has('scripts/check-role-workflows.mjs'), 'SERVER_TASKS must include check-role-workflows.mjs')
+  const crossBoundaryClientChecks = new Set([
+    'scripts/check-knowledge-plugin.mjs',
+    'scripts/check-pro-extensions.mjs',
+  ])
+  for (const relScript of diskCheckFiles) {
+    if (STANDALONE_CHECK_SCRIPTS.has(relScript) || relScript === 'scripts/check-ci-tooling.mjs') continue
+    const src = readFileSync(join(ROOT_DIR, relScript), 'utf8')
+    const importsServer = /(?:from\s+['"]\.\.\/apps\/server\/|import\(\s*['"]\.\.\/apps\/server\/)/u.test(src)
+    if (!importsServer) continue
+    assert.ok(
+      serverAndStaticScripts.has(relScript) || crossBoundaryClientChecks.has(relScript),
+      `${relScript} imports apps/server/ and must be registered in SERVER_TASKS (or covered via CROSS_BOUNDARY_SERVER_FILES)`,
+    )
+  }
+  for (const crossFile of CROSS_BOUNDARY_SERVER_FILES) {
+    const scope = classifyChangedFiles([crossFile])
+    assert.equal(scope.run_server, true, `${crossFile} must trigger run_server`)
+    assert.equal(scope.run_server_docker, true, `${crossFile} must trigger run_server_docker`)
+    assert.equal(scope.run_client_contracts, true, `${crossFile} must trigger run_client_contracts`)
+  }
+
+  // M12-8: resolvePgAdminCandidates must exclude target databases to avoid 55006 cannot drop open database.
+  assert.deepEqual(
+    resolvePgAdminCandidates('check_server', ['check_server', 'check_gateway']),
+    ['dsmatrix', 'postgres'],
+  )
+  assert.deepEqual(
+    resolvePgAdminCandidates('custom_admin', ['check_server']),
+    ['custom_admin', 'dsmatrix', 'postgres'],
+  )
+  assert.deepEqual(
+    resolvePgAdminCandidates('dsmatrix', ['dsmatrix']),
+    ['postgres'],
+  )
+
+  // M12-11: pg:directory isolated DB list must match startServer(..., '<name>') calls in check-directory.mjs.
+  const directorySrc = readFileSync(join(ROOT_DIR, 'scripts', 'check-directory.mjs'), 'utf8')
+  const expectedDirDbs = [...new Set(
+    [...directorySrc.matchAll(/await\s+startServer\(\{[^}]*\},\s*'([a-z0-9_]+)'\s*\)/gu)].map((m) => `check_directory_${m[1]}`),
+  )].sort()
+  const configuredDirDbs = [...(POSTGRES_TASK_SPECS.find((s) => s.name === 'pg:directory')?.databases ?? [])].sort()
+  assert.deepEqual(configuredDirDbs, expectedDirDbs, 'pg:directory databases must stay synchronized with scripts/check-directory.mjs')
+
   const pgDbs = collectPostgresDatabases()
   assert.ok(pgDbs.length >= 18, `expected >= 18 isolated PostgreSQL databases, got ${String(pgDbs.length)}`)
   assert.ok(POSTGRES_TASK_SPECS.some((s) => s.relScript === 'scripts/check-scale-guards.mjs'))
@@ -116,7 +168,7 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
   assert.equal(parseRunCiArgs(['--suite', 'static', '--task-timeout-ms=45000']).taskTimeoutMs, 45_000)
 }
 
-// 2. Verify runTask orthogonal timeout reporting preserves buffered output and terminates cleanly.
+// 2. Verify runTask orthogonal timeout reporting preserves buffered output and terminates process trees cleanly.
 {
   const timedOutResult = await runTask(
     {
@@ -125,11 +177,32 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
       args: ['-e', "console.log('before-hang'); setInterval(() => {}, 1000)"],
       env: {},
     },
-    { timeoutMs: 120 },
+    { timeoutMs: 120, killGraceMs: 250, settleGraceMs: 250 },
   )
   assert.equal(timedOutResult.ok, false)
   assert.equal(timedOutResult.timedOut, true)
   assert.match(timedOutResult.stdout, /before-hang/u)
+
+  // Verify timeout kills grandchild processes inheriting stdout/stderr without hanging runTask (M12-2).
+  const grandchildScript = [
+    "const { spawn } = require('node:child_process');",
+    "console.log('parent-started');",
+    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });",
+    "process.on('SIGTERM', () => {});",
+    "setInterval(() => {}, 1000);",
+  ].join(' ')
+  const treeResult = await runTask(
+    {
+      name: 'synthetic-grandchild-timeout-probe',
+      command: process.execPath,
+      args: ['-e', grandchildScript],
+      env: {},
+    },
+    { timeoutMs: 120, killGraceMs: 250, settleGraceMs: 250 },
+  )
+  assert.equal(treeResult.ok, false)
+  assert.equal(treeResult.timedOut, true)
+  assert.match(treeResult.stdout, /parent-started/u)
 }
 
 // 3. Verify detect-ci-scope classification rules (including run_server_docker).
@@ -225,12 +298,23 @@ assert.deepEqual(
 )
 
 for (const pkgScript of [
+  'package.json',
+  '.github/workflows/ci.yml',
+  'scripts/upstream-apply.mjs',
+  'scripts/upstream-check.mjs',
+  'scripts/setup-linux-ci.sh',
   'scripts/build-workbench-plugin.mjs',
   'scripts/build-knowledge-plugin.mjs',
   'scripts/lib/verify-sandboxed-preload.mjs',
   'scripts/prepare-upstream-host.mjs',
 ]) {
   assert.equal(classifyChangedFiles([pkgScript]).run_desktop_package, true, `${pkgScript} must trigger desktop packaging`)
+}
+assert.equal(classifyChangedFiles(['.github/workflows/ci.yml']).run_server_docker, true, '.github/workflows/ci.yml must trigger run_server_docker')
+{
+  const scopeSrc = readFileSync(join(ROOT_DIR, 'scripts', 'detect-ci-scope.mjs'), 'utf8')
+  assert.match(scopeSrc, /'-c',\s*'core\.quotepath=false',\s*'diff',\s*'--no-renames',\s*'--name-only'/u)
+  assert.match(scopeSrc, /'-c',\s*'core\.quotepath=false',\s*'diff-tree',\s*'--no-renames',\s*'--no-commit-id',\s*'--name-only',\s*'-r'/u)
 }
 
 for (const fallbackScope of [
@@ -458,8 +542,73 @@ try {
   assert.equal(complete.written, true)
   assert.equal(complete.missing.length, 0)
   assert.equal(Object.keys(complete.feed.platforms).length, RELEASE_TARGETS.length)
+
+  // M12-9: write-update-feed.mjs CLI with --allow-incomplete must remove stale pre-existing --out file.
+  const staleFeedOut = join(partialFeedDir, 'dsmatrix-latest.json')
+  writeFileSync(staleFeedOut, '{"version":"0.0.1-stale"}\n')
+  const feedCli = spawnSync(
+    process.execPath,
+    [
+      join(ROOT_DIR, 'scripts', 'write-update-feed.mjs'),
+      '--dir',
+      partialFeedDir,
+      '--version',
+      '2.2.0',
+      '--out',
+      staleFeedOut,
+      '--allow-incomplete',
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(feedCli.status, 0, `write-update-feed CLI failed: ${feedCli.stderr}`)
+  assert.equal(existsSync(staleFeedOut), false, 'write-update-feed --allow-incomplete must delete stale --out file when incomplete')
 } finally {
   rmSync(work, { recursive: true, force: true })
+}
+
+// M12-5: YAML parser validation of pro-overlay.patch.yml (when js-yaml is installed).
+if (existsSync(join(ROOT_DIR, 'node_modules', 'js-yaml', 'package.json'))) {
+  const realOverlay = readFileSync(join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'), 'utf8')
+  await assertProOverlayDisabledEntries(realOverlay)
+  const tamperedOverlay = realOverlay.replace(/id:\s*otel\r?\n\s*disabled:\s*true/u, 'id: otel\n  disabled: false')
+  await assert.rejects(
+    () => assertProOverlayDisabledEntries(tamperedOverlay),
+    /overlay entry otel must have disabled: true/u,
+  )
+}
+
+// M12-7, M12-12, M12-13: packaging & workflow hygiene guards.
+{
+  const debInstall = readFileSync(join(ROOT_DIR, 'resources', 'deb-after-install.sh'), 'utf8')
+  const debRemove = readFileSync(join(ROOT_DIR, 'resources', 'deb-after-remove.sh'), 'utf8')
+  assert.equal(debInstall.includes('\r'), false, 'resources/deb-after-install.sh must use LF line endings')
+  assert.equal(debRemove.includes('\r'), false, 'resources/deb-after-remove.sh must use LF line endings')
+  assert.match(debInstall, /PATH="\/usr\/sbin:\/sbin:\$PATH"/u)
+  assert.match(debRemove, /PATH="\/usr\/sbin:\/sbin:\$PATH"/u)
+  assert.match(debInstall, /case "\$\{1:-configure\}" in/u)
+  assert.match(debInstall, /command -v ischroot >\/dev\/null 2>&1 && ! ischroot/u)
+  assert.match(debRemove, /command -v ischroot >\/dev\/null 2>&1 && ! ischroot/u)
+  assert.match(debInstall, /if \[ -f '\/opt\/DSMatrix\/chrome-sandbox' \]; then\s+chmod 0755 '\/opt\/DSMatrix\/chrome-sandbox'/u)
+
+  const signMacSrc = readFileSync(join(ROOT_DIR, 'scripts', 'sign-mac.mjs'), 'utf8')
+  assert.match(signMacSrc, /import\(pathToFileURL\(.+\)\.href\)/u, 'scripts/sign-mac.mjs must wrap dynamic import path in pathToFileURL')
+
+  const releaseYml = readFileSync(join(ROOT_DIR, '.github', 'workflows', 'release.yml'), 'utf8')
+  assert.match(
+    releaseYml,
+    /Verify macOS signing identity[\s\S]{0,220}DSH_PRO_RELEASE:\s*"1"/u,
+    'release.yml Verify macOS signing identity must set DSH_PRO_RELEASE: "1"',
+  )
+
+  const dockerignore = readFileSync(join(ROOT_DIR, '.dockerignore'), 'utf8')
+  assert.equal(/^!patches\b/mu.test(dockerignore), false, '.dockerignore must not keep obsolete !patches entry')
+  assert.equal(/^!dsh-runtime\/package\.json\b/mu.test(dockerignore), false, '.dockerignore must not keep obsolete !dsh-runtime/package.json entry')
+
+  const dockerfile = readFileSync(join(ROOT_DIR, 'apps', 'server', 'Dockerfile'), 'utf8')
+  assert.match(dockerfile, /HEALTHCHECK[\s\S]*\$\{PORT:-8080\}\/healthz/u, 'Dockerfile HEALTHCHECK must honor PORT env var')
+
+  const lintUpstreamSrc = readFileSync(join(ROOT_DIR, 'scripts', 'lint-upstream-patched.mjs'), 'utf8')
+  assert.equal(/shell:\s*(?:true|process\.platform)/u.test(lintUpstreamSrc), false, 'scripts/lint-upstream-patched.mjs must not trigger Node DEP0190 via shell: true with args')
 }
 
 function resolvePython3() {

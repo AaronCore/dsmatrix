@@ -703,13 +703,21 @@ export function evaluateFileAccess(
   }
 
   // Sort by specificity descending; at equal specificity: deny > prompt > allow.
+  // Resolve builtin-specific allow exceptions (e.g. ~/.ssh/*.pub, enterprise/dsh/knowledge/**) against coarser builtin rules
+  // first, so adding an enterprise/user prompt or allow rule never turns an excepted path back into a coarse builtin deny.
   const effectOrder: Record<RuleEffect, number> = { deny: 3, prompt: 2, allow: 1 }
-  const builtinSpecificAllow = matched.find(m =>
-    m.rule.source === 'builtin'
-    && m.rule.effect === 'allow'
-    && matched.every(other => other.rule.source === 'builtin' && (other.rule.effect === 'allow' || m.specificity > other.specificity)),
+  const builtinMatches = matched.filter(m => m.rule.source === 'builtin')
+  const nonBuiltinMatches = matched.filter(m => m.rule.source !== 'builtin')
+  const builtinSpecificAllow = builtinMatches.find(m =>
+    m.rule.effect === 'allow'
+    && builtinMatches.every(other => other.rule.effect === 'allow' || m.specificity > other.specificity),
   )
-  if (builtinSpecificAllow !== undefined) {
+  const nonBuiltinPrompts = nonBuiltinMatches.filter(m => m.rule.effect === 'prompt')
+  const effectiveMatched = builtinSpecificAllow !== undefined
+    ? (nonBuiltinPrompts.length > 0 ? nonBuiltinMatches : [builtinSpecificAllow, ...nonBuiltinMatches])
+    : matched
+
+  if (builtinSpecificAllow !== undefined && nonBuiltinMatches.length === 0) {
     const label = labelForFileRule(builtinSpecificAllow.rule)
     return {
       effect: 'allow',
@@ -724,7 +732,7 @@ export function evaluateFileAccess(
     }
   }
 
-  const anyDeny = matched.filter(m => m.rule.effect === 'deny')
+  const anyDeny = effectiveMatched.filter(m => m.rule.effect === 'deny')
   if (anyDeny.length > 0) {
     anyDeny.sort((a, b) => b.specificity - a.specificity)
     const first = anyDeny[0]
@@ -745,11 +753,11 @@ export function evaluateFileAccess(
     }
   }
 
-  matched.sort((a, b) => {
+  effectiveMatched.sort((a, b) => {
     if (b.specificity !== a.specificity) return b.specificity - a.specificity
     return effectOrder[b.rule.effect] - effectOrder[a.rule.effect]
   })
-  const topMatch = matched[0]
+  const topMatch = effectiveMatched[0]
   if (topMatch === undefined) {
     return {
       effect: 'allow',
@@ -863,18 +871,49 @@ export function extractFileOperationsFromToolCall(
     ops.push({ rawPath: baseTarget, action: 'read', toolName })
 
     const patternKeys = toolName === 'grep' ? ['include', 'glob'] : ['pattern', 'glob', 'include']
+    let addedEnvProbe = false
     for (const key of patternKeys) {
       const patternArg = readStringArg(args, [key])
       if (patternArg === undefined) continue
-      const probeName = basename(patternArg.replace(/\\/gu, '/'))
-      if (ENV_PATTERN_PROBE_RE.test(patternArg) || isProtectedEnvFilename(probeName)) {
+      const unifiedPat = patternArg.trim().replace(/\\/gu, '/')
+      // Extract static prefix before the first glob wildcard when pattern points outside workspace or into special roots.
+      if (
+        unifiedPat.startsWith('..')
+        || unifiedPat.includes('/../')
+        || unifiedPat.endsWith('/..')
+        || unifiedPat.startsWith('~')
+        || unifiedPat.startsWith('<clientHome>')
+        || unifiedPat.startsWith('/')
+        || /^[A-Za-z]:\//u.test(unifiedPat)
+      ) {
+        const wildcardIdx = unifiedPat.search(/[*?[{]/u)
+        const staticPrefix = (wildcardIdx >= 0 ? unifiedPat.slice(0, wildcardIdx) : unifiedPat).replace(/\/+$/u, '')
+        if (staticPrefix !== '') {
+          const probeTarget = (
+            staticPrefix.startsWith('~')
+            || staticPrefix.startsWith('<clientHome>')
+            || staticPrefix.startsWith('/')
+            || /^[A-Za-z]:\//u.test(staticPrefix)
+          )
+            ? staticPrefix
+            : join(baseTarget, staticPrefix)
+          ops.push({
+            rawPath: probeTarget,
+            action: 'read',
+            toolName,
+            isSearchPattern: true,
+          })
+        }
+      }
+      const probeName = basename(unifiedPat)
+      if (!addedEnvProbe && (ENV_PATTERN_PROBE_RE.test(patternArg) || isProtectedEnvFilename(probeName))) {
         ops.push({
           rawPath: join(baseTarget, probeName.includes('*') ? '.env' : probeName),
           action: 'read',
           toolName,
           isSearchPattern: true,
         })
-        break
+        addedEnvProbe = true
       }
     }
     return ops

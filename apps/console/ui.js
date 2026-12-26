@@ -553,6 +553,10 @@ function raiseToasts() {
  */
 const openDialogs = new Set()
 
+export function hasOpenDialog() {
+  return openDialogs.size > 0
+}
+
 export function closeAllDialogs({ includeLeaveGuard = false } = {}) {
   for (const entry of [...openDialogs]) {
     if (!includeLeaveGuard && entry.keepOnRoute) continue

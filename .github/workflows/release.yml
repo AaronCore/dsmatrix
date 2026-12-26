@@ -320,6 +320,7 @@ jobs:
         if: runner.os == 'macOS'
         run: node scripts/check-mac-signature.mjs --target ${{ matrix.target }}
         env:
+          DSH_PRO_RELEASE: "1"
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
 
       - name: 启动冒烟与产物校验 / Verify packaged app and smoke

@@ -215,15 +215,16 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType || 'application/octet-stream' })
 }
 
-function dataUrlToBlobUrl(dataUrl: string): string | null {
+const PDF_DATA_URL_HEADER_RE = /^data:application\/pdf(?:;[^,]*)?;base64$/iu
+
+export function dataUrlToBlobUrl(dataUrl: string): string | null {
   try {
     const comma = dataUrl.indexOf(',')
     if (comma < 0) return null
     const header = dataUrl.slice(0, comma)
-    const mimeMatch = /^data:([^;]+)/i.exec(header)
-    const mime = mimeMatch?.[1] ?? 'application/octet-stream'
+    if (!PDF_DATA_URL_HEADER_RE.test(header)) return null
     const base64 = dataUrl.slice(comma + 1)
-    return URL.createObjectURL(base64ToBlob(base64, mime))
+    return URL.createObjectURL(base64ToBlob(base64, 'application/pdf'))
   } catch {
     return null
   }
@@ -671,18 +672,20 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
   }, [previewOpen])
 
   const activeFolders = activeSpace?.folders
-  const activeManageDialogKey = newFolderOpen
-    ? 'newFolder'
-    : renameDialog !== null
-      ? `rename:${renameDialog.kind}:${renameDialog.fromPath}`
-      : deleteDialog !== null
-        ? `delete:${deleteDialog.kind}`
-        : sharersDialog !== null
-          ? `sharers:${sharersDialog.pathPrefix}`
-          : null
+  let activeManageDialogKey: string | null = null
+  if (newFolderOpen) {
+    activeManageDialogKey = 'newFolder'
+  } else if (renameDialog !== null) {
+    activeManageDialogKey = `rename:${renameDialog.kind}:${renameDialog.fromPath}`
+  } else if (deleteDialog !== null) {
+    activeManageDialogKey = `delete:${deleteDialog.kind}`
+  } else if (sharersDialog !== null) {
+    activeManageDialogKey = `sharers:${sharersDialog.pathPrefix}`
+  }
 
   useEffect(() => {
-    if (activeManageDialogKey === null) return undefined
+    if (activeManageDialogKey === null || typeof document === 'undefined') return undefined
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const container = manageModalRef.current
     if (container !== null && typeof container.querySelector === 'function') {
       const target = container.querySelector('[data-modal-autofocus]')
@@ -693,14 +696,48 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
         container.focus()
       }
     }
-    if (typeof window === 'undefined') return undefined
+    return () => {
+      if (previousFocus !== null && typeof previousFocus.focus === 'function') {
+        previousFocus.focus()
+      }
+    }
+  }, [activeManageDialogKey])
+
+  useEffect(() => {
+    if (activeManageDialogKey === null || typeof window === 'undefined') return undefined
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || dialogBusy) return
-      event.preventDefault()
-      setNewFolderOpen(false)
-      setRenameDialog(null)
-      setDeleteDialog(null)
-      setSharersDialog(null)
+      if (event.key === 'Escape') {
+        if (dialogBusy) return
+        event.preventDefault()
+        setNewFolderOpen(false)
+        setRenameDialog(null)
+        setDeleteDialog(null)
+        setSharersDialog(null)
+        return
+      }
+      if (event.key !== 'Tab' || typeof document === 'undefined') return
+      const container = manageModalRef.current
+      if (container === null || typeof container.querySelectorAll !== 'function') return
+      const focusables = filterTabbableElements(Array.from(container.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR)))
+      if (focusables.length === 0) {
+        event.preventDefault()
+        container.focus()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (event.shiftKey) {
+        if (active === first || active === null || !focusables.includes(active)) {
+          event.preventDefault()
+          last?.focus?.()
+        }
+        return
+      }
+      if (active === last || active === null || !focusables.includes(active)) {
+        event.preventDefault()
+        first?.focus?.()
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => { window.removeEventListener('keydown', onKeyDown) }
@@ -1269,7 +1306,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
           </span>
         ) : <span className="dsh_wb_kb_toggleGap" />}
         <FolderGlyph open={hasChildren && isExpanded} />
-        <span className="dsh_wb_kb_treeLabel" title={node.path || label}>{label}</span>
+        <span className="dsh_wb_kb_treeLabel">{label}</span>
         {node.path !== '' && activeIsManager && actions?.setFolderSharers !== undefined && (() => {
           const count = sharersCountByFolder.get(normalizeKbPrefix(node.path)) ?? 0
           const tooltipLabel = count > 0 ? t('wb.kb.sharersCount', { n: count }) : t('wb.kb.sharers')
@@ -1923,9 +1960,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
 
       {newFolderOpen && (
         <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setNewFolderOpen(false) }}>
-          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-new-folder-title" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
             <div className="dsh_wb_modalHeader">
-              <h3 className="dsh_wb_modalTitle">{t('wb.kb.newFolder')}</h3>
+              <h3 id="dsh-wb-kb-new-folder-title" className="dsh_wb_modalTitle">{t('wb.kb.newFolder')}</h3>
             </div>
             <div className="dsh_wb_modalBody">
               <p className="dsh_wb_cardDesc">{t('wb.kb.newFolderPrompt')}</p>
@@ -1953,9 +1990,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
 
       {renameDialog !== null && (
         <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setRenameDialog(null) }}>
-          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-rename-title" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
             <div className="dsh_wb_modalHeader">
-              <h3 className="dsh_wb_modalTitle">
+              <h3 id="dsh-wb-kb-rename-title" className="dsh_wb_modalTitle">
                 {renameDialog.kind === 'folder' ? t('wb.kb.renameFolderTitle') : t('wb.kb.moveDocTitle')}
               </h3>
             </div>
@@ -1984,9 +2021,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
 
       {deleteDialog !== null && (
         <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setDeleteDialog(null) }}>
-          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-delete-title" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
             <div className="dsh_wb_modalHeader">
-              <h3 className="dsh_wb_modalTitle">{t('wb.kb.delete')}</h3>
+              <h3 id="dsh-wb-kb-delete-title" className="dsh_wb_modalTitle">{t('wb.kb.delete')}</h3>
             </div>
             <div className="dsh_wb_modalBody">
               <p className="dsh_wb_cardDesc">
@@ -2019,10 +2056,10 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
 
       {sharersDialog !== null && (
         <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
-          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog is-wide" onClick={(e) => { e.stopPropagation() }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-sharers-title" className="dsh_wb_modalCard dsh_wb_kb_dialog is-wide" onClick={(e) => { e.stopPropagation() }}>
             <div className="dsh_wb_modalHeader dsh_wb_kb_modalHead">
               <div className="dsh_wb_kb_modalTitleWrap">
-                <h3 className="dsh_wb_modalTitle">{t('wb.kb.sharersModalTitle')}</h3>
+                <h3 id="dsh-wb-kb-sharers-title" className="dsh_wb_modalTitle">{t('wb.kb.sharersModalTitle')}</h3>
                 <span className="dsh_wb_kb_modalSub dsh_wb_mono">{sharersDialog.pathPrefix}</span>
               </div>
               <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>

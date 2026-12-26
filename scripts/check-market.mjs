@@ -636,6 +636,140 @@ try {
   }
   assert.equal((await admin('GET', '/admin/api/audit/verify')).body.ok, true)
   console.log('✓ a disabled person\'s index stops working; market and skill changes are audited')
+
+  // M11-2: External index SVG data URL icons are sanitized fail-closed via validateSafeLogoSvg.
+  const evilSvgB64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(1)</script><circle cx="12" cy="12" r="8"/></svg>', 'utf8').toString('base64')
+  const foreignObjSvgB64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="10" height="10"><div>x</div></foreignObject></svg>', 'utf8').toString('base64')
+  const safeSvgB64 = Buffer.from('<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>', 'utf8').toString('base64')
+  const svgDoc = readSourceDocument({
+    format: 1,
+    plugins: [
+      {
+        name: 'evil-svg-plugin',
+        title: 'Evil SVG',
+        description: 'Has script',
+        icon: `data:image/svg+xml;base64,${evilSvgB64}`,
+        versions: [{ version: '1.0.0', publishTimestamp: 1700000000, source: { type: 'npm' } }],
+      },
+      {
+        name: 'foreign-svg-plugin',
+        title: 'Foreign SVG',
+        description: 'Has foreignObject',
+        icon: `data:image/svg+xml;base64,${foreignObjSvgB64}`,
+        versions: [{ version: '1.0.0', publishTimestamp: 1700000000, source: { type: 'npm' } }],
+      },
+      {
+        name: 'safe-svg-plugin',
+        title: 'Safe SVG',
+        description: 'Clean icon',
+        icon: `data:image/svg+xml;base64,${safeSvgB64}`,
+        versions: [{ version: '1.0.0', publishTimestamp: 1700000000, source: { type: 'npm' } }],
+      },
+    ],
+  }, 'https://index.example/index.json')
+  assert.equal(svgDoc.plugins.get('evil-svg-plugin')?.icon, undefined, 'SVG data URL with <script>/onload must be stripped fail-closed')
+  assert.equal(svgDoc.plugins.get('foreign-svg-plugin')?.icon, undefined, 'SVG data URL with <foreignObject> must be stripped fail-closed')
+  const keptIcon = svgDoc.plugins.get('safe-svg-plugin')?.icon
+  assert.ok(keptIcon?.startsWith('data:image/svg+xml;base64,'), 'clean SVG data URL must be preserved')
+  const keptDecoded = Buffer.from(keptIcon.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8')
+  assert.match(keptDecoded, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/)
+
+  // M11-9: mcpForProxy suppresses stale writeback when storeCacheVersion advances mid-query, and write methods invalidate catalog caches.
+  let tickVersion = 1
+  const racedMarket = createMarket(app.store.db, app.store.tenantId, config, fetch, createSealer('m'.repeat(40)), {
+    storeCacheVersion: () => {
+      const v = tickVersion
+      tickVersion += 1
+      return v
+    },
+  })
+  await racedMarket.saveMcp('race-mcp', {
+    title: 'Race MCP',
+    distribution: 'everyone',
+    config: { transport: 'streamable-http', url: 'https://mcp.race.example/v1' },
+  }, 'admin')
+  const firstRead = await racedMarket.mcpForProxy('race-mcp')
+  assert.equal(firstRead?.title, 'Race MCP')
+  await app.store.db.run("UPDATE market_mcps SET title = 'Race MCP Updated' WHERE tenant_id = $1 AND id = $2", [app.store.tenantId, 'race-mcp'])
+  const secondRead = await racedMarket.mcpForProxy('race-mcp')
+  assert.equal(secondRead?.title, 'Race MCP Updated', 'stale mcpForProxy read must not be cached when storeCacheVersion advances')
+  await racedMarket.deleteMcp('race-mcp')
+
+  // M11-1: RuntimePackStore per-sha256 lock serializes concurrent upload & remove without dropping a live .zip file.
+  const { Readable } = await import('node:stream')
+  const { createRuntimePackStore } = await import('../apps/server/src/runtime-packs.ts')
+  const { deflateRawSync } = await import('node:zlib')
+  const buildMiniRuntimeZip = (manifestObj) => {
+    const nameBuf = Buffer.from('runtime.json', 'utf8')
+    const dataBuf = Buffer.from(JSON.stringify(manifestObj), 'utf8')
+    const compBuf = deflateRawSync(dataBuf)
+    let crc = 0xffffffff
+    for (const byte of dataBuf) {
+      crc ^= byte
+      for (let b = 0; b < 8; b += 1) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0)
+    }
+    crc = (crc ^ 0xffffffff) >>> 0
+    const lfh = Buffer.alloc(30)
+    lfh.writeUInt32LE(0x04034b50, 0)
+    lfh.writeUInt16LE(20, 4)
+    lfh.writeUInt16LE(8, 8)
+    lfh.writeUInt32LE(crc, 14)
+    lfh.writeUInt32LE(compBuf.length, 18)
+    lfh.writeUInt32LE(dataBuf.length, 22)
+    lfh.writeUInt16LE(nameBuf.length, 26)
+    const cd = Buffer.alloc(46)
+    cd.writeUInt32LE(0x02014b50, 0)
+    cd.writeUInt16LE(20, 4)
+    cd.writeUInt16LE(20, 6)
+    cd.writeUInt16LE(8, 10)
+    cd.writeUInt32LE(crc, 16)
+    cd.writeUInt32LE(compBuf.length, 20)
+    cd.writeUInt32LE(dataBuf.length, 24)
+    cd.writeUInt16LE(nameBuf.length, 28)
+    cd.writeUInt32LE(0, 42)
+    const cdOff = lfh.length + nameBuf.length + compBuf.length
+    const cdSize = cd.length + nameBuf.length
+    const eocd = Buffer.alloc(22)
+    eocd.writeUInt32LE(0x06054b50, 0)
+    eocd.writeUInt16LE(1, 8)
+    eocd.writeUInt16LE(1, 10)
+    eocd.writeUInt32LE(cdSize, 12)
+    eocd.writeUInt32LE(cdOff, 16)
+    return Buffer.concat([lfh, nameBuf, compBuf, cd, nameBuf, eocd])
+  }
+  const rtDir = join(work, 'runtime-packs-m11')
+  const rtStore = createRuntimePackStore(app.store.db, app.store.tenantId, { ...config, runtimePacksDir: rtDir })
+  const zipPayload = buildMiniRuntimeZip({
+    schema: 'dsmatrix/agent-runtime-manifest',
+    version: 1,
+    platform: 'mac-arm64',
+    runtimeVersion: '2026.12.27-r1',
+    pythonVersion: '3.12.8',
+    entries: [{ path: 'python/bin/python3', sha256: 'a'.repeat(64), size: 12 }],
+  })
+  const makeReq = (buf) => {
+    const r = Readable.from([buf])
+    r.headers = { 'content-length': String(buf.length) }
+    return r
+  }
+  const [up1, up2] = await Promise.all([
+    rtStore.uploadFromStream(makeReq(zipPayload), 'rt.zip', 'admin'),
+    rtStore.uploadFromStream(makeReq(zipPayload), 'rt.zip', 'admin'),
+  ])
+  assert.equal(up1.sha256, up2.sha256)
+  const listedRt = await rtStore.list()
+  assert.equal(listedRt.find(p => p.sha256 === up1.sha256)?.filePresent, true, 'concurrent identical uploads must keep .zip on disk')
+  await Promise.allSettled([
+    rtStore.remove(up1.sha256, true),
+    rtStore.uploadFromStream(makeReq(zipPayload), 'rt.zip', 'admin'),
+  ])
+  const afterInterleave = await rtStore.list()
+  const finalEntry = afterInterleave.find(p => p.sha256 === up1.sha256)
+  if (finalEntry !== undefined) {
+    assert.equal(finalEntry.filePresent, true, 'if DB row survived remove+upload race, disk .zip file must remain present')
+    await rtStore.remove(up1.sha256, true)
+  }
+  console.log('✓ M11-1, M11-2 & M11-9: runtime pack sha256 lock, SVG icon sanitization, and mcpForProxy versioned cache guard verified')
 } finally {
   await app.close()
   indexServer.close()

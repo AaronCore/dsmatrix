@@ -30,12 +30,17 @@ export const SERVER_CONSOLE_ONLY_FILES = new Set([
 const DESKTOP_PACKAGE_FILES = new Set([
   'upstream/deepseek-harness',
   '.gitmodules',
+  '.github/workflows/ci.yml',
   'NOTICE',
+  'package.json',
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
   'src/pro/pro-overlay.patch.yml',
   'src/pro/preload-addon.ts',
   'src/pro/shell-preload.ts',
+  'scripts/upstream-apply.mjs',
+  'scripts/upstream-check.mjs',
+  'scripts/setup-linux-ci.sh',
   'scripts/build-pro.mjs',
   'scripts/build-workbench-plugin.mjs',
   'scripts/build-knowledge-plugin.mjs',
@@ -53,6 +58,11 @@ const DESKTOP_PACKAGE_FILES = new Set([
   'scripts/prepare-pro-windows-installer.ps1',
 ])
 
+export const CROSS_BOUNDARY_SERVER_FILES = new Set([
+  'apps/server/src/knowledge-store.ts',
+  'apps/server/src/pages.ts',
+])
+
 const SERVER_DOCKER_TRIGGER_PREFIXES = [
   'apps/server/',
   'apps/console/',
@@ -62,6 +72,7 @@ const SERVER_DOCKER_TRIGGER_PREFIXES = [
 
 const SERVER_DOCKER_TRIGGER_FILES = new Set([
   '.dockerignore',
+  '.github/workflows/ci.yml',
   'package.json',
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
@@ -77,6 +88,7 @@ function isDocsFile(p) {
 }
 
 function isServerOrConsoleOnlyFile(p) {
+  if (CROSS_BOUNDARY_SERVER_FILES.has(p)) return false
   return (
     p.startsWith('apps/server/') ||
     p.startsWith('apps/console/') ||
@@ -162,7 +174,7 @@ export function readChangedFiles({ base, head, event }) {
     if (!verifyCommit(base) || !verifyCommit(resolvedHead)) {
       return { files: [], forceFull: true }
     }
-    const diff = runGit(['diff', '--name-only', base, resolvedHead])
+    const diff = runGit(['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-only', base, resolvedHead])
     if (diff.status === 0) {
       return {
         files: diff.stdout.split(/\r?\n/u).filter(Boolean),
@@ -172,7 +184,7 @@ export function readChangedFiles({ base, head, event }) {
     return { files: [], forceFull: true }
   }
   if (verifyCommit(resolvedHead)) {
-    const tree = runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', resolvedHead])
+    const tree = runGit(['-c', 'core.quotepath=false', 'diff-tree', '--no-renames', '--no-commit-id', '--name-only', '-r', resolvedHead])
     if (tree.status === 0 && tree.stdout.trim()) {
       return {
         files: tree.stdout.split(/\r?\n/u).filter(Boolean),

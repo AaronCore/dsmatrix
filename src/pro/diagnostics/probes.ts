@@ -139,7 +139,7 @@ async function probeOnce(
     const timer = setTimeout(() => { controller.abort(Object.assign(new Error('probe timeout'), { name: 'TimeoutError' })) }, timeoutMs)
     timer.unref()
     try {
-      return await fetchImpl(url, { method, redirect: 'manual', signal: controller.signal })
+      return await fetchImpl(url, { method, redirect: 'manual', credentials: 'omit', signal: controller.signal })
     } finally {
       clearTimeout(timer)
     }
@@ -160,10 +160,18 @@ async function probeOnce(
     }
 
     if (httpStatus === 404 && entry.fallbackUrl !== undefined) {
-      response = await executeFetch(entry.fallbackUrl, 'GET')
-      httpStatus = response.status
-      requestId = includeRequestId ? (extractRequestId(response.headers) ?? requestId) : undefined
-      await response.body?.cancel().catch(() => undefined)
+      let fallbackParsed: URL | undefined
+      try {
+        fallbackParsed = new URL(entry.fallbackUrl)
+      } catch {
+        fallbackParsed = undefined
+      }
+      if (fallbackParsed !== undefined && (fallbackParsed.protocol === 'http:' || fallbackParsed.protocol === 'https:')) {
+        response = await executeFetch(entry.fallbackUrl, 'GET')
+        httpStatus = response.status
+        requestId = includeRequestId ? (extractRequestId(response.headers) ?? requestId) : undefined
+        await response.body?.cancel().catch(() => undefined)
+      }
     }
 
     const ok = (httpStatus >= 200 && httpStatus < 400)

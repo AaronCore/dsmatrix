@@ -83,20 +83,6 @@ export type PasswordChangeFlowResult =
   | { kind: 'ok'; flow: Flow; person: User }
   | { kind: 'retry'; flow: Flow; person: User; errorCode: 'password_mismatch' | 'password_too_weak' | 'password_unchanged' }
 
-const passwordAuthLocks = new Map<string, Promise<unknown>>()
-
-async function serializePasswordAuth<T>(key: string, work: () => Promise<T>): Promise<T> {
-  const prev = passwordAuthLocks.get(key) ?? Promise.resolve()
-  const next = prev.catch(() => undefined).then(work)
-  const settled = next.then(() => undefined, () => undefined)
-  passwordAuthLocks.set(key, settled)
-  try {
-    return await next
-  } finally {
-    if (passwordAuthLocks.get(key) === settled) passwordAuthLocks.delete(key)
-  }
-}
-
 export function isLoopbackRedirect(value: string): boolean {
   try {
     const url = new URL(value)
@@ -116,6 +102,18 @@ export interface AuthHooks {
 }
 
 export function createAuth(store: Store, config: ServerConfig, initialConnectors: readonly SignInConnector[], hooks: AuthHooks = {}) {
+  const passwordAuthLocks = new Map<string, Promise<unknown>>()
+  async function serializePasswordAuth<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const prev = passwordAuthLocks.get(key) ?? Promise.resolve()
+    const next = prev.catch(() => undefined).then(work)
+    const settled = next.then(() => undefined, () => undefined)
+    passwordAuthLocks.set(key, settled)
+    try {
+      return await next
+    } finally {
+      if (passwordAuthLocks.get(key) === settled) passwordAuthLocks.delete(key)
+    }
+  }
   let connectors: readonly SignInConnector[] = [...initialConnectors]
   let byId = new Map(connectors.map(connector => [connector.id, connector]))
 
@@ -348,32 +346,95 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     }
     const hasUnverifiedEmail = identity.email !== undefined && !identity.emailVerified
     const email = identity.email !== undefined && identity.emailVerified ? identity.email : undefined
-    async function claimIfUnlinked(candidate: User, detail: Record<string, string>): Promise<User> {
-      if (await store.hasIdentity(candidate.id, provider)) {
-        await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, ...detail } })
-        throw new HttpError(403, 'identity_conflict', 'This member is already linked to another sign-in account. Ask your IT administrator.')
-      }
-      if (candidate.role !== 'member' && await store.hasAnyIdentity(candidate.id)) {
-        await store.audit({ actorType: 'system', action: 'login.refused', target: candidate.id, detail: { provider, reason: 'privileged_cross_provider_claim' } })
-        throw new HttpError(403, 'identity_conflict', 'This privileged member is already linked to another identity provider. Ask your security administrator.')
-      }
-      return candidate
-    }
-    if (person === undefined && email !== undefined) {
-      const byEmail = await store.userByEmail(email)
-      if (byEmail !== undefined) person = await claimIfUnlinked(byEmail, { reason: 'email_already_linked' })
-    }
-    if (person === undefined && identity.matchAttribute !== undefined) {
-      const matchValue = identity.attributes?.[identity.matchAttribute]
-      if (matchValue !== undefined && matchValue !== '') {
-        const matched = await store.userByAttribute(identity.matchAttribute, matchValue)
-        if (matched.ambiguous) {
-          await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'ambiguous_attribute', attribute: identity.matchAttribute } })
-          throw new HttpError(403, 'ambiguous_identity', 'Multiple organisation members match this sign-in attribute. Ask your IT administrator.')
+    let alreadyLinked = person !== undefined
+    if (person === undefined) {
+      let candidate: User | undefined
+      let claimDetail: Record<string, string> = { reason: 'email_already_linked' }
+      if (email !== undefined) {
+        const byEmail = await store.userByEmail(email)
+        if (byEmail !== undefined) {
+          candidate = byEmail
+          claimDetail = { reason: 'email_already_linked' }
         }
-        if (matched.match !== undefined) {
-          person = await claimIfUnlinked(matched.match, { reason: 'attribute_already_linked', attribute: identity.matchAttribute })
+      }
+      if (candidate === undefined && identity.matchAttribute !== undefined) {
+        const matchValue = identity.attributes?.[identity.matchAttribute]
+        if (matchValue !== undefined && matchValue !== '') {
+          const matched = await store.userByAttribute(identity.matchAttribute, matchValue)
+          if (matched.ambiguous) {
+            await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'ambiguous_attribute', attribute: identity.matchAttribute } })
+            throw new HttpError(403, 'ambiguous_identity', 'Multiple organisation members match this sign-in attribute. Ask your IT administrator.')
+          }
+          if (matched.match !== undefined) {
+            candidate = matched.match
+            claimDetail = { reason: 'attribute_already_linked', attribute: identity.matchAttribute }
+          }
         }
+      }
+      if (candidate !== undefined) {
+        const candidateAllowedInConsole = await allowedInConsole(candidate)
+        const outcome = await retryTransaction(store.db, async (tx) => {
+          const existingSub = await tx.get<{ user_id: string }>(
+            'SELECT user_id FROM external_identities WHERE tenant_id = $1 AND provider = $2 AND subject = $3',
+            [store.tenantId, provider, subject],
+          )
+          if (existingSub !== undefined) {
+            return { kind: 'linked' as const, userId: existingSub.user_id }
+          }
+          const sameProvider = await tx.get(
+            'SELECT 1 AS ok FROM external_identities WHERE tenant_id = $1 AND user_id = $2 AND provider = $3 LIMIT 1',
+            [store.tenantId, candidate.id, provider],
+          )
+          if (sameProvider !== undefined) {
+            return { kind: 'conflict' as const, reason: 'same_provider' as const }
+          }
+          const freshUser = await tx.get<{ status: string; role: string; can_create_kb_space: number }>(
+            'SELECT status, role, can_create_kb_space FROM users WHERE tenant_id = $1 AND id = $2',
+            [store.tenantId, candidate.id],
+          )
+          if (freshUser === undefined || freshUser.status !== 'active') {
+            return { kind: 'disabled' as const }
+          }
+          const isPrivileged = freshUser.role !== 'member'
+            || Number(freshUser.can_create_kb_space ?? 0) !== 0
+            || candidateAllowedInConsole
+          if (isPrivileged) {
+            const anyId = await tx.get(
+              'SELECT 1 AS ok FROM external_identities WHERE tenant_id = $1 AND user_id = $2 LIMIT 1',
+              [store.tenantId, candidate.id],
+            )
+            if (anyId !== undefined) {
+              return { kind: 'conflict' as const, reason: 'privileged_cross_provider' as const }
+            }
+          }
+          await tx.run(
+            'INSERT INTO external_identities (tenant_id, provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, provider, subject) DO NOTHING',
+            [store.tenantId, provider, subject, candidate.id, Date.now()],
+          )
+          const verified = await tx.get<{ user_id: string }>(
+            'SELECT user_id FROM external_identities WHERE tenant_id = $1 AND provider = $2 AND subject = $3',
+            [store.tenantId, provider, subject],
+          )
+          return { kind: 'linked' as const, userId: verified?.user_id ?? candidate.id }
+        })
+        if (outcome.kind === 'conflict') {
+          if (outcome.reason === 'privileged_cross_provider') {
+            await store.audit({ actorType: 'system', action: 'login.refused', target: candidate.id, detail: { provider, reason: 'privileged_cross_provider_claim' } })
+            throw new HttpError(403, 'identity_conflict', 'This privileged member is already linked to another identity provider. Ask your security administrator.')
+          }
+          await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, ...claimDetail } })
+          throw new HttpError(403, 'identity_conflict', 'This member is already linked to another sign-in account. Ask your IT administrator.')
+        }
+        if (outcome.kind === 'disabled') {
+          throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
+        }
+        const resolvedUser = await store.user(outcome.userId)
+        if (resolvedUser === undefined) {
+          await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'user_not_found' } })
+          throw new HttpError(403, 'not_a_member', 'Your account is not set up for DSMatrix yet. Ask your IT administrator to add you.')
+        }
+        person = resolvedUser
+        alreadyLinked = true
       }
     }
     if (person === undefined && config.autoProvision) {
@@ -390,7 +451,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       throw new HttpError(403, 'not_a_member', 'Your account is not set up for DSMatrix yet. Ask your IT administrator to add you.')
     }
     if (person.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
-    await store.linkIdentity(person.id, provider, subject)
+    if (!alreadyLinked) await store.linkIdentity(person.id, provider, subject)
     if (identity.attributes !== undefined || (identity.managedAttributeKeys?.length ?? 0) > 0) {
       const changedKeys = await store.syncUserAttributes(person.id, identity.attributes ?? {}, identity.managedAttributeKeys)
       if (changedKeys.length > 0) {
@@ -613,6 +674,17 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     return token
   }
 
+  async function handleRefreshReused(reused: { id: string; user_id: string; device_id: string | null }): Promise<void> {
+    await revokeSession(reused.id, 'refresh_reused')
+    if (hooks.onRefreshReused !== undefined) {
+      await hooks.onRefreshReused({ userId: reused.user_id, deviceId: reused.device_id, sessionId: reused.id })
+    } else if (reused.device_id !== null && reused.device_id !== '') {
+      await store.db.run('DELETE FROM kb_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
+      await store.db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
+    }
+    await store.audit({ actorType: 'system', action: 'session.refresh_reused', actorId: reused.user_id, target: reused.id })
+  }
+
   /** POST /v1/auth/token for both grants. */
   async function token(form: URLSearchParams): Promise<{ access_token: string; token_type: 'Bearer'; expires_in: number; refresh_token: string; user: { id: string; name: string; email?: string } }> {
     if (form.get('client_id') !== OAUTH_CLIENT_ID) throw new HttpError(400, 'invalid_client')
@@ -624,7 +696,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       const row = await store.db.get<{ user_id: string; client_redirect: string; code_challenge: string; expires_at: number }>(
         'SELECT user_id, client_redirect, code_challenge, expires_at FROM auth_codes WHERE code_hash = $1 AND tenant_id = $2', [sha256(code), store.tenantId])
       // Single use, whatever happens next: only the request that deletes the row may spend it.
-      const spent = await store.db.run('DELETE FROM auth_codes WHERE code_hash = $1', [sha256(code)])
+      const spent = await store.db.run('DELETE FROM auth_codes WHERE code_hash = $1 AND tenant_id = $2', [sha256(code), store.tenantId])
       if (row === undefined || spent !== 1 || Number(row.expires_at) < Date.now()) throw new HttpError(400, 'invalid_grant')
       if (row.client_redirect !== form.get('redirect_uri')) throw new HttpError(400, 'invalid_grant')
       if (!safeEqual(pkceChallenge(form.get('code_verifier') ?? ''), row.code_challenge)) throw new HttpError(400, 'invalid_grant')
@@ -640,14 +712,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         const reused = await store.db.get<{ id: string; user_id: string; device_id: string | null }>(
           "SELECT id, user_id, device_id FROM sessions WHERE prev_refresh_hash = $1 AND tenant_id = $2 AND kind = 'client' AND revoked = 0", [presented, store.tenantId])
         if (reused !== undefined) {
-          await revokeSession(reused.id, 'refresh_reused')
-          if (hooks.onRefreshReused !== undefined) {
-            await hooks.onRefreshReused({ userId: reused.user_id, deviceId: reused.device_id, sessionId: reused.id })
-          } else if (reused.device_id !== null && reused.device_id !== '') {
-            await store.db.run('DELETE FROM kb_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
-            await store.db.run('DELETE FROM skill_device_tokens WHERE tenant_id = $1 AND device_id = $2', [store.tenantId, reused.device_id])
-          }
-          await store.audit({ actorType: 'system', action: 'session.refresh_reused', actorId: reused.user_id, target: reused.id })
+          await handleRefreshReused(reused)
         }
         throw new HttpError(400, 'invalid_grant')
       }
@@ -674,8 +739,20 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       // Rotate: the presented refresh token stops working now. The condition
       // makes the swap the single point where a racing duplicate loses.
       const refreshToken = randomToken(32)
-      const rotated = await store.db.run('UPDATE sessions SET refresh_hash = $1, prev_refresh_hash = $2 WHERE id = $3 AND refresh_hash = $2 AND revoked = 0', [sha256(refreshToken), presented, session.id])
-      if (rotated !== 1) throw new HttpError(400, 'invalid_grant')
+      const rotated = await store.db.run(
+        'UPDATE sessions SET refresh_hash = $1, prev_refresh_hash = $2 WHERE id = $3 AND tenant_id = $4 AND refresh_hash = $2 AND revoked = 0',
+        [sha256(refreshToken), presented, session.id, store.tenantId],
+      )
+      if (rotated !== 1) {
+        const concurrentReused = await store.db.get<{ id: string; user_id: string; device_id: string | null }>(
+          'SELECT id, user_id, device_id FROM sessions WHERE id = $1 AND tenant_id = $2 AND prev_refresh_hash = $3 AND revoked = 0',
+          [session.id, store.tenantId, presented],
+        )
+        if (concurrentReused !== undefined) {
+          await handleRefreshReused(concurrentReused)
+        }
+        throw new HttpError(400, 'invalid_grant')
+      }
       issued = { refreshToken, accessToken: await issueAccess(session.id, session.user_id), expiresIn: config.accessTokenSeconds }
     } else {
       throw new HttpError(400, 'unsupported_grant_type')
@@ -876,7 +953,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   }
 
   async function consoleLogout(cookie: string): Promise<void> {
-    await store.db.run("UPDATE sessions SET revoked = 1 WHERE refresh_hash = $1 AND kind IN ('console', 'bootstrap')", [sha256(cookie)])
+    await store.db.run("UPDATE sessions SET revoked = 1 WHERE refresh_hash = $1 AND tenant_id = $2 AND kind IN ('console', 'bootstrap')", [sha256(cookie), store.tenantId])
   }
 
   return {

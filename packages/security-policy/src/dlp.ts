@@ -61,8 +61,8 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     confidence: 'high',
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
-    keywords: ['sk-dsmatrix-'],
-    pattern: '\\bsk-dsmatrix-[A-Za-z0-9._-]{4,}',
+    keywords: ['sk-dsmatrix-', 'kb-dsmatrix-'],
+    pattern: '\\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}',
   },
   {
     id: 'aws-access-key',
@@ -218,7 +218,7 @@ export const BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS: readonly RegExp[] = [
   /^gh[pousr]_(?:0{20,}|example[A-Za-z0-9_]*|test[A-Za-z0-9_]*)$/iu,
   /^xox[abprs]-(?:0{6,}|example|test)[A-Za-z0-9-]*$/iu,
   /^(?:LTAI|AKID)(?:EXAMPLE|TEST|0{10,})[A-Za-z0-9]*$/iu,
-  /^(?:your[-_]|my[-_]|example[-_]|sample[-_]|dummy[-_]|placeholder|changeme|replace[-_]me)/iu,
+  /^(?:your[-_]|my[-_]|example[-_]|sample[-_]|dummy[-_]|placeholder|changeme|replace[-_]me)[A-Za-z0-9._-]*$/iu,
   /^\[REDACTED:[^\]]+\]$/u,
   /^<REDACTED[^>]*>$/u,
 ]
@@ -272,9 +272,15 @@ function isLowComplexityTokenPlaceholder(secretValue: string): boolean {
   return false
 }
 
-function matchesDirectPublicExample(secretValue: string): boolean {
-  return BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS.some(re => re.test(secretValue))
-    || isLowComplexityTokenPlaceholder(secretValue)
+const GENERIC_PLACEHOLDER_PREFIX_RE = /^(?:your[-_]|my[-_]|example[-_]|sample[-_]|dummy[-_]|placeholder|changeme|replace[-_]me)[A-Za-z0-9._-]*$/iu
+const COOKIE_HEADER_MATCH_RE = /^["']?\s*(?:set-)?cookie\s*:/iu
+
+function matchesDirectPublicExample(secretValue: string, allowGenericPrefix = true): boolean {
+  for (const re of BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS) {
+    if (!allowGenericPrefix && re.source === GENERIC_PLACEHOLDER_PREFIX_RE.source) continue
+    if (re.test(secretValue)) return true
+  }
+  return isLowComplexityTokenPlaceholder(secretValue)
 }
 
 export interface PublicExampleCheckContext {
@@ -283,7 +289,22 @@ export interface PublicExampleCheckContext {
 }
 
 export function isPublicExampleSecret(secretValue: string, context?: PublicExampleCheckContext): boolean {
-  if (matchesDirectPublicExample(secretValue)) return true
+  if (context?.ruleId === 'uri-userinfo') {
+    const colonIdx = secretValue.indexOf(':')
+    if (colonIdx >= 0) {
+      const passwordPart = secretValue.slice(colonIdx + 1)
+      return matchesDirectPublicExample(passwordPart, true)
+    }
+    return matchesDirectPublicExample(secretValue, false)
+  }
+  if (
+    context?.ruleId === 'http-auth-header'
+    && context.fullMatch !== undefined
+    && COOKIE_HEADER_MATCH_RE.test(context.fullMatch)
+  ) {
+    return matchesDirectPublicExample(secretValue, false)
+  }
+  if (matchesDirectPublicExample(secretValue, true)) return true
   if (
     context?.ruleId === 'http-auth-header'
     && context.fullMatch !== undefined
@@ -291,7 +312,7 @@ export function isPublicExampleSecret(secretValue: string, context?: PublicExamp
   ) {
     const schemeMatch = AUTH_SCHEME_VALUE_RE.exec(secretValue.trim())
     if (schemeMatch !== null && schemeMatch[1] !== undefined) {
-      return matchesDirectPublicExample(schemeMatch[1])
+      return matchesDirectPublicExample(schemeMatch[1], true)
     }
   }
   return false
@@ -449,9 +470,16 @@ const SMOKE_CORPUS: readonly string[] = [
 
 const MAX_CUSTOM_PATTERN_LENGTH = 512
 
+const BACKTRACK_SMOKE_PROBES: readonly string[] = [
+  'a'.repeat(28) + '!',
+  '0'.repeat(28) + '!',
+  'ab'.repeat(16) + '!',
+]
+
 function hasNestedQuantifier(pattern: string): boolean {
   let depth = 0
   const groupHasQuantifier: boolean[] = []
+  const groupHasAlternation: boolean[] = []
   let inCharClass = false
 
   for (let i = 0; i < pattern.length; i += 1) {
@@ -471,20 +499,31 @@ function hasNestedQuantifier(pattern: string): boolean {
     if (ch === '(') {
       depth += 1
       groupHasQuantifier.push(false)
+      groupHasAlternation.push(false)
       continue
     }
     if (ch === ')') {
       const innerQuantified = groupHasQuantifier.pop() ?? false
+      const innerAlternated = groupHasAlternation.pop() ?? false
       depth = Math.max(0, depth - 1)
       const next = pattern[i + 1]
       const outerQuantified = next === '+' || next === '*' || next === '{'
-      if (innerQuantified && outerQuantified) return true
+      if ((innerQuantified || innerAlternated) && outerQuantified) return true
       if (innerQuantified && groupHasQuantifier.length > 0) {
         groupHasQuantifier[groupHasQuantifier.length - 1] = true
       }
       continue
     }
-    if ((ch === '+' || ch === '*' || ch === '{') && depth > 0) {
+    if (ch === '|' && depth > 0) {
+      groupHasAlternation[groupHasAlternation.length - 1] = true
+      continue
+    }
+    if ((ch === '+' || ch === '*' || ch === '{' || ch === '?') && depth > 0) {
+      // Ignore non-greedy `?` directly following a quantifier (`+?`, `*?`, `}?`, `??`) or group-header `(?:`/`(?=`/`(?!`/`(?<`.
+      const prev = pattern[i - 1]
+      if (ch === '?' && (prev === '(' || prev === '+' || prev === '*' || prev === '}' || prev === '?')) {
+        continue
+      }
       groupHasQuantifier[groupHasQuantifier.length - 1] = true
     }
   }
@@ -536,7 +575,7 @@ export function validateSafeRegexPattern(
     return { ok: false, reason: '无效正则表达式：' + (error instanceof Error ? error.message : String(error)) }
   }
   const startedAt = performance.now()
-  for (const sample of SMOKE_CORPUS) {
+  for (const sample of [...SMOKE_CORPUS, ...BACKTRACK_SMOKE_PROBES]) {
     compiled.lastIndex = 0
     compiled.test(sample)
     if (performance.now() - startedAt > 50) {
@@ -591,6 +630,7 @@ function compileIgnorePatterns(patterns: readonly string[] | undefined): RegExp[
   const out: RegExp[] = []
   for (const raw of patterns ?? []) {
     if (typeof raw !== 'string' || raw.trim() === '') continue
+    if (!validateSafeRegexPattern(raw, { flags: 'iu' }).ok) continue
     try {
       out.push(new RegExp(raw, 'iu'))
     } catch (_invalidIgnorePattern) {
@@ -752,6 +792,25 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
           skippedRanges = fullSkipped
         } else {
           truncated = true
+          // Advance scanLimit past skipped binary Data URIs so they never consume the maxScanBytes text budget.
+          let nonSkippedBudget = maxScanBytes
+          let cursor = 0
+          for (const [s, e] of fullSkipped) {
+            if (s > cursor) {
+              const gap = s - cursor
+              if (gap >= nonSkippedBudget) {
+                cursor += nonSkippedBudget
+                nonSkippedBudget = 0
+                break
+              }
+              nonSkippedBudget -= gap
+            }
+            if (e > cursor) cursor = e
+          }
+          if (nonSkippedBudget > 0) {
+            cursor = Math.min(text.length, cursor + nonSkippedBudget)
+          }
+          scanLimit = cursor
           skippedRanges = fullSkipped.filter(([s]) => s < scanLimit)
         }
       } else {

@@ -104,6 +104,15 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
       return encryptedCodec
     }
 
+    if (previousAccessDenied) {
+      throw new MacKeychainAccessError(
+        zh
+          ? '钥匙串访问在当前进程内仍被系统拒绝。请重启客户端，并在接下来的 macOS 系统弹窗中点按「始终允许」。'
+          : 'Keychain access is still denied in this process. Restart the app and choose Always Allow in the macOS system dialog.',
+        { restartRequired: true },
+      )
+    }
+
     previousAccessDenied = true
     throw new MacKeychainAccessError(retryPrompt, { restartRequired: false })
   }

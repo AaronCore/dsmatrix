@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { renderProBrandMarkSvgContent } from '../brand-mark.ts'
 import { releaseNotesCss, renderReleaseNotes } from '../../workbench-plugin/client/shared/release-notes.ts'
 import { hostTokensCss } from './tokens.ts'
@@ -101,6 +102,29 @@ function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;')
 }
 
+/** Serialize JSON safely for embedding inside an HTML `<script>` element. */
+export function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029')
+}
+
+function buildShellCsp(scriptContent?: string): string {
+  if (scriptContent === undefined) {
+    return "default-src 'none'; style-src 'unsafe-inline'"
+  }
+  const hash = createHash('sha256').update(scriptContent, 'utf8').digest('base64')
+  return `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${hash}'`
+}
+
+export function extractShellPageCsp(html: string): string | undefined {
+  const match = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/u.exec(html)
+  return match?.[1]
+}
+
 function shellModalBaseCss(): string {
   return `
     ${hostTokensCss()}
@@ -141,7 +165,70 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
   const h = (cn: string, en: string): string => (zh ? cn : en)
   const item = (cn: string, en: string): string => `<li>${CHECK_SVG}<span>${escapeHtml(h(cn, en))}</span></li>`
   const title = h('欢迎使用 DSMatrix', 'Welcome to DSMatrix')
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
+  const scriptContent = `
+    const personalBtn = document.getElementById('personal-btn');
+    const joinBtn = document.getElementById('join-btn');
+    const joinInput = document.getElementById('join-url');
+    const joinStatus = document.getElementById('join-status');
+    const quitBtn = document.getElementById('quit-btn');
+    let busy = false;
+    const setDisabled = (disabled) => {
+      personalBtn.disabled = disabled;
+      joinBtn.disabled = disabled;
+      quitBtn.disabled = disabled;
+    };
+    personalBtn.addEventListener('click', () => {
+      if (busy) return;
+      busy = true;
+      setDisabled(true);
+      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'personal').catch((err) => {
+        busy = false;
+        setDisabled(false);
+        joinStatus.className = 'status error';
+        joinStatus.textContent = (err && err.message) ? err.message : String(err);
+      });
+    });
+    quitBtn.addEventListener('click', () => {
+      if (busy) return;
+      busy = true;
+      setDisabled(true);
+      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'quit').catch((err) => {
+        busy = false;
+        setDisabled(false);
+        joinStatus.className = 'status error';
+        joinStatus.textContent = (err && err.message) ? err.message : String(err);
+      });
+    });
+    const submitJoin = async () => {
+      if (busy) return;
+      const address = joinInput.value.trim();
+      busy = true;
+      setDisabled(true);
+      joinStatus.className = 'status';
+      joinStatus.textContent = ${safeInlineJson(h('正在连接组织并准备登录…', 'Connecting to organisation…'))};
+      try {
+        const res = await window.dsmatrixShell.invoke('pro-shell:onboarding-join', address);
+        if (res && res.saved) return;
+        if (res && res.cancelled) {
+          joinStatus.className = 'status';
+          joinStatus.textContent = ${safeInlineJson(h('已取消登录', 'Sign-in cancelled'))};
+        } else {
+          joinStatus.className = 'status error';
+          joinStatus.textContent = (res && res.error) ? res.error : ${safeInlineJson(h('加入组织失败', 'Failed to join organisation'))};
+        }
+      } catch (err) {
+        joinStatus.className = 'status error';
+        joinStatus.textContent = (err && err.message) ? err.message : String(err);
+      } finally {
+        busy = false;
+        setDisabled(false);
+      }
+    };
+    joinBtn.addEventListener('click', submitJoin);
+    joinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') void submitJoin(); });
+  `
+  const csp = buildShellCsp(scriptContent)
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${hostTokensCss()}
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--dsw-font-family); }
     html, body { height: 100%; }
@@ -226,74 +313,19 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
   <footer>
     <button id="quit-btn" class="link" type="button">${escapeHtml(h('退出', 'Quit'))}</button>
   </footer>
-  <script>
-    const personalBtn = document.getElementById('personal-btn');
-    const joinBtn = document.getElementById('join-btn');
-    const joinInput = document.getElementById('join-url');
-    const joinStatus = document.getElementById('join-status');
-    const quitBtn = document.getElementById('quit-btn');
-    let busy = false;
-    const setDisabled = (disabled) => {
-      personalBtn.disabled = disabled;
-      joinBtn.disabled = disabled;
-      quitBtn.disabled = disabled;
-    };
-    personalBtn.addEventListener('click', () => {
-      if (busy) return;
-      busy = true;
-      setDisabled(true);
-      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'personal').catch((err) => {
-        busy = false;
-        setDisabled(false);
-        joinStatus.className = 'status error';
-        joinStatus.textContent = (err && err.message) ? err.message : String(err);
-      });
-    });
-    quitBtn.addEventListener('click', () => {
-      if (busy) return;
-      busy = true;
-      setDisabled(true);
-      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'quit').catch((err) => {
-        busy = false;
-        setDisabled(false);
-        joinStatus.className = 'status error';
-        joinStatus.textContent = (err && err.message) ? err.message : String(err);
-      });
-    });
-    const submitJoin = async () => {
-      if (busy) return;
-      const address = joinInput.value.trim();
-      busy = true;
-      setDisabled(true);
-      joinStatus.className = 'status';
-      joinStatus.textContent = ${JSON.stringify(h('正在连接组织并准备登录…', 'Connecting to organisation…'))};
-      try {
-        const res = await window.dsmatrixShell.invoke('pro-shell:onboarding-join', address);
-        if (res && res.saved) return;
-        if (res && res.cancelled) {
-          joinStatus.className = 'status';
-          joinStatus.textContent = ${JSON.stringify(h('已取消登录', 'Sign-in cancelled'))};
-        } else {
-          joinStatus.className = 'status error';
-          joinStatus.textContent = (res && res.error) ? res.error : ${JSON.stringify(h('加入组织失败', 'Failed to join organisation'))};
-        }
-      } catch (err) {
-        joinStatus.className = 'status error';
-        joinStatus.textContent = (err && err.message) ? err.message : String(err);
-      } finally {
-        busy = false;
-        setDisabled(false);
-      }
-    };
-    joinBtn.addEventListener('click', submitJoin);
-    joinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') void submitJoin(); });
-  </script></body></html>`
+  <script>${scriptContent}</script></body></html>`
 }
 
 export function renderErrorHtml(opts: ShellErrorPayload): string {
   const zh = opts.chinese
   const title = opts.title || (zh ? '启动失败' : 'Failed to start')
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
+  const scriptContent = `
+      document.getElementById('reset-proxy').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'reset-proxy'));
+      document.getElementById('disable-plugins').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'disable-plugins'));
+      document.getElementById('diag-or-switch').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'diagnostics-or-switch'));
+    `
+  const csp = buildShellCsp(scriptContent)
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${shellModalBaseCss()}
     .eyebrow { font-size: 11px; line-height: 17px; font-weight: 500; color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary)); margin-bottom: 6px; }
     .detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px 24px; border-top: .5px solid var(--dsw-alias-border-l2); border-bottom: .5px solid var(--dsw-alias-border-l2); scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
@@ -315,11 +347,7 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
         </div>
       </footer>
     </main>
-    <script>
-      document.getElementById('reset-proxy').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'reset-proxy'));
-      document.getElementById('disable-plugins').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'disable-plugins'));
-      document.getElementById('diag-or-switch').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'diagnostics-or-switch'));
-    </script>
+    <script>${scriptContent}</script>
   </body></html>`
 }
 
@@ -337,7 +365,45 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
   const waitingText = isClockSkew
     ? (zh ? '正在重新连接企业服务器…' : 'Reconnecting to organisation server…')
     : (zh ? '已打开系统浏览器，请在浏览器中完成组织账号登录…' : 'System browser opened. Complete sign-in in your browser…')
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
+  const scriptContent = `
+      const input = document.getElementById('server-url');
+      const connectBtn = document.getElementById('connect-btn');
+      const cancelBtn = document.getElementById('cancel-btn');
+      const personalBtn = document.getElementById('personal-btn');
+      const waitingNote = document.getElementById('waiting-note');
+      let connecting = false;
+      const setWaiting = (active) => {
+        connecting = active;
+        connectBtn.disabled = active;
+        if (input) input.disabled = active;
+        if (personalBtn) personalBtn.disabled = active;
+        if (waitingNote) waitingNote.hidden = !active;
+        if (cancelBtn) {
+          cancelBtn.hidden = !active
+          cancelBtn.disabled = false
+        }
+      };
+      const connect = () => {
+        if (connecting || connectBtn.disabled) return;
+        setWaiting(true);
+        const val = input ? input.value.trim() : ${safeInlineJson(opts.serverUrl ?? '')};
+        window.dsmatrixShell.invoke('pro-shell:enterprise-connect', val).finally(() => {
+          setWaiting(false);
+        });
+      };
+      connectBtn.addEventListener('click', connect);
+      if (cancelBtn) {
+        cancelBtn.addEventListener('click', () => {
+          if (!connecting) return;
+          cancelBtn.disabled = true;
+          window.dsmatrixShell.invoke('pro-shell:enterprise-cancel');
+        });
+      }
+      if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); connect(); } });
+      if (personalBtn) personalBtn.addEventListener('click', () => { if (!connecting) window.dsmatrixShell.invoke('pro-shell:enterprise-switch-personal'); });
+    `
+  const csp = buildShellCsp(scriptContent)
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${shellModalBaseCss()}
     .body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 24px; display: flex; flex-direction: column; gap: 10px; }
     .server-box { font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border-radius: var(--dsw-radius-md); padding: 9px 12px; word-break: break-all; }
@@ -367,43 +433,7 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
         </div>
       </footer>
     </main>
-    <script>
-      const input = document.getElementById('server-url');
-      const connectBtn = document.getElementById('connect-btn');
-      const cancelBtn = document.getElementById('cancel-btn');
-      const personalBtn = document.getElementById('personal-btn');
-      const waitingNote = document.getElementById('waiting-note');
-      let connecting = false;
-      const setWaiting = (active) => {
-        connecting = active;
-        connectBtn.disabled = active;
-        if (input) input.disabled = active;
-        if (personalBtn) personalBtn.disabled = active;
-        if (waitingNote) waitingNote.hidden = !active;
-        if (cancelBtn) {
-          cancelBtn.hidden = !active
-          cancelBtn.disabled = false
-        }
-      };
-      const connect = () => {
-        if (connecting || connectBtn.disabled) return;
-        setWaiting(true);
-        const val = input ? input.value.trim() : ${JSON.stringify(opts.serverUrl ?? '')};
-        window.dsmatrixShell.invoke('pro-shell:enterprise-connect', val).finally(() => {
-          setWaiting(false);
-        });
-      };
-      connectBtn.addEventListener('click', connect);
-      if (cancelBtn) {
-        cancelBtn.addEventListener('click', () => {
-          if (!connecting) return;
-          cancelBtn.disabled = true;
-          window.dsmatrixShell.invoke('pro-shell:enterprise-cancel');
-        });
-      }
-      if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); connect(); } });
-      if (personalBtn) personalBtn.addEventListener('click', () => { if (!connecting) window.dsmatrixShell.invoke('pro-shell:enterprise-switch-personal'); });
-    </script>
+    <script>${scriptContent}</script>
   </body></html>`
 }
 
@@ -511,7 +541,28 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   const backgroundHint = !mandatory && downloading
     ? `<p class="hint">${zh ? '可关闭此窗口在后台继续下载，完成后可在主界面左下角或托盘重启安装' : 'You can close this window to continue downloading in the background, then restart from the app or tray when ready.'}</p>`
     : ''
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(titleText)}</title><style>
+  const scriptContent = `
+      const installBtn = document.getElementById('install-btn');
+      if (installBtn && !installBtn.disabled) {
+        installBtn.addEventListener('click', () => {
+          installBtn.disabled = true;
+          let shouldReenable = ${manualInstall ? 'true' : 'false'};
+          window.dsmatrixShell.invoke('pro-shell:update-install').then((res) => {
+            if (res && res.ok === false) shouldReenable = true;
+          }).catch(() => {
+            shouldReenable = true;
+          }).finally(() => {
+            if (shouldReenable) installBtn.disabled = false;
+          });
+        });
+      }
+      const later = document.getElementById('later-btn');
+      if (later && !later.disabled) {
+        later.addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:update-later'));
+      }
+    `
+  const csp = buildShellCsp(scriptContent)
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light dark"><title>${escapeHtml(titleText)}</title><style>
     ${shellModalBaseCss()}
     .title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .tag-warn { display: inline-flex; align-items: center; font-size: 11px; line-height: 17px; font-weight: 500; padding: 1px 8px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-state-warn-tertiary); color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 55%, var(--dsw-alias-label-primary)); }
@@ -550,25 +601,14 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
         </div>
       </footer>
     </main>
-    <script>
-      const installBtn = document.getElementById('install-btn');
-      if (installBtn && !installBtn.disabled) {
-        installBtn.addEventListener('click', () => {
-          installBtn.disabled = true;
-          window.dsmatrixShell.invoke('pro-shell:update-install');
-        });
-      }
-      const later = document.getElementById('later-btn');
-      if (later && !later.disabled) {
-        later.addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:update-later'));
-      }
-    </script>
+    <script>${scriptContent}</script>
   </body></html>`
 }
 
 export function renderBootSplashHtml(opts: ShellBootSplashPayload): string {
   const zh = opts.chinese
-  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>
+  const csp = buildShellCsp()
+  return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light dark"><style>
     ${hostTokensCss()}
     * { box-sizing: border-box; font-family: var(--dsw-font-family); }
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); overflow: hidden; user-select: none; -webkit-app-region: drag; }

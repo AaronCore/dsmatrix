@@ -1513,6 +1513,44 @@ try {
     assert.equal(readFileSync(join(migratedLink, 'chat-1.json'), 'utf8'), '{"messages":[]}\n')
   }
 
+  // Case 16 (M2-2 & M2-11): managed skill directory symlink/junction removal preserves target,
+  // internal directory link rewrites cleanly, and cyclic directory symlinks do not cause infinite recursion.
+  {
+    const home = join(scratch, 'case-junction-and-cycle')
+    const clientHome = join(home, '.dsmatrix')
+    const legacyClient = join(home, '.bruc3van-dsh-desktop')
+    const source = join(legacyClient, 'dsh')
+    mkdirSync(source, { recursive: true })
+    createLegacyDataTree(source, { includeBundledMarket: false, includeThirdPartyPlugin: false })
+    writeFileSync(join(legacyClient, 'settings.json'), JSON.stringify({ dshDataMode: 'isolated' }), 'utf8')
+
+    // Shared skill directory referenced via symlink/junction marked as managed
+    const sharedSkillDir = join(source, 'shared-managed-skill-store')
+    mkdirSync(sharedSkillDir, { recursive: true })
+    writeFileSync(join(sharedSkillDir, '.dsh-desktop-pro-managed'), 'managed\n', 'utf8')
+    writeFileSync(join(sharedSkillDir, 'SKILL.md'), '# Shared\n', 'utf8')
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir'
+    symlinkSync(sharedSkillDir, join(source, 'skills', 'linked-managed-skill'), dirLinkType)
+
+    // Internal regular directory link rewritten during staging
+    symlinkSync(join(source, 'sessions'), join(source, 'linked-sessions'), dirLinkType)
+
+    // Cyclic directory link inside source (must not recurse infinitely)
+    const cyclicDir = join(source, 'cyclic-parent')
+    mkdirSync(cyclicDir, { recursive: true })
+    writeFileSync(join(cyclicDir, 'ok.txt'), 'ok\n', 'utf8')
+    symlinkSync(cyclicDir, join(cyclicDir, 'loop-back'), dirLinkType)
+
+    const res = await importLegacyData({ userHome: home, clientHome })
+    assert.equal(res.importedData, true)
+    const targetDsh = join(clientHome, 'dsh')
+    assert.equal(existsSync(join(targetDsh, 'skills', 'linked-managed-skill')), false, 'managed skill symlink/junction must be removed')
+    assert.equal(existsSync(join(targetDsh, 'shared-managed-skill-store', 'SKILL.md')), true, 'removing managed skill link must preserve shared target dir')
+    assert.equal(lstatSync(join(targetDsh, 'linked-sessions')).isSymbolicLink(), true, 'internal directory link must be rewritten cleanly')
+    assert.equal(readFileSync(join(targetDsh, 'linked-sessions', 'chat-1.json'), 'utf8'), '{"messages":[]}\n')
+    assert.equal(readFileSync(join(targetDsh, 'cyclic-parent', 'ok.txt'), 'utf8'), 'ok\n')
+  }
+
   console.log('✓ legacy-import checks passed')
 } finally {
   rmSync(scratch, { recursive: true, force: true })

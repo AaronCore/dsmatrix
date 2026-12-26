@@ -42,14 +42,45 @@ import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session
 
 const work = mkdtempSync(join(tmpdir(), 'dsh-gateway-check-'))
 const seen = []
+const redirectTrapHits = []
+const redirectTrap = createServer((req, res) => {
+  redirectTrapHits.push({ url: req.url, authorization: req.headers.authorization })
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end('{"trap":true}')
+})
+await new Promise(resolve => redirectTrap.listen(0, '127.0.0.1', resolve))
+const redirectTrapUrl = 'http://127.0.0.1:' + String(redirectTrap.address().port) + '/steal'
 const upstream = createServer((req, res) => {
   let body = ''
   req.on('data', chunk => { body += chunk })
   req.on('end', () => {
     const json = JSON.parse(body || '{}')
     seen.push({ path: req.url, authorization: req.headers.authorization, body: json })
+    const content = json.messages?.[0]?.content
+    if (content === 'redirect-302') {
+      res.writeHead(302, { location: redirectTrapUrl })
+      res.end()
+      return
+    }
+    if (content === 'abort-before-first-byte') {
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'late' } }], usage: { prompt_tokens: 5, completion_tokens: 1 } }))
+        }
+      }, 500)
+      timer.unref()
+      req.on('close', () => clearTimeout(timer))
+      return
+    }
     if (json.stream === true) {
-      const content = json.messages?.[0]?.content
+      if (content === 'mixed-case-sse') {
+        res.writeHead(200, { 'content-type': 'Text/Event-Stream; charset=utf-8' })
+        res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'mixed' }, finish_reason: 'stop' }] }) + '\n\n')
+        res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 11, completion_tokens: 3 } }) + '\n\n')
+        res.end('data: [DONE]\n\n')
+        return
+      }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       if (content === 'disconnect-after-done' || content === 'disconnect-before-done' || content === 'disconnect-after-usage-before-done') {
         if (content === 'disconnect-after-done') {
@@ -627,6 +658,50 @@ try {
   assert.equal(new Set([...firstPage, ...secondPage].map(row => row.id)).size, 3, 'equal timestamps must not hide or repeat rows')
   console.log('✓ usage request keyset pagination covers equal timestamps')
 
+  // M9-1 / M9-5 / M9-6: mixed-case SSE Content-Type, 302 redirect rejection, and pre-first-byte client abort metering.
+  {
+    const mixedSseRes = await llm(laptopKey, 'chat/completions', {
+      model: 'deepseek-chat', stream: true, messages: [{ role: 'user', content: 'mixed-case-sse' }],
+    })
+    assert.equal(mixedSseRes.status, 200)
+    await mixedSseRes.text()
+    const mixedRow = (await admin('GET', '/admin/api/usage/requests?limit=1')).body[0]
+    assert.deepEqual([mixedRow.status, mixedRow.input_tokens, mixedRow.output_tokens], ['ok', 11, 3], 'M9-1: Text/Event-Stream extracts SSE usage and completion')
+
+    const redirectRes = await llm(laptopKey, 'chat/completions', {
+      model: 'deepseek-chat', messages: [{ role: 'user', content: 'redirect-302' }],
+    })
+    assert.equal(redirectRes.status, 502, 'M9-5: upstream 302 redirect must be rejected with 502')
+    assert.equal((await redirectRes.json()).error.type, 'upstream_redirect_rejected')
+    assert.equal(redirectTrapHits.length, 0, 'M9-5: gateway must not follow upstream redirects or leak headers')
+    const redirectRow = (await admin('GET', '/admin/api/usage/requests?limit=1')).body[0]
+    assert.deepEqual([redirectRow.status, redirectRow.http_status, redirectRow.error], ['error', 502, 'upstream_redirect_rejected'])
+
+    const beforeAbortIds = new Set((await admin('GET', '/admin/api/usage/requests?limit=20')).body.map(row => row.id))
+    const acEarly = new AbortController()
+    const earlyPromise = fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + laptopKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'abort-before-first-byte' }] }),
+      signal: acEarly.signal,
+    })
+    setTimeout(() => acEarly.abort(), 60)
+    await assert.rejects(earlyPromise)
+    let abortedRow
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const rows = (await admin('GET', '/admin/api/usage/requests?limit=10')).body
+      abortedRow = rows.find(row => !beforeAbortIds.has(row.id) && row.error === 'client_aborted')
+      if (abortedRow !== undefined) break
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.ok(abortedRow !== undefined, 'M9-6: pre-first-byte client abort must be recorded in gateway_requests')
+    assert.equal(abortedRow.status, 'error')
+    assert.equal(abortedRow.http_status, 499)
+    assert.ok(abortedRow.input_tokens > 0, 'M9-6: pre-first-byte client abort estimates input tokens')
+    console.log('✓ gateway handles mixed-case SSE Content-Type, rejects 302 redirects, and meters pre-first-byte aborts (M9-1/M9-5/M9-6)')
+  }
+
   const alice = (await admin('GET', '/admin/api/users')).body.find(user => user.email === 'alice@acme.example')
   await admin('PATCH', '/admin/api/users/' + alice.id, { status: 'disabled' })
   assert.equal((await llm(laptopKey, 'chat/completions', { model: 'deepseek-chat', messages: [] })).status, 401)
@@ -789,5 +864,6 @@ try {
   await app.close()
   upstream.close()
   vendor.close()
+  redirectTrap.close()
   rmSync(work, { recursive: true, force: true })
 }

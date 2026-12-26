@@ -42,7 +42,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFile = promisify(execFileCallback)
@@ -80,6 +80,18 @@ export function readExpectedFingerprint(env = process.env) {
  * The osx-sign copy electron-builder itself uses. It is not a direct
  * dependency, and pnpm only exposes it from app-builder-lib's own directory.
  */
+function resolveOsxSignEntry(anchor) {
+  const requireFromAnchor = createRequire(anchor)
+  let appBuilderLib
+  try {
+    appBuilderLib = requireFromAnchor.resolve('app-builder-lib/package.json')
+  } catch {
+    const electronBuilder = requireFromAnchor.resolve('electron-builder/package.json')
+    appBuilderLib = createRequire(electronBuilder).resolve('app-builder-lib/package.json')
+  }
+  return createRequire(join(dirname(appBuilderLib), 'package.json')).resolve('@electron/osx-sign')
+}
+
 async function loadOsxSign() {
   const candidates = [
     join(process.cwd(), 'package.json'),
@@ -87,17 +99,8 @@ async function loadOsxSign() {
   ]
   for (const anchor of candidates) {
     try {
-      const requireFromAnchor = createRequire(anchor)
-      let appBuilderLib
-      try {
-        appBuilderLib = requireFromAnchor.resolve('app-builder-lib/package.json')
-      } catch {
-        const electronBuilder = requireFromAnchor.resolve('electron-builder/package.json')
-        appBuilderLib = createRequire(electronBuilder).resolve('app-builder-lib/package.json')
-      }
-      const entry = createRequire(join(dirname(appBuilderLib), 'package.json')).resolve('@electron/osx-sign')
-      return import(entry)
-    } catch {
+      return import(pathToFileURL(resolveOsxSignEntry(anchor)).href)
+    } catch (_resolveMiss) {
       // Try next anchor when invoked from upstream/deepseek-harness/apps/desktop.
     }
   }

@@ -19,6 +19,7 @@ import gt from 'semver/functions/gt.js'
 import parseVersion from 'semver/functions/parse.js'
 import satisfies from 'semver/functions/satisfies.js'
 import valid from 'semver/functions/valid.js'
+import { removePathOrLinkSync, writeAtomicFile } from '../atomic-file.ts'
 
 export const BUNDLED_PLUGIN_NAME = 'dsh-market-pro'
 export const PRESET_INDEX_URL = 'https://dsh-market-pro.com/index.json'
@@ -33,6 +34,7 @@ const SEAT_STATE_FILE = '.dsmatrix-market.json'
 const MARKET_CACHE = '.dsmatrix-market'
 
 interface ProfileManifest {
+  name?: string
   version?: string
   main?: string
   exports?: { './client'?: { default?: string } }
@@ -41,6 +43,7 @@ interface ProfileManifest {
   optionalDependencies?: Record<string, string>
   devDependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>
 }
 
 interface PackageManifest {
@@ -125,19 +128,7 @@ function samePath(a: string, b: string): boolean {
 }
 
 function writeAtomic(file: string, content: string): void {
-  const temporary = `${file}.${String(process.pid)}.${randomUUID().slice(0, 8)}.tmp`
-  writeFileSync(temporary, content, { mode: 0o600 })
-  try {
-    renameSync(temporary, file)
-  } catch {
-    try {
-      rmSync(file, { force: true })
-      renameSync(temporary, file)
-    } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
-    }
-  }
+  writeAtomicFile(file, content)
 }
 
 export function compatibleMarketPeer(version: string, range: string): boolean {
@@ -240,10 +231,14 @@ function ensureMarketSeat(dir: string, seatDir: string, pluginDir: string, versi
   if (process.platform === 'win32') symlinkSync(target, pending, 'junction')
   else symlinkSync(relative(dirname(seatDir), target), pending, 'dir')
   try {
-    if (current) rmSync(seatDir, { recursive: true })
+    if (current) removePathOrLinkSync(seatDir)
     renameSync(pending, seatDir)
   } finally {
-    rmSync(pending, { force: true })
+    try {
+      removePathOrLinkSync(pending)
+    } catch (_cleanupErr) {
+      // Best-effort cleanup of pending symlink/junction after rename.
+    }
   }
   return undefined
 }
@@ -283,7 +278,7 @@ export function withdrawBundledPlugin(dshHome: string, profileName = 'desktop'):
     changed = true
   }
   if (ownedSeat) {
-    rmSync(seatDir, { recursive: true, force: true })
+    removePathOrLinkSync(seatDir)
     const cacheDir = join(dir, MARKET_CACHE)
     if (lstatSync(cacheDir, { throwIfNoEntry: false })?.isDirectory() && readSeatMarker(cacheDir) !== undefined) {
       rmSync(cacheDir, { recursive: true, force: true })
@@ -319,7 +314,7 @@ export function patchWithMarketRow(source: string, url: string): string | undefi
     `  name: "${MARKET_ROW_NAME}"`,
     '  config:',
     '    indexes:',
-    `      - ${url}`,
+    `      - ${JSON.stringify(url)}`,
   ].join(eol) + eol
 
   const first = content[0]
@@ -429,8 +424,14 @@ export function seatBundledMarketForDesktop(options: {
     return { seated: false, added: false, owned: false, error: 'missing desktop profile manifest' }
   }
 
-  const market = JSON.parse(readFileSync(join(options.pluginDir, 'package.json'), 'utf8')) as PackageManifest & ProfileManifest
-  if (market.name !== BUNDLED_PLUGIN_NAME || !valid(market.version) || !marketFilesPresent(options.pluginDir, market)) {
+  const market = readManifest(join(options.pluginDir, 'package.json'))
+  if (
+    market === undefined
+    || market.name !== BUNDLED_PLUGIN_NAME
+    || typeof market.version !== 'string'
+    || !valid(market.version)
+    || !marketFilesPresent(options.pluginDir, market)
+  ) {
     return { seated: false, added: false, owned: false, error: 'invalid bundled market manifest' }
   }
 

@@ -8,16 +8,18 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
 import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsmatrix/protocol'
-import { applyDesiredState, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, readManagedRequiredPlugins, readManagedSeededPlugins, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
+import { applyDesiredState, DENIAL_LOG_FILE, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, readManagedRequiredPlugins, readManagedSeededPlugins, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
+import { isServerCacheUsableOffline } from '../src/pro/enterprise/offline-policy.ts'
 import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
+import { CredentialEncryptionError } from '../src/pro/security/secret-codec.ts'
 import { loadManagedSource } from '../src/pro/enterprise/managed-source.ts'
 import {
   compareSemver, installSinglePlugin, isPluginPolicySatisfied, planPluginSync, pluginRegistries,
@@ -3201,6 +3203,364 @@ describe('enterprise reconcile and controller', () => {
       retireRaceCtrl.stop()
     }
     console.log('✓ controller terminal error routing, abortable sign-in/join, invalid_device_proof retry, clock_skew offline/expired handling, wipe code persistence, checkNow retirement barrier, concurrent 401 dedup, and no double-browser loop verified')
+  })
+
+  test('M3 hardening regressions: clock rollback, symlink bundled seat, sync retireOnce, concurrent uploadDenials, stop/waitIdle, joinInFlight, device corruption, reloadManagedSource, idempotent knowledge removal', async () => {
+    const orgKey = generateOrganizationKey()
+    const devKeys = generateKeyPairSync('ed25519')
+    const baseState = {
+      ...base,
+      issuedAt: new Date(1_700_000_000_000).toISOString(),
+      expiresAt: new Date(1_700_000_000_000 + 7 * 86_400_000).toISOString(),
+      offline: { graceDays: 3 },
+    }
+
+    // M3-2: isServerCacheUsableOffline rejects system clock rollback beyond tolerance
+    const cachedDoc = { state: baseState, receivedAt: 1_700_000_000_000, source: 'server' }
+    assert.equal(isServerCacheUsableOffline(cachedDoc, 1_700_000_000_000 + 60_000), true, 'normal forward time within grace is usable')
+    assert.equal(isServerCacheUsableOffline(cachedDoc, 1_700_000_000_000 - 10 * 60_000), false, 'clock rollback > 5m before receivedAt must be rejected')
+    assert.equal(isServerCacheUsableOffline(cachedDoc, 1_700_000_000_000 + 4 * 86_400_000), false, 'forward time past graceDays must be rejected')
+
+    // M3-3: symlink/junction bundled seat recognition & cleanup in plugin-sync
+    const seatHome = home({ bundles: ['@deepseek-ai/dsh-base', 'dsh-market-pro'] })
+    const seatProfile = join(seatHome, 'profiles', 'desktop')
+    const seatCache = join(seatProfile, '.dsmatrix-market')
+    const seatLink = join(seatProfile, 'node_modules', 'dsh-market-pro')
+    mkdirSync(seatCache, { recursive: true })
+    mkdirSync(join(seatProfile, 'node_modules'), { recursive: true })
+    writeFileSync(join(seatCache, '.dsmatrix-seat.json'), JSON.stringify({ owner: 'dsmatrix', version: '1.0.0' }))
+    writeFileSync(join(seatCache, 'package.json'), JSON.stringify({ name: 'dsh-market-pro', version: '1.0.0' }))
+    symlinkSync(seatCache, seatLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const installedMap = readLocalInstalledPlugins(seatHome)
+    assert.equal(installedMap.get('dsh-market-pro')?.bundledSeat, true, 'symlink/junction bundled seat must be detected')
+    const reqPlan = planPluginSync({
+      ...base,
+      plugins: { required: [{ name: 'dsh-market-pro', spec: 'dsh-market-pro@1.0.0', policy: 'exact' }] },
+    }, seatHome)
+    assert.deepEqual(reqPlan.install, [], 'required bundled seat symlink must satisfy exact policy without reinstall')
+
+    const blockState = { ...base, plugins: { blocked: ['dsh-market-pro'] } }
+    const blockPlan = planPluginSync(blockState, seatHome)
+    assert.deepEqual(blockPlan.remove, ['dsh-market-pro'], 'blocked bundled seat symlink must be planned for removal')
+    const syncOutcome = await syncManagedPluginsDetailed(blockState, seatHome, async () => ({ ok: true, output: '' }))
+    assert.deepEqual(syncOutcome.problems, [], 'blocking symlink/junction bundled seat must remove cleanly without errors')
+    assert.equal(lstatSync(seatLink, { throwIfNoEntry: false }), undefined, 'bundled seat link must be removed')
+    assert.equal(existsSync(seatCache), false, '.dsmatrix-market cache must also be removed')
+
+    // M3-4 & M3-6: synchronous onRetired callback re-entering checkNow() must not double-fire; stop() keeps startPolling inert; waitIdle() settles
+    const syncRetireHome = join(work, 'm3-sync-retire')
+    const syncRetireManaged = join(work, 'm3-sync-retire-managed')
+    mkdirSync(syncRetireManaged, { recursive: true })
+    mkdirSync(join(syncRetireHome, 'enterprise'), { recursive: true })
+    const enrollment = {
+      schema: 'dsmatrix/enrollment',
+      version: 1,
+      server: 'https://m3.acme.example',
+      organization: { id: 'acme', name: 'Acme' },
+      keys: [orgKey.record],
+    }
+    const signedDesired = signDocument({ ...baseState, revision: 2 }, orgKey.privateKeyPem, orgKey.record.keyId)
+    writeFileSync(join(syncRetireManaged, 'enrollment.json'), JSON.stringify(enrollment))
+    writeFileSync(join(syncRetireHome, 'enterprise', 'session.json'), JSON.stringify({
+      server: enrollment.server,
+      user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+      sealed: 'rt-m3',
+      encrypted: false,
+    }))
+    writeFileSync(join(syncRetireHome, 'enterprise', 'device.json'), JSON.stringify({
+      server: enrollment.server,
+      deviceId: 'dev_m3',
+      publicKey: devKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: devKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    }))
+    let failAuth = false
+    const syncRetireCtrl = createEnterpriseController({
+      clientHome: syncRetireHome,
+      managedDir: syncRetireManaged,
+      clientVersion: '2.1.0',
+      chinese: () => false,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0',
+      fetchImpl: async (url) => {
+        const href = String(url)
+        if (href.includes(API.token)) {
+          if (failAuth) return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } })
+          return new Response(JSON.stringify({
+            access_token: 'at-m3',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            refresh_token: 'rt-m3-2',
+            user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.desiredState)) {
+          if (failAuth) return new Response(JSON.stringify({ error: 'invalid_token' }), { status: 401, headers: { 'content-type': 'application/json' } })
+          return new Response(JSON.stringify(signedDesired), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.watch)) {
+          return new Promise(() => {})
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      log: () => {},
+    })
+    try {
+      assert.equal((await syncRetireCtrl.prepare(false)).kind, 'ready')
+      const fired = []
+      syncRetireCtrl.startPolling((next) => {
+        fired.push(next)
+        // Synchronous re-entrant checkNow inside sign-in-required callback must not trigger a second retirement.
+        void syncRetireCtrl.checkNow()
+      })
+      failAuth = true
+      await syncRetireCtrl.checkNow()
+      assert.equal(fired.length, 1, 'sign-in-required callback must fire exactly once even on synchronous re-entry')
+      assert.equal(fired[0]?.kind, 'sign-in')
+      syncRetireCtrl.stop()
+      await syncRetireCtrl.waitIdle()
+      // Calling startPolling after stop() must stay inert
+      let postStopFired = 0
+      syncRetireCtrl.startPolling(() => { postStopFired += 1 })
+      assert.equal(postStopFired, 0)
+    } finally {
+      syncRetireCtrl.stop()
+      await syncRetireCtrl.waitIdle()
+    }
+
+    // M3-5: concurrent uploadDenials preserves fresh events written during in-flight sendAudit (both success & failure rollback)
+    const denialHome = join(work, 'm3-denials')
+    const denialManaged = join(work, 'm3-denials-managed')
+    mkdirSync(denialManaged, { recursive: true })
+    mkdirSync(join(denialHome, 'enterprise'), { recursive: true })
+    writeFileSync(join(denialManaged, 'enrollment.json'), JSON.stringify(enrollment))
+    writeFileSync(join(denialHome, 'enterprise', 'session.json'), JSON.stringify({
+      server: enrollment.server,
+      user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+      sealed: 'rt-denial',
+      encrypted: false,
+    }))
+    writeFileSync(join(denialHome, 'enterprise', 'device.json'), JSON.stringify({
+      server: enrollment.server,
+      deviceId: 'dev_denial',
+      publicKey: devKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: devKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    }))
+    const uploadedTargets = []
+    let releaseFirstAudit
+    const firstAuditEntered = new Promise((resolveEntered) => {
+      releaseFirstAudit = { resolveEntered }
+    })
+    let allowFirstAuditFinish
+    const firstAuditGate = new Promise((resolveGate) => { allowFirstAuditFinish = resolveGate })
+    let auditCallCount = 0
+    const denialCtrl = createEnterpriseController({
+      clientHome: denialHome,
+      managedDir: denialManaged,
+      clientVersion: '2.1.0',
+      chinese: () => false,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0',
+      fetchImpl: async (url, init) => {
+        const href = String(url)
+        if (href.includes(API.token)) {
+          return new Response(JSON.stringify({
+            access_token: 'at-denial',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            refresh_token: 'rt-denial-2',
+            user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.desiredState)) {
+          return new Response(JSON.stringify(signedDesired), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.audit)) {
+          auditCallCount += 1
+          const body = JSON.parse(String(init?.body ?? '{}'))
+          for (const ev of body.events ?? []) uploadedTargets.push(ev.target)
+          if (auditCallCount === 1) {
+            releaseFirstAudit.resolveEntered()
+            await firstAuditGate
+          }
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      log: () => {},
+    })
+    try {
+      assert.equal((await denialCtrl.prepare(false)).kind, 'ready')
+      const denialFile = join(denialCtrl.dshHome(), DENIAL_LOG_FILE)
+      mkdirSync(denialCtrl.dshHome(), { recursive: true })
+      // Seed a legacy leftover .sending file, an orphan pid.hex .sending batch, and an active log file
+      const orphanSending = `${denialFile}.99999.aabbccddeeff.sending`
+      writeFileSync(denialFile + '.sending', JSON.stringify({ at: new Date().toISOString(), tool: 'legacy-bash' }) + '\n')
+      writeFileSync(orphanSending, JSON.stringify({ at: new Date().toISOString(), tool: 'orphan-bash' }) + '\n')
+      writeFileSync(denialFile, JSON.stringify({ at: new Date().toISOString(), tool: 'first-bash' }) + '\n')
+      const firstApply = denialCtrl.afterRuntimeReady()
+      await firstAuditEntered
+      // While first sendAudit is in flight, a new denial arrives and a second upload is triggered
+      writeFileSync(denialFile, JSON.stringify({ at: new Date().toISOString(), tool: 'second-bash' }) + '\n')
+      const secondApply = denialCtrl.afterRuntimeReady()
+      allowFirstAuditFinish()
+      await Promise.all([firstApply, secondApply])
+      assert.ok(uploadedTargets.includes('legacy-bash'), 'legacy .sending file must be resumed')
+      assert.ok(uploadedTargets.includes('orphan-bash'), 'orphan pid.hex .sending batch must be recovered and uploaded')
+      assert.ok(uploadedTargets.includes('first-bash'), 'first batch denial must be uploaded')
+      assert.ok(uploadedTargets.includes('second-bash'), 'concurrent fresh denial must not be overwritten or lost')
+      assert.equal(existsSync(orphanSending), false, 'recovered orphan .sending batch must be removed after upload')
+    } finally {
+      denialCtrl.stop()
+      await denialCtrl.waitIdle()
+    }
+
+    // M3-7: joinOrganisation rejects concurrent re-entry
+    const joinHome = join(work, 'm3-join-reentry')
+    const joinManaged = join(work, 'm3-join-reentry-managed')
+    mkdirSync(joinManaged, { recursive: true })
+    let releaseConfirm
+    const confirmEntered = new Promise((r) => { releaseConfirm = { enter: r } })
+    let finishConfirm
+    const confirmGate = new Promise((r) => { finishConfirm = r })
+    const joinCtrl = createEnterpriseController({
+      clientHome: joinHome,
+      managedDir: joinManaged,
+      clientVersion: '2.1.0',
+      chinese: () => false,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0',
+      fetchImpl: async () => new Response(JSON.stringify({
+        protocol: PROTOCOL_VERSION,
+        organization: { id: 'acme', name: 'Acme' },
+        signIn: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      log: () => {},
+    })
+    const firstJoin = joinCtrl.joinOrganisation('https://join.acme.example', async () => {
+      releaseConfirm.enter()
+      await confirmGate
+      return false
+    })
+    await confirmEntered
+    const secondJoin = await joinCtrl.joinOrganisation('https://join.acme.example', async () => true)
+    assert.equal(secondJoin.ok, false, 'concurrent joinOrganisation must be rejected')
+    assert.match(secondJoin.error ?? '', /already in progress/i)
+    finishConfirm()
+    const firstJoinRes = await firstJoin
+    assert.equal(firstJoinRes.cancelled, true)
+
+    // M3-9: ServerSession refuses to rotate keys when device.json exists but is corrupted; withdrawSkillSubmission validates id
+    const corruptDevHome = join(work, 'm3-corrupt-device')
+    mkdirSync(corruptDevHome, { recursive: true })
+    writeFileSync(join(corruptDevHome, 'device.json'), '{truncated-json', 'utf8')
+    writeFileSync(join(corruptDevHome, 'session.json'), JSON.stringify({
+      server: enrollment.server,
+      user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+      sealed: 'rt-corrupt',
+      encrypted: false,
+    }))
+    const corruptSession = new ServerSession({
+      enrollment,
+      home: corruptDevHome,
+      secrets: PLAIN_CODEC,
+      openBrowser: async () => {},
+      clientVersion: '2.1.0',
+      chinese: () => false,
+      fetchImpl: async (url) => {
+        if (String(url).includes(API.token)) {
+          return new Response(JSON.stringify({
+            access_token: 'at-c',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            refresh_token: 'rt-c2',
+            user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    await assert.rejects(() => corruptSession.fetchDesiredState(), CredentialEncryptionError, 'corrupted device.json must throw CredentialEncryptionError instead of silently rotating keys')
+    assert.equal(readFileSync(join(corruptDevHome, 'device.json'), 'utf8'), '{truncated-json', 'corrupted device.json must not be overwritten')
+    await assert.rejects(() => corruptSession.withdrawSkillSubmission('../escape'), /Invalid skill submission identifier/)
+    await assert.rejects(() => corruptSession.withdrawSkillSubmission(''), /Invalid skill submission identifier/)
+
+    // M3-10: reloadManagedSource rebuilds session even when server & org id are unchanged (e.g. rotated org keys)
+    const reloadHome = join(work, 'm3-reload-source')
+    const reloadManaged = join(work, 'm3-reload-source-managed')
+    mkdirSync(reloadManaged, { recursive: true })
+    mkdirSync(join(reloadHome, 'enterprise'), { recursive: true })
+    writeFileSync(join(reloadManaged, 'enrollment.json'), JSON.stringify(enrollment))
+    writeFileSync(join(reloadHome, 'enterprise', 'session.json'), JSON.stringify({
+      server: enrollment.server,
+      user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+      sealed: 'rt-reload',
+      encrypted: false,
+    }))
+    writeFileSync(join(reloadHome, 'enterprise', 'device.json'), JSON.stringify({
+      server: enrollment.server,
+      deviceId: 'dev_reload',
+      publicKey: devKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: devKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    }))
+    const newOrgKey = generateOrganizationKey()
+    let serveNewKey = false
+    const reloadCtrl = createEnterpriseController({
+      clientHome: reloadHome,
+      managedDir: reloadManaged,
+      clientVersion: '2.1.0',
+      chinese: () => false,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      dshVersion: () => '0.3.0',
+      fetchImpl: async (url) => {
+        const href = String(url)
+        if (href.includes(API.token)) {
+          return new Response(JSON.stringify({
+            access_token: 'at-reload',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            refresh_token: 'rt-reload-2',
+            user: { id: 'u1', name: 'Alice', email: 'alice@m3.example' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.desiredState)) {
+          const doc = serveNewKey
+            ? signDocument({ ...baseState, revision: 3 }, newOrgKey.privateKeyPem, newOrgKey.record.keyId)
+            : signedDesired
+          return new Response(JSON.stringify(doc), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      log: () => {},
+    })
+    assert.equal((await reloadCtrl.prepare(false)).kind, 'ready')
+    // Rotate org keys in enrollment.json keeping same server + org id
+    writeFileSync(join(reloadManaged, 'enrollment.json'), JSON.stringify({ ...enrollment, keys: [newOrgKey.record] }))
+    serveNewKey = true
+    reloadCtrl.reloadManagedSource()
+    assert.equal((await reloadCtrl.prepare(false)).kind, 'ready', 'reloadManagedSource must rebuild ServerSession with updated enrollment keys')
+    reloadCtrl.stop()
+
+    // M3-11: second removeManagedConfiguration with no knowledge dir returns changed === false
+    const idemHome = home()
+    const lockedPath = join(idemHome, 'enterprise-locked.patch.yml')
+    removeManagedConfiguration({ dshHome: idemHome, lockedOverlayPath: lockedPath })
+    const secondRemove = removeManagedConfiguration({ dshHome: idemHome, lockedOverlayPath: lockedPath })
+    assert.equal(secondRemove.changed, false, 'idempotent removeManagedConfiguration with absent knowledge dir must report changed === false')
+
+    console.log('✓ M3 hardening regressions verified')
   })
 
 })

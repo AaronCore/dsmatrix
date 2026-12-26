@@ -7,6 +7,12 @@ export {
   type CollectedDiagnosticsBundle,
 } from './collector.ts'
 export {
+  LINUX_SANDBOX_FALLBACK_ENV,
+  readLinuxSandboxFallbackStatus,
+  shouldDisableLinuxAppImageSandbox,
+  type LinuxSandboxCheckDeps,
+} from './linux-sandbox.ts'
+export {
   runConnectivityProbes,
   type ConnectivityProbeTarget,
   type RunConnectivityProbesOptions,

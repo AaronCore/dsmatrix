@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
-import { chmod, copyFile, link, lstat, mkdir, open, opendir, rename, rm, rmdir, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, link, lstat, mkdir, open, opendir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import {
@@ -62,6 +62,7 @@ const MAX_REVIEW_CACHE_FILES = 16
 const MAX_REVIEW_CACHE_BYTES = 128 * 1024 * 1024
 const MAX_ON_DEMAND_CACHE_FILES = 32
 const MAX_ON_DEMAND_CACHE_BYTES = 128 * 1024 * 1024
+const ON_DEMAND_MANIFEST_CACHE_TTL_MS = 30_000
 const SAFE_SPACE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/
 
 async function readTextCapped(res: Response, maxBytes: number, label: string): Promise<string> {
@@ -381,6 +382,90 @@ export interface KnowledgeServerSearchHit {
   updatedAt: string
 }
 
+const BINARY_EXTS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.avif', '.heic',
+  '.zip', '.gz', '.tgz', '.tar', '.bz2', '.xz', '.7z', '.rar',
+  '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.epub',
+  '.mp3', '.wav', '.ogg', '.flac', '.m4a', '.mp4', '.webm', '.mov', '.avi', '.mkv',
+  '.exe', '.dll', '.so', '.dylib', '.bin', '.wasm', '.pyc', '.class', '.jar',
+  '.ttf', '.otf', '.woff', '.woff2', '.sqlite', '.db',
+])
+
+function isBinaryMimeType(rawMime: string): boolean {
+  const mime = rawMime.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (mime === '' || mime === 'application/octet-stream') return false
+  if (mime === 'application/pdf' || mime === 'application/zip' || mime === 'application/gzip' || mime === 'application/x-gzip') return true
+  if (mime.startsWith('image/') && mime !== 'image/svg+xml') return true
+  if (mime.startsWith('audio/') || mime.startsWith('video/') || mime.startsWith('font/')) return true
+  if (mime.startsWith('application/vnd.openxmlformats-officedocument.')) return true
+  if (mime.startsWith('application/vnd.ms-') || mime === 'application/msword') return true
+  if (mime.startsWith('application/vnd.oasis.opendocument.')) return true
+  return false
+}
+
+function isBinaryDocument(sample: Buffer, mimeType: string, relPath: string): boolean {
+  if (sample.includes(0)) return true
+  if (isBinaryMimeType(mimeType)) return true
+  const base = relPath.split('/').at(-1) ?? relPath
+  const dot = base.lastIndexOf('.')
+  if (dot >= 0) {
+    const ext = base.slice(dot).toLowerCase()
+    if (BINARY_EXTS.has(ext)) return true
+  }
+  return false
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'AbortError' || error.message === 'aborted')
+}
+
+function abortReasonError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('aborted')
+}
+
+function waitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    return Promise.reject(abortReasonError(signal))
+  }
+  return new Promise<T>((resolveFn, rejectFn) => {
+    const onAbort = (): void => {
+      rejectFn(abortReasonError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolveFn(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        rejectFn(error)
+      },
+    )
+  })
+}
+
+interface OnDemandFetchResult {
+  spaceId: string
+  slug: string
+  relPath: string
+  localPath: string
+  mimeType: string
+  sizeBytes: number
+  version?: number
+  sample: Buffer
+  totalBytes: number
+}
+
+interface CachedOptionalManifest {
+  revision: number | undefined
+  hash: string | undefined
+  cachedAt: number
+  manifestHash: string
+  docsByRelPath: Map<string, ManifestDocumentEntry>
+}
+
 export interface KnowledgeOnDemandDocument {
   spaceId: string
   slug: string
@@ -441,11 +526,17 @@ async function makeWritableAndRemove(path: string): Promise<void> {
 
 async function removeSymlinkOrJunction(path: string): Promise<void> {
   try {
-    await rm(path, { force: true })
+    await unlink(path)
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code
-    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES')) {
-      await rmdir(path)
+    if (code === 'ENOENT') return
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES' || code === 'ERR_FS_EISDIR')) {
+      try {
+        await rmdir(path)
+      } catch (rmdirErr) {
+        if ((rmdirErr as { code?: unknown } | null)?.code === 'ENOENT') return
+        throw rmdirErr
+      }
       return
     }
     throw error
@@ -517,7 +608,20 @@ async function materializeFromObject(objectPath: string, destPath: string, space
     if (existing.isSymbolicLink()) {
       await removeSymlinkOrJunction(destPath)
     } else if (existing.isDirectory()) {
-      throw new Error('destination path is a directory')
+      if (!isInsideDir(spaceRoot, destPath)) {
+        throw new Error('destination path is a directory')
+      }
+      const handle = await opendir(destPath)
+      let hasEntries = false
+      try {
+        hasEntries = (await handle.read()) !== null
+      } finally {
+        await handle.close().catch(() => undefined)
+      }
+      if (hasEntries) {
+        throw new Error('destination path is a directory')
+      }
+      await rmdir(destPath)
     } else if (process.platform === 'win32') {
       // Windows requires clearing the read-only attribute before replacing a file; restore CAS read-only in finally.
       await chmod(destPath, 0o644).catch(() => undefined)
@@ -589,6 +693,10 @@ export class KnowledgeSyncEngine {
   private spaceCleanGen = new Map<string, number>()
   private spaceLastFullAuditAt = new Map<string, number>()
   private hardlinkUnsupportedOnVolume = false
+  private hardlinkProbed = false
+  private optionalSpaceManifestHashes = new Map<string, string>()
+  private onDemandManifestCache = new Map<string, CachedOptionalManifest>()
+  private inFlightOptionalManifests = new Map<string, Promise<CachedOptionalManifest>>()
   private lockedRetryTimer: ReturnType<typeof setTimeout> | undefined
   private lockedRetryAttempt = 0
   private debounceTimer: ReturnType<typeof setTimeout> | undefined
@@ -603,7 +711,7 @@ export class KnowledgeSyncEngine {
   private ledgerSpaces = new Map<string, LedgerSpaceEntry>()
   private inFlightDownloads = new Map<string, Promise<string>>()
   private inFlightOnDemand = new Set<Promise<unknown>>()
-  private inFlightOnDemandByKey = new Map<string, Promise<KnowledgeOnDemandDocument>>()
+  private inFlightOnDemandByKey = new Map<string, Promise<OnDemandFetchResult>>()
   private onDemandWriteChain: Promise<void> = Promise.resolve()
   private credentialWaiters = new Set<() => void>()
   private listeners = new Set<(snapshot: KnowledgeSnapshot) => void>()
@@ -693,6 +801,10 @@ export class KnowledgeSyncEngine {
     this.spaceDirtyGen.clear()
     this.spaceCleanGen.clear()
     this.spaceLastFullAuditAt.clear()
+    this.optionalSpaceManifestHashes.clear()
+    this.onDemandManifestCache.clear()
+    this.inFlightOptionalManifests.clear()
+    this.inFlightOnDemandByKey.clear()
     this.inFlightDownloads.clear()
     this.listeners.clear()
     this.cleanupReviewCache()
@@ -1196,16 +1308,17 @@ export class KnowledgeSyncEngine {
     expectedRelPaths: ReadonlySet<string>,
     expectedFolders: readonly string[] = [],
     signal?: AbortSignal,
-  ): Promise<{ locked: string[]; failed: string[]; firstError?: string }> {
+  ): Promise<{ locked: string[]; failed: string[]; removedFiles: number; firstError?: string }> {
     const locked: string[] = []
     const failed: string[] = []
+    let removedFiles = 0
     let firstError: string | undefined
-    if (!isValidSlug(slug)) return { locked, failed }
+    if (!isValidSlug(slug)) return { locked, failed, removedFiles }
     const base = resolve(this.knowledgeDir)
     const spaceRoot = resolve(base, slug)
-    if (!isInsideDir(base, spaceRoot)) return { locked, failed }
+    if (!isInsideDir(base, spaceRoot)) return { locked, failed, removedFiles }
     const rootInfo = await lstat(spaceRoot).catch(() => undefined)
-    if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return { locked, failed }
+    if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return { locked, failed, removedFiles }
 
     const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
     const normalizedExpected = new Set(
@@ -1224,18 +1337,6 @@ export class KnowledgeSyncEngine {
       const pInfo = await lstat(parentDir).catch(() => undefined)
       if (pInfo !== undefined && !pInfo.isSymbolicLink()) {
         await chmod(parentDir, 0o755).catch(() => undefined)
-      }
-    }
-    const removeSymlinkEntry = async (fullPath: string): Promise<void> => {
-      try {
-        await rm(fullPath, { force: true })
-      } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code
-        if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES')) {
-          await rmdir(fullPath)
-          return
-        }
-        throw error
       }
     }
     const isDirEmpty = async (dirPath: string): Promise<boolean> => {
@@ -1327,14 +1428,14 @@ export class KnowledgeSyncEngine {
         }
         if (info.isSymbolicLink()) {
           try {
-            await removeSymlinkEntry(fullPath)
+            await removeSymlinkOrJunction(fullPath)
           } catch (error) {
             let finalError: unknown = error
             const code = (error as { code?: unknown } | null)?.code
             if (code === 'EACCES' || code === 'EPERM') {
               await ensureParentWritable(dir)
               try {
-                await removeSymlinkEntry(fullPath)
+                await removeSymlinkOrJunction(fullPath)
                 continue
               } catch (retryError) {
                 finalError = retryError
@@ -1381,6 +1482,7 @@ export class KnowledgeSyncEngine {
         if (!normalizedExpected.has(matchKey)) {
           try {
             await makeWritableAndRemove(fullPath)
+            removedFiles += 1
           } catch (error) {
             let finalError: unknown = error
             const code = (error as { code?: unknown } | null)?.code
@@ -1388,6 +1490,7 @@ export class KnowledgeSyncEngine {
               await ensureParentWritable(dir)
               try {
                 await makeWritableAndRemove(fullPath)
+                removedFiles += 1
                 continue
               } catch (retryError) {
                 finalError = retryError
@@ -1404,7 +1507,7 @@ export class KnowledgeSyncEngine {
     }
 
     await walk(spaceRoot, 0)
-    return { locked, failed, ...(firstError !== undefined ? { firstError } : {}) }
+    return { locked, failed, removedFiles, ...(firstError !== undefined ? { firstError } : {}) }
   }
 
   getAttachmentSignatures(items: ReadonlyArray<KnowledgeAttachmentRef>): Map<string, string> {
@@ -1528,20 +1631,24 @@ export class KnowledgeSyncEngine {
     if (!isSafeSize(sizeBytes)) throw new Error('invalid blob sizeBytes')
     if (sizeBytes > this.maxFileBytes) throw new Error(`blob exceeds limit of ${this.maxFileBytes} bytes`)
     const objPath = this.objectPath(sha256)
-    const existingObj = await lstat(objPath).catch(() => undefined)
-    if (existingObj !== undefined) {
-      if (existingObj.isSymbolicLink()) {
-        await removeSymlinkOrJunction(objPath).catch(() => undefined)
-      } else if (existingObj.isFile() && existingObj.size === sizeBytes) {
-        await makeReadOnly(objPath)
-        return objPath
-      } else if (process.platform === 'win32') {
-        await chmod(objPath, 0o644).catch(() => undefined)
-      }
-    }
     const inflight = this.inFlightDownloads.get(sha256)
     if (inflight !== undefined) return inflight
     const task = (async () => {
+      const existingObj = await lstat(objPath).catch(() => undefined)
+      if (existingObj !== undefined) {
+        if (existingObj.isSymbolicLink()) {
+          await removeSymlinkOrJunction(objPath).catch(() => undefined)
+        } else if (existingObj.isFile() && existingObj.size === sizeBytes) {
+          const actualDigest = await sha256File(objPath).catch(() => '')
+          if (actualDigest === sha256) {
+            await makeReadOnly(objPath)
+            return objPath
+          }
+          await makeWritableAndRemove(objPath).catch(() => undefined)
+        } else if (process.platform === 'win32') {
+          await chmod(objPath, 0o644).catch(() => undefined)
+        }
+      }
       mkdirSync(this.objectsDir, { recursive: true })
       const tmpPath = join(this.objectsDir, `.dl-${sha256}-${randomBytes(4).toString('hex')}.tmp`)
       const out = await open(tmpPath, 'w')
@@ -1631,7 +1738,9 @@ export class KnowledgeSyncEngine {
     try {
       return await task
     } finally {
-      this.inFlightDownloads.delete(sha256)
+      if (this.inFlightDownloads.get(sha256) === task) {
+        this.inFlightDownloads.delete(sha256)
+      }
     }
   }
 
@@ -1784,7 +1893,11 @@ export class KnowledgeSyncEngine {
           pinnedHash = page.manifestHash
           folders = page.folders
           deletedFolders = page.deletedFolders
-        } else if (page.manifestRevision !== pinnedRevision || page.manifestHash !== pinnedHash) {
+        } else if (
+          page.manifestRevision !== pinnedRevision
+          || page.manifestHash !== pinnedHash
+          || (page.incremental === true) !== incremental
+        ) {
           drifted = true
           break
         }
@@ -1835,6 +1948,76 @@ export class KnowledgeSyncEngine {
     return { ok: false, status: 409, authError: false }
   }
 
+  private async removeOnDemandSpaceCache(spaceId: string): Promise<void> {
+    this.onDemandManifestCache.delete(spaceId)
+    this.inFlightOptionalManifests.delete(spaceId)
+    const safeDirName = spaceId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const safeSpaceDir = join(this.onDemandCacheDir, safeDirName)
+    if (!isInsideDir(this.onDemandCacheDir, safeSpaceDir)) return
+    const op = this.onDemandWriteChain.then(async () => {
+      if (!existsSync(safeSpaceDir)) return
+      makeTreeWritable(safeSpaceDir)
+      await rm(safeSpaceDir, { recursive: true, force: true }).catch(() => undefined)
+    })
+    this.onDemandWriteChain = op.catch(() => undefined)
+    await op
+  }
+
+  private async pruneRevokedOnDemandCaches(authorizedIds: ReadonlySet<string>): Promise<void> {
+    if (!existsSync(this.onDemandCacheDir)) return
+    const safeAuthorized = new Set([...authorizedIds].map(id => id.replace(/[^a-zA-Z0-9_-]/g, '_')))
+    const op = this.onDemandWriteChain.then(async () => {
+      const handle = await opendir(this.onDemandCacheDir).catch(() => undefined)
+      if (handle === undefined) return
+      for await (const entry of handle) {
+        if (safeAuthorized.has(entry.name)) continue
+        const target = join(this.onDemandCacheDir, entry.name)
+        if (!isInsideDir(this.onDemandCacheDir, target)) continue
+        const info = await lstat(target).catch(() => undefined)
+        if (info === undefined) continue
+        if (info.isSymbolicLink()) {
+          await removeSymlinkOrJunction(target).catch(() => undefined)
+          continue
+        }
+        makeTreeWritable(target)
+        await rm(target, { recursive: true, force: true }).catch(() => undefined)
+      }
+    })
+    this.onDemandWriteChain = op.catch(() => undefined)
+    await op
+  }
+
+  private async probeHardlinkSupport(spaceRoot: string): Promise<void> {
+    if (this.hardlinkProbed || this.hardlinkUnsupportedOnVolume) return
+    this.hardlinkProbed = true
+    try {
+      await mkdir(this.objectsDir, { recursive: true })
+      ensureSafeParentDirectories(spaceRoot, join(spaceRoot, '.hl-probe'), true)
+    } catch (_dirErr) {
+      return
+    }
+    const probeSrc = join(this.objectsDir, `.hl-probe-${randomBytes(6).toString('hex')}.tmp`)
+    const probeDest = join(spaceRoot, `.hl-probe-${randomBytes(6).toString('hex')}.tmp`)
+    try {
+      try {
+        await writeFile(probeSrc, Buffer.alloc(0), { flag: 'wx', mode: 0o600 })
+      } catch (_probeWriteErr) {
+        return
+      }
+      try {
+        await link(probeSrc, probeDest)
+      } catch (linkErr) {
+        const code = (linkErr as { code?: unknown } | null)?.code
+        if (typeof code === 'string' && HARDLINK_FALLBACK_CODES.has(code)) {
+          this.hardlinkUnsupportedOnVolume = true
+        }
+      }
+    } finally {
+      await rm(probeDest, { force: true }).catch(() => undefined)
+      await rm(probeSrc, { force: true }).catch(() => undefined)
+    }
+  }
+
   private async performSync(options?: { forceManifest?: boolean }): Promise<void> {
     if (this.disposed) return
     const forceManifest = options?.forceManifest === true
@@ -1844,20 +2027,43 @@ export class KnowledgeSyncEngine {
     this.snapshot = { ...this.snapshot, syncing: true }
     const desired = this.refreshSpacesFromDesired()
     const ledger = this.readLedgerSync(true)
+    const authorizedIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug)).map(s => s.id))
     const activeIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
     let sawAuthError = false
     let sawLockedSpace = false
+    const lockedTargetShas = new Set<string>()
+    const reprotectShas = new Set<string>()
 
     try {
       // 1. Remove revoked or unsubscribed spaces first; keep ledger entry if directory removal failed.
       for (const [spaceId, entry] of Object.entries(ledger.spaces)) {
         if (activeIds.has(spaceId)) continue
         this.unwatchSpaceDirectory(spaceId)
+        if (process.platform === 'win32') {
+          for (const file of Object.values(entry.files)) reprotectShas.add(file.sha256)
+        }
         if (this.removeSpaceDirectory(entry.slug)) {
           Reflect.deleteProperty(ledger.spaces, spaceId)
           await this.deleteSpaceLedgerAtomic(spaceId)
         } else {
           sawLockedSpace = true
+        }
+      }
+      await this.pruneRevokedOnDemandCaches(authorizedIds)
+      for (const trackedId of [...this.optionalSpaceManifestHashes.keys()]) {
+        if (!authorizedIds.has(trackedId) || activeIds.has(trackedId)) {
+          this.optionalSpaceManifestHashes.delete(trackedId)
+          this.onDemandManifestCache.delete(trackedId)
+        }
+      }
+      for (const space of desired) {
+        if (!authorizedIds.has(space.id) || activeIds.has(space.id)) continue
+        const prevHash = this.optionalSpaceManifestHashes.get(space.id)
+        if (prevHash !== undefined && space.manifestHash !== undefined && space.manifestHash !== prevHash) {
+          await this.removeOnDemandSpaceCache(space.id)
+        }
+        if (space.manifestHash !== undefined) {
+          this.optionalSpaceManifestHashes.set(space.id, space.manifestHash)
         }
       }
       await this.attachments.pruneRemovedSpaces(activeIds)
@@ -1888,6 +2094,9 @@ export class KnowledgeSyncEngine {
         const led = ledger.spaces[space.id]
         if (led !== undefined && led.slug !== space.slug) {
           this.unwatchSpaceDirectory(space.id)
+          if (process.platform === 'win32') {
+            for (const file of Object.values(led.files)) reprotectShas.add(file.sha256)
+          }
           if (!this.removeSpaceDirectory(led.slug)) {
             sawLockedSpace = true
           }
@@ -2008,6 +2217,9 @@ export class KnowledgeSyncEngine {
             this.ensureExplicitFolders(space.slug, ledFolders)
             const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set(Object.keys(led.files)), ledFolders, abort.signal)
             if (abort.signal.aborted || this.disposed) break
+            if (process.platform === 'win32' && pruned.removedFiles > 0) {
+              for (const file of Object.values(led.files)) reprotectShas.add(file.sha256)
+            }
             const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
             const files = Object.values(led.files)
             const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
@@ -2156,6 +2368,10 @@ export class KnowledgeSyncEngine {
           try {
             const abs = this.safeSpaceFilePath(space.slug, oldPath)
             await makeWritableAndRemove(abs)
+            if (process.platform === 'win32') {
+              const prevSha = prevFiles[oldPath]?.sha256
+              if (prevSha !== undefined) reprotectShas.add(prevSha)
+            }
           } catch (error) {
             if (isLockError(error)) {
               lockedFiles.push(oldPath)
@@ -2165,6 +2381,39 @@ export class KnowledgeSyncEngine {
               firstError ??= error instanceof Error ? error.message : String(error)
             }
           }
+        }
+
+        // Remove empty deleted folders (and parents emptied by toDelete) before runPool so same-path files can replace them in one sync pass.
+        const candidateEmptyDirs = new Set<string>()
+        if (fetched.kind === 'incremental') {
+          for (const removedFolder of normalizeFolderList(fetched.deletedFolders)) {
+            candidateEmptyDirs.add(removedFolder)
+          }
+        }
+        for (const oldPath of toDelete) {
+          if (desiredPaths.has(oldPath)) continue
+          let parent = dirname(oldPath)
+          while (parent !== '.' && parent !== '' && parent !== '/') {
+            candidateEmptyDirs.add(normalizePosixPath(parent))
+            parent = dirname(parent)
+          }
+        }
+        const sortedEmptyDirCandidates = [...candidateEmptyDirs].sort((a, b) => b.length - a.length)
+        for (const relDir of sortedEmptyDirCandidates) {
+          let absDir: string
+          try {
+            absDir = this.safeSpaceFilePath(space.slug, relDir)
+          } catch (_invalidDirErr) {
+            continue
+          }
+          const info = await lstat(absDir).catch(() => undefined)
+          if (info !== undefined && !info.isSymbolicLink() && info.isDirectory()) {
+            await rmdir(absDir).catch(() => undefined)
+          }
+        }
+
+        if (targetDocs.length > 0 && !this.hardlinkProbed && !this.hardlinkUnsupportedOnVolume) {
+          await this.probeHardlinkSupport(spaceRoot)
         }
 
         // Reserve quota using deduplicated physical byte accounting across all other spaces before concurrent downloads.
@@ -2256,6 +2505,11 @@ export class KnowledgeSyncEngine {
             }
             if (isLockError(error)) {
               lockedFiles.push(doc.relPath)
+              const prev = prevFiles[doc.relPath]
+              if (prev !== undefined) {
+                nextFiles[doc.relPath] = prev
+              }
+              lockedTargetShas.add(doc.sha256)
             } else {
               failedFiles.push(doc.relPath)
               firstError ??= error instanceof Error ? error.message : String(error)
@@ -2265,8 +2519,11 @@ export class KnowledgeSyncEngine {
         if (authFailed || abort.signal.aborted || this.disposed) break
 
         this.ensureExplicitFolders(space.slug, manifestFolders)
-        const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set([...desiredPaths, ...nextPendingDeletes]), manifestFolders, abort.signal)
+        const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set([...Object.keys(nextFiles), ...nextPendingDeletes]), manifestFolders, abort.signal)
         if (abort.signal.aborted || this.disposed) break
+        if (process.platform === 'win32' && pruned.removedFiles > 0) {
+          for (const file of Object.values(nextFiles)) reprotectShas.add(file.sha256)
+        }
         const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
         const mergedFailed = [...new Set([...failedFiles, ...pruned.failed])]
         if (pruned.firstError !== undefined) firstError ??= pruned.firstError
@@ -2289,6 +2546,8 @@ export class KnowledgeSyncEngine {
         await this.writeSpaceLedgerAtomic(space.id, nextEntry)
         const syncedList = Object.values(nextFiles)
         const spaceBytes = syncedList.reduce((s, f) => s + f.sizeBytes, 0)
+        const lockedSet = new Set(lockedFiles)
+        const syncedCount = syncedList.filter(f => !lockedSet.has(f.relPath)).length
         const nextStatus: KnowledgeSpaceState['status'] = mergedFailed.length > 0 || quotaSkippedFiles.length > 0
           ? 'error'
           : mergedLocked.length > 0
@@ -2305,7 +2564,7 @@ export class KnowledgeSyncEngine {
           manifestHash,
           folders: manifestFolders.length > 0 ? manifestFolders : undefined,
           fileCount: targetDocs.length,
-          syncedFiles: syncedList.length,
+          syncedFiles: syncedCount,
           totalBytes: spaceBytes,
           lockedFiles: mergedLocked.length > 0 ? mergedLocked.slice(0, MAX_REPORTED_LOCKED_FILES) : undefined,
           lockedFilesCount: mergedLocked.length > 0 ? mergedLocked.length : undefined,
@@ -2321,7 +2580,7 @@ export class KnowledgeSyncEngine {
 
       if (!abort.signal.aborted && !this.disposed) {
         // 3. Local CAS GC for unreferenced objects (reset writable before unlink for Windows read-only objects).
-        const referenced = new Set<string>()
+        const referenced = new Set<string>(lockedTargetShas)
         for (const space of Object.values(ledger.spaces)) {
           for (const file of Object.values(space.files)) referenced.add(file.sha256)
         }
@@ -2335,6 +2594,13 @@ export class KnowledgeSyncEngine {
             if (!referenced.has(digest)) {
               await makeWritableAndRemove(join(this.objectsDir, entry.name)).catch(() => undefined)
             }
+          }
+        }
+        if (process.platform === 'win32' && reprotectShas.size > 0) {
+          for (const sha of reprotectShas) {
+            if (abort.signal.aborted || this.disposed) break
+            if (!referenced.has(sha) || !isValidSha256(sha)) continue
+            await makeReadOnly(this.objectPath(sha))
           }
         }
         await this.attachments.pruneRemovedSpaces(activeIds)
@@ -2505,7 +2771,10 @@ export class KnowledgeSyncEngine {
       }
       const payload = await readJsonCapped<{ results?: KnowledgeServerSearchHit[] }>(res, JSON_META_MAX_BYTES, 'knowledge search')
       return Array.isArray(payload.results) ? payload.results : []
-    } catch (_searchErr) {
+    } catch (searchErr) {
+      if (options?.signal?.aborted === true || isAbortError(searchErr)) {
+        throw searchErr
+      }
       // Offline or older server without `/v1/knowledge/search` degrades cleanly to local search.
       return []
     }
@@ -2604,6 +2873,79 @@ export class KnowledgeSyncEngine {
     }
   }
 
+  private async getOptionalSpaceManifest(
+    space: KnowledgeSpaceState,
+    signal: AbortSignal,
+  ): Promise<CachedOptionalManifest> {
+    const cached = this.onDemandManifestCache.get(space.id)
+    if (
+      cached !== undefined
+      && Date.now() - cached.cachedAt < ON_DEMAND_MANIFEST_CACHE_TTL_MS
+      && cached.revision === space.manifestRevision
+      && cached.hash === space.manifestHash
+    ) {
+      return cached
+    }
+    const existing = this.inFlightOptionalManifests.get(space.id)
+    if (existing !== undefined) return existing
+    const task = (async (): Promise<CachedOptionalManifest> => {
+      const manifest = await this.fetchManifest(space.id, signal)
+      const docsByRelPath = new Map<string, ManifestDocumentEntry>()
+      for (const doc of manifest.documents ?? []) {
+        docsByRelPath.set(doc.relPath, doc)
+      }
+      return {
+        revision: space.manifestRevision,
+        hash: space.manifestHash,
+        cachedAt: Date.now(),
+        manifestHash: manifest.manifestHash,
+        docsByRelPath,
+      }
+    })()
+    this.inFlightOptionalManifests.set(space.id, task)
+    try {
+      const next = await task
+      if (!this.disposed && this.inFlightOptionalManifests.get(space.id) === task) {
+        this.onDemandManifestCache.set(space.id, next)
+        if (next.manifestHash !== '') {
+          this.optionalSpaceManifestHashes.set(space.id, next.manifestHash)
+        }
+      }
+      return next
+    } finally {
+      if (this.inFlightOptionalManifests.get(space.id) === task) {
+        this.inFlightOptionalManifests.delete(space.id)
+      }
+    }
+  }
+
+  private async readCachedOnDemandPrefix(filePath: string, maxBytes: number): Promise<Buffer | undefined> {
+    try {
+      const openFlags = process.platform === 'win32'
+        ? constants.O_RDONLY
+        : (constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const fh = await open(filePath, openFlags)
+      try {
+        const fhStat = await fh.stat()
+        if (!fhStat.isFile()) return undefined
+        const toRead = Math.min(fhStat.size, maxBytes)
+        if (toRead === 0) return Buffer.alloc(0)
+        const buf = Buffer.alloc(toRead)
+        let offset = 0
+        while (offset < toRead) {
+          const { bytesRead } = await fh.read(buf, offset, toRead - offset, offset)
+          if (bytesRead === 0) break
+          offset += bytesRead
+        }
+        return buf.subarray(0, offset)
+      } finally {
+        await fh.close().catch(() => undefined)
+      }
+    } catch {
+      return undefined
+    }
+  }
+
   async readDocumentOnDemand(params: {
     spaceId: string
     relPath: string
@@ -2611,6 +2953,9 @@ export class KnowledgeSyncEngine {
     signal?: AbortSignal
   }): Promise<KnowledgeOnDemandDocument> {
     if (this.disposed) throw new Error('knowledge sync engine disposed')
+    if (params.signal?.aborted === true) {
+      throw abortReasonError(params.signal)
+    }
     const resolvedId = this.resolveSpaceId(params.spaceId)
     const space = this.snapshot.spaces.find(s => s.id === resolvedId)
     if (space === undefined) throw new Error('kb_forbidden')
@@ -2625,7 +2970,12 @@ export class KnowledgeSyncEngine {
       const localAbs = this.safeSpaceFilePath(space.slug, relPath)
       const localRead = await this.readLocalSpaceFilePrefix(space.slug, relPath, PREVIEW_TEXT_MAX_BYTES)
       if (localRead !== undefined) {
-        const isBinary = localRead.bytes.includes(0)
+        const signalAfterRead = params.signal
+        if (this.disposed || signalAfterRead?.aborted === true) {
+          throw signalAfterRead?.aborted === true ? abortReasonError(signalAfterRead) : new Error('aborted')
+        }
+        const mimeType = ledFile.mimeType || 'application/octet-stream'
+        const isBinary = isBinaryDocument(localRead.bytes, mimeType, relPath)
         const fullText = isBinary ? '' : localRead.bytes.toString('utf8')
         const truncated = !isBinary && (fullText.length > maxChars || localRead.totalSize > PREVIEW_TEXT_MAX_BYTES)
         return {
@@ -2634,7 +2984,7 @@ export class KnowledgeSyncEngine {
           relPath,
           localPath: normalizePosixPath(localAbs),
           synced: true,
-          mimeType: ledFile.mimeType || 'application/octet-stream',
+          mimeType,
           sizeBytes: localRead.totalSize,
           version: ledFile.version,
           content: truncated ? fullText.slice(0, maxChars) : fullText,
@@ -2644,85 +2994,140 @@ export class KnowledgeSyncEngine {
       }
     }
 
-    const dedupeKey = `${space.id}\0${relPath}\0${String(maxChars)}`
-    const existingFlight = this.inFlightOnDemandByKey.get(dedupeKey)
-    if (existingFlight !== undefined && params.signal === undefined) {
-      return existingFlight
-    }
-
-    const effectiveSignal = params.signal !== undefined
-      ? AbortSignal.any([params.signal, this.disposeAbort.signal])
-      : this.disposeAbort.signal
-
-    const flight = (async (): Promise<KnowledgeOnDemandDocument> => {
-      const { meta, bytes } = await this.resolveDocumentSource(space, relPath, Math.min(this.maxFileBytes, MAX_ON_DEMAND_CACHE_BYTES), effectiveSignal)
-      if (this.disposed || effectiveSignal.aborted) {
-        throw new Error('aborted')
-      }
-      const safeSpaceDir = join(this.onDemandCacheDir, space.id.replace(/[^a-zA-Z0-9_-]/g, '_'))
-      const rawBase = relPath.split('/').at(-1) ?? 'document.bin'
-      const safeBase = rawBase.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 96) || 'document.bin'
-      const cachedPath = join(safeSpaceDir, `${meta.sha256.slice(0, 16)}-${safeBase}`)
-      if (!isInsideDir(this.onDemandCacheDir, cachedPath)) {
-        throw new Error('invalid on-demand cache path')
-      }
-
-      const writeOp = this.onDemandWriteChain.then(async () => {
-        if (this.disposed || effectiveSignal.aborted) return
-        await mkdir(safeSpaceDir, { recursive: true, mode: 0o700 })
-        await this.pruneOnDemandCache(bytes.byteLength)
-        const existingInfo = await lstat(cachedPath).catch(() => undefined)
-        const validExisting = existingInfo !== undefined && !existingInfo.isSymbolicLink() && existingInfo.isFile() && existingInfo.size === bytes.byteLength
-        if (!validExisting) {
-          if (existingInfo?.isSymbolicLink()) {
-            await removeSymlinkOrJunction(cachedPath).catch(() => undefined)
-          } else if (existingInfo !== undefined && process.platform === 'win32') {
-            await chmod(cachedPath, 0o644).catch(() => undefined)
-          }
-          const tmp = `${cachedPath}.${randomBytes(4).toString('hex')}.tmp`
-          await writeFile(tmp, bytes, { mode: 0o600 })
-          try {
-            await renameWithRetry(tmp, cachedPath)
-          } catch (error) {
-            await makeWritableAndRemove(tmp).catch(() => undefined)
-            throw error
-          }
-          await makeReadOnly(cachedPath)
+    const dedupeKey = `${space.id}\0${relPath}`
+    let flight = this.inFlightOnDemandByKey.get(dedupeKey)
+    if (flight === undefined) {
+      const disposeSignal = this.disposeAbort.signal
+      const maxAllowedBytes = Math.min(this.maxFileBytes, MAX_ON_DEMAND_CACHE_BYTES)
+      const created = (async (): Promise<OnDemandFetchResult> => {
+        const cachedManifest = await this.getOptionalSpaceManifest(space, disposeSignal)
+        if (this.disposed || disposeSignal.aborted) {
+          throw new Error('aborted')
         }
-      })
-      this.onDemandWriteChain = writeOp.catch(() => undefined)
-      await writeOp
+        const entry = cachedManifest.docsByRelPath.get(relPath)
+        if (entry === undefined) throw new Error('document not found')
+        const meta: PreviewErrorMeta = { mimeType: entry.mimeType, sizeBytes: entry.sizeBytes, version: entry.version }
+        if (entry.sizeBytes > maxAllowedBytes) {
+          throw createTooLargeError(meta)
+        }
+        const mimeType = entry.mimeType || 'application/octet-stream'
+        const safeSpaceDir = join(this.onDemandCacheDir, space.id.replace(/[^a-zA-Z0-9_-]/g, '_'))
+        const rawBase = relPath.split('/').at(-1) ?? 'document.bin'
+        const safeBase = rawBase.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 96) || 'document.bin'
+        const cachedPath = join(safeSpaceDir, `${entry.sha256.slice(0, 16)}-${safeBase}`)
+        if (!isInsideDir(this.onDemandCacheDir, cachedPath)) {
+          throw new Error('invalid on-demand cache path')
+        }
 
-      const sample = bytes.length > PREVIEW_TEXT_MAX_BYTES ? bytes.subarray(0, PREVIEW_TEXT_MAX_BYTES) : bytes
-      const isBinary = sample.includes(0)
-      const fullText = isBinary ? '' : sample.toString('utf8')
-      const truncated = !isBinary && (fullText.length > maxChars || bytes.length > PREVIEW_TEXT_MAX_BYTES)
-      return {
-        spaceId: space.id,
-        slug: space.slug,
-        relPath: meta.relPath,
-        localPath: normalizePosixPath(cachedPath),
-        synced: false,
-        mimeType: meta.mimeType,
-        sizeBytes: meta.sizeBytes,
-        ...(meta.version !== undefined ? { version: meta.version } : {}),
-        content: truncated ? fullText.slice(0, maxChars) : fullText,
-        truncated,
-        isBinary,
-      }
-    })()
+        // Reuse validated local on-demand file when SHA-256 matches, skipping redundant blob downloads.
+        const existingInfo = await lstat(cachedPath).catch(() => undefined)
+        if (
+          existingInfo !== undefined
+          && !existingInfo.isSymbolicLink()
+          && existingInfo.isFile()
+          && existingInfo.size === entry.sizeBytes
+          && isValidSha256(entry.sha256)
+        ) {
+          const digest = await sha256File(cachedPath).catch(() => '')
+          if (digest === entry.sha256) {
+            const sample = await this.readCachedOnDemandPrefix(cachedPath, PREVIEW_TEXT_MAX_BYTES)
+            if (sample !== undefined) {
+              if (this.disposed || disposeSignal.aborted) {
+                throw new Error('aborted')
+              }
+              return {
+                spaceId: space.id,
+                slug: space.slug,
+                relPath: entry.relPath,
+                localPath: normalizePosixPath(cachedPath),
+                mimeType,
+                sizeBytes: entry.sizeBytes,
+                ...(entry.version !== undefined ? { version: entry.version } : {}),
+                sample,
+                totalBytes: entry.sizeBytes,
+              }
+            }
+          }
+        }
 
-    this.inFlightOnDemand.add(flight)
-    if (params.signal === undefined) {
-      this.inFlightOnDemandByKey.set(dedupeKey, flight)
+        const bytes = await this.fetchBlobBytes(entry.sha256, maxAllowedBytes, disposeSignal, meta)
+        if (this.disposed || disposeSignal.aborted) {
+          throw new Error('aborted')
+        }
+
+        const writeOp = this.onDemandWriteChain.then(async () => {
+          if (this.disposed || disposeSignal.aborted) return
+          await mkdir(safeSpaceDir, { recursive: true, mode: 0o700 })
+          await this.pruneOnDemandCache(bytes.byteLength)
+          const curInfo = await lstat(cachedPath).catch(() => undefined)
+          const validExisting = curInfo !== undefined && !curInfo.isSymbolicLink() && curInfo.isFile() && curInfo.size === bytes.byteLength
+          if (!validExisting) {
+            if (curInfo?.isSymbolicLink()) {
+              await removeSymlinkOrJunction(cachedPath).catch(() => undefined)
+            } else if (curInfo !== undefined && process.platform === 'win32') {
+              await chmod(cachedPath, 0o644).catch(() => undefined)
+            }
+            const tmp = `${cachedPath}.${randomBytes(4).toString('hex')}.tmp`
+            await writeFile(tmp, bytes, { flag: 'wx', mode: 0o600 })
+            try {
+              await renameWithRetry(tmp, cachedPath)
+            } catch (error) {
+              await makeWritableAndRemove(tmp).catch(() => undefined)
+              throw error
+            }
+            await makeReadOnly(cachedPath)
+          }
+        })
+        this.onDemandWriteChain = writeOp.catch(() => undefined)
+        await writeOp
+        if (this.disposed || disposeSignal.aborted) {
+          throw new Error('aborted')
+        }
+
+        const sample = bytes.length > PREVIEW_TEXT_MAX_BYTES ? bytes.subarray(0, PREVIEW_TEXT_MAX_BYTES) : bytes
+        return {
+          spaceId: space.id,
+          slug: space.slug,
+          relPath: entry.relPath,
+          localPath: normalizePosixPath(cachedPath),
+          mimeType,
+          sizeBytes: bytes.byteLength,
+          ...(entry.version !== undefined ? { version: entry.version } : {}),
+          sample,
+          totalBytes: bytes.byteLength,
+        }
+      })()
+      flight = created
+      this.inFlightOnDemand.add(created)
+      this.inFlightOnDemandByKey.set(dedupeKey, created)
+      void created.finally(() => {
+        this.inFlightOnDemand.delete(created)
+        if (this.inFlightOnDemandByKey.get(dedupeKey) === created) {
+          this.inFlightOnDemandByKey.delete(dedupeKey)
+        }
+      }).catch(() => undefined)
     }
-    try {
-      return await flight
-    } finally {
-      this.inFlightOnDemand.delete(flight)
-      if (this.inFlightOnDemandByKey.get(dedupeKey) === flight) {
-        this.inFlightOnDemandByKey.delete(dedupeKey)
-      }
+
+    const shared = await waitWithAbort(flight, params.signal)
+    const signalAfterFlight = params.signal
+    if (this.disposed || signalAfterFlight?.aborted === true) {
+      throw signalAfterFlight?.aborted === true ? abortReasonError(signalAfterFlight) : new Error('aborted')
+    }
+    const isBinary = isBinaryDocument(shared.sample, shared.mimeType, shared.relPath)
+    const fullText = isBinary ? '' : shared.sample.toString('utf8')
+    const truncated = !isBinary && (fullText.length > maxChars || shared.totalBytes > PREVIEW_TEXT_MAX_BYTES)
+    return {
+      spaceId: shared.spaceId,
+      slug: shared.slug,
+      relPath: shared.relPath,
+      localPath: shared.localPath,
+      synced: false,
+      mimeType: shared.mimeType,
+      sizeBytes: shared.sizeBytes,
+      ...(shared.version !== undefined ? { version: shared.version } : {}),
+      content: truncated ? fullText.slice(0, maxChars) : fullText,
+      truncated,
+      isBinary,
     }
   }
 
@@ -3315,7 +3720,22 @@ export class KnowledgeSyncEngine {
     if (!isInsideDir(this.reviewCacheDir, stagedPath)) {
       throw new Error('invalid submission filename')
     }
-    writeFileSync(stagedPath, bytes, { mode: 0o600 })
+    const existing = await lstat(stagedPath).catch(() => undefined)
+    if (existing !== undefined) {
+      if (existing.isSymbolicLink()) {
+        await removeSymlinkOrJunction(stagedPath)
+      } else if (existing.isDirectory()) {
+        throw new Error('invalid submission filename')
+      }
+    }
+    const tmpPath = `${stagedPath}.${randomBytes(6).toString('hex')}.tmp`
+    await writeFile(tmpPath, bytes, { flag: 'wx', mode: 0o600 })
+    try {
+      await renameWithRetry(tmpPath, stagedPath)
+    } catch (error) {
+      await rm(tmpPath, { force: true }).catch(() => undefined)
+      throw error
+    }
     return {
       path: normalizePosixPath(stagedPath),
       fileName: rawFileName,

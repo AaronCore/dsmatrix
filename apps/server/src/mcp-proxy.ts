@@ -21,7 +21,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { renderIdentityHeaderValue } from './attributes.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
-import { readText, type Context, type Router } from './http.ts'
+import { cancelResponseBody, readText, type Context, type Router } from './http.ts'
 import {
   createResponseDlpObserver,
   extractMcpMessageSlots,
@@ -161,7 +161,7 @@ function collectRpcResponseIds(value: unknown, ids: Set<string | number | null>)
 }
 
 function readRpcReply(tail: string, contentType: string, expectedIds: ReadonlyArray<string | number | null>): { error: string | null; completed: boolean } {
-  if (!contentType.includes('event-stream')) {
+  if (!contentType.toLowerCase().includes('event-stream')) {
     try { return { error: inspectRpcMessage(JSON.parse(tail) as unknown), completed: false } } catch { return { error: null, completed: false } }
   }
   let rpcError: string | null = null
@@ -205,6 +205,8 @@ function buildUpstreamHeaders(
     if (typeof val === 'string' && val !== '') headers.set(name, val)
   }
   for (const [key, val] of Object.entries(item.config.headers ?? {})) {
+    // Strip custom accept-encoding so Undici only negotiates encodings it transparently decompresses before DLP.
+    if (key.toLowerCase() === 'accept-encoding') continue
     headers.set(key, val)
   }
   for (const rule of item.identityHeaders) {
@@ -361,6 +363,7 @@ interface DlpStreamResult {
   cut: boolean
   type: string
   dlpBlocked: boolean
+  responseHttpStatus?: number
   rpcSummary?: { error: string | null; completed: boolean }
 }
 
@@ -371,11 +374,13 @@ async function handleUpstreamResponseWithDlp(
   idle: ReturnType<typeof createIdleTimer>,
   dlpCtx: OutboundDlpContext,
 ): Promise<DlpStreamResult> {
-  const type = upstream.headers.get('content-type') ?? 'application/json'
+  const rawType = upstream.headers.get('content-type')
+  const type = rawType !== null && rawType.trim() !== '' ? rawType : 'application/json'
+  const lowerType = (rawType ?? '').trim().toLowerCase()
   const sessionId = upstream.headers.get('mcp-session-id')
   const enforcing = isDlpEnforcing(dlpCtx.dlp)
 
-  if (type.includes('text/event-stream')) {
+  if (lowerType.includes('text/event-stream')) {
     ctx.res.writeHead(upstream.status, {
       'content-type': type,
       'cache-control': 'no-store',
@@ -386,6 +391,7 @@ async function handleUpstreamResponseWithDlp(
     let seenDone = false
     let cut = false
     let dlpBlocked = false
+    let dlpErrorCode = 'dlp_policy_blocked'
 
     const waitForDrain = (): Promise<void> => new Promise<void>((resolve, reject) => {
       const cleanup = (): void => {
@@ -420,13 +426,72 @@ async function handleUpstreamResponseWithDlp(
           headerLines.push(line)
         }
       }
+      const headerSlots = headerLines.map((_line, idx) => ({
+        get: () => headerLines[idx] ?? '',
+        set: (next: string) => { headerLines[idx] = next },
+        isHistorical: false,
+        targetType: 'mcp.response.sse.header',
+      }))
+
       if (dataLines.length === 0) {
+        if (headerSlots.length === 0) {
+          await writeChunk(rawFrame + separator)
+          return
+        }
+        const headerOutcome = await inspectGatewaySlots({
+          store: dlpCtx.store,
+          securityStore: dlpCtx.securityStore,
+          dlp: dlpCtx.dlp,
+          person: dlpCtx.person,
+          deviceId: dlpCtx.deviceId,
+          endpoint: dlpCtx.endpoint,
+          slots: headerSlots,
+        })
+        if (headerOutcome.verdict === 'block' || headerOutcome.verdict === 'error_fail_closed') {
+          dlpBlocked = true
+          const msg = headerOutcome.blockMessage ?? 'Blocked by organisation DLP policy'
+          const code = headerOutcome.errorCode ?? 'dlp_policy_blocked'
+          dlpErrorCode = code
+          const refusal = buildOutboundRefusalItem(null, dlpCtx.toolCallIds, msg, code, headerOutcome.eventId)
+          await writeChunk('data: ' + JSON.stringify(refusal) + '\n\n')
+          return
+        }
+        if (headerOutcome.verdict === 'redact' && headerOutcome.rewroteBody) {
+          await writeChunk(headerLines.join('\n') + separator)
+          return
+        }
         await writeChunk(rawFrame + separator)
         return
       }
       const dataText = dataLines.join('\n').trim()
       if (dataText === '' || dataText === '[DONE]') {
         if (dataText === '[DONE]') seenDone = true
+        if (headerSlots.length > 0) {
+          const headerOutcome = await inspectGatewaySlots({
+            store: dlpCtx.store,
+            securityStore: dlpCtx.securityStore,
+            dlp: dlpCtx.dlp,
+            person: dlpCtx.person,
+            deviceId: dlpCtx.deviceId,
+            endpoint: dlpCtx.endpoint,
+            slots: headerSlots,
+          })
+          if (headerOutcome.verdict === 'block' || headerOutcome.verdict === 'error_fail_closed') {
+            dlpBlocked = true
+            const msg = headerOutcome.blockMessage ?? 'Blocked by organisation DLP policy'
+            const code = headerOutcome.errorCode ?? 'dlp_policy_blocked'
+            dlpErrorCode = code
+            const refusal = buildOutboundRefusalItem(null, dlpCtx.toolCallIds, msg, code, headerOutcome.eventId)
+            await writeChunk('data: ' + JSON.stringify(refusal) + '\n\n')
+            return
+          }
+          if (headerOutcome.verdict === 'redact' && headerOutcome.rewroteBody) {
+            const prefix = headerLines.join('\n') + '\n'
+            const encodedLines = dataLines.map(line => 'data: ' + line).join('\n')
+            await writeChunk(prefix + encodedLines + separator)
+            return
+          }
+        }
         await writeChunk(rawFrame + separator)
         return
       }
@@ -438,7 +503,6 @@ async function handleUpstreamResponseWithDlp(
       } catch (_nonJsonFrame) {
         parsedOk = false
       }
-      const prefix = headerLines.length > 0 ? headerLines.join('\n') + '\n' : ''
       if (!parsedOk) {
         let plainText = dataText
         const plainOutcome = await inspectGatewaySlots({
@@ -448,22 +512,27 @@ async function handleUpstreamResponseWithDlp(
           person: dlpCtx.person,
           deviceId: dlpCtx.deviceId,
           endpoint: dlpCtx.endpoint,
-          slots: [{
-            get: () => plainText,
-            set: (next) => { plainText = next },
-            isHistorical: false,
-            targetType: 'mcp.response.sse.raw',
-          }],
+          slots: [
+            ...headerSlots,
+            {
+              get: () => plainText,
+              set: (next) => { plainText = next },
+              isHistorical: false,
+              targetType: 'mcp.response.sse.raw',
+            },
+          ],
         })
         if (plainOutcome.verdict === 'block' || plainOutcome.verdict === 'error_fail_closed') {
           dlpBlocked = true
           const msg = plainOutcome.blockMessage ?? 'Blocked by organisation DLP policy'
           const code = plainOutcome.errorCode ?? 'dlp_policy_blocked'
+          dlpErrorCode = code
           const refusal = buildOutboundRefusalItem(null, dlpCtx.toolCallIds, msg, code, plainOutcome.eventId)
-          await writeChunk(prefix + 'data: ' + JSON.stringify(refusal) + '\n\n')
+          await writeChunk('data: ' + JSON.stringify(refusal) + '\n\n')
           return
         }
         if (plainOutcome.verdict === 'redact' && plainOutcome.rewroteBody) {
+          const prefix = headerLines.length > 0 ? headerLines.join('\n') + '\n' : ''
           const encodedLines = plainText.split('\n').map(line => 'data: ' + line).join('\n')
           await writeChunk(prefix + encodedLines + '\n\n')
           return
@@ -477,7 +546,8 @@ async function handleUpstreamResponseWithDlp(
         if (inspectedErr !== null) rpcError = inspectedErr
       }
       const extracted = extractMcpResponseSlots(parsedFrame)
-      if (extracted.slots.length === 0 && !extracted.depthTruncated) {
+      const combinedSlots = headerSlots.length > 0 ? [...headerSlots, ...extracted.slots] : extracted.slots
+      if (combinedSlots.length === 0 && !extracted.depthTruncated) {
         await writeChunk(rawFrame + separator)
         return
       }
@@ -488,18 +558,20 @@ async function handleUpstreamResponseWithDlp(
         person: dlpCtx.person,
         deviceId: dlpCtx.deviceId,
         endpoint: dlpCtx.endpoint,
-        slots: extracted.slots,
+        slots: combinedSlots,
         preTruncated: extracted.depthTruncated,
       })
       if (outcome.verdict === 'block' || outcome.verdict === 'error_fail_closed') {
         dlpBlocked = true
         const msg = outcome.blockMessage ?? 'Blocked by organisation DLP policy'
         const code = outcome.errorCode ?? 'dlp_policy_blocked'
+        dlpErrorCode = code
         const refusal = buildOutboundRefusalPayload(parsedFrame, dlpCtx.toolCallIds, msg, code, outcome.eventId)
-        await writeChunk(prefix + 'data: ' + JSON.stringify(refusal) + '\n\n')
+        await writeChunk('data: ' + JSON.stringify(refusal) + '\n\n')
         return
       }
       if (outcome.verdict === 'redact' && outcome.rewroteBody) {
+        const prefix = headerLines.length > 0 ? headerLines.join('\n') + '\n' : ''
         await writeChunk(prefix + 'data: ' + JSON.stringify(parsedFrame) + '\n\n')
         return
       }
@@ -516,9 +588,25 @@ async function handleUpstreamResponseWithDlp(
 
     const decoder = new StringDecoder('utf8')
     let frameBuf = ''
+    let sseReservedBytes = 0
     let terminatedByDlp = false
     let oversizedAuditMode = false
     let oversizedObserver: ReturnType<typeof createResponseDlpObserver> | undefined
+
+    const releaseSseBytes = (): void => {
+      if (sseReservedBytes === 0) return
+      dlpCtx.budget.totalBufferedBytes = Math.max(0, dlpCtx.budget.totalBufferedBytes - sseReservedBytes)
+      sseReservedBytes = 0
+    }
+    const syncSseBytes = (nextBytes: number): boolean => {
+      const delta = nextBytes - sseReservedBytes
+      if (delta > 0 && dlpCtx.budget.totalBufferedBytes + delta > dlpCtx.budget.maxTotalBufferBytes) {
+        return false
+      }
+      dlpCtx.budget.totalBufferedBytes = Math.max(0, dlpCtx.budget.totalBufferedBytes + delta)
+      sseReservedBytes = nextBytes
+      return true
+    }
 
     if (upstream.body !== null) {
       const iterator = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream<Uint8Array>)[Symbol.asyncIterator]()
@@ -538,6 +626,7 @@ async function handleUpstreamResponseWithDlp(
               if (frameBuf.length > 4) {
                 const flushPart = frameBuf.slice(0, frameBuf.length - 4)
                 frameBuf = frameBuf.slice(frameBuf.length - 4)
+                syncSseBytes(Buffer.byteLength(frameBuf, 'utf8'))
                 oversizedObserver?.push(flushPart)
                 await writeChunk(flushPart)
               }
@@ -545,6 +634,7 @@ async function handleUpstreamResponseWithDlp(
             }
             const tailOfOversized = frameBuf.slice(0, delim.index + delim.len)
             frameBuf = frameBuf.slice(delim.index + delim.len)
+            syncSseBytes(Buffer.byteLength(frameBuf, 'utf8'))
             oversizedObserver?.push(tailOfOversized)
             oversizedObserver?.flush()
             oversizedObserver = undefined
@@ -561,10 +651,51 @@ async function handleUpstreamResponseWithDlp(
             delim = findFrameDelimiter(frameBuf)
           }
 
-          if (Buffer.byteLength(frameBuf, 'utf8') > MAX_SSE_FRAME_BYTES) {
+          const remainingBytes = Buffer.byteLength(frameBuf, 'utf8')
+          const withinGlobalBudget = syncSseBytes(remainingBytes)
+          if (!withinGlobalBudget) {
+            if (enforcing) {
+              frameBuf = ''
+              releaseSseBytes()
+              terminatedByDlp = true
+              dlpBlocked = true
+              dlpErrorCode = 'dlp_buffer_budget_exceeded'
+              const notice = {
+                jsonrpc: '2.0',
+                method: 'notifications/dsmatrix/dlp_blocked',
+                params: {
+                  code: 'dlp_buffer_budget_exceeded',
+                  message: '[服务端网关硬管控] 安全扫描缓冲额度已满，已按强制策略中止转发，请稍后重试。 / [Server Gateway Hard Control] Gateway DLP response buffer budget exceeded; stream terminated fail-closed.',
+                },
+              }
+              await writeChunk('data: ' + JSON.stringify(notice) + '\n\n')
+              abort.abort()
+              break
+            }
+            oversizedAuditMode = true
+            oversizedObserver ??= createResponseDlpObserver({
+              store: dlpCtx.store,
+              securityStore: dlpCtx.securityStore,
+              dlp: dlpCtx.dlp,
+              person: dlpCtx.person,
+              deviceId: dlpCtx.deviceId,
+              endpoint: dlpCtx.endpoint,
+            })
+            if (frameBuf.length > 4) {
+              const flushPart = frameBuf.slice(0, frameBuf.length - 4)
+              frameBuf = frameBuf.slice(frameBuf.length - 4)
+              releaseSseBytes()
+              oversizedObserver.push(flushPart)
+              await writeChunk(flushPart)
+            }
+            continue
+          }
+
+          if (remainingBytes > MAX_SSE_FRAME_BYTES) {
             if (enforcing) {
               // Discard the oversized buffer before aborting so trailing cleanup never flushes unredacted data.
               frameBuf = ''
+              releaseSseBytes()
               terminatedByDlp = true
               const truncOutcome = await inspectGatewaySlots({
                 store: dlpCtx.store,
@@ -577,6 +708,7 @@ async function handleUpstreamResponseWithDlp(
                 preTruncated: true,
               })
               dlpBlocked = true
+              dlpErrorCode = truncOutcome.errorCode ?? 'dlp_scan_truncated'
               const notice = {
                 jsonrpc: '2.0',
                 method: 'notifications/dsmatrix/dlp_blocked',
@@ -602,6 +734,7 @@ async function handleUpstreamResponseWithDlp(
             if (frameBuf.length > 4) {
               const flushPart = frameBuf.slice(0, frameBuf.length - 4)
               frameBuf = frameBuf.slice(frameBuf.length - 4)
+              syncSseBytes(Buffer.byteLength(frameBuf, 'utf8'))
               oversizedObserver.push(flushPart)
               await writeChunk(flushPart)
             }
@@ -623,6 +756,8 @@ async function handleUpstreamResponseWithDlp(
       } catch (_streamErr) {
         cut = true
       } finally {
+        frameBuf = ''
+        releaseSseBytes()
         oversizedObserver?.flush()
         idle.dispose()
         await iterator.return?.().catch(() => undefined)
@@ -638,16 +773,40 @@ async function handleUpstreamResponseWithDlp(
       cut,
       type,
       dlpBlocked,
-      rpcSummary: { error: dlpBlocked ? 'dlp_policy_blocked' : rpcError, completed },
+      rpcSummary: { error: dlpBlocked ? dlpErrorCode : rpcError, completed },
     }
   }
 
-  // Non-streaming JSON / text response inspection (application/json, *+json, text/*).
-  const lowerType = type.toLowerCase()
-  const isInspectableText = lowerType.includes('application/json')
+  // Pass through responses known to have an empty body (e.g. 204 No Content or explicit Content-Length: 0).
+  const contentLengthHeader = upstream.headers.get('content-length')?.trim()
+  const isExplicitEmpty = upstream.body === null
+    || upstream.status === 204
+    || contentLengthHeader === '0'
+  if (isExplicitEmpty) {
+    const direct = await streamUpstreamResponse(ctx, upstream, abort, idle)
+    return { ...direct, dlpBlocked: false }
+  }
+
+  const isJsonType = lowerType === ''
+    || lowerType.includes('application/json')
     || lowerType.includes('+json')
-    || (lowerType.includes('text/') && !lowerType.includes('text/event-stream'))
-  if (isInspectableText) {
+  const isKnownTextType = isJsonType
+    || lowerType.includes('text/')
+    || lowerType.includes('application/xml')
+    || lowerType.includes('+xml')
+    || lowerType.includes('application/javascript')
+    || lowerType.includes('application/x-javascript')
+    || lowerType.includes('application/ecmascript')
+    || lowerType.includes('application/x-ndjson')
+    || lowerType.includes('application/ndjson')
+    || lowerType.includes('application/yaml')
+    || lowerType.includes('application/x-yaml')
+    || lowerType.includes('application/toml')
+    || lowerType.includes('application/sql')
+    || lowerType.includes('application/x-www-form-urlencoded')
+
+  // Non-streaming response inspection (JSON, text/*, XML/YAML/NDJSON, and fail-closed bounded scan for unknown Content-Type).
+  {
     const chunks: Buffer[] = []
     let totalBytes = 0
     let respReservedBytes = 0
@@ -774,7 +933,7 @@ async function handleUpstreamResponseWithDlp(
               ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
             })
             ctx.res.end(payload)
-            return { tail: payload, cut: false, type: 'application/json', dlpBlocked: true, rpcSummary: { error: code, completed: true } }
+            return { tail: payload, cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: 503, rpcSummary: { error: code, completed: true } }
           }
           const truncOutcome = await inspectGatewaySlots({
             store: dlpCtx.store,
@@ -793,7 +952,8 @@ async function handleUpstreamResponseWithDlp(
             id: null,
             error: { code: -32000, message: msg, data: { type: code, ...(truncOutcome.eventId !== undefined ? { eventId: truncOutcome.eventId } : {}) } },
           })
-          ctx.res.writeHead(truncOutcome.httpStatus ?? 413, {
+          const truncStatus = truncOutcome.httpStatus ?? 413
+          ctx.res.writeHead(truncStatus, {
             'content-type': 'application/json; charset=utf-8',
             'content-length': String(Buffer.byteLength(payload, 'utf8')),
             'cache-control': 'no-store',
@@ -801,17 +961,31 @@ async function handleUpstreamResponseWithDlp(
             ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
           })
           ctx.res.end(payload)
-          return { tail: payload, cut: false, type: 'application/json', dlpBlocked: true, rpcSummary: { error: code, completed: true } }
+          return { tail: payload, cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: truncStatus, rpcSummary: { error: code, completed: true } }
         }
         return { tail: '', cut, type, dlpBlocked: false }
       }
 
-      const rawBody = Buffer.concat(chunks, totalBytes).toString('utf8')
+      if (totalBytes === 0) {
+        chunks.length = 0
+        releaseRespBytes()
+        ctx.res.writeHead(upstream.status, {
+          ...(rawType !== null && rawType !== '' ? { 'content-type': rawType } : {}),
+          'content-length': '0',
+          'cache-control': 'no-store',
+          ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
+        })
+        ctx.res.end()
+        return { tail: '', cut, type, dlpBlocked: false }
+      }
+
+      const rawBuf = Buffer.concat(chunks, totalBytes)
+      const rawBody = rawBuf.toString('utf8')
       chunks.length = 0
       releaseRespBytes()
       let parsedJson: unknown
       let parsedOk = false
-      if (lowerType.includes('json')) {
+      if (isJsonType) {
         try {
           parsedJson = JSON.parse(rawBody)
           parsedOk = true
@@ -855,17 +1029,58 @@ async function handleUpstreamResponseWithDlp(
             ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
           })
           ctx.res.end(payload)
-          return { tail: payload.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, rpcSummary: { error: code, completed: true } }
+          return { tail: payload.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: status, rpcSummary: { error: code, completed: true } }
         }
-        const outPlain = plainOutcome.verdict === 'redact' && plainOutcome.rewroteBody ? plainBody : rawBody
+        if (!isKnownTextType && enforcing) {
+          const code = 'dlp_unsupported_content_type'
+          const msg = `[服务端网关硬管控] 上游响应媒体类型「${type}」不受安全扫描白名单支持，已按强制策略拦截。 / [Server Gateway Hard Control] Upstream Content-Type "${type}" is not allowed under enforcing DLP policy.`
+          const payload = JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32000, message: msg, data: { type: code } },
+          })
+          await dlpCtx.store.audit({
+            actorType: 'user',
+            actorId: dlpCtx.person.id,
+            action: 'gateway.dlp.blocked',
+            target: code,
+            detail: {
+              ruleId: code,
+              category: 'dlp',
+              action: 'block',
+              endpoint: dlpCtx.endpoint,
+              contentType: type.slice(0, 120),
+              deviceId: dlpCtx.deviceId,
+            },
+          }).catch(() => undefined)
+          ctx.res.writeHead(400, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': String(Buffer.byteLength(payload, 'utf8')),
+            'cache-control': 'no-store',
+            'x-dsmatrix-mcp-refused': code,
+            ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
+          })
+          ctx.res.end(payload)
+          return { tail: payload.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: 400, rpcSummary: { error: code, completed: true } }
+        }
+        if (plainOutcome.verdict === 'redact' && plainOutcome.rewroteBody) {
+          ctx.res.writeHead(upstream.status, {
+            'content-type': type,
+            'content-length': String(Buffer.byteLength(plainBody, 'utf8')),
+            'cache-control': 'no-store',
+            ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
+          })
+          ctx.res.end(plainBody)
+          return { tail: plainBody.slice(-24_000), cut, type, dlpBlocked: false }
+        }
         ctx.res.writeHead(upstream.status, {
           'content-type': type,
-          'content-length': String(Buffer.byteLength(outPlain, 'utf8')),
+          'content-length': String(rawBuf.byteLength),
           'cache-control': 'no-store',
           ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
         })
-        ctx.res.end(outPlain)
-        return { tail: outPlain.slice(-24_000), cut, type, dlpBlocked: false }
+        ctx.res.end(rawBuf)
+        return { tail: rawBody.slice(-24_000), cut, type, dlpBlocked: false }
       }
 
       const extracted = extractMcpResponseSlots(parsedJson)
@@ -898,7 +1113,7 @@ async function handleUpstreamResponseWithDlp(
           ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
         })
         ctx.res.end(bodyStr)
-        return { tail: bodyStr.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, rpcSummary: { error: code, completed: true } }
+        return { tail: bodyStr.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: status, rpcSummary: { error: code, completed: true } }
       }
 
       const outBody = outcome.verdict === 'redact' && outcome.rewroteBody
@@ -916,9 +1131,6 @@ async function handleUpstreamResponseWithDlp(
       releaseRespBytes()
     }
   }
-
-  const direct = await streamUpstreamResponse(ctx, upstream, abort, idle)
-  return { ...direct, dlpBlocked: false }
 }
 
 export function installMcpProxy(router: Router, store: Store, config: ServerConfig, fetchImpl: typeof fetch, metering: Metering, market: Market, auth?: Auth, sharedBudget?: SharedGatewayBudget, securityStore?: SecurityStore): void {
@@ -1067,39 +1279,43 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         )
         return
       }
+      const activeDlp = securityStore !== undefined
+        ? await securityStore.effectiveGatewayDlp(person)
+        : undefined
       if (ctx.res.destroyed || ctx.res.closed) return
       const abort = new AbortController()
       const onClose = (): void => { if (!ctx.res.writableFinished) abort.abort() }
       ctx.res.on('close', onClose)
       if (!ctx.res.writableFinished && (ctx.res.destroyed || ctx.res.closed)) abort.abort()
       const idle = createIdleTimer(abort, gateway.streamIdleTimeoutMs)
-      let upstream: Response
+      let upstream: Response | undefined
+      let upstreamConsumed = false
       try {
-        idle.arm()
-        upstream = await fetchImpl(item.config.url as string, {
-          method,
-          headers: built.headers,
-          signal: abort.signal,
-        })
-      } catch (error) {
-        ctx.res.off('close', onClose)
-        if (idle.hasTimedOut()) {
-          idle.dispose()
-          sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
+        try {
+          idle.arm()
+          upstream = await fetchImpl(item.config.url as string, {
+            method,
+            headers: built.headers,
+            redirect: 'manual',
+            signal: abort.signal,
+          })
+        } catch (error) {
+          if (idle.hasTimedOut()) {
+            sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
+            return
+          }
+          if (ctx.res.destroyed || ctx.res.closed) return
+          const message = error instanceof Error ? error.message : String(error)
+          sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
+          return
+        } finally {
+          idle.disarm()
+        }
+        if (upstream.status >= 300 && upstream.status < 400) {
+          sendJsonError(ctx.res, 502, 'upstream_redirect_rejected', 'The organisation MCP service returned an unexpected redirect (HTTP ' + String(upstream.status) + ')')
           return
         }
-        idle.dispose()
-        if (ctx.res.destroyed || ctx.res.closed) return
-        const message = error instanceof Error ? error.message : String(error)
-        sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
-        return
-      } finally {
-        idle.disarm()
-      }
-      const activeDlp = method === 'GET' && securityStore !== undefined
-        ? await securityStore.effectiveGatewayDlp(person)
-        : undefined
-      try {
+        upstreamConsumed = true
         if (activeDlp !== undefined && activeDlp.enabled && securityStore !== undefined) {
           await handleUpstreamResponseWithDlp(ctx, upstream, abort, idle, {
             store,
@@ -1113,10 +1329,14 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         } else {
           await streamUpstreamResponse(ctx, upstream, abort, idle)
         }
+        if (!ctx.res.writableEnded) ctx.res.end()
       } finally {
+        idle.dispose()
         ctx.res.off('close', onClose)
+        if (upstream !== undefined && !upstreamConsumed) {
+          await cancelResponseBody(upstream)
+        }
       }
-      if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
       if (method === 'GET') {
         totalSseInFlight = Math.max(0, totalSseInFlight - 1)
@@ -1369,6 +1589,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           method: 'POST',
           headers: built.headers,
           body: bodyToSend,
+          redirect: 'manual',
           signal: abort.signal,
         })
       } catch (error) {
@@ -1381,7 +1602,12 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           return
         }
         idle.dispose()
-        if (ctx.res.destroyed || ctx.res.closed) return
+        if (ctx.res.destroyed || ctx.res.closed) {
+          if (parsed.toolCalls.length > 0) {
+            await recordCalls('error', 499, 'client_aborted').catch(() => undefined)
+          }
+          return
+        }
         const message = error instanceof Error ? error.message : String(error)
         if (parsed.toolCalls.length > 0) await recordCalls('error', 502, 'upstream_unreachable')
         sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable: ' + message)
@@ -1389,6 +1615,15 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       } finally {
         releaseBytes()
         idle.disarm()
+      }
+
+      if (upstream.status >= 300 && upstream.status < 400) {
+        idle.dispose()
+        ctx.res.off('close', onClose)
+        await cancelResponseBody(upstream)
+        if (parsed.toolCalls.length > 0) await recordCalls('error', 502, 'upstream_redirect_rejected')
+        sendJsonError(ctx.res, 502, 'upstream_redirect_rejected', 'The organisation MCP service returned an unexpected redirect (HTTP ' + String(upstream.status) + ')')
+        return
       }
 
       const expectedIds = parsed.toolCalls.map(call => call.id).filter((id): id is string | number | null => id !== undefined)
@@ -1428,7 +1663,10 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
               : interrupted
                 ? 'stream_interrupted'
                 : rpc.error ?? 'upstream_' + String(upstream.status)
-        await recordCalls(ok ? 'ok' : dlpBlocked ? 'refused' : 'error', upstream.status, error)
+        let recordStatus: McpRequestRecord['status'] = 'error'
+        if (ok) recordStatus = 'ok'
+        else if (dlpBlocked) recordStatus = 'refused'
+        await recordCalls(recordStatus, streamed.responseHttpStatus ?? upstream.status, error)
       }
       if (!ctx.res.writableEnded) ctx.res.end()
     } finally {

@@ -18,6 +18,30 @@ const MAC_CPU_TYPE = {
   x64: 0x01000007,
 }
 
+export const REQUIRED_DISABLED_OVERLAY_IDS = [
+  'remote-config',
+  'desktop-product-telemetry',
+  'product-analytics',
+  'otel',
+  'session-telemetry-otel',
+  'session-log-deepseek',
+  'command-feedback',
+  'message-feedback',
+  'ui-message-feedback',
+  'ui-settings-session-log',
+]
+
+export async function assertProOverlayDisabledEntries(overlayContent) {
+  const yaml = await import('js-yaml')
+  const parsed = yaml.load(overlayContent)
+  assert(Array.isArray(parsed), 'pro-overlay.patch.yml must parse to a YAML array')
+  for (const disabledId of REQUIRED_DISABLED_OVERLAY_IDS) {
+    const entry = parsed.find((item) => item && typeof item === 'object' && item.id === disabledId)
+    assert(entry !== undefined, `overlay missing disabled entry ${disabledId}`)
+    assert(entry.disabled === true, `overlay entry ${disabledId} must have disabled: true (got ${String(entry.disabled)})`)
+  }
+}
+
 const SUPPORTED_SMOKE_TARGETS = new Map([
   ['mac-arm64', { target: 'mac-arm64', platform: 'darwin', arch: 'arm64' }],
   ['mac-x64', { target: 'mac-x64', platform: 'darwin', arch: 'x64' }],
@@ -224,8 +248,9 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
       'utf8',
     )
     const secret = randomBytes(32).toString('base64url')
+    let child = null
     const ready = await new Promise((resolveReady, rejectReady) => {
-      const child = spawn(
+      child = spawn(
         electronBin,
         ['--expose-internals', hostEntry, dshRoot, profileDir, primaryRuntime, '--patch-file', proOverlay, '--patch-file', workbenchOverlay],
         {
@@ -239,6 +264,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
             DSH_CLIENT_VERSION: '0.3.0-rc.5',
           },
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+          detached: process.platform !== 'win32',
         },
       )
       let stderr = ''
@@ -261,7 +287,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
       }
       child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
       const timer = setTimeout(() => {
-        child.kill('SIGKILL')
+        forceKillProcessTree(child)
         settleReject(new Error(`desktop-host timed out waiting for ready; stderr=${stderr}`))
       }, 45_000)
 
@@ -274,11 +300,11 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
           clearTimeout(timer)
           child.send({ type: 'shutdown' })
           shutdownTimer = setTimeout(() => {
-            child.kill('SIGKILL')
+            forceKillProcessTree(child)
           }, 5_000)
           shutdownTimer.unref()
         } else if (msg.type === 'fatal') {
-          child.kill('SIGKILL')
+          forceKillProcessTree(child)
           settleReject(new Error(`desktop-host fatal: ${msg.message}\n${msg.diagnostic ?? stderr}`))
         }
       })
@@ -295,6 +321,10 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
     })
     assert(typeof ready.url === 'string' && ready.url.startsWith('http://127.0.0.1:'), `unexpected host url: ${String(ready.url)}`)
   } finally {
+    if (child) {
+      forceKillProcessTree(child)
+      await waitForProcessExit(child, 5_000)
+    }
     rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 }
@@ -304,6 +334,14 @@ function forceKillProcessTree(proc) {
   if (process.platform === 'win32' && typeof proc.pid === 'number') {
     spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { stdio: 'ignore' })
     return
+  }
+  if (typeof proc.pid === 'number') {
+    try {
+      process.kill(-proc.pid, 'SIGKILL')
+      return
+    } catch (err) {
+      if (err?.code === 'ESRCH') return
+    }
   }
   try {
     proc.kill('SIGKILL')
@@ -590,20 +628,7 @@ export async function runSmoke(argv = process.argv.slice(2)) {
   }
 
   const overlayContent = readFileSync(proOverlay, 'utf8')
-  for (const disabledId of [
-    'remote-config',
-    'desktop-product-telemetry',
-    'product-analytics',
-    'otel',
-    'session-telemetry-otel',
-    'session-log-deepseek',
-    'command-feedback',
-    'message-feedback',
-    'ui-message-feedback',
-    'ui-settings-session-log',
-  ]) {
-    assert(overlayContent.includes(`id: ${disabledId}`) && overlayContent.includes('disabled: true'), `overlay missing disabled entry ${disabledId}`)
-  }
+  await assertProOverlayDisabledEntries(overlayContent)
 
   const runtimeManifest = JSON.parse(readFileSync(join(primaryRuntime, 'runtime.json'), 'utf8'))
   for (const pkg of ['defusedxml', 'pdfplumber', 'reportlab', 'matplotlib']) {

@@ -59,7 +59,14 @@ interface PreparedEntry {
 }
 
 function prepareEntry(entry: ZipEntry): PreparedEntry {
+  if (entry.name.includes('\0')) {
+    throw new Error(`Invalid ZIP entry name containing NUL byte: ${entry.name}`)
+  }
   const cleanName = entry.name.replaceAll('\\', '/').replace(/^\/+/u, '')
+  const segments = cleanName.split('/')
+  if (cleanName === '' || segments.some((segment) => segment === '..')) {
+    throw new Error(`Invalid ZIP entry name: ${entry.name}`)
+  }
   const nameBuf = Buffer.from(cleanName, 'utf8')
   const raw = typeof entry.data === 'string' ? Buffer.from(entry.data, 'utf8') : Buffer.from(entry.data)
   const { method, body, checksum } = encodeEntryPayload(raw)

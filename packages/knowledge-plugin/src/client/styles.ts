@@ -745,7 +745,7 @@ const CSS = `
   -webkit-box-orient: vertical;
   overflow: hidden;
   font-size: 11px;
-  line-height: 16px;
+  line-height: 14px;
   color: var(--dsw-alias-label-tertiary);
 }
 .dsh_kb_unsyncedBadge {

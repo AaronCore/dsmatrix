@@ -1,12 +1,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { readFileSync, statSync } from 'node:fs'
 import { validateDesiredState, type DesiredState } from '@dsmatrix/protocol'
+import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import { LOCKED_PATCH_IDS } from './reconcile.ts'
 
 export const DESKTOP_PLUGIN_POLICY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY'
 export const DESKTOP_PLUGIN_POLICY_KEY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY_KEY'
+const HMAC_KEY_HEX_RE = /^[0-9a-f]{64}$/iu
 
 export interface PluginPolicySnapshot {
   available: boolean
@@ -31,6 +32,9 @@ export function computeDesktopPluginPolicyHmac(
   policy: Omit<SerializedDesktopPluginPolicy, 'hmac'>,
   keyHex: string,
 ): string {
+  if (typeof keyHex !== 'string' || !HMAC_KEY_HEX_RE.test(keyHex)) {
+    throw new Error('desktop plugin policy HMAC key must be a 64-character hex string')
+  }
   const canonical = JSON.stringify({
     available: policy.available === true,
     blocked: [...policy.blocked],
@@ -44,7 +48,8 @@ export function verifyDesktopPluginPolicyHmac(
   policy: SerializedDesktopPluginPolicy,
   keyHex: string,
 ): boolean {
-  if (typeof policy.hmac !== 'string' || !/^[0-9a-f]{64}$/iu.test(policy.hmac)) return false
+  if (typeof keyHex !== 'string' || !HMAC_KEY_HEX_RE.test(keyHex)) return false
+  if (typeof policy.hmac !== 'string' || !HMAC_KEY_HEX_RE.test(policy.hmac)) return false
   const expected = computeDesktopPluginPolicyHmac(policy, keyHex)
   const actualBuf = Buffer.from(policy.hmac.toLowerCase(), 'hex')
   const expectedBuf = Buffer.from(expected, 'hex')
@@ -83,23 +88,10 @@ export function writeDesktopPluginPolicyFile(
   policy: SerializedDesktopPluginPolicy,
   hmacKeyHex?: string,
 ): string {
-  mkdirSync(dirname(policyFilePath), { recursive: true })
   const payload: SerializedDesktopPluginPolicy = hmacKeyHex
     ? { ...policy, hmac: computeDesktopPluginPolicyHmac(policy, hmacKeyHex) }
     : policy
-  const temporary = `${policyFilePath}.${String(process.pid)}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-  try {
-    renameSync(temporary, policyFilePath)
-  } catch {
-    try {
-      rmSync(policyFilePath, { force: true })
-      renameSync(temporary, policyFilePath)
-    } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
-    }
-  }
+  writeAtomicFile(policyFilePath, `${JSON.stringify(payload, null, 2)}\n`)
   return policyFilePath
 }
 

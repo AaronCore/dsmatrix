@@ -323,11 +323,21 @@ function redactMultilineTexts(
   return { nextTexts, changed }
 }
 
+function mergeDlpStats(target: DlpScanStats, incoming: DlpScanStats): void {
+  target.matchCount += incoming.matchCount
+  if (incoming.changed) target.changed = true
+  if (incoming.blocked) target.blocked = true
+  if (incoming.hasHighConfidence) target.hasHighConfidence = true
+  if (target.hitRuleId === undefined && incoming.hitRuleId !== undefined) {
+    target.hitRuleId = incoming.hitRuleId
+    target.hitRuleName = incoming.hitRuleName
+    target.hmacFingerprint = incoming.hmacFingerprint
+  }
+}
+
 export interface SecurityGuardRuntime {
   readonly policyStore: HostSecurityPolicyStore
   readonly auditLogger: LocalSecurityAuditLogger
-  rememberSessionPath(session: object, normalizedPath: string): void
-  rememberSessionHost(session: object, hostname: string): void
   dispose(): void
 }
 
@@ -365,13 +375,6 @@ export function applySecurityGuard(
   const toolPolicy = parseToolPolicy(config)
   const compiledDeny = compileDeniedTools(toolPolicy, managedMcps)
   const source: SecurityControlSource = enterprise ? 'enterprise-soft' : 'personal-soft'
-
-  const sessionAllowedPaths = new WeakMap<object, Set<string>>()
-  const sessionAllowedHosts = new WeakMap<object, Set<string>>()
-  const getSessionPaths = (session: unknown): Set<string> | undefined =>
-    session !== null && typeof session === 'object' ? sessionAllowedPaths.get(session) : undefined
-  const getSessionHosts = (session: unknown): Set<string> | undefined =>
-    session !== null && typeof session === 'object' ? sessionAllowedHosts.get(session) : undefined
 
   let activeFileRules: FileAccessRule[] = []
   let activeDlpEngine: CompiledDlpEngine | undefined
@@ -563,7 +566,6 @@ export function applySecurityGuard(
           homeDir,
           clientHome,
           ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
-          sessionAllowedPaths: getSessionPaths(session),
         })
         const mapped = resolveEffect({
           effect: evalRes.effect,
@@ -579,7 +581,7 @@ export function applySecurityGuard(
         if (mapped !== undefined) return mapped
       }
 
-      // 3c. Shell command classification (bash / pwsh)
+      // 3c. Shell command classification (bash / pwsh / persistent terminal)
       if (exec.name === 'bash' || exec.name === 'pwsh') {
         const argObj = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
           ? exec.arguments as Record<string, unknown>
@@ -597,7 +599,6 @@ export function applySecurityGuard(
               homeDir,
               clientHome,
               ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
-              sessionAllowedPaths: getSessionPaths(session),
             },
           )
           const workdirMapped = resolveEffect({
@@ -626,7 +627,6 @@ export function applySecurityGuard(
             homeDir,
             clientHome,
             ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
-            sessionAllowedPaths: getSessionPaths(session),
           })
           const mapped = resolveEffect({
             effect: cmdRes.effect,
@@ -641,6 +641,62 @@ export function applySecurityGuard(
           })
           if (mapped !== undefined) return mapped
         }
+      } else if (exec.name === 'terminal_open') {
+        const argObj = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
+          ? exec.arguments as Record<string, unknown>
+          : undefined
+        const rawCwd = typeof argObj?.['cwd'] === 'string' && argObj['cwd'].trim() !== ''
+          ? argObj['cwd'].trim()
+          : undefined
+        if (rawCwd !== undefined) {
+          const cwdEval = evaluateFileAccess(
+            { rawPath: rawCwd, action: 'read', toolName: exec.name },
+            activeFileRules,
+            {
+              workspaceDir,
+              homeDir,
+              clientHome,
+              ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
+            },
+          )
+          const cwdMapped = resolveEffect({
+            effect: cwdEval.effect,
+            ruleId: cwdEval.ruleId,
+            ruleNameZh: cwdEval.ruleNameZh,
+            ruleNameEn: cwdEval.ruleNameEn,
+            category: 'file',
+            adviceZh: '终端工作目录受安全策略限制，请在受允许的目录内打开终端。',
+            adviceEn: 'Terminal working directory is restricted by file security policy.',
+            onNonInteractive: cwdEval.onNonInteractive,
+            targetType: 'terminal.cwd',
+          })
+          if (cwdMapped !== undefined) return cwdMapped
+        }
+      } else if (exec.name === 'terminal_send') {
+        const argObj = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
+          ? exec.arguments as Record<string, unknown>
+          : undefined
+        const inputText = typeof argObj?.['text'] === 'string' ? argObj['text'] : ''
+        if (inputText.trim() !== '') {
+          const cmdRes = evaluateCommand(inputText, policy.commands, activeFileRules, {
+            workspaceDir,
+            homeDir,
+            clientHome,
+            ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
+          })
+          const mapped = resolveEffect({
+            effect: cmdRes.effect,
+            ruleId: cmdRes.ruleId,
+            ruleNameZh: cmdRes.ruleNameZh,
+            ruleNameEn: cmdRes.ruleNameEn,
+            category: 'command',
+            adviceZh: '请改用安全的替代命令，或在获得用户明确确认后执行。',
+            adviceEn: 'Use a safer command or obtain explicit user confirmation before executing.',
+            onNonInteractive: cmdRes.onNonInteractive,
+            targetType: cmdRes.category ?? 'terminal.command',
+          })
+          if (mapped !== undefined) return mapped
+        }
       }
 
       // 3d. web_fetch network egress & plaintext HTTP policy
@@ -651,26 +707,23 @@ export function applySecurityGuard(
         const rawUrl = typeof argObj?.['url'] === 'string' ? argObj['url'] : ''
         if (rawUrl.trim() !== '') {
           const netRes = evaluateNetworkUrl(rawUrl, policy.network?.egress)
-          const remembered = netRes.effect === 'prompt' && getSessionHosts(session)?.has(netRes.hostname) === true
-          if (!remembered) {
-            const mapped = resolveEffect({
-              effect: netRes.effect,
-              ruleId: netRes.ruleId,
-              ruleNameZh: netRes.ruleNameZh,
-              ruleNameEn: netRes.ruleNameEn,
-              category: 'network',
-              adviceZh: '请使用 HTTPS 或经允许的目标域名重试。',
-              adviceEn: 'Retry with HTTPS or an allowlisted target domain.',
-              onNonInteractive: netRes.onNonInteractive,
-              targetType: 'network.web_fetch',
-            })
-            if (mapped !== undefined) return mapped
-          }
+          const mapped = resolveEffect({
+            effect: netRes.effect,
+            ruleId: netRes.ruleId,
+            ruleNameZh: netRes.ruleNameZh,
+            ruleNameEn: netRes.ruleNameEn,
+            category: 'network',
+            adviceZh: '请使用 HTTPS 或经允许的目标域名重试。',
+            adviceEn: 'Retry with HTTPS or an allowlisted target domain.',
+            onNonInteractive: netRes.onNonInteractive,
+            targetType: 'network.web_fetch',
+          })
+          if (mapped !== undefined) return mapped
         }
       }
 
-      // 3e. Tool arguments DLP scan (when tool sends data externally, e.g., web_fetch / mcp__*)
-      if (activeDlpEngine !== undefined && (exec.name === 'web_fetch' || exec.name.startsWith('mcp__'))) {
+      // 3e. Tool arguments DLP scan (when tool sends data externally, e.g., web_fetch / web_search / mcp__*)
+      if (activeDlpEngine !== undefined && (exec.name === 'web_fetch' || exec.name === 'web_search' || exec.name.startsWith('mcp__'))) {
         const argScan = scanObjectForDlp(
           exec.arguments,
           activeDlpEngine,
@@ -736,13 +789,11 @@ export function applySecurityGuard(
 
       const policy = policyStore.getEffectivePolicy()
       const workspaceDir = resolveWorkspaceDir(scope, exec)
-      const session = exec.agent?.session
       const fileContext = {
         workspaceDir,
         homeDir,
         clientHome,
         ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
-        sessionAllowedPaths: getSessionPaths(session),
       }
       const excludeExamples = policy.dlp?.excludePublicExamples !== false
       const hmacKey = policyStore.deviceHmacSalt
@@ -963,6 +1014,45 @@ export function applySecurityGuard(
                 valueChanged = true
               }
             }
+          } else if (exec.name === 'web_search') {
+            const cloned = { ...valObj }
+            for (const field of ['content', 'answer'] as const) {
+              if (typeof cloned[field] === 'string') {
+                const cleaned = redactStr(cloned[field])
+                if (cleaned !== cloned[field]) {
+                  cloned[field] = cleaned
+                  valueChanged = true
+                }
+              }
+            }
+            if (Array.isArray(cloned['sources'])) {
+              let sourcesChanged = false
+              const nextSources = (cloned['sources'] as unknown[]).map((item) => {
+                if (item === null || typeof item !== 'object' || Array.isArray(item)) return item
+                const srcRec = item as Record<string, unknown>
+                let itemChanged = false
+                const nextItem = { ...srcRec }
+                for (const key of ['title', 'snippet', 'summary'] as const) {
+                  if (typeof nextItem[key] === 'string') {
+                    const cleaned = redactStr(nextItem[key])
+                    if (cleaned !== nextItem[key]) {
+                      nextItem[key] = cleaned
+                      itemChanged = true
+                    }
+                  }
+                }
+                if (itemChanged) {
+                  sourcesChanged = true
+                  return nextItem
+                }
+                return item
+              })
+              if (sourcesChanged) {
+                cloned['sources'] = nextSources
+                valueChanged = true
+              }
+            }
+            if (valueChanged) nextValue = cloned
           } else if (exec.name === 'run_code') {
             // Preserve projected images in run_code: when image blocks exist, redact content text blocks only.
             if (hasImageBlocks(downstream.content ?? result.content)) {
@@ -1028,57 +1118,87 @@ export function applySecurityGuard(
           } else if (exec.name.startsWith('mcp__')) {
             const hasImg = hasImageBlocks(downstream.content ?? result.content)
             const isNestedPtc = exec.parent !== undefined
-            if (hasImg && !isNestedPtc) {
-              const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
-              if (contentScan.matchCount > 0) {
-                const eventId = newSecurityEventId()
-                auditLogger.record({
-                  eventId,
-                  at: new Date().toISOString(),
-                  action: contentScan.blocked ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
-                  source,
-                  ruleId: contentScan.hitRuleId ?? 'dlp.mcp',
-                  ruleNameZh: `MCP 输出清洗（${contentScan.hitRuleName ?? 'DLP'}）`,
-                  ruleNameEn: `MCP Output DLP (${contentScan.hitRuleName ?? 'DLP'})`,
-                  category: 'dlp',
-                  tool: exec.name,
-                  matchCount: contentScan.matchCount,
-                  ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
-                })
-                if (!contentScan.blocked && !contentScan.changed) return downstream
-                const noticeMsg = buildAdditionalContextNotice(`DLP redaction (${exec.name})`, REDACTION_GUIDANCE_TEXT)
-                if (contentScan.blocked) {
+            const cloned = { ...valObj }
+            let structuredChanged = false
+            if (cloned['structuredContent'] !== undefined) {
+              const scStats: DlpScanStats = {
+                changed: false,
+                matchCount: 0,
+                blocked: false,
+                hasHighConfidence: false,
+              }
+              const nextStructured = deepRedactStrings(cloned['structuredContent'], activeDlpEngine, hmacKey, excludeExamples, scStats)
+              mergeDlpStats(dlpStats, scStats)
+              if (scStats.changed) {
+                cloned['structuredContent'] = nextStructured
+                structuredChanged = true
+                valueChanged = true
+              }
+            }
+
+            if (hasImg && !isNestedPtc && !Array.isArray(cloned['content'])) {
+              if (dlpStats.blocked) {
+                if (valueChanged) nextValue = cloned
+              } else {
+                const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
+                if (structuredChanged) {
+                  // Upstream forbids replacing value and content together, so fail-closed if content also requires redaction.
+                  if (contentScan.blocked || contentScan.changed) dlpStats.blocked = true
+                  if (contentScan.matchCount > 0) {
+                    dlpStats.matchCount += contentScan.matchCount
+                    if (dlpStats.hitRuleId === undefined && contentScan.hitRuleId !== undefined) {
+                      dlpStats.hitRuleId = contentScan.hitRuleId
+                      dlpStats.hitRuleName = contentScan.hitRuleName
+                      dlpStats.hmacFingerprint = contentScan.hmacFingerprint
+                    }
+                  }
+                  nextValue = cloned
+                } else if (contentScan.matchCount > 0) {
+                  const eventId = newSecurityEventId()
+                  const blocked = contentScan.blocked || dlpStats.blocked
+                  const fp = contentScan.hmacFingerprint ?? dlpStats.hmacFingerprint
+                  auditLogger.record({
+                    eventId,
+                    at: new Date().toISOString(),
+                    action: blocked ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
+                    source,
+                    ruleId: contentScan.hitRuleId ?? dlpStats.hitRuleId ?? 'dlp.mcp',
+                    ruleNameZh: `MCP 输出清洗（${contentScan.hitRuleName ?? dlpStats.hitRuleName ?? 'DLP'}）`,
+                    ruleNameEn: `MCP Output DLP (${contentScan.hitRuleName ?? dlpStats.hitRuleName ?? 'DLP'})`,
+                    category: 'dlp',
+                    tool: exec.name,
+                    matchCount: contentScan.matchCount + dlpStats.matchCount,
+                    ...(fp !== undefined ? { hmacFingerprint: fp } : {}),
+                  })
+                  if (!blocked && !contentScan.changed) return downstream
+                  const noticeMsg = buildAdditionalContextNotice(`DLP redaction (${exec.name})`, REDACTION_GUIDANCE_TEXT)
+                  if (blocked) {
+                    return {
+                      kind: 'block',
+                      feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: 'MCP 输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in MCP output was blocked.', eventId }).combined }],
+                      info: { eventId, ruleId: contentScan.hitRuleId },
+                      additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
+                    }
+                  }
                   return {
-                    kind: 'block',
-                    feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: 'MCP 输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in MCP output was blocked.', eventId }).combined }],
-                    info: { eventId, ruleId: contentScan.hitRuleId },
+                    kind: 'accept',
+                    content: contentScan.nextContent,
                     additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
                   }
                 }
-                return {
-                  kind: 'accept',
-                  content: contentScan.nextContent,
-                  additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
-                }
               }
-              return downstream
+            } else {
+              if (Array.isArray(cloned['content'])) {
+                cloned['content'] = (cloned['content'] as ContentBlock[]).map((block) => {
+                  if (block.type === 'text' && typeof block.text === 'string') {
+                    const cleaned = redactStr(block.text)
+                    if (cleaned !== block.text) { valueChanged = true; return { ...block, text: cleaned } }
+                  }
+                  return block
+                })
+              }
+              if (valueChanged) nextValue = cloned
             }
-            const cloned = { ...valObj }
-            if (Array.isArray(cloned['content'])) {
-              cloned['content'] = (cloned['content'] as ContentBlock[]).map((block) => {
-                if (block.type === 'text' && typeof block.text === 'string') {
-                  const cleaned = redactStr(block.text)
-                  if (cleaned !== block.text) { valueChanged = true; return { ...block, text: cleaned } }
-                }
-                return block
-              })
-            }
-            if (cloned['structuredContent'] !== undefined) {
-              const beforeStr = JSON.stringify(cloned['structuredContent'])
-              cloned['structuredContent'] = deepRedactStrings(cloned['structuredContent'], activeDlpEngine, hmacKey, excludeExamples, dlpStats)
-              if (JSON.stringify(cloned['structuredContent']) !== beforeStr) valueChanged = true
-            }
-            if (valueChanged) nextValue = cloned
           } else {
             // Unknown custom tool: scan content (and block nested PTC if opaque value cannot be safely rewritten).
             const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
@@ -1118,36 +1238,45 @@ export function applySecurityGuard(
           }
         }
       } else if (activeDlpEngine !== undefined) {
-        const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
-        if (contentScan.matchCount > 0) {
-          const eventId = newSecurityEventId()
-          auditLogger.record({
-            eventId,
-            at: new Date().toISOString(),
-            action: contentScan.blocked ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
-            source,
-            ruleId: contentScan.hitRuleId ?? 'dlp.content',
-            ruleNameZh: `工具输出清洗（${contentScan.hitRuleName ?? 'DLP'}）`,
-            ruleNameEn: `Tool Output DLP (${contentScan.hitRuleName ?? 'DLP'})`,
-            category: 'dlp',
-            tool: exec.name,
-            matchCount: contentScan.matchCount,
-            ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
-          })
-          if (!contentScan.blocked && !contentScan.changed) return downstream
-          const noticeMsg = buildAdditionalContextNotice(`DLP (${exec.name})`, REDACTION_GUIDANCE_TEXT)
-          if (contentScan.blocked) {
+        if (typeof valueSource === 'string') {
+          const cleaned = redactStr(valueSource)
+          if (cleaned !== valueSource) {
+            valueChanged = true
+            nextValue = cleaned
+          }
+        } else {
+          const contentScan = redactContentBlocks(downstream.content ?? result.content, activeDlpEngine, hmacKey, excludeExamples)
+          if (contentScan.matchCount > 0) {
+            const eventId = newSecurityEventId()
+            const shouldBlock = contentScan.blocked || (contentScan.changed && exec.parent !== undefined)
+            auditLogger.record({
+              eventId,
+              at: new Date().toISOString(),
+              action: shouldBlock ? 'security.blocked' : (contentScan.changed ? 'security.redacted' : 'security.detected'),
+              source,
+              ruleId: contentScan.hitRuleId ?? 'dlp.content',
+              ruleNameZh: `工具输出清洗（${contentScan.hitRuleName ?? 'DLP'}）`,
+              ruleNameEn: `Tool Output DLP (${contentScan.hitRuleName ?? 'DLP'})`,
+              category: 'dlp',
+              tool: exec.name,
+              matchCount: contentScan.matchCount,
+              ...(contentScan.hmacFingerprint !== undefined ? { hmacFingerprint: contentScan.hmacFingerprint } : {}),
+            })
+            if (!shouldBlock && !contentScan.changed) return downstream
+            const noticeMsg = buildAdditionalContextNotice(`DLP (${exec.name})`, REDACTION_GUIDANCE_TEXT)
+            if (shouldBlock) {
+              return {
+                kind: 'block',
+                feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: '工具输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in tool output was blocked.', eventId }).combined }],
+                info: { eventId, ruleId: contentScan.hitRuleId },
+                additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
+              }
+            }
             return {
-              kind: 'block',
-              feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: '工具输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in tool output was blocked.', eventId }).combined }],
-              info: { eventId, ruleId: contentScan.hitRuleId },
+              kind: 'accept',
+              content: contentScan.nextContent,
               additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
             }
-          }
-          return {
-            kind: 'accept',
-            content: contentScan.nextContent,
-            additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
           }
         }
       }
@@ -1213,22 +1342,6 @@ export function applySecurityGuard(
   return {
     policyStore,
     auditLogger,
-    rememberSessionPath(session: object, normalizedPath: string): void {
-      let set = sessionAllowedPaths.get(session)
-      if (set === undefined) {
-        set = new Set()
-        sessionAllowedPaths.set(session, set)
-      }
-      set.add(normalizedPath)
-    },
-    rememberSessionHost(session: object, hostname: string): void {
-      let set = sessionAllowedHosts.get(session)
-      if (set === undefined) {
-        set = new Set()
-        sessionAllowedHosts.set(session, set)
-      }
-      set.add(hostname.toLowerCase())
-    },
     dispose(): void {
       unsubPolicy()
       policyStore.dispose()

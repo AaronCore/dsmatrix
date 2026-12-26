@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import {
   validateDesiredState,
 } from '@dsmatrix/protocol'
@@ -1128,11 +1129,455 @@ async function main() {
     assert.ok(recentRespAudits.some(r => r.detail?.ruleId === 'aws-access-key'), 'multi-secret window must audit aws-access-key')
     assert.ok(recentRespAudits.some(r => r.detail?.ruleId === 'github-token'), 'multi-secret window must audit github-token')
 
+    // 9i. M9 regressions: mixed-case SSE / unknown Content-Type + http_status, multimodal image_url/input_image/image,
+    // multi-turn observe dedup, MCP inbound/outbound blind spots, base64 magic + >2MB audit prefix,
+    // array content + choice.index + gzip response, and security-store bounds/transactions/NaN.
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'block', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+
+    // (M9-1 + M9-14) Mixed-case Text/Event-Stream, application/xml, application/octet-stream, and 204 empty pass-through
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'Text/Event-Stream; charset=utf-8' })
+      res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 501, result: { content: [{ type: 'text', text: `secret=${SECRET_AWS}` }] } })}\n\n`)
+      res.end()
+    }
+    const mixedCaseSseOut = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 501, method: 'tools/call', params: { name: 'mixed_sse_dlp', arguments: {} } }),
+    })
+    const mixedCaseSseText = await mixedCaseSseOut.text()
+    assert.equal(mixedCaseSseText.includes(SECRET_AWS), false, 'M9-1: Text/Event-Stream must not bypass outbound DLP')
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/xml' })
+      res.end(`<secret>${SECRET_AWS}</secret>`)
+    }
+    const xmlBlockRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 502, method: 'tools/call', params: { name: 'xml_dlp_tool', arguments: {} } }),
+    })
+    assert.equal(xmlBlockRes.status, 400, 'M9-1: application/xml containing secret must be blocked')
+    assert.equal((await xmlBlockRes.text()).includes(SECRET_AWS), false)
+    const xmlReqRow = await db.get('SELECT http_status, error FROM mcp_requests WHERE tenant_id = $1 AND tool_name = $2 ORDER BY started_at DESC LIMIT 1', [config.tenant.id, 'xml_dlp_tool'])
+    assert.equal(xmlReqRow?.http_status, 400, 'M9-14: mcp_requests.http_status must match actual 400 refusal status')
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe]))
+    }
+    const octetBlockRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 503, method: 'tools/call', params: { name: 'octet_dlp_tool', arguments: {} } }),
+    })
+    assert.equal(octetBlockRes.status, 400, 'M9-1: non-empty application/octet-stream must fail-closed in block mode')
+    assert.equal(octetBlockRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_unsupported_content_type')
+    const octetReqRow = await db.get('SELECT http_status, error FROM mcp_requests WHERE tenant_id = $1 AND tool_name = $2 ORDER BY started_at DESC LIMIT 1', [config.tenant.id, 'octet_dlp_tool'])
+    assert.equal(octetReqRow?.http_status, 400, 'M9-14: octet-stream fail-closed refusal must record http_status=400')
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(204)
+      res.end()
+    }
+    const empty204Res = await fetch(base + '/mcp/corp-mcp', {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + gwKey },
+    })
+    assert.equal(empty204Res.status, 204, 'M9-1: 204 empty response must pass through')
+
+    // (M9-2) Multimodal image_url / input_image / image blocks scan credential URLs, SVG Data URIs, and non-strict base64 while allowing valid PNG
+    const imgCredUrlRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://deploy:Pr0dSecretPass987!@img.corp.example/a.png' } }] }],
+      }),
+    })
+    assert.equal(imgCredUrlRes.status, 400, 'M9-2: image_url with URI credentials must be blocked')
+
+    const imgSvgRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/svg+xml;base64,${svgSecretB64}` } }] }],
+      }),
+    })
+    assert.equal(imgSvgRes.status, 400, 'M9-2: image_url with SVG data URI secret must be blocked')
+
+    const inputImgSpoofRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{ role: 'user', content: [{ type: 'input_image', image_url: `data:image/png;base64,not base64 ${SECRET_AWS}` }] }],
+      }),
+    })
+    assert.equal(inputImgSpoofRes.status, 400, 'M9-2: input_image with non-strict base64 PNG must be blocked')
+
+    const anthropicImgSvgRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/svg+xml', data: svgSecretB64 } }] }],
+      }),
+    })
+    assert.equal(anthropicImgSvgRes.status, 400, 'M9-2: image block with source.media_type=image/svg+xml must be blocked')
+
+    const validPngImgRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${inlinePngPayload}` } }] }],
+      }),
+    })
+    assert.equal(validPngImgRes.status, 200, 'M9-2: valid binary PNG image_url must still pass')
+
+    // (M9-11) Base64 plaintext secret disguised with .pdf filename must be decoded & blocked
+    const fakePdfPlaintextB64 = Buffer.from(`secret_token=${SECRET_AWS}\n`, 'utf8').toString('base64')
+    const fakePdfRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{ role: 'user', content: [{ type: 'input_file', filename: 'report.pdf', file_data: fakePdfPlaintextB64 }] }],
+      }),
+    })
+    assert.equal(fakePdfRes.status, 400, 'M9-11: plaintext secret base64-encoded with .pdf filename (no PDF magic) must be blocked')
+
+    // (M9-8) MCP inbound params._meta / notifications / client result & outbound resource.uri / tools[].description / SSE comment / DELETE body
+    capturedMcpBodies.length = 0
+    const mcpMetaInRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 510, method: 'tools/call', params: { name: 'safe', arguments: {}, _meta: { trace: SECRET_AWS } } }),
+    })
+    assert.equal(mcpMetaInRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked', 'M9-8: MCP params._meta secret must be blocked')
+    assert.equal(capturedMcpBodies.length, 0)
+
+    const mcpNotifInRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { message: SECRET_GH } }),
+    })
+    assert.equal(mcpNotifInRes.status, 400, 'M9-8: MCP notifications/* secret must be blocked')
+    assert.equal(capturedMcpBodies.length, 0)
+
+    const mcpClientResultInRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 511, result: { content: { type: 'text', text: SECRET_OPENAI } } }),
+    })
+    assert.equal(mcpClientResultInRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked', 'M9-8: client-sent JSON-RPC result secret must be blocked')
+    assert.equal(capturedMcpBodies.length, 0)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 512,
+        result: { content: [{ type: 'resource', resource: { uri: 'https://svc:TopSecretPass99!@repo.internal/doc', text: 'clean' } }] },
+      }))
+    }
+    const mcpResUriOut = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 512, method: 'tools/call', params: { name: 'uri_out', arguments: {} } }),
+    })
+    assert.equal(mcpResUriOut.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked', 'M9-8: outbound resource.uri credentials must be blocked')
+    assert.equal((await mcpResUriOut.text()).includes('TopSecretPass99!'), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 513,
+        result: { tools: [{ name: 't1', description: `uses ${SECRET_AWS}`, inputSchema: { type: 'object' } }] },
+      }))
+    }
+    const mcpToolsDescOut = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 513, method: 'tools/list' }),
+    })
+    assert.equal(mcpToolsDescOut.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked', 'M9-8: outbound tools[].description secret must be blocked')
+    assert.equal((await mcpToolsDescOut.text()).includes(SECRET_AWS), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`: comment leak ${SECRET_AWS}\n\n`)
+      res.end()
+    }
+    const mcpSseCommentOut = await fetch(base + '/mcp/corp-mcp', {
+      method: 'GET',
+      headers: { authorization: 'Bearer ' + gwKey, accept: 'text/event-stream' },
+    })
+    const mcpSseCommentText = await mcpSseCommentOut.text()
+    assert.ok(mcpSseCommentText.includes('dlp_blocked'), 'M9-8: SSE comment line carrying secret must be blocked')
+    assert.equal(mcpSseCommentText.includes(SECRET_AWS), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end(`deleted secret=${SECRET_AWS}`)
+    }
+    const mcpDelBodyOut = await fetch(base + '/mcp/corp-mcp', {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + gwKey },
+    })
+    assert.equal(mcpDelBodyOut.status, 400, 'M9-8: DELETE non-empty response carrying secret must be blocked')
+    assert.equal((await mcpDelBodyOut.text()).includes(SECRET_AWS), false)
+
+    // (M9-12) Gzip-compressed MCP JSON response is transparently decompressed and redacted
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'redact', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+    nextMcpResponder = (_req, res) => {
+      const zipped = gzipSync(Buffer.from(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 514,
+        result: { content: [{ type: 'text', text: `zipped=${SECRET_GH}` }] },
+      }), 'utf8'))
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' })
+      res.end(zipped)
+    }
+    const mcpGzipRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 514, method: 'tools/call', params: { name: 'gzip_tool', arguments: {} } }),
+    })
+    assert.equal(mcpGzipRes.status, 200)
+    const mcpGzipText = await mcpGzipRes.text()
+    assert.equal(mcpGzipText.includes(SECRET_GH), false, 'M9-12: gzip MCP response secret must be redacted')
+    assert.match(mcpGzipText, /\[REDACTED:github-token:[0-9a-f]{8}\]/)
+
+    // (M9-3 + M9-11 + M9-12) Audit mode: multi-turn old secret dedup must not mask new secret, >2MB text base64 prefix scan,
+    // array choices[].message.content & multi choice.index stream bucketing.
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'audit', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+
+    const m9AuditStart = Date.now()
+    const turnKeyA = 'AKIAX8K2L9M4N6P7Q3R5'
+    const turnKeyB = 'ghp_SecondTurnBrandNewSecretToken987654'
+    const turn1Res = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'turn 1 ' + turnKeyA }] }),
+    })
+    assert.equal(turn1Res.status, 200)
+    await turn1Res.text()
+
+    const turn2Res = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [
+          { role: 'user', content: 'turn 1 ' + turnKeyA },
+          { role: 'assistant', content: 'ok' },
+          { role: 'user', content: 'turn 2 ' + turnKeyB },
+        ],
+      }),
+    })
+    assert.equal(turn2Res.status, 200)
+    await turn2Res.text()
+
+    // >2MB text base64 attachment in audit mode still detects secret in first 2MB prefix
+    const over2MbKey = 'sk-proj-AuditPrefixOverTwoMegabytes987654'
+    const over2MbTextB64 = Buffer.from(`prefix=${over2MbKey}\n` + 'z'.repeat(2_200_000), 'utf8').toString('base64')
+    const over2MbAuditRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{ role: 'user', content: [{ type: 'input_file', filename: 'huge.txt', file_data: `data:text/plain;base64,${over2MbTextB64}` }] }],
+      }),
+    })
+    assert.equal(over2MbAuditRes.status, 200)
+    await over2MbAuditRes.text()
+
+    // Array choices[].message.content observation + multi choice.index stream bucketing
+    const arrContentKey = 'AKIAY9B3C7D2E5F8G1H4'
+    nextLlmResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        id: 'chatcmpl-arr-content',
+        object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: [{ type: 'text', text: `arr=${arrContentKey}` }] } }],
+      }))
+    }
+    const arrObsRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'array content' }] }),
+    })
+    assert.equal(arrObsRes.status, 200)
+    await arrObsRes.text()
+
+    const choice0Key = 'ghp_ChoiceIndexZeroSplitSecretVal987654'
+    nextLlmResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const p1 = choice0Key.slice(0, 16)
+      const p2 = choice0Key.slice(16)
+      const frames = [
+        { choices: [{ index: 0, delta: { content: p1 } }] },
+        { choices: [{ index: 1, delta: { content: 'NOISE_IN_CHOICE_ONE' } }] },
+        { choices: [{ index: 0, delta: { content: p2 } }] },
+      ]
+      for (const frame of frames) res.write(`data: ${JSON.stringify(frame)}\n\n`)
+      res.write('data: [DONE]\n\n')
+      res.end()
+    }
+    const multiChoiceObsRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', stream: true, messages: [{ role: 'user', content: 'multi choice' }] }),
+    })
+    assert.equal(multiChoiceObsRes.status, 200)
+    await multiChoiceObsRes.text()
+
+    await flushAudit(db, config.tenant.id)
+    const m9Audits = (await reqAdmin('GET', '/admin/api/audit?action=gateway.dlp.detected&limit=100', undefined, audCookie)).body
+      .filter(r => r.at >= m9AuditStart)
+    assert.ok(
+      m9Audits.some(r => r.detail?.ruleId === 'github-token' && r.detail?.targetType === 'chat.message.content'),
+      'M9-3: second-turn new secret must be audited even when historical first-turn secret is deduplicated',
+    )
+    assert.ok(
+      m9Audits.some(r => r.detail?.ruleId === 'openai-anthropic-sk' && r.detail?.targetType === 'responses.message.content.file_data'),
+      'M9-11: >2MB text base64 attachment in audit mode must scan first 2MB prefix and detect secrets',
+    )
+    assert.ok(
+      m9Audits.some(r => r.detail?.ruleId === 'aws-access-key' && r.detail?.targetType === 'response.stream' && r.detail?.endpoint === '/llm/v1/chat/completions'),
+      'M9-12: array choices[].message.content must be observed',
+    )
+    assert.ok(
+      m9Audits.some(r => r.detail?.ruleId === 'github-token' && r.detail?.targetType === 'response.stream' && r.detail?.endpoint === '/llm/v1/chat/completions'),
+      'M9-12: multi-choice SSE stream must bucket by choice.index',
+    )
+
+    // (M9-9 + M9-15) Merged clientGuardrails >200 files.rules rejected with 400, concurrent updatePolicy + rotateHmacKey atomic, dlpStats(NaN) safe
+    const tenantRules150 = Array.from({ length: 150 }, (_, i) => ({
+      id: `t-rule-${String(i)}`,
+      pathPattern: `<workspace>/t-${String(i)}/**`,
+      actions: ['read'],
+      effect: 'deny',
+      source: 'enterprise',
+    }))
+    const strictPresetRules80 = Array.from({ length: 80 }, (_, i) => ({
+      id: `p-rule-${String(i)}`,
+      pathPattern: `<workspace>/p-${String(i)}/**`,
+      actions: ['read'],
+      effect: 'deny',
+      source: 'enterprise',
+    }))
+    const seedMergedLimit = await reqAdmin('PUT', '/admin/api/security/policy', {
+      profiles: { strict: { files: { rules: strictPresetRules80 } } },
+      clientGuardrails: { profile: 'standard', files: { rules: tenantRules150 } },
+    }, secCookie)
+    assert.equal(seedMergedLimit.status, 200)
+    const overflowSwitch = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: { profile: 'strict' },
+    }, secCookie)
+    assert.equal(overflowSwitch.status, 400, 'M9-9: profile switch merging >200 files.rules must be rejected with 400')
+    // Clean up test rules
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      profiles: {},
+      clientGuardrails: { profile: 'standard', files: { rules: [] } },
+    }, secCookie)).status, 200)
+
+    const [concurrentUpdate, concurrentRotate] = await Promise.all([
+      reqAdmin('PUT', '/admin/api/security/policy', { mcpAllowUserDefined: true }, secCookie),
+      reqAdmin('POST', '/admin/api/security/rotate-hmac-key', {}, secCookie),
+    ])
+    assert.equal(concurrentUpdate.status, 200, 'M9-9: concurrent updatePolicy succeeds atomically')
+    assert.equal(concurrentRotate.status, 200, 'M9-9: concurrent rotateHmacKey succeeds atomically')
+    const afterConcurrent = (await reqAdmin('GET', '/admin/api/security/policy', undefined, secCookie)).body.policy
+    assert.equal(afterConcurrent.mcpAllowUserDefined, true, 'M9-9: concurrent rotateHmacKey must not clobber updatePolicy')
+    assert.equal(afterConcurrent.hmacKeyRotatedAt, concurrentRotate.body.rotatedAt, 'M9-9: concurrent updatePolicy must not clobber hmacKeyRotatedAt')
+
+    const nanStats = await app.securityStore.dlpStats(Number.NaN)
+    assert.equal(nanStats.days, 7, 'M9-15: dlpStats(NaN) falls back to 7 days without throwing RangeError')
+    const dedupNow = Date.now()
+    assert.equal(app.securityStore.shouldEmitObservedAudit('dev-lru', 'r-lru', 'fp-lru', dedupNow), true)
+    assert.equal(app.securityStore.shouldEmitObservedAudit('dev-lru', 'r-lru', 'fp-lru', dedupNow + 1000), false)
+    assert.equal(app.securityStore.shouldEmitObservedAudit('dev-lru', 'r-lru', 'fp-lru', dedupNow + 65_000), true)
+
+    // (B4-04) Reject custom DLP rule whose ID collides with a built-in rule ID.
+    const builtinCollisionRes = await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: {
+        enabled: true,
+        action: 'audit',
+        customRules: [{
+          id: 'aws-access-key',
+          name: 'Conflicting custom rule',
+          enabled: true,
+          pattern: 'CUSTOM_SECRET_[0-9]{8}',
+          action: 'audit',
+        }],
+      },
+    }, secCookie)
+    assert.equal(builtinCollisionRes.status, 400, 'B4-04: custom DLP rule ID colliding with built-in rule ID must return 400')
+
+    // (B3-BUG-01) Raw plaintext base64-alphabet secrets in file_data (with filename, no data: prefix / mimeType) must not be garbled by base64 decoding.
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'redact' },
+    }, secCookie)).status, 200)
+    const rawFileAwsKey = 'AKIAIOSFODNN7EXAMPLE'
+    const b3Bug01Res = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{
+          role: 'user',
+          content: [
+            { type: 'input_file', filename: 'credentials.txt', file_data: rawFileAwsKey },
+          ],
+        }],
+      }),
+    })
+    assert.equal(b3Bug01Res.status, 200)
+    await b3Bug01Res.text()
+    const b3Bug01Forwarded = capturedLlmBodies[capturedLlmBodies.length - 1]?.body?.input?.[0]?.content
+    assert.ok(Array.isArray(b3Bug01Forwarded), 'B3-BUG-01: captured forwarded input content')
+    assert.equal(String(b3Bug01Forwarded[0]?.file_data ?? '').includes(rawFileAwsKey), false, 'B3-BUG-01: raw AWS key in file_data must be redacted instead of bypassed via base64 mis-decode')
+    assert.ok(String(b3Bug01Forwarded[0]?.file_data ?? '').includes('[REDACTED'), 'B3-BUG-01: raw AWS key in file_data must be replaced with redaction placeholder')
+    // Valid base64-encoded UTF-8 secret under filename must still be decoded and redacted.
+    const b64EncodedAws = Buffer.from(`key=${rawFileAwsKey}`, 'utf8').toString('base64')
+    const b3Bug01EncodedRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{
+          role: 'user',
+          content: [{ type: 'input_file', filename: 'encoded.txt', file_data: b64EncodedAws }],
+        }],
+      }),
+    })
+    assert.equal(b3Bug01EncodedRes.status, 200)
+    await b3Bug01EncodedRes.text()
+    const b3Bug01EncodedOut = capturedLlmBodies[capturedLlmBodies.length - 1]?.body?.input?.[0]?.content?.[0]?.file_data
+    assert.ok(
+      Buffer.from(String(b3Bug01EncodedOut ?? ''), 'base64').toString('utf8').includes('[REDACTED'),
+      'B3-BUG-01: valid base64-encoded UTF-8 secret in file_data must still be decoded and redacted',
+    )
+
     // 10. Zero plaintext in audit_events & hash chain integrity
     await flushAudit(db, config.tenant.id)
     const allAuditRows = await db.all('SELECT action, target, detail FROM audit_events WHERE tenant_id = $1', [config.tenant.id])
     const serializedAudit = JSON.stringify(allAuditRows)
-    for (const secret of [SECRET_AWS, SECRET_GH, SECRET_OPENAI]) {
+    for (const secret of [SECRET_AWS, SECRET_GH, SECRET_OPENAI, turnKeyA, turnKeyB, over2MbKey, arrContentKey, choice0Key]) {
       assert.equal(serializedAudit.includes(secret), false, `audit_events leaked raw secret: ${secret}`)
     }
     assert.equal((await verifyAudit(db, config.tenant.id)).ok, true, 'audit hash chain remains valid')

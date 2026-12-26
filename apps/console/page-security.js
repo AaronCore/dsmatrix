@@ -1,5 +1,6 @@
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
+import { sameDirtyScope } from './hash-scope.js'
 import { orgTreePicker, orgTreePopover } from './org-tree.js'
 import {
   badge, busy, button, callout, confirmAction, empty, field, h, openDialog, orgDisplayName, pageHead, panel, readOnlyBanner, saveBar, segmentedControl, select, setFieldError, settingRow, switchControl, table, tabs, toast,
@@ -162,6 +163,9 @@ function openEnableThreeAdminDialog(ctx, roleCount, onBeforeRefresh) {
   })
 }
 
+/** Session-scoped key for unsaved security policy draft kept across in-scope #/security/* hashchange transitions. */
+const POLICY_DRAFT_KEY = 'security:policy-draft'
+
 export async function render(ctx, rawTab = 'overview') {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canEdit = ctx.canManageSecurity()
@@ -178,13 +182,34 @@ export async function render(ctx, rawTab = 'overview') {
   if (ctx.signal?.aborted) return
 
   let savedPolicy = structuredClone(policyResp.policy)
+  let savedPolicyJson = JSON.stringify(savedPolicy)
+  let dirty = false
   let policy = structuredClone(savedPolicy)
+  const pendingDraft = ctx.getSessionDraft(POLICY_DRAFT_KEY)
+  if (canEdit && pendingDraft !== null && pendingDraft.userId === ctx.me.id) {
+    if (pendingDraft.baseJson === savedPolicyJson) {
+      policy = pendingDraft.policy
+      dirty = true
+      ctx.setDirty(true, '#/security')
+    } else {
+      ctx.setSessionDraft(POLICY_DRAFT_KEY, null)
+      toast(t('服务端安全策略已更新，未保存的草稿已丢弃，请基于最新策略重新编辑'), 'warn')
+    }
+  } else if (pendingDraft !== null) {
+    ctx.setSessionDraft(POLICY_DRAFT_KEY, null)
+  }
+  if (ctx.signal) {
+    ctx.signal.addEventListener('abort', () => {
+      if (!sameDirtyScope('#/security', location.hash)) {
+        ctx.setSessionDraft(POLICY_DRAFT_KEY, null)
+      }
+    }, { once: true })
+  }
   const builtinRules = policyResp.builtinRules ?? []
   const profilePresets = policyResp.profilePresets ?? {}
   const gatewayKind = policyResp.gatewayKind ?? 'direct'
   const emergencyBypass = policyResp.emergencyBypass === true
   let stats = statsResp
-  let dirty = false
   let showDisabledRules = false
 
   const navHost = h('div')
@@ -193,13 +218,15 @@ export async function render(ctx, rawTab = 'overview') {
 
   const markDirty = () => {
     dirty = true
-    ctx.setDirty(true)
+    ctx.setSessionDraft(POLICY_DRAFT_KEY, { userId: ctx.me.id, baseJson: savedPolicyJson, policy })
+    ctx.setDirty(true, '#/security')
     drawNav()
     drawSaveBar()
   }
 
   const clearDirty = () => {
     dirty = false
+    ctx.setSessionDraft(POLICY_DRAFT_KEY, null)
     ctx.setDirty(false)
   }
 
@@ -222,8 +249,10 @@ export async function render(ctx, rawTab = 'overview') {
     }
     const saved = await api('PUT', '/admin/api/security/policy', policy)
     savedPolicy = structuredClone(saved.policy)
+    savedPolicyJson = JSON.stringify(savedPolicy)
     policy = structuredClone(savedPolicy)
     dirty = false
+    ctx.setSessionDraft(POLICY_DRAFT_KEY, null)
     ctx.setDirty(false)
     toast(t('安全策略已保存并生效'))
     drawAll()
@@ -240,6 +269,7 @@ export async function render(ctx, rawTab = 'overview') {
       onDiscard: () => {
         policy = structuredClone(savedPolicy)
         dirty = false
+        ctx.setSessionDraft(POLICY_DRAFT_KEY, null)
         ctx.setDirty(false)
         drawAll()
       },
@@ -280,15 +310,21 @@ export async function render(ctx, rawTab = 'overview') {
   }
 
   const openAddCustomRuleDialog = () => {
-    const idInput = h('input', { placeholder: 'corp-secret-token' })
+    const errNode = h('div', { class: 'error', role: 'alert' })
+    const idInput = h('input', {
+      placeholder: 'corp-secret-token',
+      oninput: () => setFieldError(idInput, errNode, ''),
+    })
     const nameInput = h('input', { placeholder: t('公司内部业务令牌') })
-    const patternInput = h('input', { placeholder: 'CORP-TOK-[0-9A-Z]{16}' })
+    const patternInput = h('input', {
+      placeholder: 'CORP-TOK-[0-9A-Z]{16}',
+      oninput: () => setFieldError(patternInput, errNode, ''),
+    })
     const actionSelect = select([
       ['audit', t('仅记录（新建推荐）')],
       ['redact', t('自动脱敏')],
       ['block', t('直接拦截')],
     ], 'audit', () => {}, t('处置方式'))
-    const errNode = h('div', { class: 'error', role: 'alert' })
     openDialog({
       title: t('新增企业自定义 DLP 规则'),
       isDirty: () => idInput.value.trim() !== '' || nameInput.value.trim() !== '' || patternInput.value.trim() !== '',
@@ -305,14 +341,32 @@ export async function render(ctx, rawTab = 'overview') {
           button(t('添加规则'), {
             kind: 'primary',
             onclick: () => {
+              setFieldError(idInput, errNode, '')
+              setFieldError(patternInput, errNode, '')
               const id = idInput.value.trim()
               const name = nameInput.value.trim()
               const pattern = patternInput.value.trim()
-              if (!/^[A-Za-z0-9._-]{1,64}$/.test(id) || pattern === '') {
+              if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
                 setFieldError(idInput, errNode, t('请填写合法的规则 ID 和正则表达式'))
+                idInput.focus()
+                return
+              }
+              if (pattern === '') {
+                setFieldError(patternInput, errNode, t('请填写合法的规则 ID 和正则表达式'))
+                patternInput.focus()
                 return
               }
               policy.gatewayDlp.customRules ??= []
+              if (builtinRules.some(item => item.id === id)) {
+                setFieldError(idInput, errNode, t('该规则 ID 与内置规则冲突，请使用其他标识'))
+                idInput.focus()
+                return
+              }
+              if (policy.gatewayDlp.customRules.some(item => item.id === id)) {
+                setFieldError(idInput, errNode, t('已存在相同规则 ID，请使用其他标识'))
+                idInput.focus()
+                return
+              }
               policy.gatewayDlp.customRules.push({
                 id,
                 name: name || id,

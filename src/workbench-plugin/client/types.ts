@@ -357,7 +357,7 @@ export interface SecurityGuardEventView {
   action: 'security.blocked' | 'security.redacted' | 'security.detected' | 'security.prompted' | 'security.queue_dropped'
   ruleId: string
   category: 'file' | 'command' | 'dlp' | 'network' | 'tool' | 'mcp' | 'system'
-  source: 'enterprise' | 'personal'
+  source: 'gateway-hard' | 'enterprise-soft' | 'personal-soft' | 'enterprise' | 'personal'
   tool?: string
   targetType?: string
   matchCount?: number
@@ -373,6 +373,7 @@ export interface SecurityGuardPolicyView {
     protectSensitiveRead?: boolean
     protectEnvFiles?: boolean
     boundary?: { mode: 'workspace' | 'allowlisted-roots' | 'host'; roots?: string[] }
+    rules?: unknown[]
   }
   commands?: {
     enabled?: boolean

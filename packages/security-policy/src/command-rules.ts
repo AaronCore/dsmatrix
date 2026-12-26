@@ -6,6 +6,7 @@ import type {
   FileAction,
   RuleEffect,
 } from './catalog.ts'
+import { validateSafeRegexPattern } from './dlp.ts'
 import { buildBuiltinFileRules, evaluateFileAccess, type FileEvaluationContext } from './file-rules.ts'
 import { isPathInsideRoot, normalizePathForCompare, resolvePathWithNonExistentTail } from './path-fence.ts'
 
@@ -77,7 +78,75 @@ function extractCommandSubstitutions(input: string, startIndex: number): { conte
   return { content: input.slice(startIndex, end), endIndex: i }
 }
 
-export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
+function extractParamExpansion(input: string, startIndex: number): { endIndex: number; substitutions: string[] } {
+  const substitutions: string[] = []
+  let depth = 1
+  let i = startIndex
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  while (i < input.length && depth > 0) {
+    const ch = input.charAt(i)
+    if (escaped) {
+      escaped = false
+      i += 1
+      continue
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true
+      i += 1
+      continue
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle
+      i += 1
+      continue
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble
+      i += 1
+      continue
+    }
+    if (!inSingle) {
+      if (ch === '$' && input[i + 1] === '(') {
+        const sub = extractCommandSubstitutions(input, i + 2)
+        substitutions.push(sub.content)
+        i = sub.endIndex
+        continue
+      }
+      if (ch === '$' && input[i + 1] === '{') {
+        depth += 1
+        i += 2
+        continue
+      }
+      if (ch === '`') {
+        i += 1
+        const btStart = i
+        while (i < input.length && input[i] !== '`') {
+          if (input[i] === '\\' && i + 1 < input.length) {
+            i += 2
+            continue
+          }
+          i += 1
+        }
+        substitutions.push(input.slice(btStart, i))
+        if (i < input.length) i += 1
+        continue
+      }
+      if (ch === '}') {
+        depth -= 1
+        i += 1
+        continue
+      }
+    }
+    i += 1
+  }
+  return { endIndex: i, substitutions }
+}
+
+const CMD_DELETE_SWITCH_RE = /^\/(?:s|q|p|f|a(?::[a-z-]+)?)$/iu
+
+export function tokenizeShellSegments(command: string, platform: NodeJS.Platform = process.platform): ParsedCommandSegment[] {
   const segments: ParsedCommandSegment[] = []
   let tokens: ShellToken[] = []
   let redirectionTargets: string[] = []
@@ -292,6 +361,19 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
       continue
     }
 
+    if (ch === '$' && next === '{') {
+      hasToken = true
+      hasNonSingle = true
+      const exp = extractParamExpansion(command, i + 2)
+      if (exp.substitutions.length > 0) {
+        hasSubstitution = true
+        substitutions.push(...exp.substitutions)
+      }
+      curValue += command.slice(i, exp.endIndex)
+      i = exp.endIndex
+      continue
+    }
+
     if (ch === '$' && next === '(') {
       hasToken = true
       hasNonSingle = true
@@ -300,6 +382,20 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
       substitutions.push(sub.content)
       curValue += `$(${sub.content})`
       i = sub.endIndex
+      continue
+    }
+
+    // Subshell `(...)` and standalone group `{ ...; }` delimiters split command boundaries so `(rm -rf /)` is classified.
+    if (ch === '(' || ch === ')') {
+      flushSegment(ch, i)
+      i += 1
+      segStart = i
+      continue
+    }
+    if ((ch === '{' || ch === '}') && !hasToken && (next === undefined || /[\s;()|&]/u.test(next))) {
+      flushSegment(ch, i)
+      i += 1
+      segStart = i
       continue
     }
 
@@ -317,12 +413,26 @@ export function tokenizeShellSegments(command: string): ParsedCommandSegment[] {
       continue
     }
 
-    if (ch === '\\' && next !== undefined && /[\s;&|<>()$`"'\\]/u.test(next)) {
-      hasToken = true
-      hasNonSingle = true
-      curValue += next
-      i += 2
-      continue
+    if (ch === '\\' && next !== undefined) {
+      if (platform !== 'win32') {
+        // POSIX line continuation `\<newline>` is removed completely; any other `\X` unescapes to literal `X`.
+        if (next === '\n') {
+          i += 2
+          continue
+        }
+        hasToken = true
+        hasNonSingle = true
+        curValue += next
+        i += 2
+        continue
+      }
+      if (/[\s;&|<>()$`"'\\]/u.test(next)) {
+        hasToken = true
+        hasNonSingle = true
+        curValue += next
+        i += 2
+        continue
+      }
     }
 
     hasToken = true
@@ -634,11 +744,37 @@ function isNonExecutingLiteralSlot(cmd: string, args: readonly ShellToken[], arg
     if (prev === '-m' || prev === '--message') return true
   }
   if (cmd === 'rg' || cmd === 'grep' || cmd === 'egrep' || cmd === 'fgrep') {
+    // If pattern was already supplied via `-e`/`--regexp`/`-f`/`--file`, all positional args are paths.
+    let patternProvidedByFlag = false
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? ''
+      if (val === '--') break
+      if (
+        val === '-e'
+        || val === '--regexp'
+        || val === '-f'
+        || val === '--file'
+        || val.startsWith('--regexp=')
+        || val.startsWith('--file=')
+        || (val.startsWith('-e') && val.length > 2)
+        || (val.startsWith('-f') && val.length > 2)
+      ) {
+        patternProvidedByFlag = true
+        break
+      }
+    }
+    if (patternProvidedByFlag) return false
     // First non-flag argument is the search pattern, not a path or subcommand.
     let nonFlagIdx = 0
+    let afterDoubleDash = false
     for (let i = 0; i <= argIndex; i += 1) {
       const val = args[i]?.value ?? ''
-      if (!val.startsWith('-')) {
+      if (!afterDoubleDash && val === '--') {
+        if (i === argIndex) return false
+        afterDoubleDash = true
+        continue
+      }
+      if (afterDoubleDash || !val.startsWith('-')) {
         if (i === argIndex && nonFlagIdx === 0) return true
         nonFlagIdx += 1
       }
@@ -713,7 +849,11 @@ function isDangerousRmTarget(target: string, cwd: string, context: FileEvaluatio
   return false
 }
 
-const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell', 'python', 'python3', 'node'])
+const SHELL_INTERPRETERS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell', 'python', 'python3', 'node',
+  'iex', 'invoke-expression', 'source', '.', 'eval',
+])
+const PWSH_ENCODED_FLAG_RE = /^-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu
 const REMOTE_FETCHERS = new Set(['curl', 'wget', 'iwr', 'invoke-webrequest', 'irm', 'invoke-restmethod'])
 const PERSISTENCE_FILES = new Set(['.bashrc', '.zshrc', '.profile', '.bash_profile', '.zprofile'])
 
@@ -828,9 +968,12 @@ function evaluateSingleLevel(
 ): CommandEvaluationResult | undefined {
   if (depth > MAX_RECURSION_DEPTH || command.trim() === '') return undefined
   const platform = fileContext.platform ?? process.platform
-  const segments = tokenizeShellSegments(command)
+  const segments = tokenizeShellSegments(command, platform)
   let worst: CommandEvaluationResult | undefined
   let currentCwd = initialCwd
+  let pipeHasRemoteFetcher = false
+  let pipeHasBase64Decode = false
+  let pipeOriginRaw = ''
 
   for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
     const seg = segments[sIdx]
@@ -847,7 +990,7 @@ function evaluateSingleLevel(
       if (subResult !== undefined) worst = stricterResult(worst, subResult)
       if (
         SHELL_INTERPRETERS.has(cmd)
-        && /^\s*(?:curl|wget|iwr|invoke-webrequest)\b/iu.test(sub)
+        && /^\s*(?:curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b/iu.test(sub)
       ) {
         worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, seg.raw))
       }
@@ -857,27 +1000,54 @@ function evaluateSingleLevel(
       if (nested !== undefined) worst = stricterResult(worst, nested)
     }
 
-    // 2. Track basic `cd <dir>` across chained segments
-    if (cmd === 'cd' && args[0] !== undefined) {
-      const nextDir = resolvePathWithNonExistentTail(args[0].value, currentCwd, {
+    // 2. Track `cd [flags] [dir]` across chained segments (bare `cd` switches to homeDir).
+    if (cmd === 'cd') {
+      let targetArg: string | undefined
+      for (let aIdx = 0; aIdx < args.length; aIdx += 1) {
+        const val = args[aIdx]?.value ?? ''
+        if (val === '--') {
+          targetArg = args[aIdx + 1]?.value
+          break
+        }
+        if (val === '-L' || val === '-P' || val === '-e' || val === '-@') continue
+        targetArg = val
+        break
+      }
+      const nextRaw = targetArg ?? fileContext.homeDir
+      const nextDir = resolvePathWithNonExistentTail(nextRaw, currentCwd, {
         platform,
         homeDir: fileContext.homeDir,
         clientHome: fileContext.clientHome,
       })
       if (nextDir.ok) currentCwd = nextDir.resolved
+      if (seg.operatorAfter !== '|') {
+        pipeHasRemoteFetcher = false
+        pipeHasBase64Decode = false
+        pipeOriginRaw = ''
+      }
       continue
     }
 
-    // 3. Pipe-to-interpreter detection: `curl/wget ... | sh/bash/pwsh/python` and `base64 -d | sh`
-    const nextSeg = seg.operatorAfter === '|' ? segments[sIdx + 1] : undefined
-    if (nextSeg !== undefined) {
-      const nextCmd = extractLeadingCommand(nextSeg.tokens).cmd
-      if (REMOTE_FETCHERS.has(cmd) && SHELL_INTERPRETERS.has(nextCmd)) {
-        worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, `${seg.raw} | ${nextSeg.raw}`))
+    // 3. Multi-stage pipe-to-interpreter detection: `curl ... | cat | sh/bash/iex/...` and `base64 -d | ... | sh`
+    if (pipeHasRemoteFetcher && SHELL_INTERPRETERS.has(cmd)) {
+      worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, `${pipeOriginRaw} | ${seg.raw}`))
+    }
+    if (pipeHasBase64Decode && SHELL_INTERPRETERS.has(cmd)) {
+      worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, `${pipeOriginRaw} | ${seg.raw}`))
+    }
+    if (seg.operatorAfter === '|') {
+      if (REMOTE_FETCHERS.has(cmd)) {
+        pipeHasRemoteFetcher = true
+        pipeOriginRaw = seg.raw
       }
-      if (cmd === 'base64' && args.some(a => a.value === '-d' || a.value === '--decode' || a.value === '-D') && SHELL_INTERPRETERS.has(nextCmd)) {
-        worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, `${seg.raw} | ${nextSeg.raw}`))
+      if (cmd === 'base64' && args.some(a => a.value === '-d' || a.value === '--decode' || a.value === '-D')) {
+        pipeHasBase64Decode = true
+        pipeOriginRaw = seg.raw
       }
+    } else {
+      pipeHasRemoteFetcher = false
+      pipeHasBase64Decode = false
+      pipeOriginRaw = ''
     }
 
     // 4. Unwrap embedded scripts (`bash -c`, `pwsh -Command`, `eval`, `xargs`, `python -c`, `node -e`)
@@ -888,8 +1058,8 @@ function evaluateSingleLevel(
 
     // 5. Destructive filesystem checks
     if (cmd === 'rm') {
-      const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a.value) || a.value === '--recursive')
-      const force = args.some(a => /^-[a-zA-Z]*f/.test(a.value) || a.value === '--force')
+      const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a.value) || /^--?recurse$/iu.test(a.value) || /^--recursive$/iu.test(a.value))
+      const force = args.some(a => /^-[a-zA-Z]*[fF]/.test(a.value) || /^--?force$/iu.test(a.value))
       if (recursive && force) {
         const targets = args.filter(a => !a.value.startsWith('-'))
         if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
@@ -897,10 +1067,11 @@ function evaluateSingleLevel(
         }
       }
     } else if (cmd === 'remove-item' || cmd === 'ri' || cmd === 'del' || cmd === 'rd' || cmd === 'rmdir') {
+      const isCmdBuiltin = cmd === 'del' || cmd === 'rd' || cmd === 'rmdir'
       const recursive = args.some(a => /^-(?:recurse|r)$/iu.test(a.value) || /^\/s$/iu.test(a.value))
       const force = args.some(a => /^-(?:force|f)$/iu.test(a.value) || /^\/q$/iu.test(a.value))
       if (recursive && force) {
-        const targets = args.filter(a => !a.value.startsWith('-') && !a.value.startsWith('/'))
+        const targets = args.filter(a => !a.value.startsWith('-') && !(isCmdBuiltin && platform === 'win32' && CMD_DELETE_SWITCH_RE.test(a.value)))
         if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
           worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
         }
@@ -927,7 +1098,7 @@ function evaluateSingleLevel(
       || cmd === 'certutil'
     ) {
       worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, seg.raw))
-    } else if ((cmd === 'powershell' || cmd === 'pwsh') && args.some(a => /^-(?:enc|e|encodedcommand)$/iu.test(a.value))) {
+    } else if ((cmd === 'powershell' || cmd === 'pwsh') && args.some(a => PWSH_ENCODED_FLAG_RE.test(a.value))) {
       worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, seg.raw))
     } else if (cmd === 'osascript' && config?.optionalHardening?.osascript === true) {
       worst = stricterResult(worst, pickCategoryDecision('script-proxy-encoded', config, seg.raw))
@@ -1014,6 +1185,7 @@ function evaluateSingleLevel(
     // 10. Custom command regex rules (skip verified non-executing literal-only invocations)
     for (const custom of config?.customRules ?? []) {
       if (custom.pattern.trim() === '') continue
+      if (!validateSafeRegexPattern(custom.pattern, { flags: 'iu' }).ok) continue
       let re: RegExp | undefined
       try {
         re = new RegExp(custom.pattern, 'iu')

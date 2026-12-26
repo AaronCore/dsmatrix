@@ -102,6 +102,7 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 }
 
 .content { padding: 28px clamp(20px, 2.5vw, 32px) 96px; max-width: 1280px; width: 100%; margin-inline: auto; }
+.content:focus:not(:focus-visible) { outline: none; }
 
 /* ---------- page header ---------- */
 .page-head { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; }

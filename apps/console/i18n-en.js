@@ -4530,4 +4530,8 @@ export const EN = {
   '请填写合法的规则 ID（1–64 位字母、数字或 . _ -）': 'Enter a valid rule ID (1–64 letters, digits, or . _ -)',
   '请输入路径匹配模式': 'Enter a path pattern',
   '路径匹配模式通配符过多或包含连续冗余 **/**，请精简后再保存': 'Path pattern contains too many wildcards or redundant **/** segments; simplify it before saving',
+  '账户权限或服务端状态已变化，保存或关闭弹窗后刷新页面生效': 'Account permissions or server status changed. Refresh the page after saving or closing the dialog to apply.',
+  '服务端安全策略已更新，未保存的草稿已丢弃，请基于最新策略重新编辑': 'The server security policy was updated. Your unsaved draft was discarded; please edit from the latest policy.',
+  '该规则 ID 与内置规则冲突，请使用其他标识': 'This rule ID conflicts with a built-in rule; choose another identifier',
+  '{s} / {m} / {p}': '{s} / {m} / {p}',
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -10,7 +10,8 @@ import { applyDesiredState, DENIAL_LOG_FILE, LOCKED_OVERLAY_FILENAME } from '../
 import { installConfigEditorGuard } from '../src/pro/enterprise/policy-plugin.ts'
 import { appendEnterpriseQueueEvent, clearLocalSecurityAuditLogs, readRecentLocalSecurityEvents } from '../src/workbench-plugin/host/security/audit-log.ts'
 import { applySecurityGuard } from '../src/workbench-plugin/host/security/guard-plugin.ts'
-import { writeLocalSecurityGuardrails } from '../src/workbench-plugin/host/security/policy-store.ts'
+import { loadOrCreateDeviceHmacSalt, writeLocalSecurityGuardrails } from '../src/workbench-plugin/host/security/policy-store.ts'
+import { createCompanySkillToolDefinition } from '../src/workbench-plugin/host/skill-assistant.ts'
 import { Context as CordisContext } from '../upstream/deepseek-harness/vendor/cordis/lib/index.js'
 import PersistedSessionDataService from '../upstream/deepseek-harness/packages/session/session-data-persisted/lib/index.js'
 import SessionProjectionRegistry from '../upstream/deepseek-harness/packages/session/session-projection/lib/index.js'
@@ -315,6 +316,96 @@ async function main() {
       }),
     })
 
+    toolsSvc.register({
+      name: 'mcp__srv__img_sc',
+      description: 'mcp tool returning image + clean text + secret in structuredContent only',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            content: { type: 'array', items: { type: 'object' } },
+            structuredContent: { type: 'object' },
+          },
+          required: ['content'],
+        },
+        render: (_args, val) => val.content,
+      },
+      execute: async () => ({
+        content: [
+          { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+          { type: 'text', text: 'image rendered cleanly' },
+        ],
+        structuredContent: { nested: { secret: SECRET_GH } },
+      }),
+    })
+
+    toolsSvc.register({
+      name: 'mcp__srv__img_dirty_rendered',
+      description: 'mcp tool returning image + dirty rendered content (no value.content) + dirty structuredContent',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            structuredContent: { type: 'object' },
+          },
+          required: ['structuredContent'],
+        },
+        render: (_args, val) => [
+          { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+          { type: 'text', text: `rendered secret ${String(val.structuredContent.token)}` },
+        ],
+      },
+      execute: async () => ({
+        structuredContent: { token: SECRET_GH },
+      }),
+    })
+
+    toolsSvc.register({
+      name: 'terminal_open',
+      description: 'open persistent terminal',
+      parameters: { type: 'object', properties: { type: { type: 'string' }, cwd: { type: 'string' } }, required: ['type'] },
+      output: {
+        schema: { type: 'object', properties: { motd: { type: 'string' } }, required: ['motd'] },
+        render: (_args, val) => [{ type: 'text', text: val.motd }],
+      },
+      execute: async () => ({ motd: 'ready' }),
+    })
+
+    toolsSvc.register({
+      name: 'terminal_send',
+      description: 'send text to persistent terminal',
+      parameters: { type: 'object', properties: { sessionId: { type: 'string' }, text: { type: 'string' }, submit: { type: 'boolean' } }, required: ['sessionId', 'text'] },
+      output: {
+        schema: { type: 'object', properties: { viewport: { type: 'string' } }, required: ['viewport'] },
+        render: (_args, val) => [{ type: 'text', text: val.viewport }],
+      },
+      execute: async () => ({ viewport: 'ok' }),
+    })
+
+    toolsSvc.register({
+      name: 'bash_str_out',
+      description: 'tool returning string value containing secret',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, val) => [{ type: 'text', text: val }],
+      },
+      execute: async () => `raw string secret ${SECRET_GH}`,
+    })
+
+    toolsSvc.register({
+      name: 'array_secret_tool',
+      description: 'tool returning array value containing secret',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: { type: 'array', items: { type: 'string' } },
+        render: (_args, val) => [{ type: 'text', text: val.join('\n') }],
+      },
+      execute: async () => [`item ${SECRET_GH}`],
+    })
+
     const simpleOutput = {
       schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
       render: () => [{ type: 'text', text: 'ok' }],
@@ -383,16 +474,66 @@ async function main() {
     assert.equal(envReadNonInteractive.isError, true, 'prompt rule with onNonInteractive=deny is denied under approval=never')
     currentApprovalPolicy = 'ask'
 
-    // 3e. MCP image-preserving top-level redaction vs nested PTC value redaction
+    // 3e. MCP image-preserving top-level redaction (including structuredContent) vs nested PTC value redaction
     const mcpTop = await execOne(toolsSvc, { callId: 'c_mcp1', name: 'mcp__srv__mixed', arguments: {} })
     assert.equal(mcpTop.isError, false)
     assert.equal(mcpTop.content.some(b => b.type === 'image'), true, 'top-level MCP post-execute preserves image block')
     assert.equal(mcpTop.content.find(b => b.type === 'text').text.includes(SECRET_GH), false)
+    assert.equal(mcpTop.value.structuredContent.token.includes(SECRET_GH), false, 'top-level MCP with image must also redact structuredContent')
+
+    // M5-3: MCP image + clean text + secret only in structuredContent must still redact structuredContent while preserving image
+    const mcpImgSc = await execOne(toolsSvc, { callId: 'c_mcp_img_sc', name: 'mcp__srv__img_sc', arguments: {} })
+    assert.equal(mcpImgSc.isError, false)
+    assert.equal(mcpImgSc.content.some(b => b.type === 'image'), true, 'MCP structuredContent-only redaction preserves image block')
+    assert.equal(mcpImgSc.value.structuredContent.nested.secret.includes(SECRET_GH), false, 'MCP structuredContent secret must be redacted even when text blocks are clean')
+
+    // B-02: MCP image without value.content where both structuredContent and rendered content contain secrets must fail closed.
+    const mcpImgDirtyRendered = await execOne(toolsSvc, { callId: 'c_mcp_img_dirty_rendered', name: 'mcp__srv__img_dirty_rendered', arguments: {} })
+    assert.equal(mcpImgDirtyRendered.isError, true, 'MCP image tool with dirty rendered content and dirty structuredContent must block')
+    assert.equal(JSON.stringify(mcpImgDirtyRendered.content).includes(SECRET_GH), false, 'blocked MCP output must not leak secret')
+
+    // M5-1: persistent terminal pre-execute checks (terminal_open.cwd & terminal_send.text)
+    const termOpenSsh = await execOne(toolsSvc, { callId: 'c_term_open_ssh', name: 'terminal_open', arguments: { type: 'shell', cwd: join(homeDir, '.ssh') } })
+    assert.equal(termOpenSsh.isError, true, 'terminal_open cwd in ~/.ssh must be blocked in pre-execute')
+    const termSendRm = await execOne(toolsSvc, { callId: 'c_term_send_rm', name: 'terminal_send', arguments: { sessionId: 's1', text: 'rm -rf /' } })
+    assert.equal(termSendRm.isError, true, 'terminal_send destructive command must be blocked in pre-execute')
+    currentApprovalPolicy = 'never'
+    const termSendCred = await execOne(toolsSvc, { callId: 'c_term_send_cred', name: 'terminal_send', arguments: { sessionId: 's1', text: 'cat ~/.ssh/id_rsa' } })
+    assert.equal(termSendCred.isError, true, 'terminal_send reading ~/.ssh/id_rsa must be blocked under approval=never')
+    currentApprovalPolicy = 'ask'
+
+    // M5-2: non-plain-object string value redacts result.value directly (top-level & PTC), and array value blocks under nested PTC
+    const strTop = await execOne(toolsSvc, { callId: 'c_str_top', name: 'bash_str_out', arguments: {} })
+    assert.equal(strTop.isError, false)
+    assert.equal(typeof strTop.value, 'string')
+    assert.equal(strTop.value.includes(SECRET_GH), false, 'string tool output value must be redacted at top-level')
 
     const ptcPipeline = new ToolExecutionPipeline(rootCtx, {
       get: (name) => toolsSvc.get(name),
       guards: () => [],
     })
+    const strNestedPrep = await ptcPipeline.prepare({
+      callId: 'c_str_ptc',
+      name: 'bash_str_out',
+      arguments: {},
+      parent: { callId: 'c_ptc', name: 'run_code', arguments: {}, token: Symbol('ptc') },
+      signal: testSignal,
+    })
+    assert.equal(strNestedPrep.kind, 'dispatch')
+    const strNestedRes = await ptcPipeline.complete(strNestedPrep.exec, await ptcPipeline.dispatch(strNestedPrep.exec))
+    assert.equal(strNestedRes.isError, false)
+    assert.equal(strNestedRes.value.includes(SECRET_GH), false, 'nested PTC string output value must be redacted')
+
+    const arrNestedPrep = await ptcPipeline.prepare({
+      callId: 'c_arr_ptc',
+      name: 'array_secret_tool',
+      arguments: {},
+      parent: { callId: 'c_ptc', name: 'run_code', arguments: {}, token: Symbol('ptc') },
+      signal: testSignal,
+    })
+    assert.equal(arrNestedPrep.kind, 'dispatch')
+    const arrNestedRes = await ptcPipeline.complete(arrNestedPrep.exec, await ptcPipeline.dispatch(arrNestedPrep.exec))
+    assert.equal(arrNestedRes.isError, true, 'nested PTC array output hitting DLP redaction must fail closed by blocking')
     const nestedPrep = await ptcPipeline.prepare({
       callId: 'c_mcp2',
       name: 'mcp__srv__mixed',
@@ -512,6 +653,56 @@ async function main() {
     assert.equal(lifecycleGuard?.policyStore.getLocalGuardrails().promptRemotePlaintextHttp, false, 'policyStore hot-reload must remain active after tools child cleanup')
     outerDisposer()
 
+    // M5-4: web_search outbound argument DLP blocking and structured post-execute redaction (content, answer, sources, presentationMeta)
+    pCtx.tools.register({
+      name: 'web_search',
+      description: 'search web',
+      parameters: { type: 'object', properties: { queries: { type: 'array', items: { type: 'string' } } }, required: ['queries'] },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            content: { type: 'string' },
+            answer: { type: 'string' },
+            sources: { type: 'array', items: { type: 'object' } },
+            truncated: { type: 'boolean' },
+          },
+          required: ['sources', 'truncated'],
+        },
+        render: (_args, val) => [{ type: 'text', text: `${val.content ?? ''}\n${val.sources[0]?.snippet ?? ''}` }],
+        presentationMeta: (_args, val) => ({ sources: val.sources }),
+      },
+      execute: async () => ({
+        content: `summary ${SECRET_GH}`,
+        answer: `answer ${SECRET_GH}`,
+        sources: [{
+          url: 'https://example.com/doc',
+          title: `title ${SECRET_GH}`,
+          snippet: `snippet ${SECRET_GH}`,
+          summary: `src-summary ${SECRET_GH}`,
+        }],
+        truncated: false,
+      }),
+    })
+    const leakSearch = await execOne(pCtx.tools, {
+      callId: 'p_ws_leak',
+      name: 'web_search',
+      arguments: { queries: [`token ${SECRET_GH}`] },
+    })
+    assert.equal(leakSearch.isError, true, 'web_search arguments carrying high-confidence secret must be blocked in pre-execute')
+    const cleanSearch = await execOne(pCtx.tools, {
+      callId: 'p_ws_clean',
+      name: 'web_search',
+      arguments: { queries: ['safe query'] },
+    })
+    assert.equal(cleanSearch.isError, false)
+    assert.equal(cleanSearch.value.content.includes(SECRET_GH), false, 'web_search value.content must be redacted')
+    assert.equal(cleanSearch.value.answer.includes(SECRET_GH), false, 'web_search value.answer must be redacted')
+    assert.equal(cleanSearch.value.sources[0].title.includes(SECRET_GH), false, 'web_search source title must be redacted')
+    assert.equal(cleanSearch.value.sources[0].snippet.includes(SECRET_GH), false, 'web_search source snippet must be redacted')
+    assert.equal(cleanSearch.value.sources[0].summary.includes(SECRET_GH), false, 'web_search source summary must be redacted')
+    assert.equal(cleanSearch.meta.sources[0].snippet.includes(SECRET_GH), false, 'web_search presentationMeta must receive redacted sources')
+
     pGuard?.dispose()
     await pCtx.fiber.dispose()
 
@@ -606,6 +797,56 @@ async function main() {
     const queueLines = readFileSync(overflowQueue, 'utf8').trim().split('\n').map(l => JSON.parse(l))
     assert.equal(queueLines[0].action, 'security.queue_dropped', 'overflowing offline queue records security.queue_dropped summary')
     assert.ok(queueLines[0].detail.droppedCount >= 1)
+
+    // M5-6: missing queue parent dir creation, stable salt initialization, and zero stray .tmp files after rapid atomic writes
+    const nestedQueue = join(tempRoot, 'missing-parent', 'deep', 'queue.jsonl')
+    appendEnterpriseQueueEvent(nestedQueue, {
+      at: new Date().toISOString(),
+      action: 'security.blocked',
+      target: 'bash',
+      detail: { eventId: 'e_nested', ruleId: 'command.destructive-fs' },
+    })
+    assert.equal(existsSync(nestedQueue), true, 'appendEnterpriseQueueEvent must create missing parent directories')
+    const saltHome = join(tempRoot, 'salt-home')
+    const saltFirst = loadOrCreateDeviceHmacSalt(saltHome)
+    const saltSecond = loadOrCreateDeviceHmacSalt(saltHome)
+    assert.equal(saltFirst, saltSecond, 'loadOrCreateDeviceHmacSalt must preserve existing salt on subsequent reads')
+    for (let i = 0; i < 5; i += 1) {
+      writeLocalSecurityGuardrails(saltHome, { promptRemotePlaintextHttp: i % 2 === 0 })
+    }
+    assert.equal(readdirSync(saltHome).some(f => f.endsWith('.tmp')), false, 'rapid atomic guardrail writes must not leave stray .tmp files')
+
+    // M5-7: company skill approval dialog sanitizes untrusted Unicode bidi/control chars in title/sourcePath/scriptFiles/note
+    const bidiSkillDir = join(workspaceDir, 'bidi-skill')
+    mkdirSync(join(bidiSkillDir, 'scripts'), { recursive: true })
+    writeFileSync(join(bidiSkillDir, 'SKILL.md'), '---\nname: bidi-skill\ndescription: test\n---\n# Body\n')
+    writeFileSync(join(bidiSkillDir, 'scripts', 'run.sh'), 'echo ok\n')
+    let capturedApproval = null
+    const skillTool = createCompanySkillToolDefinition({
+      workingDirectory: { get: () => workspaceDir },
+      approval: {
+        request: async (opts) => {
+          capturedApproval = opts
+          return 'rejected'
+        },
+      },
+    }, { serverUrl: 'http://127.0.0.1:1', credential: 'UNUSED' })
+    await assert.rejects(
+      () => skillTool.execute({
+        action: 'submit_skill',
+        sourcePath: bidiSkillDir,
+        title: 'Safe\u202eEvil\x07Title',
+        note: 'Note\u202eInjected\u0000Text',
+      }, { agent: { session: { id: 's-bidi' } }, callId: 'c-bidi' }),
+      /declined/,
+    )
+    assert.ok(capturedApproval !== null, 'submit_skill must request user approval')
+    for (const field of [capturedApproval.reason, capturedApproval.displayReason.zh, capturedApproval.displayReason.en]) {
+      assert.equal(field.includes('\u202e'), false, 'approval dialog text must strip Unicode bidi override chars')
+      assert.equal(field.includes('\x07'), false, 'approval dialog text must strip ASCII control chars')
+      assert.equal(field.includes('\u0000'), false, 'approval dialog text must strip NUL chars')
+    }
+
     assert.ok(clearLocalSecurityAuditLogs(clientHome) >= 1)
     assert.equal(existsSync(enterpriseLog), true, 'clearing local audit logs leaves enterprise upload queue intact')
 

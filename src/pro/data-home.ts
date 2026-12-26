@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path'
 
 export function resolveClientHome(env: Record<string, string | undefined> = process.env, userHome = homedir()): string {
   const configured = env.DSMATRIX_HOME?.trim()
-  if (configured) return configured
+  if (configured) return resolve(configured)
   return join(userHome, '.dsmatrix')
 }
 

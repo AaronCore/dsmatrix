@@ -26,5 +26,5 @@ ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqli
 USER dsmatrix
 WORKDIR /repo/apps/server
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/healthz" >/dev/null || exit 1
 CMD ["node", "src/main.ts"]

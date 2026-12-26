@@ -1734,6 +1734,115 @@ try {
   assert.ok(enterpriseSecJson.includes('sec.enterpriseDesc') && !enterpriseSecJson.includes('sec.sourceGatewayHard') && !enterpriseSecJson.includes('sec.sourceEnterpriseSoft'), 'enterprise mode omits redundant header badges already shown in policy facts')
   assert.ok(enterpriseSecJson.includes('sec.clearLocalAuditEnterpriseNote') && !enterpriseSecJson.includes('role":"switch"'), 'enterprise mode is read-only and clarifies local log clearing does not affect server audit')
 
+  // M5-9: Enterprise file protection status must remain active when boundary, protectEnvFiles, or custom rules are active even if protectSensitiveRead=false
+  assert.equal(
+    secMod.isEnterpriseFileProtectionActive({ protectSensitiveRead: false, protectEnvFiles: false, boundary: { mode: 'workspace' } }),
+    true,
+    'workspace boundary keeps enterprise file protection active when protectSensitiveRead=false',
+  )
+  assert.equal(
+    secMod.isEnterpriseFileProtectionActive({ protectSensitiveRead: false, protectEnvFiles: false, boundary: { mode: 'host' }, rules: [{ id: 'r1' }] }),
+    true,
+    'custom file rules keep enterprise file protection active',
+  )
+  assert.equal(
+    secMod.isEnterpriseFileProtectionActive({ protectSensitiveRead: false, protectEnvFiles: true, boundary: { mode: 'host' } }),
+    true,
+    'protectEnvFiles keeps enterprise file protection active',
+  )
+  assert.equal(
+    secMod.isEnterpriseFileProtectionActive({ protectSensitiveRead: false, protectEnvFiles: false, boundary: { mode: 'host' } }),
+    false,
+    'file protection is off only when all file guardrails are disabled',
+  )
+
+  // M5-5 & M5-10: KnowledgeTab PDF dataUrlToBlobUrl fail-closed MIME enforcement, modal aria-labelledby, and zero native title on tree labels
+  {
+    const kbPdfTabOut = join(tempDir, 'knowledge-tab-pdf.mjs')
+    await build({
+      entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeTab.tsx')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      jsx: 'automatic',
+      external: ['react', 'react-dom', 'react/jsx-runtime'],
+      plugins: [{
+        name: 'stub-react-kb-tab',
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-kb-tab' }))
+          pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-kb-tab' }, args => ({
+            contents: args.path === 'react/jsx-runtime'
+              ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+              : args.path === 'react-dom'
+                ? 'export const createPortal = (node) => node;'
+                : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}]; export const useEffect = () => {}; export const useMemo = (fn) => fn(); export const useRef = (v) => ({ current: v }); export const useCallback = (fn) => fn;',
+            loader: 'js',
+          }))
+        },
+      }],
+      outfile: kbPdfTabOut,
+      logLevel: 'silent',
+    })
+    const kbPdfTabMod = await import(pathToFileURL(kbPdfTabOut).href)
+    assert.equal(kbPdfTabMod.dataUrlToBlobUrl('data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4='), null, 'PDF preview helper must reject text/html data URL')
+    assert.equal(kbPdfTabMod.dataUrlToBlobUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), null, 'PDF preview helper must reject image/svg+xml data URL')
+    assert.equal(kbPdfTabMod.dataUrlToBlobUrl('data:application/pdf,raw-not-base64'), null, 'PDF preview helper must reject non-base64 PDF data URL')
+    const validPdfBlobUrl = kbPdfTabMod.dataUrlToBlobUrl('data:application/pdf;base64,JVBERi0xLjQ=')
+    assert.ok(typeof validPdfBlobUrl === 'string' && validPdfBlobUrl.startsWith('blob:'), 'PDF preview helper accepts strict application/pdf base64 data URL')
+    URL.revokeObjectURL(validPdfBlobUrl)
+    const kbTabSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeTab.tsx'), 'utf8')
+    for (const titleId of [
+      'dsh-wb-kb-new-folder-title',
+      'dsh-wb-kb-rename-title',
+      'dsh-wb-kb-delete-title',
+      'dsh-wb-kb-sharers-title',
+    ]) {
+      assert.ok(kbTabSrc.includes(`aria-labelledby="${titleId}"`), `KnowledgeTab management dialog must set aria-labelledby="${titleId}"`)
+    }
+    assert.equal(kbTabSrc.includes('className="dsh_wb_kb_treeLabel" title='), false, 'KnowledgeTab tree label must not use native title attribute')
+  }
+
+  // M5-8: DesktopSettingsTab updateActionText & hasUpdateAttention cover restartRequired (mac-permission / linux)
+  {
+    const desktopSettingsOut = join(tempDir, 'desktop-settings-tab.mjs')
+    await build({
+      entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'DesktopSettingsTab.tsx')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      jsx: 'automatic',
+      external: ['react', 'react-dom', 'react/jsx-runtime'],
+      plugins: [{
+        name: 'stub-react-ds-tab',
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-ds-tab' }))
+          pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-ds-tab' }, args => ({
+            contents: args.path === 'react/jsx-runtime'
+              ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+              : args.path === 'react-dom'
+                ? 'export const createPortal = (node) => node;'
+                : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}]; export const useEffect = () => {}; export const useMemo = (fn) => fn(); export const useRef = (v) => ({ current: v }); export const useCallback = (fn) => fn;',
+            loader: 'js',
+          }))
+        },
+      }],
+      outfile: desktopSettingsOut,
+      logLevel: 'silent',
+    })
+    const dsTabMod = await import(pathToFileURL(desktopSettingsOut).href)
+    const identityT = (k) => k
+    assert.equal(dsTabMod.updateActionText({ phase: 'restartRequired', manualInstallReason: 'mac-permission' }, identityT), 'set.update.revealDmg')
+    assert.equal(dsTabMod.updateActionText({ phase: 'restartRequired', manualInstallReason: 'linux' }, identityT), 'set.update.revealInstaller')
+    assert.equal(dsTabMod.updateActionText({ phase: 'downloaded' }, identityT), 'set.update.restartInstall')
+    assert.equal(dsTabMod.updateActionText({ phase: 'error', failure: 'install' }, identityT), 'set.update.retryInstall')
+    assert.equal(dsTabMod.updateActionText({ phase: 'available', mandatory: true }, identityT), 'set.update.install')
+    assert.equal(dsTabMod.updateActionText({ phase: 'available', mandatory: false }, identityT), 'set.update.download')
+    assert.equal(dsTabMod.hasUpdateAttention({ phase: 'restartRequired', manualInstallReason: 'mac-permission' }), true, 'restartRequired must raise update nav attention badge')
+    assert.equal(dsTabMod.hasUpdateAttention({ phase: 'available' }), true)
+    assert.equal(dsTabMod.hasUpdateAttention({ phase: 'downloaded' }), true)
+    assert.equal(dsTabMod.hasUpdateAttention({ phase: 'idle' }), false)
+  }
+
   // Verify complete zh/en locale parity across all workbench keys.
   assert.deepEqual(
     Object.keys(localeDictionaries.zh).sort(),

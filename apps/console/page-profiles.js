@@ -177,9 +177,14 @@ export function effectiveProfilesForUser(user, profiles, bindings, departments) 
 // ---------- list ----------
 
 export async function renderList(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const [allProfiles, bindings, departments, users] = await Promise.all([
-    api('GET', '/admin/api/profiles?includeArchived=1'), api('GET', '/admin/api/bindings'), api('GET', '/admin/api/departments'), api('GET', '/admin/api/users'),
+    api('GET', '/admin/api/profiles?includeArchived=1', undefined, reqOpts),
+    api('GET', '/admin/api/bindings', undefined, reqOpts),
+    api('GET', '/admin/api/departments', undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
   ])
+  if (ctx.signal?.aborted) return
   const profiles = allProfiles.filter(profile => !profile.archived_at)
   const archived = allProfiles.filter(profile => profile.archived_at)
   // The list response carries each profile's current spec — no per-profile round trips.
@@ -1288,6 +1293,22 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
   return host
 }
 
+export function buildKnowledgeSelectionMap(entries) {
+  const chosen = new Map()
+  for (const entry of entries ?? []) {
+    const ref = typeof entry === 'string'
+      ? { spaceId: entry, pathPrefix: '' }
+      : { spaceId: entry.spaceId, pathPrefix: entry.pathPrefix ?? '' }
+    const key = ref.spaceId + '\0' + ref.pathPrefix.toLowerCase()
+    chosen.set(key, ref)
+  }
+  return chosen
+}
+
+export function serializeKnowledgeSelectionMap(chosenMap) {
+  return [...chosenMap.values()].map(({ spaceId, pathPrefix }) => (pathPrefix === '' ? spaceId : { spaceId, pathPrefix }))
+}
+
 async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
   const allList = await api('GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
   const list = allList.filter(item => item.spaceType !== 'project')
@@ -1314,15 +1335,13 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
       foldersBySpace.set(space.id, [...folders])
     }))
   }
-  const refOf = (entry) => typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
-  const keyOf = (entry) => { const ref = refOf(entry); return ref.spaceId + '\0' + (ref.pathPrefix ?? '').toLowerCase() }
-  const chosen = new Set((spec.knowledgeLibrary ?? []).map(keyOf))
-  const initial = new Set(chosen)
+  const chosen = buildKnowledgeSelectionMap(spec.knowledgeLibrary)
+  const initialKeys = new Set(chosen.keys())
   let query = ''
   const picked = await openDialog({
     title: t('从知识库选择'),
     wide: true,
-    isDirty: () => !sameMembers(chosen, initial),
+    isDirty: () => !sameMembers(new Set(chosen.keys()), initialKeys),
     build: (close) => {
       const listHost = h('div', { class: 'preset-picker-list' })
       const matchesQuery = (item, q) => q === ''
@@ -1346,7 +1365,8 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
           const key = item.id + '\0' + pathPrefix.toLowerCase()
           return h('label', { class: 'check' + (chosen.has(key) ? ' on' : '') },
             h('input', { type: 'checkbox', checked: chosen.has(key), onchange: (event) => {
-              if (event.target.checked) chosen.add(key); else chosen.delete(key)
+              if (event.target.checked) chosen.set(key, { spaceId: item.id, pathPrefix })
+              else chosen.delete(key)
               event.target.closest('.check').classList.toggle('on', event.target.checked)
             } }),
             h('div', {},
@@ -1384,10 +1404,7 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
     },
   })
   if (!picked) return
-  const refs = [...chosen].map(key => {
-    const [spaceId, pathPrefix = ''] = key.split('\0')
-    return pathPrefix === '' ? spaceId : { spaceId, pathPrefix }
-  })
+  const refs = serializeKnowledgeSelectionMap(chosen)
   if (refs.length > 0) spec.knowledgeLibrary = refs
   else delete spec.knowledgeLibrary
   redraw()
@@ -1599,7 +1616,8 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
     const formatMb = (bytes) => (Number(bytes) / (1024 * 1024)).toFixed(1) + ' MB'
     const refreshHosted = async () => {
       try {
-        const res = await api('GET', '/admin/api/runtime-packs')
+        const res = await api('GET', '/admin/api/runtime-packs', undefined, ctx.signal ? { signal: ctx.signal } : undefined)
+        if (ctx.signal?.aborted) return
         const list = res?.packages ?? []
         if (list.length === 0) {
           hostedHost.replaceChildren(h('div', { class: 'help' }, t('暂无已上传的运行时包；可前往「设备与分发 → 客户端与运行时」上传官方或企业构建的运行时 zip 后在此一键填入')))
@@ -1627,6 +1645,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
           } },
         ], list))
       } catch (err) {
+        if (ctx.signal?.aborted || err?.name === 'AbortError') return
         hostedHost.replaceChildren(h('div', { class: 'error', role: 'alert' }, err.message))
       }
     }

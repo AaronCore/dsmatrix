@@ -28,7 +28,7 @@ import { mergeProfiles } from '@dsmatrix/protocol'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
-import { bearer, readText, type Context, type Router } from './http.ts'
+import { bearer, cancelResponseBody, readText, type Context, type Router } from './http.ts'
 import { createResponseDlpObserver, extractLlmSlots, inspectGatewaySlots } from './gateway-dlp.ts'
 import { costOf, tokensFrom, type DailyUsageDelta, type Metering, type RequestRecord } from './metering.ts'
 import type { EffectiveGatewayDlp, SecurityStore } from './security-store.ts'
@@ -483,6 +483,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           method: 'POST',
           headers: { ...target.key !== undefined && { authorization: 'Bearer ' + target.key }, 'content-type': 'application/json', accept: String(ctx.req.headers.accept ?? '*/*') },
           body: bodyToSend,
+          redirect: 'manual',
           signal: abort.signal,
         })
       } catch (error) {
@@ -495,7 +496,29 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           return
         }
         idle.dispose()
-        if (ctx.res.destroyed || ctx.res.closed) return
+        if (ctx.res.destroyed || ctx.res.closed) {
+          const abortedTokens = { input: Math.max(1, Math.ceil(requestByteLength / 4)), cacheRead: 0, output: 0, reasoning: 0 }
+          const abortedCost = entry === undefined
+            ? null
+            : costOf(abortedTokens, {
+                input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
+                output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),
+                cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
+              })
+          await recorded(
+            {
+              ...record,
+              status: 'error',
+              httpStatus: 499,
+              error: 'client_aborted',
+              tokens: abortedTokens,
+              costMicros: abortedCost,
+              durationMs: Date.now() - startedAt,
+            },
+            { userId: found.id, promptTokens: abortedTokens.input, completionTokens: 0 },
+          )
+          return
+        }
         const message = error instanceof Error ? error.message : String(error)
         await recorded({ ...record, status: 'error', httpStatus: 502, error: 'upstream_unreachable', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
         openAiError(ctx.res, 502, 'upstream_unreachable', 'The organisation model service is unreachable: ' + message)
@@ -503,6 +526,14 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       } finally {
         releaseBytes()
         idle.disarm()
+      }
+      if (upstream.status >= 300 && upstream.status < 400) {
+        idle.dispose()
+        ctx.res.off('close', onClose)
+        await cancelResponseBody(upstream)
+        await recorded({ ...record, status: 'error', httpStatus: 502, error: 'upstream_redirect_rejected', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
+        openAiError(ctx.res, 502, 'upstream_redirect_rejected', 'The organisation model service returned an unexpected redirect (HTTP ' + String(upstream.status) + ')')
+        return
       }
       const type = upstream.headers.get('content-type') ?? 'application/json'
       ctx.res.writeHead(upstream.status, { 'content-type': type, 'cache-control': 'no-store', ...fallbackFrom !== null && { 'x-dsmatrix-fallback-model': model } })
@@ -512,7 +543,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let tailBytes = 0
       let streamedBytes = 0
       let streamedTextBytes = 0
-      const isEventStream = stream && type.includes('event-stream')
+      const isEventStream = stream && type.toLowerCase().includes('event-stream')
       const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
       const observeEnabled = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
       const MAX_OBSERVER_BUCKETS = 64
@@ -538,27 +569,57 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const flushAllObservers = (): void => {
         for (const obs of observerBuckets.values()) obs.flush()
       }
-      const observeStructuredOutputItem = (item: unknown, bucketPrefix: string): void => {
-        if (item === null || typeof item !== 'object' || Array.isArray(item)) return
+      const observeStructuredOutputItem = (item: unknown, bucketPrefix: string): boolean => {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) return false
         const rec = item as Record<string, unknown>
+        let observed = false
         if (typeof rec['arguments'] === 'string') {
           pushObserved(`${bucketPrefix}:args`, rec['arguments'])
+          observed = true
         }
         if (typeof rec['input'] === 'string') {
           pushObserved(`${bucketPrefix}:input`, rec['input'])
+          observed = true
         }
         if (typeof rec['text'] === 'string') {
           pushObserved(`${bucketPrefix}:text`, rec['text'])
+          observed = true
         }
         if (Array.isArray(rec['content'])) {
           for (const part of rec['content']) {
+            if (typeof part === 'string') {
+              pushObserved(`${bucketPrefix}:text`, part)
+              observed = true
+              continue
+            }
             if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
             const partRec = part as Record<string, unknown>
             if (typeof partRec['text'] === 'string') {
               pushObserved(`${bucketPrefix}:text`, partRec['text'])
+              observed = true
+            }
+            if (typeof partRec['output_text'] === 'string') {
+              pushObserved(`${bucketPrefix}:text`, partRec['output_text'])
+              observed = true
             }
           }
         }
+        if (Array.isArray(rec['summary'])) {
+          for (const part of rec['summary']) {
+            if (typeof part === 'string') {
+              pushObserved(`${bucketPrefix}:summary`, part)
+              observed = true
+              continue
+            }
+            if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
+            const partRec = part as Record<string, unknown>
+            if (typeof partRec['text'] === 'string') {
+              pushObserved(`${bucketPrefix}:summary`, partRec['text'])
+              observed = true
+            }
+          }
+        }
+        return observed
       }
       const observeStructuredResponseBody = (parsed: unknown): boolean => {
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
@@ -570,21 +631,54 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         }
         if (Array.isArray(rec['output'])) {
           for (let i = 0; i < rec['output'].length; i += 1) {
-            observeStructuredOutputItem(rec['output'][i], `responses:out:${String(i)}`)
+            if (observeStructuredOutputItem(rec['output'][i], `responses:out:${String(i)}`)) {
+              observedAny = true
+            }
           }
-          observedAny = true
         }
         if (Array.isArray(rec['choices'])) {
           for (let i = 0; i < rec['choices'].length; i += 1) {
             const choice = rec['choices'][i]
             if (choice === null || typeof choice !== 'object' || Array.isArray(choice)) continue
             const choiceRec = choice as Record<string, unknown>
-            if (typeof choiceRec['text'] === 'string') pushObserved(`choice:${String(i)}:text`, choiceRec['text'])
+            if (typeof choiceRec['text'] === 'string') {
+              pushObserved(`choice:${String(i)}:text`, choiceRec['text'])
+              observedAny = true
+            }
             const message = choiceRec['message']
             if (message !== null && typeof message === 'object' && !Array.isArray(message)) {
               const msgRec = message as Record<string, unknown>
-              if (typeof msgRec['content'] === 'string') pushObserved(`choice:${String(i)}:content`, msgRec['content'])
-              if (typeof msgRec['reasoning_content'] === 'string') pushObserved(`choice:${String(i)}:reasoning`, msgRec['reasoning_content'])
+              const msgContent = msgRec['content']
+              if (typeof msgContent === 'string') {
+                pushObserved(`choice:${String(i)}:content`, msgContent)
+                observedAny = true
+              } else if (Array.isArray(msgContent)) {
+                for (const part of msgContent) {
+                  if (typeof part === 'string') {
+                    pushObserved(`choice:${String(i)}:content`, part)
+                    observedAny = true
+                    continue
+                  }
+                  if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
+                  const partRec = part as Record<string, unknown>
+                  if (typeof partRec['text'] === 'string') {
+                    pushObserved(`choice:${String(i)}:content`, partRec['text'])
+                    observedAny = true
+                  }
+                  if (typeof partRec['output_text'] === 'string') {
+                    pushObserved(`choice:${String(i)}:content`, partRec['output_text'])
+                    observedAny = true
+                  }
+                  if (typeof partRec['content'] === 'string') {
+                    pushObserved(`choice:${String(i)}:content`, partRec['content'])
+                    observedAny = true
+                  }
+                }
+              }
+              if (typeof msgRec['reasoning_content'] === 'string') {
+                pushObserved(`choice:${String(i)}:reasoning`, msgRec['reasoning_content'])
+                observedAny = true
+              }
               if (Array.isArray(msgRec['tool_calls'])) {
                 for (let j = 0; j < msgRec['tool_calls'].length; j += 1) {
                   const tc = msgRec['tool_calls'][j]
@@ -592,19 +686,25 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
                   const fn = (tc as Record<string, unknown>)['function']
                   if (fn !== null && typeof fn === 'object' && !Array.isArray(fn) && typeof (fn as Record<string, unknown>)['arguments'] === 'string') {
                     pushObserved(`choice:${String(i)}:tool:${String(j)}`, String((fn as Record<string, unknown>)['arguments']))
+                    observedAny = true
                   }
                 }
               }
             }
           }
-          observedAny = true
         }
         return observedAny
       }
       const responseTextDecoder = observeEnabled && sseDecoder === undefined ? new StringDecoder('utf8') : undefined
       const responseBodyChunks: Buffer[] = []
       let responseBodyBytes = 0
+      let responseObservedReservedBytes = 0
       let responseBodyOverflow = false
+      const releaseObservedBytes = (): void => {
+        if (responseObservedReservedBytes === 0) return
+        budget.totalBufferedBytes = Math.max(0, budget.totalBufferedBytes - responseObservedReservedBytes)
+        responseObservedReservedBytes = 0
+      }
       let sseLineBuf = ''
       const maxSseLineChars = observeEnabled ? 2 * 1024 * 1024 : 65_536
       const accumulateSseDataLine = (rawLine: string): void => {
@@ -620,6 +720,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           item?: unknown
           response?: { output?: unknown; output_text?: unknown }
           choices?: Array<{
+            index?: unknown
             text?: unknown
             delta?: {
               content?: unknown
@@ -660,27 +761,31 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           }
         }
         if (Array.isArray(parsed.choices)) {
-          for (const choice of parsed.choices) {
+          for (let choicePos = 0; choicePos < parsed.choices.length; choicePos += 1) {
+            const choice = parsed.choices[choicePos]
+            if (choice === undefined) continue
+            const choiceIndex = typeof choice.index === 'number' && Number.isInteger(choice.index) ? choice.index : choicePos
+            const choicePrefix = 'c:' + String(choiceIndex)
             if (typeof choice.text === 'string') {
               streamedTextBytes += Buffer.byteLength(choice.text, 'utf8')
-              pushObserved('text', choice.text)
+              pushObserved(choicePrefix + ':text', choice.text)
             }
             const delta = choice.delta
             if (delta === undefined) continue
             if (typeof delta.content === 'string') {
               streamedTextBytes += Buffer.byteLength(delta.content, 'utf8')
-              pushObserved('content', delta.content)
+              pushObserved(choicePrefix + ':content', delta.content)
             }
             if (typeof delta.reasoning_content === 'string') {
               streamedTextBytes += Buffer.byteLength(delta.reasoning_content, 'utf8')
-              pushObserved('reasoning', delta.reasoning_content)
+              pushObserved(choicePrefix + ':reasoning', delta.reasoning_content)
             }
             if (Array.isArray(delta.tool_calls)) {
               for (const call of delta.tool_calls) {
                 if (typeof call.function?.arguments === 'string') {
                   streamedTextBytes += Buffer.byteLength(call.function.arguments, 'utf8')
                   const toolIndex = typeof call.index === 'number' && Number.isInteger(call.index) ? call.index : 0
-                  pushObserved('tool:' + String(toolIndex), call.function.arguments)
+                  pushObserved(choicePrefix + ':tool:' + String(toolIndex), call.function.arguments)
                 }
               }
             }
@@ -728,13 +833,19 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
               if (sseLineBuf.length > maxSseLineChars) sseLineBuf = ''
             } else if (responseTextDecoder !== undefined && observeEnabled) {
               if (!responseBodyOverflow) {
-                responseBodyBytes += buf.length
-                if (responseBodyBytes <= MAX_RESPONSE_JSON_OBSERVE_BYTES) {
+                const nextRespBytes = responseBodyBytes + buf.length
+                const withinPerReq = nextRespBytes <= MAX_RESPONSE_JSON_OBSERVE_BYTES
+                const withinGlobalBudget = budget.totalBufferedBytes + buf.length <= budget.maxTotalBufferBytes
+                if (withinPerReq && withinGlobalBudget) {
+                  responseBodyBytes = nextRespBytes
+                  responseObservedReservedBytes += buf.length
+                  budget.totalBufferedBytes += buf.length
                   responseBodyChunks.push(buf)
                 } else {
                   responseBodyOverflow = true
                   for (const prev of responseBodyChunks) pushObserved('raw', responseTextDecoder.write(prev))
                   responseBodyChunks.length = 0
+                  releaseObservedBytes()
                   pushObserved('raw', responseTextDecoder.write(buf))
                 }
               } else {
@@ -765,33 +876,40 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         idle.dispose()
         ctx.res.off('close', onClose)
       }
-      if (sseDecoder !== undefined) {
-        const trailing = sseDecoder.end()
-        sseLineBuf += trailing
-        let lineStart = 0
-        let nl = sseLineBuf.indexOf('\n', lineStart)
-        while (nl >= 0) {
-          accumulateSseDataLine(sseLineBuf.slice(lineStart, nl))
-          lineStart = nl + 1
-          nl = sseLineBuf.indexOf('\n', lineStart)
-        }
-        if (lineStart < sseLineBuf.length) accumulateSseDataLine(sseLineBuf.slice(lineStart))
-      } else if (responseTextDecoder !== undefined && observeEnabled) {
-        if (!responseBodyOverflow && responseBodyChunks.length > 0) {
-          const fullText = Buffer.concat(responseBodyChunks, responseBodyBytes).toString('utf8')
-          let handledStructured = false
-          try {
-            const parsedBody: unknown = JSON.parse(fullText)
-            handledStructured = observeStructuredResponseBody(parsedBody)
-          } catch (_nonJsonResponse) {
-            handledStructured = false
+      try {
+        if (sseDecoder !== undefined) {
+          const trailing = sseDecoder.end()
+          sseLineBuf += trailing
+          let lineStart = 0
+          let nl = sseLineBuf.indexOf('\n', lineStart)
+          while (nl >= 0) {
+            accumulateSseDataLine(sseLineBuf.slice(lineStart, nl))
+            lineStart = nl + 1
+            nl = sseLineBuf.indexOf('\n', lineStart)
           }
-          if (!handledStructured) pushObserved('raw', fullText)
-        } else {
-          pushObserved('raw', responseTextDecoder.end())
+          if (lineStart < sseLineBuf.length) accumulateSseDataLine(sseLineBuf.slice(lineStart))
+        } else if (responseTextDecoder !== undefined && observeEnabled) {
+          if (!responseBodyOverflow && responseBodyChunks.length > 0) {
+            const fullText = Buffer.concat(responseBodyChunks, responseBodyBytes).toString('utf8')
+            responseBodyChunks.length = 0
+            releaseObservedBytes()
+            let handledStructured = false
+            try {
+              const parsedBody: unknown = JSON.parse(fullText)
+              handledStructured = observeStructuredResponseBody(parsedBody)
+            } catch (_nonJsonResponse) {
+              handledStructured = false
+            }
+            if (!handledStructured) pushObserved('raw', fullText)
+          } else {
+            pushObserved('raw', responseTextDecoder.end())
+          }
         }
+        flushAllObservers()
+      } finally {
+        responseBodyChunks.length = 0
+        releaseObservedBytes()
       }
-      flushAllObservers()
       const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
       let tailSlice = joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail
       if (joinedTail.length > TAIL_LIMIT_BYTES) {
@@ -847,7 +965,7 @@ function readReply(tail: string, type: string): { usage?: Record<string, unknown
     const error = record.error?.type ?? record.error?.code
     if (out.error === undefined && typeof error === 'string') out.error = error
   }
-  if (!type.includes('event-stream')) {
+  if (!type.toLowerCase().includes('event-stream')) {
     try { take(JSON.parse(tail)) } catch { /* not JSON */ }
     return { ...out, done: false }
   }

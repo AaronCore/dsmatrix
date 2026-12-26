@@ -123,15 +123,16 @@ export function createWeCom(config: WeComConfig, fetchImpl: typeof fetch = fetch
           const members = await get<WeComAnswer & { userlist?: Array<{ userid?: string; name?: string; email?: string; biz_mail?: string; department?: number[]; main_department?: number; status?: number }> }>(
             '/cgi-bin/user/list', { department_id: String(department.id) }, 'WeCom department members')
           for (const member of members.userlist ?? []) {
-            if (typeof member.userid !== 'string' || users.has(member.userid)) continue
+            const externalId = typeof member.userid === 'string' ? member.userid.trim() : ''
+            if (externalId === '' || users.has(externalId)) continue
             if (users.size >= MAX_DIRECTORY_USERS) {
               throw new IdentityError('directory_too_large', `WeCom directory exceeded maximum user count (${String(MAX_DIRECTORY_USERS)})`, 422)
             }
             const primary = member.main_department ?? member.department?.[0]
-            users.set(member.userid, {
-              externalId: member.userid,
-              name: member.name ?? member.userid,
-              email: (member.biz_mail || member.email || '').toLowerCase() || null,
+            users.set(externalId, {
+              externalId,
+              name: member.name ?? externalId,
+              email: (member.biz_mail || member.email || '').trim().toLowerCase() || null,
               // 1 active, 4 not yet activated: members. 2 disabled, 5 left: not.
               active: member.status !== 2 && member.status !== 5,
               departmentExternalId: primary === undefined || roots.has(String(primary)) ? null : String(primary),

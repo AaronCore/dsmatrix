@@ -62,7 +62,7 @@ export async function render(ctx) {
       usedIn.get(id).push(profile)
     }
   }
-  const remove = (item) => busy(null, async () => {
+  const remove = (item, btn) => busy(btn, async () => {
     const copies = (await api('GET', '/admin/api/profiles')).filter(profile => (profile.spec?.mcp ?? []).some(server => server.name === item.id))
     const text = copies.length > 0
       ? tf('删除后，以下场景包中的内嵌配置仍会继续下发，如需彻底停用请单独移除：{profiles}', { profiles: copies.map(profile => profile.name).join('、') })
@@ -121,7 +121,7 @@ export async function render(ctx) {
             onclick: () => openAssetProfilesDialog(ctx, { kind: 'mcp', asset: item, profiles }),
           }),
           button(t('编辑'), { kind: 'small ghost', onclick: () => mcpDialog(ctx, { item }, attributeKeys) }),
-          button(t('删除'), { kind: 'small danger ghost', onclick: () => remove(item) }),
+          button(t('删除'), { kind: 'small danger ghost', onclick: (event) => remove(item, event.currentTarget) }),
         ] : [],
         onclick: writable ? () => mcpDialog(ctx, { item }, attributeKeys) : undefined,
       })
@@ -621,7 +621,7 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
                   h('label', { class: 'title-line mcp-required-toggle' },
                     h('input', { type: 'checkbox', checked: rule.required, onchange: (e) => { rule.required = e.target.checked } }),
                     t('必填')),
-                  button(t('删除'), { kind: 'small ghost', onclick: () => { draft.identityHeaders.splice(index, 1); draw() } }))
+                  button(t('删除'), { kind: 'small ghost', onclick: () => { draft.identityHeaders.splice(index, 1); identityError.textContent = ''; draw() } }))
               }),
               h('div', { class: 'title-line mcp-identity-actions' },
                 button(t('添加身份头'), { kind: 'small', iconName: 'plus', onclick: () => {

@@ -18,7 +18,7 @@
  */
 
 import { createHmac } from 'node:crypto'
-import { canonicalJson, detectSecretFindings, isScriptPath, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateProfileSpec, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
+import { canonicalJson, detectSecretFindings, isScriptPath, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateProfileSpec, validateSafeLogoSvg, type ManagedMcpServer, type ManagedSkill } from '@dsmatrix/protocol'
 import { parseStoredIdentityHeaders, validateIdentityHeaders, type McpIdentityHeader } from './attributes.ts'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256, type Sealer } from './crypto.ts'
@@ -198,7 +198,7 @@ export function isValidPackageName(name: string): boolean {
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/
 const COMMIT = /^[0-9a-f]{40}$/
 const DIRECTORY = /^[\w.@+-]+(?:\/[\w.@+-]+)*$/
-const ICON_DATA = /^data:image\/(?:svg\+xml|png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
+const ICON_DATA = /^data:(image\/(?:svg\+xml|png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/
 const MAX_SOURCE_BYTES = 16 * 1024 * 1024
 const COMPANY_LABEL = 'recommended'
@@ -244,7 +244,26 @@ function pageUrl(value: unknown): string | undefined {
 function icon(value: unknown, indexUrl: string): string | undefined {
   if (typeof value !== 'string') return undefined
   const data = ICON_DATA.exec(value)
-  if (data !== null) return Buffer.from(data[1] ?? '', 'base64').length <= 32 * 1024 ? value : undefined
+  if (data !== null) {
+    const mime = data[1] ?? ''
+    const raw = Buffer.from(data[2] ?? '', 'base64')
+    if (raw.length === 0 || raw.length > 32 * 1024) return undefined
+    if (mime === 'image/svg+xml') {
+      try {
+        let safeSvg = validateSafeLogoSvg(raw.toString('utf8'), 'plugin.icon')
+        if (safeSvg.startsWith('data:image/')) return safeSvg
+        const openEnd = safeSvg.indexOf('>')
+        if (openEnd >= 0 && !/\bxmlns\s*=/.test(safeSvg.slice(0, openEnd + 1))) {
+          safeSvg = safeSvg.replace(/^<svg(?=[\s>])/i, '<svg xmlns="http://www.w3.org/2000/svg"')
+        }
+        return 'data:image/svg+xml;base64,' + Buffer.from(safeSvg, 'utf8').toString('base64')
+      } catch (_unsafeSvg) {
+        // Fail closed when an external index supplies a disallowed or malformed SVG icon.
+        return undefined
+      }
+    }
+    return value
+  }
   // Relative references resolve against the index they came from; only https survives the move to another index.
   return absoluteUrl(value, ['https:'], indexUrl)
 }
@@ -1037,6 +1056,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const fileNames = JSON.stringify(Object.keys(values.files).sort())
     const inserted = await db.run('INSERT INTO market_skills (tenant_id, id, title, description, distribution, files, files_sha256, file_names, version, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $10) ON CONFLICT (tenant_id, id) DO NOTHING',
       [tenantId, id, values.title, values.description, values.distribution, JSON.stringify(values.files), filesSha256, fileNames, actor, now])
+    if (inserted > 0) invalidateCatalogCaches()
     return inserted > 0
   }
 
@@ -1069,6 +1089,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const values = skillValues(id, input)
     const now = Date.now()
     const { created, filesChanged } = await retryTransaction(db, tx => saveSkillInTx(tx, id, values, actor, now))
+    invalidateCatalogCaches()
     const saved = await skill(id)
     if (saved === undefined) throw new Error('skill vanished after saving')
     return { skill: saved, created, filesChanged }
@@ -1160,6 +1181,9 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       if (saved.created) created.push(item.id)
       else updated.push(item.id)
     }
+    if (created.length > 0 || updated.length > 0) {
+      tx.onCommit?.(() => { invalidateCatalogCaches() })
+    }
     return { created, updated, skipped }
   }
 
@@ -1167,6 +1191,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const removed = await db.run('DELETE FROM market_skills WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     if (removed === 0) throw new HttpError(404, 'skill_not_found')
     await db.run('DELETE FROM skill_subscriptions WHERE tenant_id = $1 AND skill_id = $2', [tenantId, id])
+    invalidateCatalogCaches()
   }
 
   async function subscribed(userId: string): Promise<Set<string>> {
@@ -1431,6 +1456,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
         }
       }
     })
+    invalidateCatalogCaches()
     const [next, published] = await Promise.all([skillSubmission(id), skill(current.skillId)])
     if (next === undefined || published === undefined) throw new Error('skill submission vanished after approve')
     return { submission: next, skill: published }
@@ -1515,9 +1541,10 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const cached = mcpRowCache.get(id)
     if (cached !== undefined && now - cached.at < MCP_CACHE_TTL_MS) return cached.value
     const gen = mcpCacheGeneration
+    const ver = storeCacheVersion?.()
     const row = await db.get<McpRow>('SELECT * FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     const value = row === undefined ? undefined : toMcp(row, 0)
-    if (mcpCacheGeneration === gen) {
+    if (mcpCacheGeneration === gen && storeCacheVersion?.() === ver) {
       if (mcpRowCache.size >= MAX_MCP_CACHE && !mcpRowCache.has(id)) {
         const oldest = mcpRowCache.keys().next().value
         if (oldest !== undefined) mcpRowCache.delete(oldest)
@@ -1603,6 +1630,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       return { created: current === undefined, configChanged: cfgChanged }
     })
     invalidateMcpCache(id)
+    invalidateCatalogCaches()
     const saved = await mcp(id)
     if (saved === undefined) throw new Error('mcp vanished after saving')
     return { mcp: saved, created, configChanged }
@@ -1611,6 +1639,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   async function deleteMcp(id: string): Promise<void> {
     const removed = await db.run('DELETE FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     invalidateMcpCache(id)
+    invalidateCatalogCaches()
     if (removed === 0) throw new HttpError(404, 'mcp_not_found')
     await db.run('DELETE FROM mcp_subscriptions WHERE tenant_id = $1 AND mcp_id = $2', [tenantId, id])
     await db.run("DELETE FROM quotas WHERE tenant_id = $1 AND target_type = 'mcp' AND target_id = $2", [tenantId, id])

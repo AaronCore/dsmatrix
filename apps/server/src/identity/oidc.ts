@@ -57,12 +57,48 @@ function scalarClaim(value: unknown): string | undefined {
   return undefined
 }
 
+function validateEndpointUrl(raw: unknown, key: string): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
+  }
+  const loopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]'
+  if (parsed.username !== '' || parsed.password !== '' || (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback))) {
+    throw new IdentityError('idp_error', 'OIDC discovery endpoint must use HTTPS: ' + key, 502)
+  }
+  return raw
+}
+
+function validateMetadata(found: Metadata, configuredIssuer: string): Metadata {
+  for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
+    if (typeof found[key] !== 'string' || found[key].trim() === '') {
+      throw new IdentityError('idp_error', 'OIDC discovery missing required field: ' + key, 502)
+    }
+  }
+  if (found.issuer.replace(/\/+$/, '') !== configuredIssuer.replace(/\/+$/, '')) {
+    throw new IdentityError('idp_error', 'OIDC discovery issuer does not match configured issuer', 502)
+  }
+  validateEndpointUrl(found.authorization_endpoint, 'authorization_endpoint')
+  validateEndpointUrl(found.token_endpoint, 'token_endpoint')
+  validateEndpointUrl(found.jwks_uri, 'jwks_uri')
+  if (found.userinfo_endpoint !== undefined && found.userinfo_endpoint !== null && found.userinfo_endpoint !== '') {
+    validateEndpointUrl(found.userinfo_endpoint, 'userinfo_endpoint')
+  }
+  return found
+}
+
 export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch): SignInConnector {
   let metadata: Promise<Metadata> | undefined
   let jwks: ReturnType<typeof createRemoteJWKSet> | undefined
 
   function discover(): Promise<Metadata> {
     metadata ??= callJson<Metadata>(fetchImpl, config.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration', { what: 'OIDC discovery' })
+      .then(found => validateMetadata(found, config.issuer))
       .catch((error: unknown) => { metadata = undefined; throw error })
     return metadata
   }
@@ -110,12 +146,27 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
       } catch (error) {
         throw new IdentityError('idp_token', 'The identity provider returned an unreadable token response: ' + (error instanceof Error ? error.message : String(error)), 502)
       }
-      const tokens = JSON.parse(tokenText) as { id_token?: string; access_token?: string }
+      let tokens: { id_token?: string; access_token?: string }
+      try {
+        const parsed: unknown = JSON.parse(tokenText)
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('token payload is not an object')
+        }
+        tokens = parsed as { id_token?: string; access_token?: string }
+      } catch (error) {
+        throw new IdentityError('idp_token', 'The identity provider returned invalid JSON in the token response: ' + (error instanceof Error ? error.message : String(error)), 502)
+      }
       if (typeof tokens.id_token !== 'string') throw new IdentityError('idp_token', 'The identity provider returned no ID token', 502)
       jwks ??= createRemoteJWKSet(new URL(found.jwks_uri))
-      const { payload } = await jwtVerify(tokens.id_token, jwks, { issuer: found.issuer, audience: config.clientId })
+      let payload: Record<string, unknown>
+      try {
+        const verified = await jwtVerify(tokens.id_token, jwks, { issuer: found.issuer, audience: config.clientId })
+        payload = verified.payload as Record<string, unknown>
+      } catch (error) {
+        throw new IdentityError('idp_token', 'The identity provider returned an invalid ID token: ' + (error instanceof Error ? error.message : String(error)), 502)
+      }
       if (payload['nonce'] !== input.nonce) throw new IdentityError('idp_nonce', 'The sign-in answer does not belong to this sign-in')
-      const subject = typeof payload.sub === 'string' ? payload.sub.trim() : ''
+      const subject = typeof payload['sub'] === 'string' ? payload['sub'].trim() : ''
       if (subject === '') throw new IdentityError('idp_token', 'The identity provider returned no subject', 502)
 
       let userInfoClaims: Record<string, unknown> = {}
@@ -216,26 +267,6 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
       metadata = undefined
       jwks = undefined
       const found = await discover()
-      for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
-        if (typeof found[key] !== 'string' || found[key].trim() === '') {
-          throw new IdentityError('idp_error', 'OIDC discovery missing required field: ' + key, 502)
-        }
-      }
-      if (found.issuer.replace(/\/+$/, '') !== config.issuer.replace(/\/+$/, '')) {
-        throw new IdentityError('idp_error', 'OIDC discovery issuer does not match configured issuer', 502)
-      }
-      for (const key of ['authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
-        let parsed: URL
-        try {
-          parsed = new URL(found[key])
-        } catch {
-          throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
-        }
-        const loopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]'
-        if (parsed.username !== '' || parsed.password !== '' || (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback))) {
-          throw new IdentityError('idp_error', 'OIDC discovery endpoint must use HTTPS: ' + key, 502)
-        }
-      }
       const jwksBody = await callJson<{ keys?: unknown }>(fetchImpl, found.jwks_uri, { what: 'OIDC JWKS' })
       if (!Array.isArray(jwksBody.keys)) {
         throw new IdentityError('idp_error', 'OIDC JWKS did not return a keys array', 502)

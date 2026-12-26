@@ -101,6 +101,22 @@ export function matchCidr(rawIp: string, cidr: string): boolean {
   return false
 }
 
+function unwrapEmbeddedIpv4(val: bigint): string | undefined {
+  // Unwrap IPv4-mapped (::ffff:0:0/96), NAT64 well-known (64:ff9b::/96), IPv4-translated (::ffff:0:0:0/96),
+  // and deprecated IPv4-compatible (::/96, excluding :: and ::1).
+  if (val === 0n || val === 1n) return undefined
+  if (
+    (val >> 32n) === 0xffffn
+    || ipv6InCidr(val, '64:ff9b::', 96)
+    || ipv6InCidr(val, '::ffff:0:0:0', 96)
+    || (val >> 32n) === 0n
+  ) {
+    const v4 = Number(val & 0xffffffffn)
+    return `${String((v4 >>> 24) & 0xff)}.${String((v4 >>> 16) & 0xff)}.${String((v4 >>> 8) & 0xff)}.${String(v4 & 0xff)}`
+  }
+  return undefined
+}
+
 export function classifyIpAddress(rawIp: string): NetworkAddressClass | undefined {
   const bare = rawIp.trim().replace(/^\[|\]$/gu, '')
   const ver = isIP(bare)
@@ -130,17 +146,20 @@ export function classifyIpAddress(rawIp: string): NetworkAddressClass | undefine
   if (ver === 6) {
     const val = expandIpv6(bare)
     if (val === undefined) return undefined
-    if ((val >> 32n) === 0xffffn) {
-      const v4 = Number(val & 0xffffffffn)
-      const dotted = `${String((v4 >>> 24) & 0xff)}.${String((v4 >>> 16) & 0xff)}.${String((v4 >>> 8) & 0xff)}.${String(v4 & 0xff)}`
-      return classifyIpAddress(dotted)
-    }
     if (val === 1n) return 'loopback'
     if (val === 0n) return 'reserved'
-    if (ipv6InCidr(val, 'fc00::', 7)) return 'private'
+    const embedded = unwrapEmbeddedIpv4(val)
+    if (embedded !== undefined) return classifyIpAddress(embedded)
+    if (ipv6InCidr(val, 'fc00::', 7) || ipv6InCidr(val, 'fec0::', 10)) return 'private'
     if (ipv6InCidr(val, 'fe80::', 10)) return 'link-local'
     if (ipv6InCidr(val, 'ff00::', 8)) return 'multicast'
-    if (ipv6InCidr(val, '2001:db8::', 32) || ipv6InCidr(val, '100::', 64) || ipv6InCidr(val, '2001:2::', 48)) {
+    if (
+      ipv6InCidr(val, '2001:db8::', 32)
+      || ipv6InCidr(val, '100::', 64)
+      || ipv6InCidr(val, '2001:2::', 48)
+      || ipv6InCidr(val, '2002::', 16)
+      || ipv6InCidr(val, '2001::', 32)
+    ) {
       return 'reserved'
     }
     return 'public'
@@ -189,6 +208,32 @@ export function matchHostnamePattern(hostname: string, pattern: string): boolean
 }
 
 const DEFAULT_INTRANET_SUFFIXES = ['.local', '.internal', '.corp', '.lan', '.intranet']
+const CLOUD_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog'])
+const CLOUD_METADATA_IPS = new Set(['100.100.100.200', 'fd00:ec2::254'])
+
+function isCloudMetadataTarget(hostname: string, addressClass: NetworkAddressClass | undefined): boolean {
+  if (addressClass === 'link-local') return true
+  if (CLOUD_METADATA_HOSTS.has(hostname)) return true
+  if (CLOUD_METADATA_IPS.has(hostname)) return true
+  if (isIP(hostname) === 6) {
+    const val = expandIpv6(hostname)
+    if (val !== undefined) {
+      const awsImds = expandIpv6('fd00:ec2::254')
+      if (awsImds !== undefined && val === awsImds) return true
+      const embedded = unwrapEmbeddedIpv4(val)
+      if (embedded !== undefined && CLOUD_METADATA_IPS.has(embedded)) return true
+    }
+  }
+  return false
+}
+
+function matchesIntranetSuffix(hostname: string, rawSuffix: string): boolean {
+  const cleaned = rawSuffix.trim().toLowerCase().replace(/\.+$/u, '')
+  if (cleaned === '' || cleaned === '.') return false
+  const withDot = cleaned.startsWith('.') ? cleaned : '.' + cleaned
+  const bare = withDot.slice(1)
+  return hostname === bare || (hostname.endsWith(withDot) && hostname.length > withDot.length)
+}
 
 export function evaluateNetworkUrl(
   rawUrl: string,
@@ -227,9 +272,9 @@ export function evaluateNetworkUrl(
     }
   }
 
-  // Explicit deny overrides everything.
+  // Explicit deny overrides everything; '*' represents a fail-closed empty allowlist intersection.
   for (const denied of policy?.denyDomains ?? []) {
-    if (matchHostnamePattern(hostname, denied)) {
+    if (denied.trim() === '*' || matchHostnamePattern(hostname, denied)) {
       return {
         effect: 'deny',
         ruleId: 'network.domain-denied',
@@ -243,9 +288,16 @@ export function evaluateNetworkUrl(
     }
   }
 
-  // Cloud metadata link-local address (169.254.169.254 / link-local) is denied unless explicitly CIDR-allowlisted.
-  if (addressClass === 'link-local') {
-    const explicitlyAllowed = (policy?.allowedCidrs ?? []).some(cidr => matchCidr(hostname, cidr))
+  // Cloud metadata addresses (link-local 169.254.169.254, AWS IPv6 IMDS fd00:ec2::254, Aliyun 100.100.100.200, GCP metadata.*)
+  // are denied unless explicitly CIDR- or hostname-allowlisted.
+  if (isCloudMetadataTarget(hostname, addressClass)) {
+    const isMetadataHost = CLOUD_METADATA_HOSTS.has(hostname)
+    const explicitlyAllowed = (addressClass !== undefined && (policy?.allowedCidrs ?? []).some(cidr => matchCidr(hostname, cidr)))
+      || (policy?.hostnameAllowlist ?? []).some((pat) => {
+        const cleaned = pat.trim().toLowerCase().replace(/\.+$/u, '')
+        if (isMetadataHost && cleaned.startsWith('*.')) return false
+        return matchHostnamePattern(hostname, pat)
+      })
     if (!explicitlyAllowed) {
       return {
         effect: 'deny',
@@ -254,7 +306,7 @@ export function evaluateNetworkUrl(
         ruleNameEn: 'Link-Local & Cloud Metadata Guard',
         hostname,
         protocol,
-        addressClass,
+        ...(addressClass !== undefined ? { addressClass } : {}),
         onNonInteractive: 'deny',
       }
     }
@@ -299,7 +351,7 @@ export function evaluateNetworkUrl(
 
     const suffixes = policy?.intranetSuffixes ?? DEFAULT_INTRANET_SUFFIXES
     const isIntranetHost = addressClass === 'private'
-      || suffixes.some(suffix => hostname.endsWith(suffix.toLowerCase()))
+      || suffixes.some(suffix => matchesIntranetSuffix(hostname, suffix))
     if (isIntranetHost && policy?.allowIntranetHttp !== false) {
       return {
         effect: 'allow',

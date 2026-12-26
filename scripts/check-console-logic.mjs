@@ -20,7 +20,8 @@ const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageS
 const {
   addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, MCP_PRESETS, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
 } = await import('../apps/console/presets.js')
-const { createProfileResolver, effectiveProfilesForUser, installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning } = await import('../apps/console/page-profiles.js')
+const { buildKnowledgeSelectionMap, createProfileResolver, effectiveProfilesForUser, installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning, serializeKnowledgeSelectionMap } = await import('../apps/console/page-profiles.js')
+const { SAFE_PLUGIN_ICON_DATA_URL_RE } = await import('../apps/console/page-market.js')
 const {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, keywordMatches, matchDepartments, pickDefaultModel, shouldAutoSelectPack,
 } = await import('../apps/console/scene-packs.js')
@@ -1166,9 +1167,46 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
       if (/(?<!document|draft|entry|item|preset|pack|skill|plugin|space|node|meta|row|model|rule|option)\.title\s*=(?!=)/.test(line)) {
         nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
       }
+      if (/\.setAttribute\s*\(\s*['"]title['"]/.test(line)) {
+        nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
+      }
     })
   }
   assert.deepEqual(nativeTitleViolations, [], 'console DOM nodes must use data-tooltip instead of native title:\n' + nativeTitleViolations.join('\n'))
+
+  // M11-7: knowledge selection map deduplicates case-insensitively while preserving original pathPrefix casing.
+  const kbMap = buildKnowledgeSelectionMap([
+    'sp_root',
+    { spaceId: 'sp_docs', pathPrefix: 'Docs/HR' },
+    { spaceId: 'sp_docs', pathPrefix: 'docs/hr' },
+  ])
+  assert.equal(kbMap.size, 2)
+  assert.deepEqual(serializeKnowledgeSelectionMap(kbMap), [
+    'sp_root',
+    { spaceId: 'sp_docs', pathPrefix: 'docs/hr' },
+  ])
+  const kbPreserved = buildKnowledgeSelectionMap([{ spaceId: 'sp_docs', pathPrefix: 'Docs/HR' }])
+  assert.deepEqual(serializeKnowledgeSelectionMap(kbPreserved), [{ spaceId: 'sp_docs', pathPrefix: 'Docs/HR' }])
+
+  // M11-2 frontend: plugin icon data URL whitelist restricts to base64 png/jpeg/webp/svg+xml.
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:image/png;base64,iVBORw0='), true)
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:image/jpeg;base64,/9j/4AA='), true)
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:image/webp;base64,UklGR='), true)
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:image/svg+xml;base64,PHN2Zz4='), true)
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:image/svg+xml,<svg onload=alert(1)>'), false)
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:image/gif;base64,R0lGOD=='), false)
+  assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:text/html;base64,PHNjcmlwdD4='), false)
+
+  // M11-8, M11-10: scene-packs external link uses safeHttpUrl, overview EN key exists, branding nav/page title unified.
+  const scenePacksSrc = readFileSync(new URL('page-scene-packs.js', consoleDir), 'utf8')
+  assert.match(scenePacksSrc, /safeHttpUrl\(\s*meta\?\.upstream\?\.url\s*\)/, 'page-scene-packs.js must sanitize upstream URL with safeHttpUrl()')
+  assert.ok(Object.hasOwn(EN, '{s} / {m} / {p}'), 'i18n-en.js must include {s} / {m} / {p}')
+  const appNavSrc = readFileSync(new URL('app.js', consoleDir), 'utf8')
+  const brandingSrc = readFileSync(new URL('page-branding.js', consoleDir), 'utf8')
+  assert.match(appNavSrc, /href:\s*'#\/branding',\s*label:\s*t\('品牌与个性化'\)/, 'app.js #/branding nav label must match page-branding.js title')
+  assert.match(brandingSrc, /title:\s*t\('品牌与个性化'\)/, 'page-branding.js title must match app.js #/branding nav label')
+  assert.match(appNavSrc, /function displayName\(\)\s*\{\s*if \(!me\) return ''/, 'displayName() must guard null me during session loss')
+  assert.match(appNavSrc, /toggleMenu\s*=\s*\(event\)\s*=>\s*\{\s*event\.stopPropagation\(\)\s*if \(!me\) return/, 'toggleMenu() must guard null me during session loss')
 
   const uiSrc = readFileSync(new URL('ui.js', consoleDir), 'utf8')
   const copyFnMatch = uiSrc.match(/export function copyButton[\s\S]*?return button\(/)

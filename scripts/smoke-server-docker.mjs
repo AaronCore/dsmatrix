@@ -131,35 +131,49 @@ export async function runDockerSmoke(argv = process.argv.slice(2)) {
       { cwd: ROOT_DIR, stdio: 'pipe' },
     )
 
+    const containerUid = execFileSync('docker', ['exec', containerName, 'id', '-u'], {
+      cwd: ROOT_DIR,
+      encoding: 'utf8',
+    }).trim()
+    assert.notEqual(containerUid, '0', `container must run as non-root user, got uid=${containerUid}`)
+
     const portRaw = execFileSync('docker', ['port', containerName, '8080/tcp'], {
       cwd: ROOT_DIR,
       encoding: 'utf8',
     })
     const hostPort = parseDockerMappedPort(portRaw)
     const baseUrl = `http://127.0.0.1:${String(hostPort)}`
-    const originHeaders = { host: '127.0.0.1:8080' }
 
     const health = await pollReady(baseUrl, options.timeoutMs, containerName)
     assert.equal(health.ok, true, `unexpected /healthz payload: ${JSON.stringify(health)}`)
     assert.equal(health.version, expectedVersion, `expected version ${expectedVersion}, got ${String(health.version)}`)
 
-    const bootRes = await fetch(`${baseUrl}/admin/api/bootstrap`, { headers: originHeaders })
+    const bootRes = await fetch(`${baseUrl}/admin/api/bootstrap`)
     assert.equal(bootRes.status, 200, `/admin/api/bootstrap returned ${String(bootRes.status)}`)
     const bootJson = await bootRes.json()
     assert.equal(bootJson.open, true)
     assert.equal(bootJson.organization?.name, '迪思矩阵科技有限公司')
 
-    const consoleHtmlRes = await fetch(`${baseUrl}/console/`, { headers: originHeaders })
+    const sessionRes = await fetch(`${baseUrl}/admin/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'docker-smoke-bootstrap-token' }),
+    })
+    assert.equal(sessionRes.status, 200, `/admin/api/session returned ${String(sessionRes.status)}`)
+    const setCookie = sessionRes.headers.get('set-cookie') ?? ''
+    assert.ok(setCookie.length > 0, '/admin/api/session must issue a session cookie via SQLite /data write path')
+
+    const consoleHtmlRes = await fetch(`${baseUrl}/console/`)
     assert.equal(consoleHtmlRes.status, 200, `/console/ returned ${String(consoleHtmlRes.status)}`)
     const consoleHtml = await consoleHtmlRes.text()
     assert.ok(consoleHtml.includes('/console/app.js'), '/console/ HTML must reference /console/app.js')
 
-    const consoleJsRes = await fetch(`${baseUrl}/console/app.js`, { headers: originHeaders })
+    const consoleJsRes = await fetch(`${baseUrl}/console/app.js`)
     assert.equal(consoleJsRes.status, 200, `/console/app.js returned ${String(consoleJsRes.status)}`)
     const consoleJs = await consoleJsRes.text()
     assert.ok(consoleJs.includes('DSMatrix'), '/console/app.js must serve console application bundle')
 
-    console.log(`✓ smoke-server-docker passed (image=${imageTag}, version=${expectedVersion}, port=${String(hostPort)})`)
+    console.log(`✓ smoke-server-docker passed (image=${imageTag}, version=${expectedVersion}, uid=${containerUid}, port=${String(hostPort)})`)
   } finally {
     spawnSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' })
     if (builtLocally && !options.keepImage) {

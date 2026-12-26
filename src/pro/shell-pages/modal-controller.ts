@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, ipcMain, nativeTheme, shell, type IpcMainInvokeEvent } from 'electron'
@@ -111,10 +111,36 @@ export interface ShellModalController {
   dispose(): void
 }
 
+const SHELL_PAGE_FILE_RE = /^(?:onboarding|error|enterprise|update)-[0-9a-f]+\.html$/u
+
+function cleanupStaleShellPages(shellPagesDir: string, keepPath?: string): void {
+  if (!existsSync(shellPagesDir)) return
+  let entries: string[]
+  try {
+    entries = readdirSync(shellPagesDir)
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (!SHELL_PAGE_FILE_RE.test(entry)) continue
+    const fullPath = join(shellPagesDir, entry)
+    if (keepPath !== undefined && fullPath === keepPath) continue
+    try {
+      rmSync(fullPath, { force: true })
+    } catch (_cleanupErr) {
+      // Best-effort cleanup of stale shell modal HTML file.
+    }
+  }
+}
+
 export function createShellModalController(deps: ShellModalControllerDeps): ShellModalController {
   let registered = false
+  let disposed = false
+  let cleanedStalePages = false
   let activeSession: ActiveModalSession | undefined
+  let closingPreviousSession: ActiveModalSession | undefined
   let mountChain: Promise<void> = Promise.resolve()
+  const shellPagesDir = join(deps.clientHome, '.shell-pages')
 
   const assertActiveModalSender = (event: IpcMainInvokeEvent, expectedRoute: ShellModalRoute): ActiveModalSession => {
     const session = activeSession
@@ -380,6 +406,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     route: ShellModalRoute,
     options: { readonly replace?: boolean } = {},
   ): Promise<string | null> => {
+    if (disposed) return null
     ensureChannelsRegistered()
 
     let releaseMount!: () => void
@@ -389,17 +416,24 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
 
     let choicePromise: Promise<string | null>
     try {
+      if (disposed) return null
       const mainWindow = deps.getMainWindow()
       const hasMainWindow = mainWindow !== undefined && !mainWindow.isDestroyed()
       if (activeSession && !activeSession.win.isDestroyed()) {
         if (options.replace === true) {
           const previous = activeSession
           activeSession = undefined
+          closingPreviousSession = previous
           previous.settle('replaced')
-          await new Promise<void>((resolveClosed) => {
-            previous.win.once('closed', () => resolveClosed())
-            previous.win.close()
-          })
+          try {
+            await new Promise<void>((resolveClosed) => {
+              previous.win.once('closed', () => resolveClosed())
+              previous.win.close()
+            })
+          } finally {
+            if (closingPreviousSession === previous) closingPreviousSession = undefined
+          }
+          if (disposed) return null
         } else {
           deps.bringWindowToFront(activeSession.win)
           return 'busy'
@@ -409,9 +443,12 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         deps.acquireBootKeepAlive()
       }
       const useCustomProtocol = deps.hasBridgeContext()
-      const shellPagesDir = join(deps.clientHome, '.shell-pages')
       if (!useCustomProtocol) {
-        mkdirSync(shellPagesDir, { recursive: true })
+        mkdirSync(shellPagesDir, { recursive: true, mode: 0o700 })
+        if (!cleanedStalePages) {
+          cleanedStalePages = true
+          cleanupStaleShellPages(shellPagesDir)
+        }
       }
       const resolvedShellPagesDir = !useCustomProtocol && existsSync(shellPagesDir)
         ? realpathSync.native(shellPagesDir)
@@ -566,9 +603,13 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
       if (!session.win.isDestroyed()) session.win.close()
     },
     dispose: () => {
-      const session = activeSession
+      disposed = true
+      const sessionsToClose = [activeSession, closingPreviousSession].filter(
+        (item): item is ActiveModalSession => item !== undefined,
+      )
       activeSession = undefined
-      if (session) {
+      closingPreviousSession = undefined
+      for (const session of sessionsToClose) {
         session.abortController?.abort()
         session.settle(null)
         if (!session.win.isDestroyed()) session.win.close()
@@ -577,6 +618,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         registered = false
         for (const ch of SHELL_MODAL_CHANNELS) ipcMain.removeHandler(ch)
       }
+      cleanupStaleShellPages(shellPagesDir)
     },
   }
 }

@@ -6,7 +6,7 @@ import { orgTreePicker, targetKey } from './org-tree.js'
 import {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, pickDefaultModel, shouldAutoSelectPack,
 } from './scene-packs.js'
-import { badge, busy, button, callout, empty, h, icon, openDialog, orgDisplayName, pageHead, panel, pill, searchBox, toast } from './ui.js'
+import { badge, busy, button, callout, empty, h, icon, openDialog, orgDisplayName, pageHead, panel, pill, safeHttpUrl, searchBox, toast } from './ui.js'
 
 function policyBadge(pack) {
   const policy = SCENE_POLICIES[pack.policy] ?? SCENE_POLICIES.standard
@@ -49,6 +49,7 @@ function previewDrawer(pack, { presetById = new Map(), modelRoute, catalogModels
 
   const skillBoxes = (pack.skillIds ?? []).map((id) => {
     const meta = presetById.get(id)
+    const upstreamUrl = safeHttpUrl(meta?.upstream?.url)
     const pre = h('pre', { class: 'code notice-text' }, t('展开后加载 SKILL.md 内容…'))
     const filesMeta = h('div', { class: 'muted' }, meta ? tf('共 {n} 个文件', { n: meta.fileCount }) : '')
     const details = h('details', { class: 'details-box' },
@@ -63,7 +64,7 @@ function previewDrawer(pack, { presetById = new Map(), modelRoute, catalogModels
       meta && presetDescription(meta) && h('p', { class: 'muted' }, presetDescription(meta)),
       h('div', { class: 'title-line' },
         filesMeta,
-        meta?.upstream?.url && h('a', { href: meta.upstream.url, target: '_blank', rel: 'noreferrer' }, t('查看来源 ↗'))),
+        upstreamUrl && h('a', { href: upstreamUrl, target: '_blank', rel: 'noreferrer' }, t('查看来源 ↗'))),
       pre)
     let loaded = false
     details.addEventListener('toggle', () => {

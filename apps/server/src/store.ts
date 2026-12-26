@@ -358,7 +358,9 @@ export function createStore(
   function invalidateTenantCacheIfStale(revision: number, kbRevision: number): void {
     if (tenantCache === undefined) return
     const cached = tenantCache.value
-    if (Number(cached.config_revision) < revision || (kbRevision > 0 && Number(cached.kb_revision) < kbRevision)) {
+    if (Number(cached.config_revision) < revision) {
+      invalidateCache()
+    } else if (kbRevision > 0 && Number(cached.kb_revision) < kbRevision) {
       invalidateTenantCache()
     }
   }
@@ -1061,10 +1063,10 @@ export function createStore(
   }
 
   async function linkIdentity(userId: string, provider: string, subject: string): Promise<void> {
-    const existing = await db.get('SELECT user_id FROM external_identities WHERE tenant_id = $1 AND provider = $2 AND subject = $3', [tenantId, provider, subject])
-    if (existing === undefined) {
-      await db.run('INSERT INTO external_identities (tenant_id, provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4, $5)', [tenantId, provider, subject, userId, Date.now()])
-    }
+    await db.run(
+      'INSERT INTO external_identities (tenant_id, provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, provider, subject) DO NOTHING',
+      [tenantId, provider, subject, userId, Date.now()],
+    )
   }
 
   async function createUser(input: {
@@ -1203,6 +1205,23 @@ export function createStore(
     await db.run('INSERT INTO departments (id, tenant_id, parent_id, name, external_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [id, tenantId, parentId, name, externalId, Date.now()])
     invalidateCache()
     return { id, parent_id: parentId, name, external_id: externalId, source: null }
+  }
+
+  /** Resolve an existing department path like `Finance/Payables` without creating missing segments. */
+  async function findDepartmentByPath(path: string): Promise<string | null> {
+    const parts = path.split('/').map(part => part.trim()).filter(part => part !== '')
+    if (parts.length === 0) return null
+    let parent: string | null = null
+    for (const part of parts) {
+      const found: { id: string } | undefined = await db.get<{ id: string }>(
+        parent === null
+          ? 'SELECT id FROM departments WHERE tenant_id = $1 AND parent_id IS NULL AND name = $2'
+          : 'SELECT id FROM departments WHERE tenant_id = $1 AND parent_id = $3 AND name = $2',
+        parent === null ? [tenantId, part] : [tenantId, part, parent])
+      if (found === undefined) return null
+      parent = found.id
+    }
+    return parent
   }
 
   /** A department path like `Finance/Payables`, created as needed. */
@@ -1490,7 +1509,7 @@ export function createStore(
     db, tenantId, invalidateCache, invalidateTenantCache, invalidateTenantCacheIfStale, cacheVersion, audit, auditBatch, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersPaged, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, clearPasswordFailuresIfUnlocked, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
-    departments, createDepartment, departmentByPath, departmentPath, departmentChain,
+    departments, createDepartment, findDepartmentByPath, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,
   }
 }

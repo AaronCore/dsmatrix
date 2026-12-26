@@ -6,7 +6,7 @@
  * @module @dsmatrix/server/migrations
  */
 
-import type { Db } from './db.ts'
+import { leaderLockId, type Db } from './db.ts'
 
 export interface Migration {
   readonly id: number
@@ -712,7 +712,7 @@ const MIGRATIONS: readonly Migration[] = [
   },
 ]
 
-export async function migrate(db: Db): Promise<void> {
+async function applyMigrations(db: Db): Promise<void> {
   await db.run('CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY, applied_at BIGINT NOT NULL)')
   const applied = new Set((await db.all<{ id: number }>('SELECT id FROM schema_migrations')).map(row => row.id))
   for (const migration of MIGRATIONS) {
@@ -729,4 +729,12 @@ export async function migrate(db: Db): Promise<void> {
       await tx.run('INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2)', [migration.id, appliedAt])
     })
   }
+}
+
+export async function migrate(db: Db): Promise<void> {
+  if (db.engine === 'postgres' && db.withBlockingLock !== undefined) {
+    await db.withBlockingLock(leaderLockId('platform', 'schema_migrations'), () => applyMigrations(db))
+    return
+  }
+  await applyMigrations(db)
 }

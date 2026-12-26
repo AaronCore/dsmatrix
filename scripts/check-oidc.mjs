@@ -19,6 +19,8 @@ import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { identityConfigFingerprint } from '../apps/server/src/identity/fingerprint.ts'
+import { createOidc } from '../apps/server/src/identity/oidc.ts'
+import { IdentityError } from '../apps/server/src/identity/types.ts'
 
 const requireFromServer = createRequire(new URL('../apps/server/package.json', import.meta.url))
 const { SignJWT, exportJWK, generateKeyPair } = await import(pathToFileURL(requireFromServer.resolve('jose')).href)
@@ -97,7 +99,7 @@ const base = await app.listen()
 config.publicUrl = base
 
 /** The desktop client's sign-in, walked by a fetch "browser": where does it end? */
-async function signIn(who) {
+async function signIn(who, options = {}) {
   next = who
   const verifier = randomBytes(32).toString('base64url')
   const authorize = new URL(base + '/v1/auth/authorize')
@@ -105,7 +107,22 @@ async function signIn(who) {
     client_id: 'dsmatrix', response_type: 'code', code_challenge_method: 'S256', state: 'xyz',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), redirect_uri: 'http://127.0.0.1:5599/callback',
   }).toString()
+  const cookieJar = new Map()
+  const collectCookies = (res, targetUrl) => {
+    if (!targetUrl.startsWith(base)) return
+    const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : []
+    for (const raw of setCookies) {
+      const pair = raw.split(';')[0] ?? ''
+      const eq = pair.indexOf('=')
+      if (eq <= 0) continue
+      const name = pair.slice(0, eq).trim()
+      const val = pair.slice(eq + 1).trim()
+      if (val === '' || /max-age=0/i.test(raw)) cookieJar.delete(name)
+      else cookieJar.set(name, val)
+    }
+  }
   let response = await fetch(authorize, { redirect: 'manual' })
+  collectCookies(response, authorize.href)
   for (let hops = 0; hops < 5 && response.status === 302; hops += 1) {
     const location = response.headers.get('location')
     if (location.startsWith('http://127.0.0.1:5599/')) {
@@ -119,7 +136,13 @@ async function signIn(who) {
         location,
       }
     }
-    response = await fetch(location, { redirect: 'manual' })
+    const nextUrl = new URL(location, base).href
+    const headers = {}
+    if (!options.omitFlowCookie && nextUrl.startsWith(base) && cookieJar.size > 0) {
+      headers.cookie = [...cookieJar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
+    }
+    response = await fetch(nextUrl, { redirect: 'manual', headers })
+    collectCookies(response, nextUrl)
   }
   return { signedIn: false, status: response.status, page: await response.text() }
 }
@@ -294,6 +317,142 @@ try {
   assert.equal(identityInfo.configured.oidc.nameClaim, 'display_name')
   assert.equal(identityInfo.configured.oidc.emailClaim, 'work_email')
   console.log('✓ console /admin/api/identity/oidc persists and returns extended claim settings')
+
+  // M8-2: OAuth start & callback require matching dsmatrix_auth_flow cookie (anti-Login-CSRF).
+  const noCookieCallback = await signIn({ sub: 'alice-at-idp', email: 'alice@acme.example', email_verified: true }, { omitFlowCookie: true })
+  assert.equal(noCookieCallback.signedIn, false)
+  assert.equal(noCookieCallback.status, 403, 'OIDC callback without flow cookie must return 403')
+  const flowForStart = await app.auth.startFlow('console')
+  const noCookieStart = await fetch(base + '/v1/auth/start/oidc?flow=' + encodeURIComponent(flowForStart.id), { redirect: 'manual' })
+  assert.equal(noCookieStart.status, 403, 'OIDC start without flow cookie must return 403')
+  console.log('✓ M8-2: OIDC /v1/auth/start/:idp and /v1/auth/:idp/callback reject missing flow cookie with 403')
+
+  // B3-BUG-02: Trailing-slash difference between config.issuer and discovery/ID-token issuer must succeed in jwtVerify.
+  const trailingSlashOidc = createOidc({
+    issuer: issuer + '/',
+    clientId: 'dsh-console',
+    scopes: 'openid email',
+    label: 'TrailingSlash',
+    trustEmail: true,
+    fetchUserInfo: false,
+  })
+  next = { sub: 'slash-user', email: 'slash@acme.example', email_verified: true }
+  const slashVerifier = 'v-slash'
+  const slashChallenge = createHash('sha256').update(slashVerifier).digest('base64url')
+  const slashAuthUrl = new URL(await trailingSlashOidc.authorizeUrl({
+    state: 's-slash',
+    nonce: 'n-slash',
+    challenge: slashChallenge,
+    redirectUri: 'http://127.0.0.1/cb',
+  }))
+  const slashRedirect = await fetch(slashAuthUrl.href, { redirect: 'manual' })
+  const slashCode = new URL(slashRedirect.headers.get('location')).searchParams.get('code')
+  const slashIdentity = await trailingSlashOidc.complete(
+    new URLSearchParams({ code: slashCode }),
+    { nonce: 'n-slash', verifier: slashVerifier, redirectUri: 'http://127.0.0.1/cb' },
+  )
+  assert.equal(slashIdentity.subject, 'slash-user', 'B3-BUG-02: trailing slash in config.issuer must match normalized discovery issuer during jwtVerify')
+  console.log('✓ B3-BUG-02: OIDC jwtVerify succeeds when config.issuer and metadata issuer differ only by trailing slash')
+
+  // M8-5: Runtime discover() validates issuer & userinfo_endpoint; complete() wraps JSON.parse and jwtVerify errors as 502 IdentityError.
+  const badIssuerOidc = createOidc({
+    issuer: 'https://expected.example',
+    clientId: 'cid',
+    scopes: 'openid',
+    label: 'Bad',
+    trustEmail: false,
+    fetchUserInfo: true,
+  }, async () => new Response(JSON.stringify({
+    issuer: 'https://attacker.example',
+    authorization_endpoint: 'https://expected.example/auth',
+    token_endpoint: 'https://expected.example/token',
+    jwks_uri: 'https://expected.example/jwks',
+  }), { status: 200, headers: { 'content-type': 'application/json' } }))
+  await assert.rejects(
+    () => badIssuerOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+    err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
+    'mismatched discovery issuer must be rejected at runtime',
+  )
+
+  const badUserinfoOidc = createOidc({
+    issuer: 'https://expected.example',
+    clientId: 'cid',
+    scopes: 'openid',
+    label: 'BadUI',
+    trustEmail: false,
+    fetchUserInfo: true,
+  }, async () => new Response(JSON.stringify({
+    issuer: 'https://expected.example',
+    authorization_endpoint: 'https://expected.example/auth',
+    token_endpoint: 'https://expected.example/token',
+    jwks_uri: 'https://expected.example/jwks',
+    userinfo_endpoint: 'http://internal.corp/userinfo',
+  }), { status: 200, headers: { 'content-type': 'application/json' } }))
+  await assert.rejects(
+    () => badUserinfoOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+    err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
+    'non-HTTPS non-loopback userinfo_endpoint must be rejected',
+  )
+
+  const badJsonTokenOidc = createOidc({
+    issuer,
+    clientId: 'dsh-console',
+    scopes: 'openid',
+    label: 'BadJson',
+    trustEmail: false,
+    fetchUserInfo: false,
+  }, async (url) => {
+    if (String(url).endsWith('/.well-known/openid-configuration')) {
+      return new Response(JSON.stringify({
+        issuer,
+        authorization_endpoint: issuer + '/authorize',
+        token_endpoint: issuer + '/token',
+        jwks_uri: issuer + '/jwks',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response('<html>not json</html>', { status: 200, headers: { 'content-type': 'text/html' } })
+  })
+  await assert.rejects(
+    () => badJsonTokenOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
+    err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
+    'non-JSON HTTP 200 token response must convert to 502 idp_token',
+  )
+
+  const badJwtOidc = createOidc({
+    issuer,
+    clientId: 'dsh-console',
+    scopes: 'openid',
+    label: 'BadJwt',
+    trustEmail: false,
+    fetchUserInfo: false,
+  }, async (url) => {
+    if (String(url).endsWith('/.well-known/openid-configuration')) {
+      return new Response(JSON.stringify({
+        issuer,
+        authorization_endpoint: issuer + '/authorize',
+        token_endpoint: issuer + '/token',
+        jwks_uri: issuer + '/jwks',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (String(url).endsWith('/token')) {
+      return new Response(JSON.stringify({ id_token: 'not.a.valid.jwt' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'content-type': 'application/json' } })
+  })
+  await assert.rejects(
+    () => badJwtOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
+    err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
+    'invalid ID token must convert to 502 idp_token',
+  )
+  console.log('✓ M8-5: runtime discovery validation and structured 502 idp_token error conversion verified')
+
+  // M8-7: Delegated KB manager (console-privileged member) cannot be cross-provider claimed via OIDC.
+  const kbMgr = await app.store.createUser({ name: 'KbMgr', email: 'kbmgr@acme.example', role: 'member', canCreateKbSpace: true })
+  await app.store.linkIdentity(kbMgr.id, 'feishu', 'fs-kbmgr')
+  const kbMgrCrossClaim = await signIn({ sub: 'oidc-kbmgr-hijack', idClaims: { work_email: 'kbmgr@acme.example' }, email_verified: true })
+  assert.equal(kbMgrCrossClaim.signedIn, false, 'delegated KB manager already linked to another provider cannot be cross-provider claimed')
+  assert.deepEqual([kbMgrCrossClaim.error, kbMgrCrossClaim.errorDescription], ['access_denied', 'identity_conflict'])
+  console.log('✓ M8-7: delegated KB manager cross-provider OIDC claim is refused with identity_conflict')
 } finally {
   await app.close()
   idp.close()

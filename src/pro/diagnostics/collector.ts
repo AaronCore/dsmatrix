@@ -786,7 +786,7 @@ export async function collectDiagnostics(input: CollectDiagnosticsInput): Promis
   }
 
   const lastHostExit = input.recorder.getLastHostExit()
-  const linuxSandboxFallback = readLinuxSandboxFallbackStatus()
+  const linuxSandboxFallback = readLinuxSandboxFallbackStatus(env)
   const environment: DiagnosticsSnapshot['environment'] = {
     desktopVersion: input.desktopVersion,
     dshVersion: input.dshVersion,
@@ -815,8 +815,8 @@ export async function collectDiagnostics(input: CollectDiagnosticsInput): Promis
   const health = evaluateHealth(enterprise, probes, crashes, performance.disk, network.updater.phase, knowledge, input.recorder.getLogHealth(), chinese)
   if (linuxSandboxFallback === 'appimage-userns') {
     health.highlights.push(chinese
-      ? 'Linux AppImage 检测到内核启用了 apparmor_restrict_unprivileged_userns=1，已回退 --no-sandbox 启动图形界面（Agent bwrap/landlock 沙箱不受影响；管理员可在 /etc/apparmor.d/dsmatrix-appimage 配置宿主机 AppArmor 豁免规则）'
-      : 'Linux AppImage detected kernel.apparmor_restrict_unprivileged_userns=1 and launched UI with --no-sandbox fallback (Agent bwrap/landlock sandboxes are unaffected; admins may configure /etc/apparmor.d/dsmatrix-appimage)')
+      ? 'Linux AppImage 检测到内核启用了 apparmor_restrict_unprivileged_userns=1，已回退 --no-sandbox 启动图形界面（Agent bwrap/landlock 沙箱不受影响；管理员可在 /etc/apparmor.d/dsmatrix-appimage 配置宿主机 AppArmor 豁免规则并运行 apparmor_parser -r 加载生效）'
+      : 'Linux AppImage detected kernel.apparmor_restrict_unprivileged_userns=1 and launched UI with --no-sandbox fallback (Agent bwrap/landlock sandboxes are unaffected; admins may configure /etc/apparmor.d/dsmatrix-appimage and load it via apparmor_parser -r)')
   }
   const lastRequestId = includeRequestId ? input.recorder.getLastRequestId() : undefined
   const snapshot: DiagnosticsSnapshot = {

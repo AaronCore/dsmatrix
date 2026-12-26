@@ -66,6 +66,7 @@ assert.doesNotMatch(rawCss, /--dsw-static-/i, 'styles.ts must not reference --ds
 assert.doesNotMatch(rawCss, /data-ds-dark-theme|\.dark\b/i, 'styles.ts must not contain dark theme selectors')
 assert.doesNotMatch(rawCss, /::-webkit-scrollbar/i, 'styles.ts must not customize ::-webkit-scrollbar')
 assert.doesNotMatch(rawCss, /--(?:border-subtle|bg-elevated|bg-hover|bg-subtle|fg-primary)\b/, 'styles.ts must not use non-DSW legacy variables')
+assert.match(rawCss, /\.dsh_kb_searchSnippet\s*\{[^}]*font-size:\s*11px;[^}]*line-height:\s*14px;/u, 'M6-14: .dsh_kb_searchSnippet must use paired 11px/14px typography scale')
 for (const m of rawCss.matchAll(/font-weight\s*:\s*(\d+)/gi)) {
   assert.ok(Number(m[1]) <= 500, `styles.ts font-weight must be <= 500, found ${m[1]}`)
 }
@@ -915,6 +916,312 @@ try {
     await new Promise(resolveFn => legacyServer.close(resolveFn))
   }
   console.log('✓ hardlink dedup, read-only .objects, per-space ledger migration, 404 /changes fallback, fused FTS search, and Agent KB tools verified')
+
+  // M6 regression suite: junction/symlink removal, /changes incremental drift retry, forceManifest CAS SHA-256 verify,
+  // .on-demand revocation & manifestHash invalidation, quota-skipped old file prune, dir->file same-path replacement,
+  // AbortSignal propagation, pure-ASCII PDF isBinary detection, on-demand manifest/blob caching + concurrent dedup,
+  // and symlink-safe atomic stageSubmissionForOpen.
+  {
+    const m6Work = join(work, 'm6-regressions')
+    mkdirSync(m6Work, { recursive: true })
+    const m6SpaceId = 'kbs_m6_main'
+    const m6OptId = 'kbs_m6_opt'
+    const docV1 = Buffer.from('v1-content-abcdef0123456789')
+    const docV1Sha = createHash('sha256').update(docV1).digest('hex')
+    const docV2 = Buffer.from('v2-larger-' + 'Z'.repeat(2400))
+    const docV2Sha = createHash('sha256').update(docV2).digest('hex')
+    const fileReplacingDir = Buffer.from('now-a-file-not-dir')
+    const fileReplacingDirSha = createHash('sha256').update(fileReplacingDir).digest('hex')
+    const optText = Buffer.from('OnDemandBodyContent-' + 'X'.repeat(600))
+    const optTextSha = createHash('sha256').update(optText).digest('hex')
+    const asciiPdf = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n')
+    const asciiPdfSha = createHash('sha256').update(asciiPdf).digest('hex')
+    const blobsBySha = new Map([
+      [docV1Sha, docV1],
+      [docV2Sha, docV2],
+      [fileReplacingDirSha, fileReplacingDir],
+      [optTextSha, optText],
+      [asciiPdfSha, asciiPdf],
+    ])
+
+    let mode = 'initial'
+    let driftChangesCalls = 0
+    let optManifestCalls = 0
+    let optBlobCalls = 0
+    const m6Server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === `/v1/knowledge/spaces/${m6SpaceId}/changes`) {
+        if (mode === 'initial') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            spaceId: m6SpaceId,
+            slug: 'm6-main',
+            manifestRevision: 1,
+            manifestHash: '1'.repeat(64),
+            incremental: false,
+            nextCursor: null,
+            hasMore: false,
+            folders: ['replaced'],
+            documents: [
+              { id: 'd-keep', relPath: 'keep.txt', title: 'keep', mimeType: 'text/plain', sha256: docV1Sha, sizeBytes: docV1.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+              { id: 'd-gone', relPath: 'gone.txt', title: 'gone', mimeType: 'text/plain', sha256: docV1Sha, sizeBytes: docV1.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+              { id: 'd-old-child', relPath: 'replaced/old.txt', title: 'old', mimeType: 'text/plain', sha256: docV1Sha, sizeBytes: docV1.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+            ],
+            deletedDocumentIds: [],
+          }))
+          return
+        }
+        if (mode === 'drift-and-replace') {
+          driftChangesCalls += 1
+          const cursor = url.searchParams.get('cursor') ?? ''
+          // First pass: page 0 incremental=true, page 1 flips to incremental=false with same rev/hash -> must trigger drift retry!
+          if (driftChangesCalls === 1 && cursor === '') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({
+              spaceId: m6SpaceId,
+              slug: 'm6-main',
+              manifestRevision: 2,
+              manifestHash: '2'.repeat(64),
+              incremental: true,
+              nextCursor: 'page-2',
+              hasMore: true,
+              documents: [
+                { id: 'd-keep', relPath: 'keep.txt', title: 'keep', mimeType: 'text/plain', sha256: docV1Sha, sizeBytes: docV1.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+              ],
+              deletedDocumentIds: [],
+            }))
+            return
+          }
+          if (driftChangesCalls === 2 && cursor === 'page-2') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({
+              spaceId: m6SpaceId,
+              slug: 'm6-main',
+              manifestRevision: 2,
+              manifestHash: '2'.repeat(64),
+              incremental: false,
+              nextCursor: null,
+              hasMore: false,
+              documents: [
+                { id: 'd-file-now', relPath: 'replaced', title: 'replaced', mimeType: 'text/plain', sha256: fileReplacingDirSha, sizeBytes: fileReplacingDir.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+              ],
+              deletedDocumentIds: [],
+            }))
+            return
+          }
+          // Drift retry from page 0: authoritative full snapshot with gone.txt removed and replaced dir turned into a file.
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            spaceId: m6SpaceId,
+            slug: 'm6-main',
+            manifestRevision: 2,
+            manifestHash: '2'.repeat(64),
+            incremental: false,
+            nextCursor: null,
+            hasMore: false,
+            folders: [],
+            deletedFolders: ['replaced'],
+            documents: [
+              { id: 'd-keep', relPath: 'keep.txt', title: 'keep', mimeType: 'text/plain', sha256: docV1Sha, sizeBytes: docV1.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+              { id: 'd-file-now', relPath: 'replaced', title: 'replaced', mimeType: 'text/plain', sha256: fileReplacingDirSha, sizeBytes: fileReplacingDir.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+            ],
+            deletedDocumentIds: [],
+          }))
+          return
+        }
+        if (mode === 'quota-skip') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            spaceId: m6SpaceId,
+            slug: 'm6-main',
+            manifestRevision: 3,
+            manifestHash: '3'.repeat(64),
+            incremental: false,
+            nextCursor: null,
+            hasMore: false,
+            documents: [
+              { id: 'd-keep', relPath: 'keep.txt', title: 'keep', mimeType: 'text/plain', sha256: docV2Sha, sizeBytes: docV2.length, version: 2, tags: [], updatedAt: new Date().toISOString() },
+              { id: 'd-file-now', relPath: 'replaced', title: 'replaced', mimeType: 'text/plain', sha256: fileReplacingDirSha, sizeBytes: fileReplacingDir.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+            ],
+            deletedDocumentIds: [],
+          }))
+          return
+        }
+      }
+      if (url.pathname === `/v1/knowledge/spaces/${m6OptId}/manifest`) {
+        optManifestCalls += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          spaceId: m6OptId,
+          slug: 'm6-opt',
+          manifestRevision: 1,
+          manifestHash: '9'.repeat(64),
+          documents: [
+            { id: 'd-opt-1', relPath: 'notes/info.md', title: 'info', mimeType: 'text/markdown', sha256: optTextSha, sizeBytes: optText.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+            { id: 'd-opt-pdf', relPath: 'docs/minimal.pdf', title: 'minimal', mimeType: 'application/pdf', sha256: asciiPdfSha, sizeBytes: asciiPdf.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+          ],
+        }))
+        return
+      }
+      if (url.pathname.startsWith('/v1/knowledge/blobs/')) {
+        const sha = decodeURIComponent(url.pathname.slice('/v1/knowledge/blobs/'.length))
+        const body = blobsBySha.get(sha)
+        if (body !== undefined) {
+          if (sha === optTextSha) optBlobCalls += 1
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(body.length) })
+          res.end(body)
+          return
+        }
+      }
+      if (url.pathname === '/v1/knowledge/submissions/sub_m6/download') {
+        res.writeHead(200, {
+          'content-type': 'text/markdown',
+          'x-kb-rel-path': encodeURIComponent('review/doc.md'),
+        })
+        res.end(Buffer.from('# Safe Staged Submission\n'))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise(resolveFn => m6Server.listen(0, '127.0.0.1', resolveFn))
+    const m6Port = m6Server.address().port
+    const m6Desired = join(m6Work, '.desired-spaces.json')
+    const writeM6Desired = (spaces) => writeFileSync(m6Desired, JSON.stringify({ version: 1, spaces }))
+    writeM6Desired([
+      { id: m6SpaceId, slug: 'm6-main', name: 'M6 Main', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestRevision: 1, manifestHash: '1'.repeat(64) },
+      { id: m6OptId, slug: 'm6-opt', name: 'M6 Opt', permission: 'read', syncPolicy: 'optional', subscribed: false, manifestRevision: 1, manifestHash: '9'.repeat(64) },
+    ])
+    const m6Engine = new KnowledgeSyncEngine(
+      {
+        enabled: true,
+        serverUrl: `http://127.0.0.1:${m6Port}`,
+        credential: 'DSMATRIX_KB_TOKEN',
+        knowledgeDir: m6Work,
+        desiredFile: m6Desired,
+        maxFileBytes: 1024 * 1024,
+        maxLocalBytes: 1500,
+      },
+      async () => 'kb-dsmatrix-m6-token',
+      new KnowledgeAttachmentsStore(m6Work),
+    )
+    try {
+      const snap1 = await m6Engine.syncNow()
+      assert.equal(snap1.spaces.find(s => s.id === m6SpaceId)?.status, 'synced')
+      assert.equal(existsSync(join(m6Work, 'm6-main', 'gone.txt')), true)
+      assert.equal(existsSync(join(m6Work, 'm6-main', 'replaced', 'old.txt')), true)
+
+      // M6-1: Directory junction (Windows) or directory symlink (POSIX) inside space is removed cleanly without touching target
+      const externalTarget = join(m6Work, 'outside-target')
+      mkdirSync(externalTarget, { recursive: true })
+      writeFileSync(join(externalTarget, 'precious.txt'), 'do-not-delete')
+      const linkInSpace = join(m6Work, 'm6-main', 'evil-dir-link')
+      symlinkSync(externalTarget, linkInSpace, process.platform === 'win32' ? 'junction' : 'dir')
+      const snapLink = await m6Engine.syncNow({ forceManifest: true })
+      assert.equal(snapLink.spaces.find(s => s.id === m6SpaceId)?.status, 'synced', 'sync must succeed after removing space junction/symlink')
+      assert.equal(existsSync(linkInSpace), false, 'junction/symlink inside space must be removed')
+      assert.equal(readFileSync(join(externalTarget, 'precious.txt'), 'utf8'), 'do-not-delete', 'target directory outside space must remain intact')
+
+      // M6-3: Tampered equal-length `.objects/<sha256>.bin` must be rejected by SHA-256 verify even on forceManifest path
+      const keepObj = join(m6Work, '.objects', `${docV1Sha}.bin`)
+      chmodSync(keepObj, 0o644)
+      writeFileSync(keepObj, Buffer.alloc(docV1.length, 0x42))
+      chmodSync(keepObj, 0o444)
+      chmodSync(join(m6Work, 'm6-main', 'keep.txt'), 0o644)
+      rmSync(join(m6Work, 'm6-main', 'keep.txt'), { force: true })
+      await m6Engine.syncNow({ forceManifest: true })
+      assert.equal(readFileSync(join(m6Work, 'm6-main', 'keep.txt')).equals(docV1), true, 'M6-3: tampered CAS blob must be re-downloaded on forceManifest')
+
+      // M6-2 & M6-8: Multi-page /changes incremental->full drift retry + replacing directory `replaced` with same-name file in one pass
+      mode = 'drift-and-replace'
+      writeM6Desired([
+        { id: m6SpaceId, slug: 'm6-main', name: 'M6 Main', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestRevision: 2, manifestHash: '2'.repeat(64) },
+        { id: m6OptId, slug: 'm6-opt', name: 'M6 Opt', permission: 'read', syncPolicy: 'optional', subscribed: false, manifestRevision: 1, manifestHash: '9'.repeat(64) },
+      ])
+      const snap2 = await m6Engine.syncNow()
+      assert.equal(driftChangesCalls, 3, 'M6-2: incremental mode flip across pages must trigger drift retry from page 0')
+      assert.equal(snap2.spaces.find(s => s.id === m6SpaceId)?.status, 'synced', 'M6-8: replacing deleted folder with same-name file must reach synced in a single pass')
+      assert.equal(existsSync(join(m6Work, 'm6-main', 'gone.txt')), false, 'M6-2: deleted file must not remain after drift retry')
+      assert.equal(lstatSync(join(m6Work, 'm6-main', 'replaced')).isFile(), true, 'M6-8: replaced path must now be a regular file')
+      assert.equal(readFileSync(join(m6Work, 'm6-main', 'replaced')).equals(fileReplacingDir), true)
+
+      // M6-5: When an updated version of an existing file exceeds maxLocalBytes, stale untracked file must be pruned from disk
+      mode = 'quota-skip'
+      writeM6Desired([
+        { id: m6SpaceId, slug: 'm6-main', name: 'M6 Main', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestRevision: 3, manifestHash: '3'.repeat(64) },
+        { id: m6OptId, slug: 'm6-opt', name: 'M6 Opt', permission: 'read', syncPolicy: 'optional', subscribed: false, manifestRevision: 1, manifestHash: '9'.repeat(64) },
+      ])
+      await m6Engine.syncNow()
+      assert.equal(existsSync(join(m6Work, 'm6-main', 'keep.txt')), false, 'M6-5: quota-skipped file absent from nextFiles must not remain stale on disk')
+
+      // M6-10 & M6-11: AbortSignal propagation, pure-ASCII PDF isBinary=true, manifest/blob caching & concurrent dedup with independent maxChars
+      const preAborted = new AbortController()
+      preAborted.abort(new Error('caller-cancelled'))
+      await assert.rejects(() => m6Engine.searchServer('anything', { signal: preAborted.signal }), /caller-cancelled/, 'M6-10: searchServer must rethrow AbortSignal cancellation')
+      await assert.rejects(() => m6Engine.readDocumentOnDemand({ spaceId: m6OptId, relPath: 'notes/info.md', signal: preAborted.signal }), /caller-cancelled/, 'M6-10: readDocumentOnDemand must reject on aborted signal')
+
+      const sigA = new AbortController().signal
+      const sigB = new AbortController().signal
+      const [readA, readB] = await Promise.all([
+        m6Engine.readDocumentOnDemand({ spaceId: m6OptId, relPath: 'notes/info.md', maxChars: 260, signal: sigA }),
+        m6Engine.readDocumentOnDemand({ spaceId: m6OptId, relPath: 'notes/info.md', maxChars: 500, signal: sigB }),
+      ])
+      assert.equal(readA.content.length, 260, 'M6-11: concurrent caller A gets its own maxChars truncation')
+      assert.equal(readB.content.length, 500, 'M6-11: concurrent caller B gets its own maxChars truncation')
+      const readRepeat = await m6Engine.readDocumentOnDemand({ spaceId: m6OptId, relPath: 'notes/info.md', maxChars: 300, signal: new AbortController().signal })
+      assert.equal(readRepeat.content.length, 300)
+      assert.equal(optManifestCalls, 1, 'M6-11: optional space manifest must be cached across concurrent & sequential reads')
+      assert.equal(optBlobCalls, 1, 'M6-11: validated .on-demand file must be reused without redundant blob downloads')
+
+      const pdfRead = await m6Engine.readDocumentOnDemand({ spaceId: m6OptId, relPath: 'docs/minimal.pdf' })
+      assert.equal(pdfRead.isBinary, true, 'M6-10: pure-ASCII PDF without NUL bytes must still be detected as binary')
+      assert.equal(pdfRead.content, '')
+
+      // M6-4: Optional space manifestHash change & revocation immediately clear `.on-demand/<spaceId>/`
+      const optOnDemandDir = join(m6Work, '.on-demand', m6OptId)
+      assert.equal(existsSync(optOnDemandDir), true)
+      writeM6Desired([
+        { id: m6SpaceId, slug: 'm6-main', name: 'M6 Main', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestRevision: 3, manifestHash: '3'.repeat(64) },
+        { id: m6OptId, slug: 'm6-opt', name: 'M6 Opt', permission: 'read', syncPolicy: 'optional', subscribed: false, manifestRevision: 2, manifestHash: '8'.repeat(64) },
+      ])
+      await m6Engine.syncNow()
+      assert.equal(existsSync(optOnDemandDir), false, 'M6-4: changing optional space manifestHash must clear .on-demand/<spaceId>/')
+      await m6Engine.readDocumentOnDemand({ spaceId: m6OptId, relPath: 'notes/info.md' })
+      assert.equal(existsSync(optOnDemandDir), true)
+      writeM6Desired([
+        { id: m6SpaceId, slug: 'm6-main', name: 'M6 Main', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestRevision: 3, manifestHash: '3'.repeat(64) },
+      ])
+      await m6Engine.syncNow()
+      assert.equal(existsSync(optOnDemandDir), false, 'M6-4: revoking optional space must immediately clear .on-demand/<spaceId>/')
+
+      // M6-12: stageSubmissionForOpen clears pre-existing symlink and writes atomically without modifying external target
+      const reviewCacheDir = join(m6Work, '.review-cache')
+      mkdirSync(reviewCacheDir, { recursive: true })
+      const victimFile = join(m6Work, 'victim.txt')
+      writeFileSync(victimFile, 'untouched-secret')
+      const stagedPath = join(reviewCacheDir, 'sub_m6-doc.md')
+      let createdFileSymlink = false
+      try {
+        symlinkSync(victimFile, stagedPath)
+        createdFileSymlink = true
+      } catch (symErr) {
+        if (process.platform !== 'win32' || symErr?.code !== 'EPERM') throw symErr
+      }
+      const staged = await m6Engine.stageSubmissionForOpen('sub_m6')
+      if (createdFileSymlink) {
+        assert.equal(lstatSync(stagedPath).isSymbolicLink(), false, 'M6-12: stageSubmissionForOpen must replace pre-existing symlink')
+        assert.equal(readFileSync(victimFile, 'utf8'), 'untouched-secret', 'M6-12: symlink target must never be overwritten')
+      }
+      const stagedRepeat = await m6Engine.stageSubmissionForOpen('sub_m6')
+      assert.equal(stagedRepeat.path, staged.path)
+      assert.equal(readdirSync(reviewCacheDir).some(f => f.endsWith('.tmp')), false, 'M6-12: stageSubmissionForOpen must not leave .tmp files')
+      assert.ok(staged.path.endsWith('sub_m6-doc.md'))
+    } finally {
+      await m6Engine.close()
+      await new Promise(resolveFn => m6Server.close(resolveFn))
+    }
+    console.log('✓ M6 regressions (junction cleanup, /changes mode drift, CAS SHA-256 verify, .on-demand invalidation, quota prune, dir->file replace, AbortSignal, PDF isBinary, on-demand dedup/cache, atomic stageSubmission) verified')
+  }
 
   // Dispose & hot remount cleanly (verifies Fiber disposal and remote $mount cleanup)
   await clientFiber1.dispose()

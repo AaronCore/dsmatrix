@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { describe, test } from 'node:test'
 import {
-  canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
+  canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, isValidSkillRelativePath, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
   OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
   validateSafeLogoSvg, verifyClientUpdateFeed, verifyDeviceProof, verifyDocument, verifyEnterpriseTlsCaBundle,
 } from '@dsmatrix/protocol'
@@ -529,5 +529,45 @@ describe('protocol contract', () => {
     assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: fp }).ok, true)
     assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: '0000-0000-0000-0000-0000-0000-0000-0000' }).ok, false, 'wrong fingerprint rejected')
     assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://other.example:8443', expectedFingerprint: fp }).ok, false, 'server origin mismatch rejected')
+
+    // M1-1: non-canonical Base64 device proof signatures (unpadded or mutated trailing bits) must be rejected.
+    const { privateKey: devPriv, publicKey: devPub } = generateKeyPairSync('ed25519')
+    const proofNow = Date.now()
+    const canonicalProof = createDeviceProof(devPriv, 'POST', '/v1/status', proofNow, '{}')
+    const [pTs, pNonce, pSig] = canonicalProof.split('.')
+    assert.ok(pSig.endsWith('=='))
+    const unpaddedProof = `${pTs}.${pNonce}.${pSig.replace(/=+$/u, '')}`
+    assert.deepEqual(verifyDeviceProof(devPub, unpaddedProof, 'POST', '/v1/status', proofNow, '{}'), { ok: false, reason: 'malformed' })
+    const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const idx85 = b64Alphabet.indexOf(pSig[85])
+    const mutatedChar = b64Alphabet[idx85 ^ 1]
+    const mutatedSig = pSig.slice(0, 85) + mutatedChar + '=='
+    assert.deepEqual(verifyDeviceProof(devPub, `${pTs}.${pNonce}.${mutatedSig}`, 'POST', '/v1/status', proofNow, '{}'), { ok: false, reason: 'malformed' })
+
+    // M3-2: usableOffline must reject backward clock rollback beyond tolerance window.
+    const receivedAt = Date.parse('2026-12-27T00:00:00Z')
+    assert.equal(usableOffline({ ...base, issuedAt: '2026-12-27T00:00:00Z', offline: { graceDays: 7 } }, receivedAt, receivedAt - 10 * 60_000), false)
+    assert.equal(usableOffline({ ...base, issuedAt: '2026-12-27T00:00:00Z', offline: { graceDays: 0 } }, receivedAt, receivedAt - 10 * 60_000), false)
+
+    // M1-10: mergeProfiles must keep updates.force=true monotonic and take max minVersion.
+    const updatesMerged = mergeProfiles([
+      { updates: { force: true, minVersion: '2.2.0' } },
+      { updates: { force: false, minVersion: '2.1.0' } },
+    ])
+    assert.equal(updatesMerged.updates?.force, true)
+    assert.equal(updatesMerged.updates?.minVersion, '2.2.0')
+
+    // M1-11: signed update feed rejects non-http URL and invalid sha256.
+    const badUrlFeed = signClientUpdateFeed({ ...feedPayload, platforms: { 'win-x64': { url: 'file:///etc/passwd', sha256: 'a'.repeat(64) } } }, feedKey.privateKeyPem, feedKey.record.keyId)
+    assert.equal(verifyClientUpdateFeed(badUrlFeed, [feedKey.record]).ok, false)
+    const badShaFeed = signClientUpdateFeed({ ...feedPayload, platforms: { 'win-x64': { url: 'https://example.com/a.exe', sha256: 'not-a-sha' } } }, feedKey.privateKeyPem, feedKey.record.keyId)
+    assert.equal(verifyClientUpdateFeed(badShaFeed, [feedKey.record]).ok, false)
+
+    // B-11: forbidden skill path segments must be rejected case-insensitively.
+    assert.equal(isValidSkillRelativePath('.dsmatrix-managed'), false)
+    assert.equal(isValidSkillRelativePath('.DSMATRIX-MANAGED'), false)
+    assert.equal(isValidSkillRelativePath('sub/.Dsmatrix-Managed'), false)
+    assert.equal(isValidSkillRelativePath('__PROTO__/x.md'), false)
+    assert.equal(isValidSkillRelativePath('SKILL.md'), true)
   })
 })

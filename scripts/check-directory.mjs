@@ -71,14 +71,29 @@ async function startServer(env, name) {
 }
 
 /** The desktop client's sign-in walked by fetch: where does it end? */
-async function signIn(base) {
+async function signIn(base, options = {}) {
   const verifier = randomBytes(32).toString('base64url')
   const authorize = new URL(base + '/v1/auth/authorize')
   authorize.search = new URLSearchParams({
     client_id: 'dsmatrix', response_type: 'code', code_challenge_method: 'S256', state: 'xyz',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), redirect_uri: 'http://127.0.0.1:5599/callback',
   }).toString()
+  const cookieJar = new Map()
+  const collectCookies = (res, targetUrl) => {
+    if (!targetUrl.startsWith(base)) return
+    const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : []
+    for (const raw of setCookies) {
+      const pair = raw.split(';')[0] ?? ''
+      const eq = pair.indexOf('=')
+      if (eq <= 0) continue
+      const name = pair.slice(0, eq).trim()
+      const val = pair.slice(eq + 1).trim()
+      if (val === '' || /max-age=0/i.test(raw)) cookieJar.delete(name)
+      else cookieJar.set(name, val)
+    }
+  }
   let response = await fetch(authorize, { redirect: 'manual' })
+  collectCookies(response, authorize.href)
   for (let hops = 0; hops < 6 && response.status === 302; hops += 1) {
     const location = response.headers.get('location')
     if (location.startsWith('http://127.0.0.1:5599/')) {
@@ -91,7 +106,13 @@ async function signIn(base) {
         errorDescription: cb.searchParams.get('error_description'),
       }
     }
-    response = await fetch(location, { redirect: 'manual' })
+    const nextUrl = new URL(location, base).href
+    const headers = {}
+    if (!options.omitFlowCookie && nextUrl.startsWith(base) && cookieJar.size > 0) {
+      headers.cookie = [...cookieJar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
+    }
+    response = await fetch(nextUrl, { redirect: 'manual', headers })
+    collectCookies(response, nextUrl)
   }
   return { signedIn: false, status: response.status, page: await response.text() }
 }
@@ -496,6 +517,107 @@ try {
     assert.equal((await std.app.store.user(stdMember.id)).role, 'admin')
     feishu.users = savedFeishuUsers
     console.log('✓ three-admin mode: sysadmin force-sync blocked, removesLastAdmin & recoverAdmin grant split roles')
+
+    // M8-2: Feishu callback without flow cookie returns 403.
+    const noCookieFeishu = await signIn(fs1.base, { omitFlowCookie: true })
+    assert.equal(noCookieFeishu.signedIn, false)
+    assert.equal(noCookieFeishu.status, 403, 'Feishu callback without flow cookie must return 403')
+
+    // M8-4: Manual run cleans up stale interrupted running row, and force:true while non-force sync is in flight returns 409.
+    await fs1.app.store.db.run(
+      "INSERT INTO directory_runs (id, tenant_id, source, trigger, started_at, status) VALUES ($1, $2, 'feishu', 'schedule', $3, 'running')",
+      ['dsr_stale_zombie', fs1.app.store.tenantId, Date.now() - 60_000],
+    )
+    const afterCleanup = await fs1.app.directory.run({ trigger: 'manual' })
+    assert.ok(afterCleanup.status === 'unchanged' || afterCleanup.status === 'applied')
+    const zombieRow = await fs1.app.store.db.get('SELECT status, error FROM directory_runs WHERE id = $1', ['dsr_stale_zombie'])
+    assert.equal(zombieRow?.status, 'failed', 'manual run must clean stale running rows after acquiring lock')
+    assert.equal(zombieRow?.error, 'interrupted')
+
+    let releaseSlowFetch
+    const slowStarted = new Promise(resolve => { releaseSlowFetch = resolve })
+    let finishSlowFetch
+    const slowWait = new Promise(resolve => { finishSlowFetch = resolve })
+    const slowConnector = {
+      source: 'feishu',
+      async fetch() {
+        releaseSlowFetch()
+        await slowWait
+        return { departments: [], users: [] }
+      },
+    }
+    const { createDirectorySync } = await import('../apps/server/src/identity/sync.ts')
+    const slowSync = createDirectorySync({
+      db: std.app.store.db,
+      store: std.app.store,
+      connector: slowConnector,
+      config: { intervalMinutes: 60, maxDisablePercent: 20 },
+      onDisabled: async () => {},
+    })
+    const nonForceRun = slowSync.run({ trigger: 'schedule' })
+    await slowStarted
+    await assert.rejects(
+      () => slowSync.run({ trigger: 'manual', force: true }),
+      err => err?.status === 409 && err?.code === 'sync_already_running',
+      'force:true sync during an active non-force sync must fail with 409 sync_already_running',
+    )
+    finishSlowFetch()
+    await nonForceRun
+    console.log('✓ M8-4: stale running cleanup on manual path and 409 force-sync conflict verified')
+
+    // B3-BUG-04: A non-force run() joining a scheduled run that throws locally receives the real error, not 409 sync_already_running.
+    const failingScheduleSync = createDirectorySync({
+      db: {
+        ...std.app.store.db,
+        withLeaderLock: async () => {
+          await new Promise(resolve => setTimeout(resolve, 30))
+          throw new Error('local_lock_boom')
+        },
+      },
+      store: std.app.store,
+      connector: slowConnector,
+      config: { intervalMinutes: 60, maxDisablePercent: 20 },
+      onDisabled: async () => {},
+    })
+    const failingRun1 = failingScheduleSync.run({ trigger: 'manual' })
+    const failingRun2 = failingScheduleSync.run({ trigger: 'manual' })
+    await assert.rejects(() => failingRun1, /local_lock_boom/, 'B3-BUG-04: initiating run must surface local error')
+    await assert.rejects(() => failingRun2, /local_lock_boom/, 'B3-BUG-04: joining non-force run must surface local error instead of 409')
+    console.log('✓ B3-BUG-04: local failure propagates to joining non-force run() instead of misreporting 409')
+
+    // M8-10: DingTalk repeated cursor throws IdentityError; blank externalId filtered & email trimmed.
+    const loopDing = createDingTalk({
+      clientId: 'ding-client', clientSecret: 'ding-secret', corpId: 'ding-acme',
+      apiUrl: 'http://ding.test', oapiUrl: 'http://ding.test', loginUrl: 'http://login.test',
+    }, async (url) => {
+      if (String(url).includes('/oauth2/accessToken')) return new Response(JSON.stringify({ accessToken: 't', expireIn: 7200 }))
+      if (String(url).includes('/department/listsub')) return new Response(JSON.stringify({ errcode: 0, result: [] }))
+      return new Response(JSON.stringify({ errcode: 0, result: { has_more: true, next_cursor: 0, list: [] } }))
+    })
+    await assert.rejects(() => loopDing.directory.fetch(), /repeated page cursor|did not stop paging/)
+
+    const dirtyDing = createDingTalk({
+      clientId: 'ding-client', clientSecret: 'ding-secret', corpId: 'ding-acme',
+      apiUrl: 'http://ding.test', oapiUrl: 'http://ding.test', loginUrl: 'http://login.test',
+    }, async (url) => {
+      if (String(url).includes('/oauth2/accessToken')) return new Response(JSON.stringify({ accessToken: 't', expireIn: 7200 }))
+      if (String(url).includes('/department/listsub')) return new Response(JSON.stringify({ errcode: 0, result: [] }))
+      return new Response(JSON.stringify({
+        errcode: 0,
+        result: {
+          has_more: false,
+          list: [
+            { unionid: '   ', name: 'Blank', email: 'blank@acme.example', dept_id_list: [1] },
+            { unionid: ' u-clean ', name: 'Clean', email: '  Clean@Acme.Example  ', dept_id_list: [1] },
+          ],
+        },
+      }))
+    })
+    const dirtySnap = await dirtyDing.directory.fetch()
+    assert.equal(dirtySnap.users.length, 1, 'blank externalId must be filtered out')
+    assert.equal(dirtySnap.users[0].externalId, 'u-clean')
+    assert.equal(dirtySnap.users[0].email, 'clean@acme.example')
+    console.log('✓ M8-10: DingTalk cursor loop protection, blank externalId filtering, and email trimming verified')
   }
 } finally {
   for (const server of servers) await (server.close.length === 0 && typeof server.listen === 'function' && 'store' in server ? server.close() : new Promise(resolve => { server.close(() => resolve()) }))

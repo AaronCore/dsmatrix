@@ -67,7 +67,7 @@ async function removeLinkOrDir(targetPath: string): Promise<void> {
       await unlink(targetPath)
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
-      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES')) {
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES' || code === 'ERR_FS_EISDIR')) {
         await rmdir(targetPath)
         return
       }
@@ -79,7 +79,10 @@ async function removeLinkOrDir(targetPath: string): Promise<void> {
 }
 
 export async function detachBundledSeat(profileDir: string, name: string): Promise<BundledSeatBackup> {
-  const seatPath = join(profileDir, 'node_modules', ...name.split('/'))
+  if (name !== BUNDLED_MARKET_SEAT_NAME) {
+    throw new Error('detachBundledSeat only supports the bundled market seat')
+  }
+  const seatPath = join(profileDir, 'node_modules', name)
   if (lstatSync(seatPath).isSymbolicLink()) {
     const linkTarget = readlinkSync(seatPath)
     await removeLinkOrDir(seatPath)
@@ -107,7 +110,10 @@ export async function discardBundledSeat(profileDir: string, backup: BundledSeat
 }
 
 export async function removeBundledSeat(profileDir: string, name: string): Promise<void> {
-  await removeLinkOrDir(join(profileDir, 'node_modules', ...name.split('/')))
+  if (name !== BUNDLED_MARKET_SEAT_NAME) {
+    throw new Error('removeBundledSeat only supports the bundled market seat')
+  }
+  await removeLinkOrDir(join(profileDir, 'node_modules', name))
   const cacheDir = resolve(profileDir, '.dsmatrix-market')
   if (isBundledSeatDir(cacheDir)) await rm(cacheDir, { recursive: true, force: true })
 }

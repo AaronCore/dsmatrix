@@ -1,5 +1,6 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { writeAtomicFile } from '../atomic-file.ts'
 import { parsePatch } from '../bundled-market/index.ts'
 
 export type WebToDesktopMigrationMode = 'personal-isolated' | 'enterprise'
@@ -51,19 +52,7 @@ interface ProfilePackageJson {
 
 function writeAtomicJson(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-  const temporary = `${filePath}.${String(process.pid)}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 })
-  try {
-    renameSync(temporary, filePath)
-  } catch {
-    try {
-      rmSync(filePath, { force: true })
-      renameSync(temporary, filePath)
-    } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
-    }
-  }
+  writeAtomicFile(filePath, `${JSON.stringify(data, null, 2)}\n`)
 }
 
 function readJsonObject(filePath: string): ProfilePackageJson | undefined {
@@ -130,17 +119,11 @@ export function migrateWebProfileToDesktop(options: {
         const rawPatch = readFileSync(sourcePath, 'utf8')
         if (isEmptyPatchContent(rawPatch) || !isValidPatchList(rawPatch)) continue
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-        const temporary = `${target}.${String(process.pid)}.tmp`
-        writeFileSync(temporary, rawPatch, { mode: 0o600 })
-        try {
-          renameSync(temporary, target)
-        } catch {
-          rmSync(target, { force: true })
-          renameSync(temporary, target)
-        }
+        writeAtomicFile(target, rawPatch)
         copiedEntries.push(entry.name)
-      } catch {
+      } catch (patchError) {
         // Leave target intact when the legacy patch file cannot be read or migrated.
+        void patchError
       }
       continue
     }

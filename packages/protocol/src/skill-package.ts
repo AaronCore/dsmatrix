@@ -155,9 +155,11 @@ export function isIgnoredSkillPath(relativePath: string): boolean {
   return matchedIgnoredSegment(relativePath) !== null
 }
 
+const FORBIDDEN_SKILL_PATH_SEGMENTS = new Set(['.dsmatrix-managed', '__proto__', 'constructor', 'prototype'])
+
 export function isValidSkillRelativePath(relative: string): boolean {
   if (relative === '' || !SKILL_PATH_RE.test(relative)) return false
-  return !relative.split('/').some(part => part === '' || part === '.' || part === '..')
+  return !relative.split('/').some(part => part === '' || part === '.' || part === '..' || FORBIDDEN_SKILL_PATH_SEGMENTS.has(part.toLowerCase()))
 }
 
 export function isScriptPath(relPath: string): boolean {

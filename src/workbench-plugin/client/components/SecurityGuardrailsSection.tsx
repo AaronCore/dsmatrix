@@ -3,6 +3,7 @@ import type {
   DesktopBridge,
   LocalSecurityGuardrailsView,
   SecurityGuardEventView,
+  SecurityGuardPolicyView,
   SecurityGuardStateView,
   TranslateFn,
 } from '../types.ts'
@@ -46,6 +47,13 @@ function tierLabel(tier: 'relaxed' | 'standard' | 'strict' | undefined, t: Trans
   if (tier === 'strict') return t('sec.tier.strict')
   if (tier === 'relaxed') return t('sec.tier.relaxed')
   return t('sec.tier.standard')
+}
+
+export function isEnterpriseFileProtectionActive(filesPolicy: SecurityGuardPolicyView['files']): boolean {
+  return filesPolicy?.protectSensitiveRead !== false
+    || filesPolicy?.protectEnvFiles !== false
+    || (filesPolicy?.boundary?.mode !== undefined && filesPolicy.boundary.mode !== 'host')
+    || (filesPolicy?.rules?.length ?? 0) > 0
 }
 
 function boundaryLabel(mode: 'workspace' | 'allowlisted-roots' | 'host' | undefined, t: TranslateFn): string {
@@ -315,7 +323,7 @@ export function SecurityGuardrailsSection({
                   <dd>{tierLabel(policy?.profile, t)}</dd>
                   <dt>{t('sec.fact.fileProtect')}</dt>
                   <dd>
-                    {policy?.files?.protectSensitiveRead !== false
+                    {isEnterpriseFileProtectionActive(policy?.files)
                       ? t('sec.file.detail', { boundary: boundaryLabel(policy?.files?.boundary?.mode, t) })
                       : t('sec.state.off')}
                   </dd>

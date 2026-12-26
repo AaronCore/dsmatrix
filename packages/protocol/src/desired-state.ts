@@ -1119,8 +1119,22 @@ export function validateDesiredState(value: unknown): Result<DesiredState> {
 /** Default offline grace when a document does not say. */
 export const DEFAULT_GRACE_DAYS = 7
 
+/** Maximum tolerated backward clock jump before rejecting offline cache usage. */
+export const CLOCK_ROLLBACK_TOLERANCE_MS = 5 * 60 * 1000
+
 /** Whether a cached document may still be applied at `now`. */
 export function usableOffline(state: DesiredState, receivedAt: number, now: number): boolean {
+  if (!Number.isFinite(receivedAt) || !Number.isFinite(now)) return false
+  if (now + CLOCK_ROLLBACK_TOLERANCE_MS < receivedAt) return false
+  const issuedAtMs = Date.parse(state.issuedAt)
+  if (
+    receivedAt > 0
+    && Number.isFinite(issuedAtMs)
+    && receivedAt + CLOCK_ROLLBACK_TOLERANCE_MS >= issuedAtMs
+    && now + CLOCK_ROLLBACK_TOLERANCE_MS < issuedAtMs
+  ) {
+    return false
+  }
   if (state.expiresAt !== undefined && Date.parse(state.expiresAt) <= now) return false
   const graceDays = state.offline?.graceDays ?? DEFAULT_GRACE_DAYS
   return now - receivedAt <= graceDays * 24 * 60 * 60 * 1000

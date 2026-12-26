@@ -9,16 +9,44 @@ const SCRYPT_N = 16_384
 const SCRYPT_R = 8
 const SCRYPT_P = 1
 const SCRYPT_KEYLEN = 64
+const MAX_CONCURRENT_SCRYPT = 8
 const DUMMY_SALT = Buffer.from('dsmatrix-dummy-salt-0000', 'utf8')
 const DUMMY_DERIVED = Buffer.alloc(SCRYPT_KEYLEN)
 
-function deriveScrypt(password: string, salt: Buffer, n = SCRYPT_N, r = SCRYPT_R, p = SCRYPT_P): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    scryptCallback(password, salt, SCRYPT_KEYLEN, { N: n, r, p, maxmem: 64 * 1024 * 1024 }, (error, key) => {
-      if (error !== null) reject(error)
-      else resolve(key)
+let activeScrypt = 0
+const scryptWaiters: Array<() => void> = []
+
+function acquireScryptSlot(): Promise<void> {
+  if (activeScrypt < MAX_CONCURRENT_SCRYPT) {
+    activeScrypt += 1
+    return Promise.resolve()
+  }
+  return new Promise<void>(resolve => {
+    scryptWaiters.push(() => {
+      activeScrypt += 1
+      resolve()
     })
   })
+}
+
+function releaseScryptSlot(): void {
+  activeScrypt = Math.max(0, activeScrypt - 1)
+  const next = scryptWaiters.shift()
+  if (next !== undefined) next()
+}
+
+async function deriveScrypt(password: string, salt: Buffer, n = SCRYPT_N, r = SCRYPT_R, p = SCRYPT_P): Promise<Buffer> {
+  await acquireScryptSlot()
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      scryptCallback(password, salt, SCRYPT_KEYLEN, { N: n, r, p, maxmem: 64 * 1024 * 1024 }, (error, key) => {
+        if (error !== null) reject(error)
+        else resolve(key)
+      })
+    })
+  } finally {
+    releaseScryptSlot()
+  }
 }
 
 export function validatePasswordStrength(password: unknown): { ok: true; value: string } | { ok: false; code: 'password_too_weak' } {

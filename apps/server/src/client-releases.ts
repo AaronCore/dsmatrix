@@ -239,7 +239,7 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
     const dir = tenantDir()
     await mkdir(dir, { recursive: true })
     const tmpPath = join(dir, '.tmp-' + randomBytes(8).toString('hex') + '.bin')
-    const out = createWriteStream(tmpPath, { flags: 'w', mode: 0o600 })
+    const out = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
     const hash = createHash('sha256')
     let sizeBytes = 0
     const meter = new Transform({

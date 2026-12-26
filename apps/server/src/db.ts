@@ -19,7 +19,7 @@ export type Row = Record<string, unknown>
 export type Param = string | number | null
 
 export interface TransactionOptions {
-  isolation?: 'serializable' | 'read_committed'
+  isolation?: 'serializable' | 'read_committed' | 'repeatable_read_ro'
 }
 
 export interface Db {
@@ -36,6 +36,11 @@ export interface Db {
    * connection) or in-process mutex on SQLite. Returns false immediately when another worker holds it.
    */
   withLeaderLock?(lockId: number, work: () => Promise<void>): Promise<boolean>
+  /**
+   * Blocking advisory lock across replicas (PostgreSQL session advisory lock on a dedicated
+   * connection). Used to serialize schema migrations during concurrent replica startup.
+   */
+  withBlockingLock?(lockId: number, work: () => Promise<void>): Promise<void>
   close(): Promise<void>
 }
 
@@ -61,17 +66,33 @@ export function isSerializationFailure(error: unknown): boolean {
  */
 export function isRetryable(error: unknown): boolean {
   const code = postgresErrorCode(error)
-  return code === '40001' || code === '23505'
+  return code === '40001' || code === '40P01' || code === '23505'
 }
 
-/** Retry a database-only transaction on PostgreSQL SSI / unique conflicts. */
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref()
+  })
+}
+
+/** Retry a database-only transaction on PostgreSQL SSI / deadlock / unique conflicts. */
 export async function retryTransaction<T>(db: Db, work: (tx: Db) => Promise<T>, options?: TransactionOptions): Promise<T> {
   const MAX_RETRIES = 4
+  const MAX_UNIQUE_RETRIES = 1
+  let uniqueRetries = 0
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await db.transaction(work, options)
     } catch (error) {
       if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error
+      if (postgresErrorCode(error) === '23505') {
+        uniqueRetries += 1
+        if (uniqueRetries > MAX_UNIQUE_RETRIES) throw error
+      }
+      const baseDelayMs = Math.min(50, 5 * (attempt + 1))
+      const jitterMs = Math.floor(Math.random() * baseDelayMs)
+      await sleepMs(baseDelayMs + jitterMs)
     }
   }
 }
@@ -133,13 +154,13 @@ async function openSqlite(file: string): Promise<Db> {
     all: <T extends object>(sql: string, params: Param[] = []) => enqueue(() => inner.all<T>(sql, params)),
     get: <T extends object>(sql: string, params: Param[] = []) => enqueue(() => inner.get<T>(sql, params)),
     run: (sql, params) => enqueue(() => inner.run(sql, params)),
-    transaction: work => enqueue(async () => {
+    transaction: (work, txOptions) => enqueue(async () => {
       const commitCallbacks: Array<() => void> = []
       const txDb: Db = {
         ...inner,
         onCommit(callback) { commitCallbacks.push(callback) },
       }
-      database.exec('BEGIN IMMEDIATE')
+      database.exec(txOptions?.isolation === 'repeatable_read_ro' ? 'BEGIN' : 'BEGIN IMMEDIATE')
       let result: Awaited<ReturnType<typeof work>>
       try {
         result = await work(txDb)
@@ -149,7 +170,7 @@ async function openSqlite(file: string): Promise<Db> {
         throw error
       }
       for (const callback of commitCallbacks) {
-        try { callback() } catch { /* post-commit callbacks must not fail committed transaction */ }
+        try { callback() } catch (_cbErr) { /* post-commit callbacks must not fail committed transaction */ }
       }
       return result
     }),
@@ -210,15 +231,24 @@ async function openPostgres(url: string, options?: { poolMax?: number }): Promis
   })
   // Numeric columns arrive as numbers: BIGINT (20) and NUMERIC (1700).
   pg.default.types.setTypeParser(20, value => Number(value))
+  const beginSqlForIsolation = (isolation: TransactionOptions['isolation']): string => {
+    if (isolation === 'read_committed') return 'BEGIN'
+    if (isolation === 'repeatable_read_ro') return 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'
+    return 'BEGIN ISOLATION LEVEL SERIALIZABLE'
+  }
   return {
     engine: 'postgres',
     ...wrap((sql, params) => pool.query(sql, params)),
     async transaction<T>(work: (inner: Db) => Promise<T>, txOptions?: TransactionOptions): Promise<T> {
       const client = await pool.connect()
+      let broken = false
+      const onError = (): void => { broken = true }
+      client.on('error', onError)
       const commitCallbacks: Array<() => void> = []
       let committed = false
+      let rollbackFailed = false
       try {
-        await client.query(txOptions?.isolation === 'read_committed' ? 'BEGIN' : 'BEGIN ISOLATION LEVEL SERIALIZABLE')
+        await client.query(beginSqlForIsolation(txOptions?.isolation))
         const inner: Db = {
           engine: 'postgres',
           ...wrap((sql, params) => client.query(sql, params)),
@@ -231,13 +261,18 @@ async function openPostgres(url: string, options?: { poolMax?: number }): Promis
         committed = true
         return result
       } catch (error) {
-        if (!committed) await client.query('ROLLBACK').catch(() => undefined)
+        if (!committed) {
+          await client.query('ROLLBACK').catch(() => {
+            rollbackFailed = true
+          })
+        }
         throw error
       } finally {
-        client.release()
+        client.off('error', onError)
+        client.release(rollbackFailed || broken)
         if (committed) {
           for (const callback of commitCallbacks) {
-            try { callback() } catch { /* post-commit callbacks must not fail committed transaction */ }
+            try { callback() } catch (_cbErr) { /* post-commit callbacks must not fail committed transaction */ }
           }
         }
       }
@@ -260,10 +295,37 @@ async function openPostgres(url: string, options?: { poolMax?: number }): Promis
         releaseDestroy = true
         throw error
       } finally {
-        if (locked) {
+        if (locked && !broken) {
           try {
             await client.query('SELECT pg_advisory_unlock($1)', [lockId])
-          } catch {
+          } catch (_unlockErr) {
+            // Destroy connection so a session-level advisory lock cannot leak back into the pool.
+            releaseDestroy = true
+          }
+        }
+        client.off('error', onError)
+        client.release(releaseDestroy || broken)
+      }
+    },
+    async withBlockingLock(lockId: number, work: () => Promise<void>): Promise<void> {
+      const client = await pool.connect()
+      let broken = false
+      const onError = (): void => { broken = true }
+      client.on('error', onError)
+      let locked = false
+      let releaseDestroy = false
+      try {
+        await client.query('SELECT pg_advisory_lock($1)', [lockId])
+        locked = true
+        await work()
+      } catch (error) {
+        releaseDestroy = true
+        throw error
+      } finally {
+        if (locked && !broken) {
+          try {
+            await client.query('SELECT pg_advisory_unlock($1)', [lockId])
+          } catch (_unlockErr) {
             // Destroy connection so a session-level advisory lock cannot leak back into the pool.
             releaseDestroy = true
           }
@@ -706,7 +768,7 @@ export async function searchKbDocuments(
     appendRows(ftsRows)
   }
 
-  if (combined.length < limit) {
+  if (combined.length === 0) {
     const subRows = await runFilteredQuery((push) => {
       const substringParts: string[] = []
       for (const term of terms) {

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { applyUpstreamPatches } from './upstream-apply.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
@@ -22,6 +22,33 @@ function collectPatchedSourceFiles() {
     .filter((file) => file && LINT_EXT.test(file) && existsSync(join(UPSTREAM_DIR, file)))
 }
 
+function resolveUpstreamOxlintSpawn(files) {
+  const tsxCli = join(UPSTREAM_DIR, 'node_modules', 'tsx', 'dist', 'cli.mjs')
+  if (existsSync(tsxCli)) {
+    return {
+      command: process.execPath,
+      args: [tsxCli, 'scripts/run-oxlint.ts', ...files],
+    }
+  }
+  if (process.platform === 'win32') {
+    const corepackJs = join(dirname(process.execPath), 'node_modules', 'corepack', 'dist', 'corepack.js')
+    if (existsSync(corepackJs)) {
+      return {
+        command: process.execPath,
+        args: [corepackJs, 'pnpm', 'exec', 'tsx', 'scripts/run-oxlint.ts', ...files],
+      }
+    }
+    return {
+      command: process.env.ComSpec ?? 'cmd.exe',
+      args: ['/d', '/s', '/c', 'corepack', 'pnpm', 'exec', 'tsx', 'scripts/run-oxlint.ts', ...files],
+    }
+  }
+  return {
+    command: 'corepack',
+    args: ['pnpm', 'exec', 'tsx', 'scripts/run-oxlint.ts', ...files],
+  }
+}
+
 export function lintUpstreamPatched() {
   applyUpstreamPatches()
   const files = collectPatchedSourceFiles()
@@ -29,19 +56,15 @@ export function lintUpstreamPatched() {
     console.log('lint-upstream-patched: no patched JS/TS files found')
     return { files: [] }
   }
-  const result = spawnSync(
-    'corepack',
-    ['pnpm', 'exec', 'tsx', 'scripts/run-oxlint.ts', ...files],
-    {
-      cwd: UPSTREAM_DIR,
-      env: {
-        ...process.env,
-        COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-      },
-      shell: process.platform === 'win32',
-      stdio: 'inherit',
+  const { command, args } = resolveUpstreamOxlintSpawn(files)
+  const result = spawnSync(command, args, {
+    cwd: UPSTREAM_DIR,
+    env: {
+      ...process.env,
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
     },
-  )
+    stdio: 'inherit',
+  })
   if (result.status !== 0) {
     throw new Error(`lint-upstream-patched exited with status ${String(result.status)}`)
   }

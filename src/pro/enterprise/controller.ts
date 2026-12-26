@@ -18,8 +18,9 @@
 
 import { createHash, randomBytes, type X509Certificate } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, usableOffline, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { basename, dirname, join } from 'node:path'
+import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
 import type { DiagnosticsSyncRecord } from '../diagnostics/types.ts'
@@ -341,19 +342,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   let personalChosen = isPersonalAllowed() && existsSync(personalChoicePath)
   /** Re-read enrollment after client-home migration or pre-boot onboarding join. Call only before freeze / prepare. */
   function reloadManagedSource(): void {
-    const previous = source
     source = loadManagedSource(options.managedDir, root)
     joined = source.kind === 'server' && source.joined === true
+    cacheMemo = undefined
     personalChosen = isPersonalAllowed() && existsSync(personalChoicePath)
-    if (
-      source.kind !== 'server'
-      || personalChosen
-      || previous.kind !== 'server'
-      || previous.enrollment.server !== source.enrollment.server
-      || previous.enrollment.organization.id !== source.enrollment.organization.id
-    ) {
-      session = undefined
-    }
+    session = undefined
+    tlsCaSynced = false
   }
   let session: ServerSession | undefined
   let localProblems: string[] = []
@@ -411,6 +405,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   let pollTimer: NodeJS.Timeout | undefined
   let activityTimer: NodeJS.Timeout | undefined
   let pollTick: ((forceReconcile?: boolean) => Promise<SyncOutcome>) | undefined
+  let activeTickPromise: Promise<SyncOutcome> | undefined
+  let watchLoopPromise: Promise<void> | undefined
+  let denialUploadInFlight: Promise<void> | undefined
+  let denialUploadPending = false
+  let joinInFlight = false
   let applyQueue: Promise<unknown> = Promise.resolve()
   let screenLocked = false
   let suspended = false
@@ -433,7 +432,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     getServerSession: () => serverSession(),
     getCachedRevision: () => readCache()?.state.revision,
     isOffline: () => offlineBackoff.isOffline(),
-    hasUsableServerCache: () => hasUsableServerCache(),
+    hasUsableServerCache: (now) => hasUsableServerCache(now),
     triggerMissingSession: () => triggerMissingSession(),
     onBackOnline: () => { backOnline() },
     onWentOffline: (error) => { wentOffline(error) },
@@ -450,8 +449,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return next
   }
 
-  function stop(): void {
-    stopped = true
+  function clearPollingTimers(): void {
     if (pollTimer !== undefined) {
       clearInterval(pollTimer)
       pollTimer = undefined
@@ -461,7 +459,31 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       activityTimer = undefined
     }
     offlineBackoff.clearTimer()
+  }
+
+  function stop(): void {
+    stopped = true
+    clearPollingTimers()
     watchRunner.abort()
+  }
+
+  async function waitIdle(): Promise<void> {
+    for (let round = 0; round < 10; round += 1) {
+      const pending: Array<Promise<unknown>> = [applyQueue]
+      if (watchLoopPromise !== undefined) pending.push(watchLoopPromise)
+      if (activeTickPromise !== undefined) pending.push(activeTickPromise)
+      if (denialUploadInFlight !== undefined) pending.push(denialUploadInFlight)
+      if (retirementState.kind === 'retiring') pending.push(retirementState.promise)
+      await Promise.allSettled(pending)
+      if (
+        watchLoopPromise === undefined
+        && activeTickPromise === undefined
+        && denialUploadInFlight === undefined
+        && retirementState.kind !== 'retiring'
+      ) {
+        return
+      }
+    }
   }
 
   function noteUserActivity(): void {
@@ -505,7 +527,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (stopped) return
     const token = Symbol('retire')
     let failed = false
-    const promise = (async () => {
+    clearPollingTimers()
+    watchRunner.abort()
+    const promise = Promise.resolve().then(async () => {
       try {
         await run()
       } catch (error) {
@@ -514,7 +538,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       } finally {
         finishRetiring(token, failed)
       }
-    })()
+    })
     retirementState = { kind: 'retiring', token, promise }
     await promise
   }
@@ -957,7 +981,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         if (error.code === 'clock_skew') {
           if (!interactive) {
             const cached = readCache()
-            if (cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+            const effectiveNow = error.serverTime !== undefined ? Math.max(Date.now(), error.serverTime) : Date.now()
+            if (isServerCacheUsableOffline(cached, effectiveNow)) {
               wentOffline(error)
               return { kind: 'ready' }
             }
@@ -991,7 +1016,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           return { kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason: error.message }
         }
         const cached = readCache()
-        if (cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+        if (isServerCacheUsableOffline(cached, Date.now())) {
           wentOffline(error)
           return { kind: 'ready' }
         }
@@ -1374,25 +1399,89 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
-  async function uploadDenials(): Promise<void> {
+  function listDenialSendingFiles(file: string): string[] {
+    const dir = dirname(file)
+    const base = basename(file)
+    const legacyName = `${base}.sending`
+    const prefix = `${base}.`
+    let names: string[]
+    try {
+      names = readdirSync(dir)
+    } catch (_readDirErr) {
+      // Missing or unreadable directory yields no orphan sending batches.
+      return []
+    }
+    const found: Array<{ path: string; mtimeMs: number; name: string }> = []
+    for (const name of names) {
+      if (name !== legacyName && !(name.startsWith(prefix) && name.endsWith('.sending'))) continue
+      const fullPath = join(dir, name)
+      let info: ReturnType<typeof statSync> | undefined
+      try {
+        info = statSync(fullPath)
+      } catch (_statErr) {
+        // Skip entries removed concurrently before stat completed.
+      }
+      if (info?.isFile()) found.push({ path: fullPath, mtimeMs: Number(info.mtimeMs), name })
+    }
+    found.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name))
+    return found.map(item => item.path)
+  }
+
+  async function uploadDenialsOnce(): Promise<boolean> {
     const file = join(dshHome(), DENIAL_LOG_FILE)
-    if (!existsSync(file)) return
+    const existingSendingFiles = listDenialSendingFiles(file)
+    const hasFile = existsSync(file)
+    if (!hasFile && existingSendingFiles.length === 0) return false
     const current = serverSession()
     if (current === undefined) {
+      if (!hasFile) return false
       try {
         const lines = readTailUtf8(file).split('\n').filter(Boolean)
         if (lines.length > 500) {
-          const tmp = file + '.' + String(process.pid) + '.tmp'
-          writeFileSync(tmp, lines.slice(-200).join('\n') + '\n', { mode: 0o600 })
-          renameSync(tmp, file)
+          writeAtomicFile(file, lines.slice(-200).join('\n') + '\n')
         }
-      } catch { /* diagnostics only */ }
-      return
+      } catch (trimError) {
+        options.log('[enterprise] failed to trim denial log: ' + errorDetail(trimError))
+      }
+      return false
     }
-    if (!current.isSignedIn()) return
-    const sending = file + '.sending'
-    try { renameSync(file, sending) } catch { return }
-    const lines = readTailUtf8(sending).split('\n').filter(Boolean)
+    if (!current.isSignedIn()) return false
+    const sendingFiles: string[] = [...existingSendingFiles]
+    const orphanLines: string[] = []
+    for (const sendingFile of existingSendingFiles) {
+      try {
+        orphanLines.push(...readTailUtf8(sendingFile).split('\n').filter(Boolean))
+      } catch (_readSendingErr) {
+        // Skip orphan batch file that vanished or could not be read.
+      }
+    }
+    let batchLines: string[] = []
+    if (hasFile) {
+      const candidate = `${file}.${String(process.pid)}.${randomBytes(6).toString('hex')}.sending`
+      let renamed = false
+      try {
+        renameSync(file, candidate)
+        renamed = true
+      } catch (renameErr) {
+        if ((renameErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+          options.log('[enterprise] denial batch rename skipped: ' + errorDetail(renameErr))
+        }
+      }
+      if (renamed) {
+        sendingFiles.push(candidate)
+        batchLines = readTailUtf8(candidate).split('\n').filter(Boolean)
+      }
+    }
+    const removeSendingFiles = (): void => {
+      for (const sendingFile of sendingFiles) {
+        rmSync(sendingFile, { force: true })
+      }
+    }
+    const lines = [...orphanLines, ...batchLines]
+    if (lines.length === 0) {
+      removeSendingFiles()
+      return false
+    }
     const events: AuditEventInput[] = []
     const allowedSecurityActions = new Set(['security.blocked', 'security.redacted', 'security.detected', 'security.prompted', 'security.queue_dropped'])
     for (const line of lines.slice(-500)) {
@@ -1430,16 +1519,16 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
     try {
       for (let index = 0; index < events.length; index += 100) await current.sendAudit(events.slice(index, index + 100))
-      rmSync(sending, { force: true })
+      removeSendingFiles()
+      return true
     } catch (error) {
       if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
         void triggerTerminalSessionError(error)
       }
       options.log('[enterprise] denial upload failed: ' + (error instanceof Error ? error.message : String(error)))
       try {
-        const prevLines = readTailUtf8(sending).split('\n').filter(Boolean)
         const freshLines = existsSync(file) ? readTailUtf8(file).split('\n').filter(Boolean) : []
-        const combined = [...prevLines, ...freshLines]
+        const combined = [...lines, ...freshLines]
         let merged = combined
         if (combined.length > 500) {
           const droppedCount = combined.length - 499
@@ -1462,12 +1551,32 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           })
           merged = [summary, ...combined.slice(-499)]
         }
-        const tmp = file + '.' + String(process.pid) + '.tmp'
-        writeFileSync(tmp, merged.length > 0 ? merged.join('\n') + '\n' : '', { mode: 0o600 })
-        renameSync(tmp, file)
-        rmSync(sending, { force: true })
-      } catch { /* next time */ }
+        writeAtomicFile(file, merged.length > 0 ? merged.join('\n') + '\n' : '')
+        removeSendingFiles()
+      } catch (restoreError) {
+        options.log('[enterprise] failed to restore pending denial log batch: ' + errorDetail(restoreError))
+      }
+      return false
     }
+  }
+
+  async function uploadDenials(): Promise<void> {
+    if (denialUploadInFlight !== undefined) {
+      denialUploadPending = true
+      await denialUploadInFlight
+      return
+    }
+    const run = async (): Promise<void> => {
+      let uploaded = false
+      do {
+        denialUploadPending = false
+        uploaded = await uploadDenialsOnce()
+      } while (denialUploadPending && uploaded && !stopped)
+    }
+    denialUploadInFlight = run().finally(() => {
+      denialUploadInFlight = undefined
+    })
+    await denialUploadInFlight
   }
 
   /**
@@ -1517,7 +1626,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   /** Server mode: look for a newer document now and then. */
   function startPolling(onRetired: (readiness: Readiness) => void): void {
-    if (source.kind !== 'server' || !active() || pollTimer !== undefined) return
+    if (stopped || source.kind !== 'server' || !active() || pollTimer !== undefined) return
     onRetiredCallback = onRetired
     retirementState = { kind: 'active' }
     let activeTick: Promise<SyncOutcome> | undefined
@@ -1612,14 +1721,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           await awaitRetiringIfAny()
           return 'unavailable'
         }
-        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
+        const clockSkewNow = error instanceof SessionError && error.code === 'clock_skew' && error.serverTime !== undefined
+          ? Math.max(Date.now(), error.serverTime)
+          : Date.now()
+        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache(clockSkewNow)))) {
           await handleTerminalSessionError(error)
         } else {
           wentOffline(error)
           options.log('[enterprise] refresh failed: ' + (error instanceof Error ? error.message : String(error)))
           if (forceReconcile) {
             const cached = readCache()
-            if (cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+            if (isServerCacheUsableOffline(cached, Date.now())) {
               await runSerialized(async () => {
                 if (stopped) return
                 const repaired = applyLocalFiles(cached.state)
@@ -1650,11 +1762,14 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         return queuedForcedTick
       }
       activeTickForced = forceReconcile
-      activeTick = runTick(forceReconcile).finally(() => {
+      const runningTick = runTick(forceReconcile).finally(() => {
         activeTick = undefined
+        if (activeTickPromise === runningTick) activeTickPromise = undefined
         activeTickForced = false
       })
-      return activeTick
+      activeTick = runningTick
+      activeTickPromise = runningTick
+      return runningTick
     }
     pollTick = tick
     pollTimer = setInterval(() => { void tick() }, options.pollIntervalMs ?? POLL_INTERVAL_MS)
@@ -1691,7 +1806,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       })()
     }, checkPeriod)
     activityTimer.unref()
-    void watchLoop(tick, handleTerminalSessionError)
+    const runningWatch = watchLoop(tick, handleTerminalSessionError).finally(() => {
+      if (watchLoopPromise === runningWatch) watchLoopPromise = undefined
+    })
+    watchLoopPromise = runningWatch
   }
 
   /**
@@ -2033,7 +2151,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       const remote = await current.listPlugins()
       if (remote !== undefined) return remote
       const cached = readCache()
-      return cached !== undefined && usableOffline(cached.state, cached.receivedAt, Date.now())
+      return cached !== undefined && isServerCacheUsableOffline(cached, Date.now())
         ? fallbackPluginItems(cached.state)
         : []
     } catch (error) {
@@ -2042,7 +2160,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         throw error
       }
       const cached = readCache()
-      if (cached !== undefined && usableOffline(cached.state, cached.receivedAt, Date.now())) {
+      if (cached !== undefined && isServerCacheUsableOffline(cached, Date.now())) {
         return fallbackPluginItems(cached.state)
       }
       throw error
@@ -2116,7 +2234,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     } else if (res.failure !== undefined) {
       const hadGlobalFailure = lastPluginFailures.some(f => f.name === item.name)
       if (enforced || hadGlobalFailure) {
-        lastPluginFailures = [...lastPluginFailures.filter(f => f.name !== item.name), res.failure]
+        lastPluginFailures = pluginScheduler.recordOutcome(
+          { install: [{ name: item.name, spec: effectiveSpec }], remove: [] },
+          [res.failure],
+          Date.now(),
+        )
         manualPluginErrors.delete(item.name)
         await syncGlobalPluginProblems(state)
       } else {
@@ -2421,6 +2543,21 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    * browser, with the organisation's name. The caller restarts on success.
    */
   async function joinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck, organizationId?: string) => Promise<boolean>, signal?: AbortSignal): Promise<JoinResult> {
+    if (joinInFlight) {
+      return {
+        ok: false,
+        error: zh('已有加入组织流程正在进行中，请稍候。', 'An organisation join is already in progress. Please wait.'),
+      }
+    }
+    joinInFlight = true
+    try {
+      return await runJoinOrganisation(input, confirm, signal)
+    } finally {
+      joinInFlight = false
+    }
+  }
+
+  async function runJoinOrganisation(input: string, confirm: (organization: string, server: string, check: JoinCheck, organizationId?: string) => Promise<boolean>, signal?: AbortSignal): Promise<JoinResult> {
     if (isAborted(signal)) {
       return { ok: false, cancelled: true, error: zh('登录没有完成。请重新登录。', 'Sign-in did not complete. Sign in again.') }
     }
@@ -2455,7 +2592,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       callbackPage: callbackPage(),
     })
     const executeJoin = async (): Promise<JoinResult> => {
-      const temporary = joinedPath + '.' + String(process.pid) + '.tmp'
+      const temporary = `${joinedPath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
       const userCaPath = join(root, ENTERPRISE_CA_FILE)
       const previousEnrollment = existsSync(joinedPath) ? readFileSync(joinedPath) : undefined
       const previousUserCa = existsSync(userCaPath) ? readFileSync(userCaPath, 'utf8') : undefined
@@ -2482,7 +2619,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
             source: 'user',
           })
         }
-        writeFileSync(temporary, JSON.stringify(enrollment, undefined, 2) + '\n', { mode: 0o600 })
+        writeFileSync(temporary, JSON.stringify(enrollment, undefined, 2) + '\n', { flag: 'wx', mode: 0o600 })
         renameSync(temporary, joinedPath)
         wroteEnrollment = true
         rmSync(personalChoicePath, { force: true })
@@ -2499,8 +2636,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         if (wroteEnrollment) {
           try {
             if (previousEnrollment !== undefined) {
-              writeFileSync(temporary, previousEnrollment, { mode: 0o600 })
-              renameSync(temporary, joinedPath)
+              writeAtomicFile(joinedPath, previousEnrollment)
             } else {
               rmSync(joinedPath, { force: true })
             }
@@ -2699,6 +2835,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     currentDesiredState: () => readCache()?.state,
     branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),
     stop,
+    waitIdle,
   }
 }
 

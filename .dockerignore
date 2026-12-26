@@ -6,8 +6,6 @@
 !LICENSE
 !NOTICE
 !LICENSE.zh.md
-!patches
-!dsh-runtime/package.json
 !packages/protocol
 !packages/security-policy
 !apps/server

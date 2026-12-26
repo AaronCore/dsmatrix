@@ -211,23 +211,31 @@ async function requestSubmitApproval(
   if (exec?.agent === undefined) {
     throw new Error('Submitting a company skill requires user approval, but this call has no calling Agent to prompt through.')
   }
-  const scriptPreview = details.scriptFiles.slice(0, 10).join(', ')
+  const safeSkillId = sanitizeUntrustedText(details.skillId, 80)
+  const safeTitle = sanitizeUntrustedText(details.title, 160)
+  const safeSourcePath = sanitizeUntrustedText(details.sourcePath, 300)
+  const safeScripts = details.scriptFiles.slice(0, 10).map(item => sanitizeUntrustedText(item, 240))
+  const safeNote = details.note !== undefined && details.note !== ''
+    ? sanitizeUntrustedText(details.note, 300)
+    : ''
+
+  const scriptPreview = safeScripts.join(', ')
   const scriptSuffix = details.scriptFiles.length > 10 ? ` (+${String(details.scriptFiles.length - 10)} more)` : ''
   const scriptLineZh = details.scriptFiles.length > 0 ? `；脚本文件 (${String(details.scriptFiles.length)}): ${scriptPreview}${scriptSuffix}` : '；无脚本文件'
   const scriptLineEn = details.scriptFiles.length > 0 ? `; scripts (${String(details.scriptFiles.length)}): ${scriptPreview}${scriptSuffix}` : '; no scripts'
   const conflictZh = details.existingConflict ? '；注意：公司库已存在同名 ID（管理员审核通过后可决定是否覆盖）' : ''
   const conflictEn = details.existingConflict ? '; note: same skillId already exists in library' : ''
-  const noteZh = details.note ? `；备注：${details.note}` : ''
-  const noteEn = details.note ? `; note: ${details.note}` : ''
+  const noteZh = safeNote !== '' ? `；备注：${safeNote}` : ''
+  const noteEn = safeNote !== '' ? `; note: ${safeNote}` : ''
 
   const outcome = await approver.request({
     agent: exec.agent,
     toolName: COMPANY_SKILL_TOOL_NAME,
     ...(exec.callId !== undefined ? { callId: exec.callId } : {}),
-    reason: `Submit company skill "${details.skillId}" (${details.title}) from ${details.sourcePath}: ${String(details.fileCount)} files, ${String(details.totalBytes)} bytes${scriptLineEn}${conflictEn}${noteEn}.`,
+    reason: `Submit company skill "${safeSkillId}" (${safeTitle}) from ${safeSourcePath}: ${String(details.fileCount)} files, ${String(details.totalBytes)} bytes${scriptLineEn}${conflictEn}${noteEn}.`,
     displayReason: {
-      zh: `允许向公司管理员投稿 Skill「${details.title}」（ID: ${details.skillId}，来源：${details.sourcePath}，共 ${String(details.fileCount)} 个文件，${String(details.totalBytes)} 字节${scriptLineZh}${conflictZh}${noteZh}）？`,
-      en: `Allow submitting company Skill "${details.title}" (ID: ${details.skillId}, source: ${details.sourcePath}, ${String(details.fileCount)} files, ${String(details.totalBytes)} bytes${scriptLineEn}${conflictEn}${noteEn}) for administrator review?`,
+      zh: `允许向公司管理员投稿 Skill「${safeTitle}」（ID: ${safeSkillId}，来源：${safeSourcePath}，共 ${String(details.fileCount)} 个文件，${String(details.totalBytes)} 字节${scriptLineZh}${conflictZh}${noteZh}）？`,
+      en: `Allow submitting company Skill "${safeTitle}" (ID: ${safeSkillId}, source: ${safeSourcePath}, ${String(details.fileCount)} files, ${String(details.totalBytes)} bytes${scriptLineEn}${conflictEn}${noteEn}) for administrator review?`,
     },
     ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
   })

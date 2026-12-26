@@ -135,6 +135,24 @@ function updateSummaryText(state: UpdateState | null, t: TranslateFn): string {
   }
 }
 
+export function updateActionText(state: UpdateState | null, t: TranslateFn): string {
+  if (state?.phase === 'restartRequired') {
+    return state.manualInstallReason === 'mac-permission'
+      ? t('set.update.revealDmg')
+      : t('set.update.revealInstaller')
+  }
+  if (state?.phase === 'downloaded') {
+    return t('set.update.restartInstall')
+  }
+  if (state?.phase === 'error' && state.failure === 'install') {
+    return t('set.update.retryInstall')
+  }
+  if (state?.mandatory === true) {
+    return t('set.update.install')
+  }
+  return t('set.update.download')
+}
+
 function NetworkProxySection({
   status,
   t,
@@ -639,17 +657,7 @@ function SoftwareUpdateSection({
     || update?.phase === 'downloaded'
     || update?.phase === 'restartRequired'
     || (update?.phase === 'error' && update.info !== null)
-  const updateActionLabel = update?.phase === 'restartRequired'
-    ? (update.manualInstallReason === 'mac-permission'
-      ? t('set.update.revealDmg')
-      : t('set.update.revealInstaller'))
-    : update?.phase === 'downloaded'
-      ? t('set.update.restartInstall')
-      : update?.phase === 'error' && update.failure === 'install'
-        ? t('set.update.retryInstall')
-        : update?.mandatory === true
-          ? t('set.update.install')
-          : t('set.update.download')
+  const updateActionLabel = updateActionText(update, t)
   const versionLine = t('set.update.versions', {
     desktop: status.desktopVersion,
     bundled: status.dshVersion ?? t('set.update.unavailable'),
@@ -913,8 +921,10 @@ function hasGeneralAttention(status: ConnectionStatus): boolean {
     || (status.legacyImportPendingPlugins?.length ?? 0) > 0
 }
 
-function hasUpdateAttention(update: UpdateState | null): boolean {
-  return update?.phase === 'available' || update?.phase === 'downloaded'
+export function hasUpdateAttention(update: UpdateState | null): boolean {
+  return update?.phase === 'available'
+    || update?.phase === 'downloaded'
+    || update?.phase === 'restartRequired'
 }
 
 export function EnterpriseClientSettingsTab({

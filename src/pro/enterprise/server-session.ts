@@ -522,11 +522,44 @@ export class ServerSession {
 
   /** The device key for this server, created on first use. */
   private device(): { record: DeviceFile; privateKey: KeyObject } {
-    const stamp = fileStamp(this.deviceFile)
+    let stamp: string | undefined
+    try {
+      const info = statSync(this.deviceFile, { bigint: true })
+      stamp = `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new CredentialEncryptionError('Failed to inspect enterprise device key file: ' + errorDetail(error))
+      }
+      stamp = undefined
+    }
     if (stamp !== undefined && this.deviceDecryptedCache !== undefined && this.deviceDecryptedCache.stamp === stamp) {
       return this.deviceDecryptedCache.value
     }
-    const stored = stamp === undefined ? undefined : readJson<DeviceFile>(this.deviceFile)
+    let stored: DeviceFile | undefined
+    if (stamp !== undefined) {
+      let raw: string
+      try {
+        raw = readFileSync(this.deviceFile, 'utf8')
+      } catch (error) {
+        throw new CredentialEncryptionError('Failed to read enterprise device key file: ' + errorDetail(error))
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      } catch (error) {
+        throw new CredentialEncryptionError('Enterprise device key file is corrupted: ' + errorDetail(error))
+      }
+      if (
+        parsed === null
+        || typeof parsed !== 'object'
+        || Array.isArray(parsed)
+        || typeof (parsed as DeviceFile).server !== 'string'
+        || typeof (parsed as DeviceFile).privateKey !== 'string'
+      ) {
+        throw new CredentialEncryptionError('Enterprise device key file has an invalid structure')
+      }
+      stored = parsed as DeviceFile
+    }
     if (stored?.server === this.server) {
       try {
         const value = { record: stored, privateKey: createPrivateKey(this.options.secrets.open(stored.privateKey)) }
@@ -863,7 +896,7 @@ export class ServerSession {
       if (options.proof !== false) {
         let device = this.device()
         if (device.record.deviceId === undefined) {
-          await this.ensureEnrolled()
+          await this.ensureEnrolled(options.signal)
           device = this.device()
         }
         if (device.record.deviceId === undefined) {
@@ -1222,11 +1255,15 @@ export class ServerSession {
 
   /** Withdraw a pending skill submission created by the current employee. */
   async withdrawSkillSubmission(id: string): Promise<void> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/u.test(id)) {
+      throw new Error(zh(this.options.chinese, '无效的 Skill 投稿标识。', 'Invalid skill submission identifier.'))
+    }
     const response = await this.call('DELETE', `${API.skillSubmissions}/${encodeURIComponent(id)}`, undefined, { returnClientError: true })
     if (!response.ok) {
       const err = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; message?: string }))
       throw new Error(err.message ?? err.error ?? zh(this.options.chinese, '撤回 Skill 投稿失败。', 'Could not withdraw skill submission.'))
     }
+    await drainResponse(response)
   }
 
   /** Revoke the refresh token on the server (best effort) and forget it locally. */

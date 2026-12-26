@@ -3,7 +3,7 @@ import { lang, setLang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL, setUnauthorizedHandler } from './api.js'
 import { sameDirtyScope } from './hash-scope.js'
 import { closeFloatingOverlays } from './org-tree.js'
-import { badge, button, callout, closeAllDialogs, confirmAction, empty, field, h, hideTooltip, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
+import { badge, button, callout, closeAllDialogs, confirmAction, empty, field, h, hasOpenDialog, hideTooltip, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
 import * as overview from './page-overview.js'
 import * as members from './page-members.js'
 import * as profiles from './page-profiles.js'
@@ -68,7 +68,7 @@ const NAV = [
     { href: '#/audit', label: t('审计日志'), icon: 'history' },
   ] },
   { group: t('系统'), system: true, items: [
-    { href: '#/branding', label: t('组织与品牌'), icon: 'branding' },
+    { href: '#/branding', label: t('品牌与个性化'), icon: 'branding' },
   ] },
 ]
 
@@ -135,6 +135,11 @@ const LICENSE_URL = () => REPO_URL + '/blob/main/' + (lang === 'zh' ? 'LICENSE.z
 let routeAbortController = null
 let closeActiveShellMenu = null
 let persistentShell = null
+const sessionDrafts = new Map()
+
+function clearSessionDrafts() {
+  sessionDrafts.clear()
+}
 
 function navSignatureOf(user) {
   const caps = capsOf(user)
@@ -206,6 +211,7 @@ function mountPersistentShell() {
   }
   const toggleMenu = (event) => {
     event.stopPropagation()
+    if (!me) return
     if (menuHost.firstChild) { dismissMenu(false); return }
     closeActiveShellMenu?.(false)
     closeFloatingOverlays()
@@ -318,7 +324,7 @@ function mountPersistentShell() {
     }))))
 
   const topbarNav = buildTopbarNav([], shownOrg)
-  const mainNode = h('main', { class: 'content' })
+  const mainNode = h('main', { class: 'content', tabindex: '-1' })
 
   shellNode = h('div', { class: 'shell', onkeydown: (ev) => { if (ev.key === 'Escape' && shellNode?.classList.contains('nav-open')) setNavOpen(false) } },
     h('div', { class: 'sidebar-backdrop', onclick: () => setNavOpen(false) }),
@@ -439,6 +445,17 @@ function syncPersistentShellMeta() {
   }
 }
 
+function setMainBusy(isBusy) {
+  if (!persistentShell?.mainNode) return
+  if (isBusy) {
+    persistentShell.mainNode.setAttribute('aria-busy', 'true')
+    persistentShell.mainNode.inert = true
+  } else {
+    persistentShell.mainNode.removeAttribute('aria-busy')
+    persistentShell.mainNode.inert = false
+  }
+}
+
 function shell(crumbs, content) {
   hideTooltip()
   closeActiveShellMenu?.(false)
@@ -461,12 +478,17 @@ function shell(crumbs, content) {
   persistentShell.lastAuthHealthKey = JSON.stringify(me.authHealth ?? null) + '|' + String(makeRoleHelpers(me).canManageSecurity())
   const banner = renderSecurityBanner(me)
   persistentShell.bannerNode = banner
+  setMainBusy(false)
   persistentShell.mainNode.replaceChildren(...[banner, ...contentList].filter(Boolean))
+  if (!document.activeElement || document.activeElement === document.body) {
+    persistentShell.mainNode.focus({ preventScroll: true })
+  }
   syncPersistentShellMeta()
 }
 
 /** The bootstrap session has no person behind it; name it in the console's language. */
 function displayName() {
+  if (!me) return ''
   return me.role === 'bootstrap' ? t('初始管理员') : me.name
 }
 
@@ -607,8 +629,14 @@ const ctx = {
   isKbManagerOnly: () => makeRoleHelpers(me).isKbManagerOnly(),
   editOrganization: () => { location.hash = '#/branding' },
   changeOwnPassword: () => changeOwnPasswordDialog(),
+  getSessionDraft: (key) => sessionDrafts.get(key) ?? null,
+  setSessionDraft: (key, value) => {
+    if (value === null || value === undefined) sessionDrafts.delete(key)
+    else sessionDrafts.set(key, value)
+  },
   async signOut(nextHref = location.pathname) {
     clearReturnHash()
+    clearSessionDrafts()
     await api('POST', '/admin/api/logout')
     broadcastAuthInvalid('logout')
     if (nextHref === location.pathname) {
@@ -623,6 +651,7 @@ const ctx = {
     persistentShell = null
     dirty = false
     dirtyScope = ''
+    clearSessionDrafts()
     routeVersion += 1
     routeAbortController?.abort()
     routeAbortController = null
@@ -662,7 +691,9 @@ async function route(options = {}) {
     const match = pattern.exec(hash)
     if (match === null) continue
     try {
+      const skipBgNav = options.skipBgNav === true
       const needSyncNav = options.refreshNav === true || me === null || persistentShell === null || !persistentShell.node.isConnected
+      if (persistentShell?.node?.isConnected) setMainBusy(true)
       if (needSyncNav) {
         const navigation = await api('GET', '/admin/api/navigation', undefined, { signal: controller.signal })
         if (!isCurrent()) return
@@ -671,32 +702,42 @@ async function route(options = {}) {
       } else {
         // Keep shell mounted and update sidebar active state immediately; diff navigation badges in background.
         updatePersistentShellActiveNav(hash)
-        void api('GET', '/admin/api/navigation', undefined, { signal: controller.signal }).then((navigation) => {
-          if (!isCurrent()) return
-          const prevSig = navSignatureOf(me)
-          me = navigation.me
-          counts = navigation.counts
-          const nextHelpers = makeRoleHelpers(me)
-          if (nextHelpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
-            controller.abort()
-            routeVersion += 1
-            dirty = false
-            dirtyScope = ''
-            lastHash = '#/knowledge'
-            location.replace('#/knowledge')
-            return
-          }
-          if (hash === '#/audit' && !nextHelpers.canViewAudit()) {
-            controller.abort()
-            routeVersion += 1
-            shell([{ label: t('审计日志') }], callout('warn', t('当前角色无权查看审计日志。三员分立模式下仅安全审计员可访问审计日志')))
-            return
-          }
-          syncPersistentShellMeta()
-          if (prevSig !== navSignatureOf(me)) {
-            void route({ refreshNav: false })
-          }
-        }).catch(() => undefined)
+        if (!skipBgNav) {
+          void api('GET', '/admin/api/navigation', undefined, { signal: controller.signal }).then((navigation) => {
+            if (!isCurrent()) return
+            const prevSig = navSignatureOf(me)
+            me = navigation.me
+            counts = navigation.counts
+            const nextHelpers = makeRoleHelpers(me)
+            if (nextHelpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
+              controller.abort()
+              routeVersion += 1
+              dirty = false
+              dirtyScope = ''
+              clearSessionDrafts()
+              closeAllDialogs()
+              setMainBusy(false)
+              lastHash = '#/knowledge'
+              location.replace('#/knowledge')
+              return
+            }
+            if (hash === '#/audit' && !nextHelpers.canViewAudit()) {
+              controller.abort()
+              routeVersion += 1
+              closeAllDialogs()
+              shell([{ label: t('审计日志') }], callout('warn', t('当前角色无权查看审计日志。三员分立模式下仅安全审计员可访问审计日志')))
+              return
+            }
+            syncPersistentShellMeta()
+            if (prevSig !== navSignatureOf(me)) {
+              if (!dirty && !hasOpenDialog()) {
+                void route({ refreshNav: false, skipBgNav: true })
+              } else {
+                toast(t('账户权限或服务端状态已变化，保存或关闭弹窗后刷新页面生效'), 'warn')
+              }
+            }
+          }).catch(() => undefined)
+        }
       }
       const helpers = makeRoleHelpers(me)
       if (helpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
@@ -742,6 +783,8 @@ async function route(options = {}) {
     } catch (error) {
       if (!isCurrent() || error?.name === 'AbortError' || error.status === 401) return
       shell([{ label: t('出错了') }], h('div', { class: 'callout bad' }, icon('alert'), h('div', {}, error.message)))
+    } finally {
+      if (version === routeVersion) setMainBusy(false)
     }
     return
   }
@@ -784,12 +827,16 @@ async function login(prefetchedInfo) {
   persistentShell = null
   dirty = false
   dirtyScope = ''
+  clearSessionDrafts()
   document.title = t('DSMatrix 控制台')
   hideTooltip()
   closeActiveShellMenu?.(false)
   closeFloatingOverlays()
   closeAllDialogs({ includeLeaveGuard: true })
   rememberReturnHash()
+  // Synchronously unmount any stale persistent shell before awaiting bootstrap so
+  // expired-session DOM controls cannot be clicked while `me` is null.
+  root.replaceChildren(h('div', { class: 'center' }, h('span', { class: 'spinner', role: 'status', 'aria-label': t('正在加载') })))
   // Ask the server for first-run setup state and configured sign-in methods
   // (never the token). An older server without the endpoint answers 404.
   let info = prefetchedInfo ?? null
@@ -1219,6 +1266,7 @@ function handleSessionLost(code, shouldBroadcast) {
   persistentShell = null
   dirty = false
   dirtyScope = ''
+  clearSessionDrafts()
   routeVersion += 1
   routeAbortController?.abort()
   routeAbortController = null

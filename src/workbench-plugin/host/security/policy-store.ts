@@ -13,9 +13,9 @@ export const DEVICE_HMAC_SALT_FILENAME = '.security-hmac-salt'
 
 function writeAtomic(filePath: string, content: string): void {
   mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${String(process.pid)}.${String(Date.now())}.tmp`
+  const tmp = `${filePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    writeFileSync(tmp, content, { mode: 0o600 })
+    writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 })
     renameSync(tmp, filePath)
   } catch (error) {
     try {
@@ -63,26 +63,40 @@ export function writeLocalSecurityGuardrails(clientHome: string, next: Partial<L
   return merged
 }
 
+function readValidSaltFile(saltPath: string): string | undefined {
+  let raw: string | undefined
+  try {
+    raw = readFileSync(saltPath, 'utf8').trim()
+  } catch (_saltReadErr) {
+    return undefined
+  }
+  return /^[0-9a-f]{32,128}$/iu.test(raw) ? raw : undefined
+}
+
 export function loadOrCreateDeviceHmacSalt(clientHome: string): string {
   const saltPath = join(clientHome, DEVICE_HMAC_SALT_FILENAME)
-  let existingRaw: string | undefined
-  if (existsSync(saltPath)) {
-    try {
-      existingRaw = readFileSync(saltPath, 'utf8').trim()
-    } catch (_saltReadErr) {
-      // Regenerate salt when the persisted salt file cannot be read.
-    }
-  }
-  if (existingRaw !== undefined && /^[0-9a-f]{32,128}$/iu.test(existingRaw)) {
-    return existingRaw
+  const existing = readValidSaltFile(saltPath)
+  if (existing !== undefined) {
+    return existing
   }
   const salt = randomBytes(32).toString('hex')
   try {
-    writeAtomic(saltPath, salt + '\n')
-  } catch (_saltWriteErr) {
-    // Fall back to in-memory salt for this process if directory is read-only.
+    mkdirSync(clientHome, { recursive: true })
+    writeFileSync(saltPath, salt + '\n', { flag: 'wx', mode: 0o600 })
+    return salt
+  } catch (saltWriteErr) {
+    const code = (saltWriteErr as NodeJS.ErrnoException).code
+    if (code === 'EEXIST') {
+      const raced = readValidSaltFile(saltPath)
+      if (raced !== undefined) return raced
+      try {
+        writeAtomic(saltPath, salt + '\n')
+      } catch (_saltRepairErr) {
+        // Fall back to in-memory salt for this process if corrupt salt cannot be replaced.
+      }
+    }
+    return salt
   }
-  return salt
 }
 
 export interface HostSecurityPolicyStore {

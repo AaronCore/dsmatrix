@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Session } from 'electron'
 import { dump, load } from 'js-yaml'
+import { writeAtomicFile } from '../atomic-file.ts'
 
 export type DesktopProxyMode = 'system' | 'direct' | 'custom'
 export type DesktopPluginRegistryMode = 'auto' | 'npmmirror' | 'official' | 'custom'
@@ -356,20 +357,7 @@ export function pluginRegistrySignature(
 export function writeRuntimeNetworkOverlayPatch(clientHome: string, config: Record<string, unknown>): string {
   const file = join(clientHome, 'desktop-runtime-network.patch.yml')
   const content = renderRuntimeNetworkPatchYaml(config)
-  mkdirSync(dirname(file), { recursive: true })
-  const temporary = `${file}.${String(process.pid)}.tmp`
-  writeFileSync(temporary, content, { mode: 0o600 })
-  try {
-    renameSync(temporary, file)
-  } catch {
-    try {
-      rmSync(file, { force: true })
-      renameSync(temporary, file)
-    } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
-    }
-  }
+  writeAtomicFile(file, content)
   return file
 }
 

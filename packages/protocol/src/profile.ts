@@ -160,6 +160,25 @@ function unionInOrder(...lists: Array<readonly string[] | undefined>): string[] 
   return out.length === 0 ? undefined : out
 }
 
+function compareSemverLoose(a: string, b: string): number {
+  const parse = (v: string): [number, number, number, string] | null => {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u.exec(v.trim())
+    if (match === null) return null
+    return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ?? '']
+  }
+  const left = parse(a)
+  const right = parse(b)
+  if (left === null || right === null) return a.localeCompare(b)
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (left[i] as number) - (right[i] as number)
+    if (diff !== 0) return diff
+  }
+  if (left[3] === right[3]) return 0
+  if (left[3] === '') return 1
+  if (right[3] === '') return -1
+  return left[3].localeCompare(right[3])
+}
+
 /** Merge profiles, lowest priority first. */
 export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
   const merged: ProfileSpec = {}
@@ -243,7 +262,19 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
         merged.securityProfile = layer.securityProfile
       }
     }
-    if (layer.updates !== undefined) merged.updates = { ...merged.updates, ...layer.updates }
+    if (layer.updates !== undefined) {
+      const prev = merged.updates
+      const next: NonNullable<ProfileSpec['updates']> = { ...prev, ...layer.updates }
+      if (prev?.force === true || layer.updates.force === true) {
+        next.force = true
+      }
+      if (prev?.minVersion !== undefined && layer.updates.minVersion !== undefined) {
+        next.minVersion = compareSemverLoose(prev.minVersion, layer.updates.minVersion) >= 0
+          ? prev.minVersion
+          : layer.updates.minVersion
+      }
+      merged.updates = next
+    }
     if (layer.offline?.graceDays !== undefined) {
       const previous = merged.offline?.graceDays
       merged.offline = { graceDays: previous === undefined ? layer.offline.graceDays : Math.min(previous, layer.offline.graceDays) }

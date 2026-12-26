@@ -12,10 +12,11 @@
  * @module dsmatrix/enterprise/plugin-sync
  */
 
-import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DesiredState, PluginInstallPolicy, RequiredPlugin } from '@dsmatrix/protocol'
 import { BUNDLED_PLUGIN_NAME } from '../bundled-market/index.ts'
+import { hasBundledSeat, removeBundledSeat } from './plugin-manager-guard.ts'
 import { DESKTOP_PROFILE } from './profile-name.ts'
 import {
   readManagedRequiredPlugins,
@@ -172,19 +173,7 @@ function installedVersion(dshHome: string, name: string): string | undefined {
 }
 
 function hasBundledSeatDir(dshHome: string, name: string): boolean {
-  const seatDir = join(dshHome, 'profiles', DESKTOP_PROFILE, 'node_modules', ...name.split('/'))
-  try {
-    if (lstatSync(seatDir).isSymbolicLink()) return false
-  } catch {
-    return false
-  }
-  const markerPath = join(seatDir, '.dsmatrix-seat.json')
-  if (!existsSync(markerPath)) return false
-  try {
-    return (JSON.parse(readFileSync(markerPath, 'utf8')) as { owner?: unknown } | null)?.owner === 'dsmatrix'
-  } catch {
-    return false
-  }
+  return hasBundledSeat(join(dshHome, 'profiles', DESKTOP_PROFILE), name)
 }
 
 export function readLocalInstalledPlugins(dshHome: string): Map<string, LocalInstalledPluginState> {
@@ -474,7 +463,7 @@ async function executePluginSync(plan: PluginPlan, run: PluginCommandRunner, cop
         const shouldRemoveSeat = copy.removeBundledSeat === true || blocked === undefined || blocked.has(name)
         if (shouldRemoveSeat && hasBundledSeatDir(copy.dshHome, name)) {
           try {
-            rmSync(join(copy.dshHome, 'profiles', DESKTOP_PROFILE, 'node_modules', ...name.split('/')), { recursive: true, force: true })
+            await removeBundledSeat(join(copy.dshHome, 'profiles', DESKTOP_PROFILE), name)
           } catch {
             failedRemovals.add(name)
             const message = copy.manual === true

@@ -12,10 +12,10 @@
  * @module @dsmatrix/server/retention
  */
 
-import { readdir, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { appendAudit, lockAuditChain } from './audit.ts'
-import { leaderLockId, type Db } from './db.ts'
+import { leaderLockId, retryTransaction, type Db } from './db.ts'
 
 const DAY_MS = 86_400_000
 const HOUR_MS = 3_600_000
@@ -34,11 +34,18 @@ export async function pruneStaleTempFiles(dir: string, maxAgeMs = STALE_TEMP_MAX
     return 0
   }
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.startsWith('.tmp-')) continue
+    if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.startsWith('.tmp-')) continue
     const filePath = join(dir, entry.name)
-    const info = await stat(filePath).catch(() => undefined)
-    if (info === undefined || now - info.mtimeMs <= maxAgeMs) continue
-    const deleted = await rm(filePath, { force: true }).then(() => true, () => false)
+    const info = await lstat(filePath).catch(() => undefined)
+    if (info === undefined || info.isSymbolicLink() || !info.isFile() || now - info.mtimeMs <= maxAgeMs) continue
+    const deleted = await unlink(filePath).then(
+      () => true,
+      (unlinkErr: unknown) => {
+        const code = typeof unlinkErr === 'object' && unlinkErr !== null && 'code' in unlinkErr ? unlinkErr.code : undefined
+        if (code !== 'ENOENT') console.warn('[retention] failed to unlink stale temp file', filePath, unlinkErr)
+        return false
+      },
+    )
     if (deleted) removed += 1
   }
   return removed
@@ -125,7 +132,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
 
   let audit = 0
   if (config.auditDays > 0) {
-    audit = await db.transaction(async (tx) => {
+    audit = await retryTransaction(db, async (tx) => {
       await lockAuditChain(tx, tenantId)
       // Never remove the newest event: the chain needs a tip to append to.
       const tip = await tx.get<{ seq: number }>('SELECT seq FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1', [tenantId])
@@ -140,7 +147,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
       await tx.run('DELETE FROM audit_checkpoints WHERE tenant_id = $1', [tenantId])
       await tx.run('INSERT INTO audit_checkpoints (tenant_id, seq, hash, pruned_at) VALUES ($1, $2, $3, $4)', [tenantId, last.seq, last.hash, now])
       return tx.run('DELETE FROM audit_events WHERE tenant_id = $1 AND seq <= $2', [tenantId, last.seq])
-    })
+    }, { isolation: 'read_committed' })
     if (audit > 0) await appendAudit(db, tenantId, { actorType: 'system', action: 'audit.pruned', detail: { events: audit, olderThanDays: config.auditDays } })
   }
   let staleTempFiles = 0

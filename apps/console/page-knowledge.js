@@ -744,16 +744,18 @@ function openSubmissionDetailDialog(sub) {
 }
 
 export async function renderList(ctx) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const isSecadminOnly = ctx.me.role === 'secadmin'
   const view = !isSecadminOnly && ctx.query.get('view') === 'submissions' ? 'submissions' : 'spaces'
   const statusFilter = ctx.query.get('status') ?? 'pending'
   const [quota, spaces, subRes] = await Promise.all([
-    api('GET', '/admin/api/kb/quota'),
-    api('GET', '/admin/api/kb/spaces?includeArchived=1'),
+    api('GET', '/admin/api/kb/quota', undefined, reqOpts),
+    api('GET', '/admin/api/kb/spaces?includeArchived=1', undefined, reqOpts),
     view === 'submissions'
-      ? api('GET', '/admin/api/kb/submissions' + (statusFilter !== 'all' ? '?status=' + encodeURIComponent(statusFilter) : ''))
+      ? api('GET', '/admin/api/kb/submissions' + (statusFilter !== 'all' ? '?status=' + encodeURIComponent(statusFilter) : ''), undefined, reqOpts)
       : Promise.resolve({ submissions: [] }),
   ])
+  if (ctx.signal?.aborted) return
   const writable = ctx.canManageKbGlobal()
   const canCreateSpace = ctx.canCreateKbSpace()
   const canEditQuota = ctx.canManageSystem()
@@ -1196,7 +1198,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
       if (!nested) return
       const isAllOpen = allNestedExpanded()
       const label = isAllOpen ? t('收起全部') : t('展开全部')
-      expandAllBtn.setAttribute('title', label)
+      expandAllBtn.setAttribute('data-tooltip', label)
       expandAllBtn.setAttribute('aria-label', label)
       expandAllBtn.replaceChildren(icon(isAllOpen ? 'chevronsUp' : 'chevronsDown'))
     }

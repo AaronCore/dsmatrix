@@ -619,10 +619,14 @@ describe('scale and security guards', () => {
     writeFileSync(realFile, 'committed')
     const oldTime = new Date(Date.now() - 2 * 3_600_000)
     utimesSync(staleTmp, oldTime, oldTime)
+    const staleDir = join(tmpUploadDir, '.tmp-stale-dir')
+    mkdirSync(staleDir, { recursive: true })
+    utimesSync(staleDir, oldTime, oldTime)
     const pruned = await pruneStaleTempFiles(tmpUploadDir, 3_600_000, Date.now())
     assert.equal(pruned, 1)
     assert.equal(existsSync(freshTmp), true, 'fresh .tmp-* upload must not be deleted')
     assert.equal(existsSync(staleTmp), false, 'stale .tmp-* upload must be removed')
+    assert.equal(existsSync(staleDir), true, 'stale .tmp-* directory must not be removed')
     assert.equal(existsSync(realFile), true, 'committed artifact must not be touched')
 
     // Bootstrap admin & create user
@@ -692,6 +696,42 @@ describe('scale and security guards', () => {
     const replayCall = await fetch(baseB + API.account, { headers: reqHeaders })
     assert.equal(replayCall.status, 401, 'proof accepted on replica A must be rejected on replica B')
     assert.equal((await replayCall.json()).error, 'replayed_device_proof')
+
+    // M7-1: Non-canonical Base64 proof variants (stripped '=' padding or tweaked trailing pad bits) must be rejected.
+    const proofSegments = replayProof.split('.')
+    const unpaddedProof = `${proofSegments[0]}.${proofSegments[1]}.${proofSegments[2].replace(/=+$/, '')}`
+    const unpaddedRes = await fetch(baseB + API.account, {
+      headers: { ...reqHeaders, [DEVICE_PROOF_HEADER]: unpaddedProof },
+    })
+    assert.equal(unpaddedRes.status, 401, 'unpadded Base64 variant of used proof must be rejected')
+    const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const sigStr = proofSegments[2]
+    const char86Idx = b64Alphabet.indexOf(sigStr[85])
+    const tweakedSig = sigStr.slice(0, 85) + b64Alphabet[char86Idx ^ 1] + sigStr.slice(86)
+    const tweakedProof = `${proofSegments[0]}.${proofSegments[1]}.${tweakedSig}`
+    const tweakedRes = await fetch(baseB + API.account, {
+      headers: { ...reqHeaders, [DEVICE_PROOF_HEADER]: tweakedProof },
+    })
+    assert.equal(tweakedRes.status, 401, 'non-zero trailing pad bits variant of used proof must be rejected')
+
+    // M7-2: Stale config_revision detection via invalidateTenantCacheIfStale must invalidate compose cache & sub-caches.
+    const memberPerson = await appB.store.user(memberId)
+    const preState = await appB.composer.compose(memberPerson, undefined, { mcp: true, branding: true, securityPolicy: true })
+    const pCreated = await adminCallA('POST', '/admin/api/profiles', {
+      name: 'HA-Cache-Profile',
+      spec: { updates: { autoCheck: false } },
+    })
+    assert.equal(pCreated.status, 200)
+    const bCreated = await adminCallA('POST', '/admin/api/bindings', {
+      profileId: pCreated.body.id, targetType: 'tenant',
+    })
+    assert.equal(bCreated.status, 200)
+    const latestTenantA = await appA.store.tenant()
+    appB.store.invalidateTenantCacheIfStale(latestTenantA.config_revision, latestTenantA.kb_revision)
+    const postState = await appB.composer.compose(memberPerson, undefined, { mcp: true, branding: true, securityPolicy: true })
+    assert.equal(postState.revision, latestTenantA.config_revision)
+    assert.equal(postState.updates?.autoCheck, false, 'replica B compose cache must pick up newly bound profile after stale revision invalidation')
+    assert.notEqual(postState.revision, preState.revision)
     void devSession
 
     // 5. Cross-instance PG cache invalidation (metering quotas) + live identity hot-reload

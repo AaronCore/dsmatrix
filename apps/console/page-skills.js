@@ -952,9 +952,14 @@ function presetCatalogDialog(ctx, presetCatalog) {
 }
 
 export async function renderDetail(ctx, rawId) {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const id = decodeURIComponent(rawId)
   const creating = id === 'new'
-  const [skill, users] = await Promise.all([creating ? Promise.resolve(null) : api('GET', '/admin/api/skills/' + encodeURIComponent(id)), api('GET', '/admin/api/users')])
+  const [skill, users] = await Promise.all([
+    creating ? Promise.resolve(null) : api('GET', '/admin/api/skills/' + encodeURIComponent(id), undefined, reqOpts),
+    api('GET', '/admin/api/users', undefined, reqOpts),
+  ])
+  if (ctx.signal?.aborted) return
   const writable = ctx.canWrite()
   const people = new Map(users.map(user => [user.id, user.name]))
   const draft = skill

@@ -1044,9 +1044,10 @@ function reconcileKnowledge(dshHome: string, state: DesiredState | undefined, re
   const desiredPath = join(knowledgeDir, KNOWLEDGE_DESIRED_FILE)
   const marker = join(dshHome, KNOWLEDGE_WIPE_PENDING_FILE)
   if (state === undefined) {
+    const hadDirOrMarker = existsSync(knowledgeDir) || existsSync(marker)
     if (tryRemoveKnowledgeDir(knowledgeDir)) {
       if (existsSync(marker)) rmSync(marker, { force: true })
-      result.changed = true
+      if (hadDirOrMarker) result.changed = true
     } else {
       mkdirSync(dshHome, { recursive: true })
       writeFileSync(marker, new Date().toISOString() + '\n', 'utf8')

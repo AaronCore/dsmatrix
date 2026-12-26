@@ -84,7 +84,15 @@ import {
   type ActiveEnterpriseCa,
 } from './enterprise/tls-ca.ts'
 import { createHostOutputRedactor } from './host-output-redactor.ts'
-import { assembleHostOverlays, HostOverlayTracker, resolvePluginManagerGuardPath } from './host-overlays.ts'
+import {
+  assembleHostOverlays,
+  HostOverlayTracker,
+  localSecurityDisableNodeApi,
+  resolvePluginManagerGuardPath,
+  syncDesktopPluginsOverlay,
+  type AssembleHostOverlaysInput,
+  type DesktopPluginsOverlayInput,
+} from './host-overlays.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 import { createBrandTitleGuard, registerProIpcHandlers } from './ipc-handlers.ts'
 import { validateSkillSubmissionPayload } from './ipc-validation.ts'
@@ -128,6 +136,7 @@ import {
 } from './security/mac-folder-access.ts'
 import { CredentialEncryptionError, MacKeychainAccessError, createPlatformSecretCodecManager, defaultOpenMacKeychain } from './security/secret-codec.ts'
 import {
+  extractShellPageCsp,
   renderBootSplashHtml,
   renderConfirmDialogHtml,
   renderEnterpriseLoginHtml,
@@ -229,6 +238,9 @@ export function createProExtension(): ProExtensionHooks {
   let resolvedSystemProxy: string | undefined
   let bridgeContext: ProBrandingBridgeContext | undefined
   const hostOverlayTracker = new HostOverlayTracker()
+  let lastDesktopPluginsOverlayInput: DesktopPluginsOverlayInput | undefined
+  let launchedLocalSecurityDisableNodeApi: boolean | undefined
+  let openUrlListener: ((event: Electron.Event, url: string) => void) | undefined
   const stopHostAndRecord = async (reason: string): Promise<void> => {
     if (bridgeContext === undefined) return
     try {
@@ -2238,6 +2250,16 @@ export function createProExtension(): ProExtensionHooks {
       collectDesktopDiagnostics,
       copyDiagnosticsSummary,
       exportEnterpriseDiagnostics,
+      syncLocalSecurityOverlay: () => {
+        if (enterprise.active() || lastDesktopPluginsOverlayInput === undefined) return false
+        syncDesktopPluginsOverlay(lastDesktopPluginsOverlayInput)
+        return launchedLocalSecurityDisableNodeApi !== undefined
+          && launchedLocalSecurityDisableNodeApi !== localSecurityDisableNodeApi(clientHome)
+      },
+      isLocalSecurityOverlayRestartRequired: () => {
+        if (enterprise.active() || launchedLocalSecurityDisableNodeApi === undefined) return false
+        return launchedLocalSecurityDisableNodeApi !== localSecurityDisableNodeApi(clientHome)
+      },
       restoreWindowsAfterUpdateFailure: () => { restoreWindowsAfterUpdateFailure() },
       handleEnterpriseRetired,
       confirmAndSignOutOrganisation,
@@ -2289,7 +2311,7 @@ export function createProExtension(): ProExtensionHooks {
   return {
     version: desktopVersion,
     currentDshHome: () => activeDshHome,
-    brandName: () => 'DSMatrix',
+    brandName: () => resolveBrandName(),
     singleInstance: {
       registerProtocol(focusPrimaryWindow, initialUrls) {
         if (initialUrls) {
@@ -2300,14 +2322,18 @@ export function createProExtension(): ProExtensionHooks {
         if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') {
           app.setAsDefaultProtocolClient('dsmatrix')
         }
-        app.on('open-url', (event, url) => {
+        if (openUrlListener !== undefined) {
+          app.off('open-url', openUrlListener)
+        }
+        openUrlListener = (event, url) => {
           event.preventDefault()
           if (url.startsWith('dsmatrix://')) {
             pendingDeepLinks.push(url)
             focusPrimaryWindow()
             void drainPendingDeepLinks()
           }
-        })
+        }
+        app.on('open-url', openUrlListener)
         if (pendingDeepLinks.length > 0 && bridgeContext) {
           focusPrimaryWindow()
           void drainPendingDeepLinks()
@@ -2635,9 +2661,11 @@ export function createProExtension(): ProExtensionHooks {
         DSH_HOME: dshHome,
         DSH_TELEMETRY_DISABLED: '1',
       }
-      const pluginGuardPath = resolvePluginManagerGuardPath(import.meta.url, process.resourcesPath)
+      const pluginGuardPath = resolvePluginManagerGuardPath(import.meta.url, process.resourcesPath, app.isPackaged)
       if (pluginGuardPath !== undefined) {
         baseEnv['DSH_PRO_PLUGIN_MANAGER_GUARD'] = pluginGuardPath
+      } else {
+        Reflect.deleteProperty(baseEnv, 'DSH_PRO_PLUGIN_MANAGER_GUARD')
       }
       const networkOverlay = runtimeNetworkEnv({
         proxyMode: settings.networkProxyMode ?? 'system',
@@ -2705,7 +2733,7 @@ export function createProExtension(): ProExtensionHooks {
         activeHostEffectivePython = undefined
         syncAgentRuntimeOverlayPatch(clientHome, 'missing')
       }
-      const overlays = assembleHostOverlays({
+      const overlayInput: AssembleHostOverlaysInput = {
         clientHome,
         dshHome,
         profileDir,
@@ -2718,7 +2746,20 @@ export function createProExtension(): ProExtensionHooks {
         networkConfig,
         basePatchFiles: base.patchFiles,
         runtimePatchFile,
-      })
+      }
+      launchedLocalSecurityDisableNodeApi = enterprise.active()
+        ? undefined
+        : localSecurityDisableNodeApi(clientHome)
+      const overlays = assembleHostOverlays(overlayInput)
+      lastDesktopPluginsOverlayInput = {
+        clientHome: overlayInput.clientHome,
+        dshHome: overlayInput.dshHome,
+        profileDir: overlayInput.profileDir,
+        enterpriseActive: overlayInput.enterpriseActive,
+        requiredPluginNames: overlayInput.requiredPluginNames,
+        workbenchPluginEntry: overlayInput.workbenchPluginEntry,
+        knowledgePluginEntry: overlayInput.knowledgePluginEntry,
+      }
       hostOverlayTracker.recordLaunched(overlays.contentHash)
       const primaryRuntime = activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime
       activeHostPrimaryRuntimeDir = primaryRuntime
@@ -2823,7 +2864,13 @@ export function createProExtension(): ProExtensionHooks {
           const route = parsed.pathname.replace(/^\/pro\//, '/').slice(1)
           const html = renderShellRouteHtml(route)
           if (html === undefined) return undefined
-          return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+          const csp = extractShellPageCsp(html)
+          return new Response(html, {
+            headers: {
+              'content-type': 'text/html; charset=utf-8',
+              ...(csp !== undefined ? { 'content-security-policy': csp } : {}),
+            },
+          })
         },
         syncWindowBranding,
       }
@@ -2905,6 +2952,10 @@ export function createProExtension(): ProExtensionHooks {
       app.off('window-all-closed', keepAliveDuringBoot)
       app.off('browser-window-created', onBrowserWindowCreated)
       app.off('session-created', onSessionCreated)
+      if (openUrlListener !== undefined) {
+        app.off('open-url', openUrlListener)
+        openUrlListener = undefined
+      }
       powerMonitor.off('lock-screen', onPowerLockScreen)
       powerMonitor.off('unlock-screen', onPowerUnlockScreen)
       powerMonitor.off('suspend', onPowerSuspend)

@@ -130,14 +130,15 @@ export function createFeishu(config: FeishuConfig, fetchImpl: typeof fetch = fet
         '/open-apis/contact/v3/users/find_by_department', { department_id: departmentId, department_id_type: 'open_department_id', user_id_type: 'union_id' }, 'Feishu department members',
         (members) => {
           for (const member of members) {
-            if (typeof member.union_id !== 'string' || users.has(member.union_id)) continue
+            const externalId = typeof member.union_id === 'string' ? member.union_id.trim() : ''
+            if (externalId === '' || users.has(externalId)) continue
             if (users.size >= MAX_DIRECTORY_USERS) {
               throw new IdentityError('directory_too_large', `Feishu directory exceeded maximum user count (${String(MAX_DIRECTORY_USERS)})`, 422)
             }
-            users.set(member.union_id, {
-              externalId: member.union_id,
-              name: member.name ?? member.union_id,
-              email: (member.enterprise_email || member.email || '').toLowerCase() || null,
+            users.set(externalId, {
+              externalId,
+              name: member.name ?? externalId,
+              email: (member.enterprise_email || member.email || '').trim().toLowerCase() || null,
               active: member.status?.is_resigned !== true && member.status?.is_frozen !== true && member.status?.is_exited !== true,
               departmentExternalId: member.department_ids?.find(id => id !== '0') ?? null,
             })

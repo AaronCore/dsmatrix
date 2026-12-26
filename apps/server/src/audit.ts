@@ -246,35 +246,37 @@ export function flushAudit(db: Db, tenantId: string): Promise<void> {
 const VERIFY_AUDIT_BATCH_SIZE = 1_000
 
 export async function verifyAudit(db: Db, tenantId: string): Promise<{ ok: true; events: number } | { ok: false; brokenAt: number; events: number }> {
-  const checkpoint = await db.get<{ seq: number; hash: string }>('SELECT seq, hash FROM audit_checkpoints WHERE tenant_id = $1', [tenantId])
-  let previous = checkpoint?.hash ?? GENESIS
-  let expectedSeq = (checkpoint?.seq ?? 0) + 1
-  let lastSeq: number | undefined
-  let seen = 0
-  for (;;) {
-    const rows = lastSeq === undefined
-      ? await db.all<StoredEvent>(
-        'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq ASC LIMIT ' + String(VERIFY_AUDIT_BATCH_SIZE),
-        [tenantId],
-      )
-      : await db.all<StoredEvent>(
-        'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT ' + String(VERIFY_AUDIT_BATCH_SIZE),
-        [tenantId, lastSeq],
-      )
-    if (rows.length === 0) break
-    for (const row of rows) {
-      if (row.seq !== expectedSeq || row.prev_hash !== previous || eventHash(tenantId, row) !== row.hash) {
-        const countRow = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = $1', [tenantId])
-        return { ok: false, brokenAt: row.seq, events: Number(countRow?.n ?? seen) }
+  return db.transaction(async (tx) => {
+    const checkpoint = await tx.get<{ seq: number; hash: string }>('SELECT seq, hash FROM audit_checkpoints WHERE tenant_id = $1', [tenantId])
+    let previous = checkpoint?.hash ?? GENESIS
+    let expectedSeq = (checkpoint?.seq ?? 0) + 1
+    let lastSeq: number | undefined
+    let seen = 0
+    for (;;) {
+      const rows = lastSeq === undefined
+        ? await tx.all<StoredEvent>(
+          'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq ASC LIMIT ' + String(VERIFY_AUDIT_BATCH_SIZE),
+          [tenantId],
+        )
+        : await tx.all<StoredEvent>(
+          'SELECT seq, at, actor_type, actor_id, action, target, detail, source, prev_hash, hash FROM audit_events WHERE tenant_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT ' + String(VERIFY_AUDIT_BATCH_SIZE),
+          [tenantId, lastSeq],
+        )
+      if (rows.length === 0) break
+      for (const row of rows) {
+        if (row.seq !== expectedSeq || row.prev_hash !== previous || eventHash(tenantId, row) !== row.hash) {
+          const countRow = await tx.get<{ n: number }>('SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = $1', [tenantId])
+          return { ok: false, brokenAt: row.seq, events: Number(countRow?.n ?? seen) }
+        }
+        previous = row.hash
+        expectedSeq += 1
+        lastSeq = row.seq
+        seen += 1
       }
-      previous = row.hash
-      expectedSeq += 1
-      lastSeq = row.seq
-      seen += 1
+      if (rows.length < VERIFY_AUDIT_BATCH_SIZE) break
     }
-    if (rows.length < VERIFY_AUDIT_BATCH_SIZE) break
-  }
-  return { ok: true, events: seen }
+    return { ok: true, events: seen }
+  }, { isolation: 'repeatable_read_ro' })
 }
 
 export interface AuditQuery {

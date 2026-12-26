@@ -213,6 +213,8 @@ export interface ProIpcHandlerDeps {
     | { readonly ok: false; readonly error: string }
   readonly onWebUiLoaded: () => Promise<void>
   readonly sendNavigate: (tab: 'client' | 'connection') => void
+  readonly syncLocalSecurityOverlay?: () => boolean
+  readonly isLocalSecurityOverlayRestartRequired?: () => boolean
 }
 
 export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
@@ -480,6 +482,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       effectivePolicy,
       gatewayDlpSummary: enterpriseSecurity?.gatewayDlpSummary ?? null,
       recentEvents: readRecentLocalSecurityEvents(deps.clientHome, 30),
+      restartRequired: !isEnterprise && (deps.isLocalSecurityOverlayRestartRequired?.() ?? false),
     }
   })
   ipcMain.handle(PRO_IPC.securityUpdateLocal, (event, rawPatch?: unknown) => {
@@ -489,10 +492,22 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     if (isEnterprise && desired?.security?.locked === true) {
       return { ok: false, error: 'locked_by_enterprise' }
     }
+    const { guardrails: previousGuardrails } = readLocalSecurityGuardrails(deps.clientHome)
     const patch = rawPatch !== null && typeof rawPatch === 'object' && !Array.isArray(rawPatch)
       ? rawPatch as Partial<LocalSecurityGuardrails>
       : {}
     const localGuardrails = writeLocalSecurityGuardrails(deps.clientHome, patch)
+    const prevDisableNodeApi = previousGuardrails.protectSensitiveRead || previousGuardrails.promptRemotePlaintextHttp
+    const nextDisableNodeApi = localGuardrails.protectSensitiveRead || localGuardrails.promptRemotePlaintextHttp
+    let restartRequired = false
+    if (!isEnterprise) {
+      restartRequired = prevDisableNodeApi !== nextDisableNodeApi
+        ? (deps.syncLocalSecurityOverlay?.() ?? false)
+        : (deps.isLocalSecurityOverlayRestartRequired?.() ?? false)
+      if (prevDisableNodeApi !== nextDisableNodeApi) {
+        deps.broadcastStatus()
+      }
+    }
     const effectivePolicy = mergeEnterpriseAndLocalSecurity(desired?.security, localGuardrails)
     return {
       ok: true,
@@ -502,6 +517,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       effectivePolicy,
       gatewayDlpSummary: desired?.security?.gatewayDlpSummary ?? null,
       recentEvents: readRecentLocalSecurityEvents(deps.clientHome, 30),
+      restartRequired,
     }
   })
   ipcMain.handle(PRO_IPC.securityClearLocalAudit, (event) => {

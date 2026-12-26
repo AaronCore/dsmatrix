@@ -272,6 +272,10 @@ export class KnowledgeAttachmentsStore {
     this.sessionStates.delete(sessionId)
   }
 
+  async close(): Promise<void> {
+    await this.writeChain
+  }
+
   /** Build plain text for `ctx.systemPrompt.context` (`interpolate: false`). */
   buildPromptText(
     sessionId?: string,

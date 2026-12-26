@@ -295,7 +295,7 @@ export function createKnowledgeRemoteService(
       mkdirSync(uploadRoot, { recursive: true, mode: 0o700 })
       const uploadId = 'kbu_' + randomBytes(12).toString('base64url')
       const tempPath = join(uploadRoot, uploadId + '.bin')
-      writeFileSync(tempPath, Buffer.alloc(0), { mode: 0o600 })
+      writeFileSync(tempPath, Buffer.alloc(0), { flag: 'wx', mode: 0o600 })
       uploads.set(uploadId, {
         id: uploadId,
         spaceId,
@@ -462,6 +462,22 @@ export function createKnowledgeRemoteService(
         })
       }
       if (active.length === 0) cleanupUploadDir()
+    },
+
+    async close(): Promise<void> {
+      const active = [...uploads.values()]
+      uploads.clear()
+      for (const session of active) {
+        session.phase = 'closed'
+      }
+      await Promise.allSettled(active.map(async (session) => {
+        try {
+          await session.writeChain
+        } finally {
+          rmSync(session.tempPath, { force: true })
+        }
+      }))
+      cleanupUploadDir()
     },
   }
 

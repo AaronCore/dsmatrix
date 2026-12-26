@@ -9,6 +9,7 @@ import { SessionError } from './server-session.ts'
 
 export const DEFAULT_OFFLINE_RETRY_BASE_MS = 10_000
 export const DEFAULT_OFFLINE_RETRY_MAX_MS = 30_000
+export const CLOCK_ROLLBACK_TOLERANCE_MS = 5 * 60_000
 
 export interface CachedDesiredStateLike {
   readonly state: DesiredState
@@ -20,8 +21,16 @@ export function formatErrorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export function isServerCacheUsableOffline(cached: CachedDesiredStateLike | undefined, now = Date.now()): boolean {
-  return cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, now)
+export function isServerCacheUsableOffline<T extends CachedDesiredStateLike>(
+  cached: T | undefined,
+  now = Date.now(),
+): cached is T {
+  if (cached === undefined || cached.source !== 'server') return false
+  if (!Number.isFinite(now) || !Number.isFinite(cached.receivedAt)) return false
+  if (now + CLOCK_ROLLBACK_TOLERANCE_MS < cached.receivedAt) return false
+  const issuedAtMs = Date.parse(cached.state.issuedAt)
+  if (Number.isFinite(issuedAtMs) && now + CLOCK_ROLLBACK_TOLERANCE_MS < issuedAtMs) return false
+  return usableOffline(cached.state, cached.receivedAt, now)
 }
 
 /** Session errors are already employee-facing; anything else needs a safe explanation around its technical detail. */

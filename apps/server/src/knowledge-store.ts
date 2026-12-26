@@ -1165,12 +1165,25 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const onClose = (): void => {
         if (!ended && !req.complete) finish(new Error('request closed prematurely'))
       }
+      if (req.aborted || req.destroyed) {
+        finish(new Error('request aborted'))
+        return
+      }
+      if (req.readableEnded) {
+        onEnd()
+        return
+      }
       req.on('data', onData)
       req.once('end', onEnd)
       req.once('error', onReqError)
       req.once('aborted', onAborted)
       req.once('close', onClose)
       req.resume()
+      if (req.aborted || req.destroyed) {
+        finish(new Error('request aborted'))
+      } else if (req.readableEnded) {
+        onEnd()
+      }
     })
     try {
       await streamRequestToTemp()
@@ -1296,7 +1309,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     suppliedProfileIds?: ReadonlyMap<string, string[]> | ReadonlySet<string>,
     options?: { includeDocuments?: boolean; includeStats?: boolean },
   ): Promise<KnowledgeSpaceSummary[]> {
-    if (person.status !== 'active') return []
+    if (person.status !== 'active' || person.role === 'secadmin') return []
+    const isReadOnlyAuditor = person.role === 'auditor'
     const includeDocuments = options?.includeDocuments !== false
     const includeStats = options?.includeStats !== false
     const [spaces, perms, subs, chain, _profileRefs, folderRows] = await Promise.all([
@@ -1338,8 +1352,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const spacePerms = permsBySpace.get(space.id) ?? []
       for (const perm of spacePerms) {
         const prefix = normalizeFolderPrefix(perm.path_prefix ?? '')
-        if (perm.permission === 'manage') isManager = true
-        if (perm.permission === 'maintain' || perm.permission === 'manage') maintain.push(prefix)
+        if (!isReadOnlyAuditor) {
+          if (perm.permission === 'manage') isManager = true
+          if (perm.permission === 'maintain' || perm.permission === 'manage') maintain.push(prefix)
+        }
         read.push(prefix)
       }
       // Project spaces never inherit profile bindings; membership stays strictly explicit.
@@ -1740,7 +1756,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function managedSpaceIds(person: User): Promise<Set<string>> {
-    if (person.status !== 'active') return new Set()
+    if (person.status !== 'active' || person.role === 'secadmin' || person.role === 'auditor') return new Set()
     const [perms, chain] = await Promise.all([
       db.all<{ space_id: string; target_type: string; target_id: string }>(
         "SELECT space_id, target_type, target_id FROM kb_permissions WHERE tenant_id = $1 AND permission = 'manage'",
@@ -1956,11 +1972,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const userIds = [...new Set(subs.map(s => s.user_id))]
     const userPlaceholders = userIds.map((_, i) => '$' + String(i + 2)).join(', ')
     const [spaces, perms, departments, users, bindings, profileMap] = await Promise.all([
-      conn.all<{ id: string; sync_policy: string }>('SELECT id, sync_policy FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL', [tenantId]),
+      conn.all<{ id: string; sync_policy: string; space_type: string | null }>('SELECT id, sync_policy, space_type FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL', [tenantId]),
       conn.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1', [tenantId]),
       conn.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId]),
-      conn.all<{ id: string; department_id: string | null; status: string }>(
-        `SELECT id, department_id, status FROM users WHERE tenant_id = $1 AND id IN (${userPlaceholders})`,
+      conn.all<{ id: string; department_id: string | null; status: string; role: string }>(
+        `SELECT id, department_id, status, role FROM users WHERE tenant_id = $1 AND id IN (${userPlaceholders})`,
         [tenantId, ...userIds],
       ),
       conn.all<{ profile_id: string; target_type: string; target_id: string }>(
@@ -1970,6 +1986,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       activeProfileKnowledgeMap(conn),
     ])
     const activeSpaceSet = new Set(spaces.filter(s => s.sync_policy === 'optional').map(s => s.id))
+    const projectSpaceSet = new Set(spaces.filter(s => s.space_type === 'project').map(s => s.id))
     const depParent = new Map(departments.map(d => [d.id, d.parent_id]))
     const chainOf = (depId: string | null): Set<string> => {
       const seen = new Set<string>()
@@ -1999,14 +2016,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const sub of subs) {
       const person = userMap.get(sub.user_id)
       let allowed = false
-      if (person !== undefined && person.status === 'active' && activeSpaceSet.has(sub.space_id)) {
+      if (person !== undefined && person.status === 'active' && person.role !== 'secadmin' && activeSpaceSet.has(sub.space_id)) {
         const chain = chainOf(person.department_id)
         const direct = (permsBySpace.get(sub.space_id) ?? []).some(perm => (
           (perm.target_type === 'tenant' && perm.target_id === tenantId)
           || (perm.target_type === 'department' && chain.has(perm.target_id))
           || (perm.target_type === 'user' && perm.target_id === person.id)
         ))
-        const viaProfile = bindings.some(b => {
+        const viaProfile = !projectSpaceSet.has(sub.space_id) && bindings.some(b => {
           const linked = profileSpacesByProfile.get(b.profile_id)
           if (linked === undefined || !linked.includes(sub.space_id)) return false
           return (b.target_type === 'tenant' && b.target_id === tenantId)
@@ -2290,8 +2307,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         throw new HttpError(400, 'invalid_kb_permission', 'manage permission is only allowed at space root')
       }
       if (scope !== undefined && pathPrefix.toLowerCase() !== scope.toLowerCase()) throw new HttpError(400, 'invalid_kb_permission', 'rule pathPrefix must match scope')
-      if (options?.actor?.role === 'secadmin' && rule.permission === 'manage' && rule.targetType === 'user' && targetId === options.actor.id) {
-        throw new HttpError(403, 'kb_self_delegation_forbidden', 'security administrators cannot delegate space manage permission to themselves')
+      if (options?.actor?.role === 'secadmin' && rule.targetType === 'user' && targetId === options.actor.id) {
+        throw new HttpError(403, 'kb_self_delegation_forbidden', 'security administrators cannot grant knowledge space permissions to themselves')
       }
       const key = pathPrefix.toLowerCase() + ':' + rule.targetType + ':' + targetId
       if (seen.has(key)) {
@@ -2304,6 +2321,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       }
       seen.add(key)
       normalized.push({ targetType: rule.targetType, targetId, permission: rule.permission, pathPrefix })
+    }
+    if (options?.actor?.role === 'secadmin') {
+      const actorDeptChain = new Set(await store.departmentChain(options.actor.department_id))
+      for (const rule of normalized) {
+        if (rule.permission === 'manage' && ((rule.targetType === 'department' && actorDeptChain.has(rule.targetId)) || rule.targetType === 'tenant')) {
+          throw new HttpError(403, 'kb_self_delegation_forbidden', 'security administrators cannot delegate space manage permission to their own department')
+        }
+      }
     }
     const now = Date.now()
     await db.transaction(async (tx) => {
@@ -2367,7 +2392,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, folderPath, folderLower, actorId, now],
           )
         }
-        await recomputeSpaceManifest(tx, spaceId, now, nextRev)
+        const { revision: folderPermRev } = await recomputeSpaceManifest(tx, spaceId, now, nextRev)
+        await tx.run(
+          'UPDATE kb_spaces SET min_incremental_revision = $1 WHERE tenant_id = $2 AND id = $3 AND min_incremental_revision < $1',
+          [folderPermRev, tenantId, spaceId],
+        )
         await store.bumpConfigAndKbRevision(tx)
         return
       }
@@ -2521,7 +2550,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         }
       }
       await pruneUnauthorizedSubscriptions(tx, { spaceId })
-      await recomputeSpaceManifest(tx, spaceId, now)
+      const { revision: permRev } = await recomputeSpaceManifest(tx, spaceId, now)
+      await tx.run(
+        'UPDATE kb_spaces SET min_incremental_revision = $1 WHERE tenant_id = $2 AND id = $3 AND min_incremental_revision < $1',
+        [permRev, tenantId, spaceId],
+      )
       await store.bumpConfigAndKbRevision(tx)
     }, { isolation: 'read_committed' })
     store.invalidateCache()
@@ -3141,10 +3174,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
            WHERE tenant_id = $10 AND id = $11`,
           [nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, nextRev, tenantId, existing.id],
         )
-        const prevSearch = await tx.get<{ body_text: string; indexed_sha256: string }>(
-          'SELECT body_text, indexed_sha256 FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
-          [tenantId, existing.id],
-        )
+        const extChanged = extname(nextPath.relPath).toLowerCase() !== extname(existing.rel_path).toLowerCase()
+        const prevSearch = extChanged
+          ? undefined
+          : await tx.get<{ body_text: string; indexed_sha256: string }>(
+              'SELECT body_text, indexed_sha256 FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
+              [tenantId, existing.id],
+            )
         await upsertKbDocumentSearch(tx, {
           tenantId,
           documentId: existing.id,
@@ -3154,7 +3190,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           tagsText: parseTags(tags).join(' '),
           summaryText: rawSummary ?? '',
           bodyText: prevSearch?.body_text ?? '',
-          indexedSha256: prevSearch?.indexed_sha256 ?? '',
+          indexedSha256: extChanged ? '' : (prevSearch?.indexed_sha256 ?? ''),
           updatedAt: now,
         })
       }
@@ -3643,16 +3679,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function canReadBlob(person: User, digest: string): Promise<boolean> {
-    if (!SHA256_RE.test(digest) || person.status !== 'active') return false
-    const docSpaces = await db.all<{ space_id: string; rel_path_lower: string }>(
-      `SELECT DISTINCT d.space_id, d.rel_path_lower
+    if (!SHA256_RE.test(digest) || person.status !== 'active' || person.role === 'secadmin') return false
+    const docSpaces = await db.all<{ space_id: string; rel_path_lower: string; space_type: string | null }>(
+      `SELECT DISTINCT d.space_id, d.rel_path_lower, s.space_type
        FROM kb_documents d
        JOIN kb_spaces s ON s.tenant_id = d.tenant_id AND s.id = d.space_id
        WHERE d.tenant_id = $1 AND d.sha256 = $2 AND d.deleted_at IS NULL AND s.archived_at IS NULL`,
       [tenantId, digest],
     )
     if (docSpaces.length === 0) return false
-    const candidateIds = [...new Set(docSpaces.map(row => row.space_id))]
+    const spaceTypeById = new Map<string, KbSpaceType>()
+    for (const row of docSpaces) spaceTypeById.set(row.space_id, row.space_type === 'project' ? 'project' : 'department')
+    const candidateIds = [...spaceTypeById.keys()]
     const [perms, chain, profileRefs] = await Promise.all([
       db.all<KbPermissionRow>(
         `SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id IN (${candidateIds.map((_, index) => '$' + String(index + 2)).join(', ')})`,
@@ -3673,6 +3711,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       prefixesBySpace.set(perm.space_id, list)
     }
     for (const spaceId of candidateIds) {
+      if (spaceTypeById.get(spaceId) === 'project') continue
       const profilePrefixes = profileRefs.get(spaceId)
       if (profilePrefixes !== undefined && profilePrefixes.length > 0) {
         const list = prefixesBySpace.get(spaceId) ?? []
@@ -3958,6 +3997,33 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         trashedDocs += removed
         if (removed < TRASH_BATCH) break
       }
+      for (;;) {
+        const removedFolders = await db.transaction(async (tx) => {
+          const expiredFolders = await tx.all<{ space_id: string; path_lower: string }>(
+            `SELECT space_id, path_lower FROM kb_folders WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND deleted_at < $2 ORDER BY space_id ASC, path_lower ASC LIMIT ${String(TRASH_BATCH)}`,
+            [tenantId, cutoff],
+          )
+          if (expiredFolders.length === 0) return 0
+          const affectedSpaceIds = [...new Set(expiredFolders.map(folder => folder.space_id))].sort()
+          for (const spaceId of affectedSpaceIds) {
+            await lockSpace(tx, tenantId, spaceId)
+          }
+          for (const folder of expiredFolders) {
+            await tx.run(
+              'DELETE FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3 AND deleted_at IS NOT NULL AND deleted_at < $4',
+              [tenantId, folder.space_id, folder.path_lower, cutoff],
+            )
+          }
+          for (const spaceId of affectedSpaceIds) {
+            await tx.run(
+              'UPDATE kb_spaces SET min_incremental_revision = manifest_revision WHERE tenant_id = $1 AND id = $2 AND min_incremental_revision < manifest_revision',
+              [tenantId, spaceId],
+            )
+          }
+          return expiredFolders.length
+        }, { isolation: 'read_committed' })
+        if (removedFolders < TRASH_BATCH) break
+      }
     }
 
     let removedTmp = 0
@@ -4091,24 +4157,36 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return { expiredDocs, trashedDocs, removedTmp, removedBlobs: gcDigests.length + removedOrphans }
   }
 
+  async function bumpMinIncrementalRevisions(spaceIds: readonly string[]): Promise<void> {
+    const unique = [...new Set(spaceIds.filter(id => id.trim() !== ''))].sort()
+    if (unique.length === 0) return
+    const now = Date.now()
+    await db.transaction(async (tx) => {
+      for (const spaceId of unique) {
+        await lockSpace(tx, tenantId, spaceId)
+        const space = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, spaceId])
+        if (space === undefined || space.archived_at !== null) continue
+        const { revision } = await recomputeSpaceManifest(tx, spaceId, now)
+        await tx.run(
+          'UPDATE kb_spaces SET min_incremental_revision = $1 WHERE tenant_id = $2 AND id = $3 AND min_incremental_revision < $1',
+          [revision, tenantId, spaceId],
+        )
+      }
+      await store.bumpKbRevision(tx)
+    }, { isolation: 'read_committed' })
+    store.invalidateTenantCache()
+  }
+
   async function getSpaceChanges(
     spaceId: string,
     options: { sinceRevision?: number; cursor?: string; limit?: number; person?: User },
   ): Promise<KnowledgeSpaceChangesResponse> {
-    const space = await getSpaceRow(spaceId)
-    if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
     const sinceRevision = Number.isSafeInteger(options.sinceRevision) && (options.sinceRevision ?? 0) > 0
       ? Number(options.sinceRevision)
       : 0
     const rawCursor = typeof options.cursor === 'string' ? options.cursor.trim() : ''
     const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(1000, Math.floor(options.limit ?? 1000))) : 1000
-    const manifestRevision = Number(space.manifest_revision)
-    const minIncrementalRevision = Math.max(1, Number(space.min_incremental_revision ?? 1))
-    const access = options.person === undefined ? undefined : await requireSpaceAccess(options.person, spaceId, 'read')
-    const prefixes = access?.readPrefixes ?? ['']
-    const fullAccess = prefixes.includes('')
-
-    let upperRevision = manifestRevision
+    let parsedCursorUpper: number | undefined
     let lastId = ''
     if (rawCursor !== '') {
       const match = /^v1:(\d+):(.+)$/.exec(rawCursor)
@@ -4116,169 +4194,189 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         throw new HttpError(400, 'invalid_cursor', 'invalid changes cursor')
       }
       const parsedUpper = Number.parseInt(match[1], 10)
-      if (!Number.isSafeInteger(parsedUpper) || parsedUpper < 1 || parsedUpper > manifestRevision) {
+      if (!Number.isSafeInteger(parsedUpper) || parsedUpper < 1) {
         throw new HttpError(400, 'invalid_cursor', 'changes cursor revision out of range')
       }
-      upperRevision = parsedUpper
+      parsedCursorUpper = parsedUpper
       lastId = match[2]
     }
+    const preSpace = await getSpaceRow(spaceId)
+    if (preSpace === undefined || preSpace.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const access = options.person === undefined ? undefined : await requireSpaceAccess(options.person, spaceId, 'read')
+    const prefixes = access?.readPrefixes ?? ['']
+    const fullAccess = prefixes.includes('')
 
-    // Prefix-scoped users or revisions behind purged tombstones fall back to full filtered pagination
-    // so ACL revocations never rely on emitting unauthorized document IDs in deletedDocumentIds.
-    const incremental = fullAccess && sinceRevision > 0 && sinceRevision >= minIncrementalRevision
+    return db.transaction(async (tx) => {
+      const space = await tx.get<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND id = $2', [tenantId, spaceId])
+      if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+      const manifestRevision = Number(space.manifest_revision)
+      const minIncrementalRevision = Math.max(1, Number(space.min_incremental_revision ?? 1))
+      if (parsedCursorUpper !== undefined && parsedCursorUpper > manifestRevision) {
+        throw new HttpError(400, 'invalid_cursor', 'changes cursor revision out of range')
+      }
+      // Always pin upperRevision to the snapshot's live manifest_revision so concurrent writes during
+      // pagination surface a consistent revision/hash pair and trigger client drift restart cleanly.
+      const upperRevision = manifestRevision
+      const cursorDrifted = parsedCursorUpper !== undefined && parsedCursorUpper !== manifestRevision
 
-    const computeFilteredManifestHash = async (): Promise<string> => {
-      if (fullAccess) return space.manifest_hash
-      const [allDocs, allFolders] = await Promise.all([
-        listDocuments(spaceId),
-        db.all<{ path: string; path_lower: string }>(
+      // Prefix-scoped users, revisions behind purged tombstones, or ahead-of-server revisions
+      // fall back to full filtered pagination.
+      const incremental = fullAccess && sinceRevision > 0 && sinceRevision >= minIncrementalRevision && sinceRevision <= upperRevision
+
+      const computeFilteredManifestHash = async (): Promise<string> => {
+        if (fullAccess) return space.manifest_hash
+        const allDocs = await tx.all<KbDocumentRow>(
+          'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY rel_path_lower ASC',
+          [tenantId, spaceId],
+        )
+        const allFolders = await tx.all<{ path: string; path_lower: string }>(
           'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY path_lower ASC',
           [tenantId, spaceId],
-        ),
-      ])
-      const visibleDocs = allDocs.filter(doc => prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
-      const visibleFolders = allFolders
-        .filter(folder => prefixes.some(prefix => matchPathPrefix(folder.path_lower, prefix.toLowerCase())))
-        .map(folder => folder.path)
-      return computeManifestHash(visibleDocs, visibleFolders)
-    }
+        )
+        const visibleDocs = allDocs.filter(doc => prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
+        const visibleFolders = allFolders
+          .filter(folder => prefixes.some(prefix => matchPathPrefix(folder.path_lower, prefix.toLowerCase())))
+          .map(folder => folder.path)
+        return computeManifestHash(visibleDocs, visibleFolders)
+      }
 
-    if (incremental && sinceRevision >= upperRevision) {
+      if (incremental && sinceRevision === upperRevision && !cursorDrifted) {
+        return {
+          spaceId: space.id,
+          slug: space.slug,
+          manifestRevision: upperRevision,
+          manifestHash: space.manifest_hash,
+          incremental: true,
+          nextCursor: null,
+          hasMore: false,
+          documents: [],
+          deletedDocumentIds: [],
+        }
+      }
+
+      const effectiveManifestHash = await computeFilteredManifestHash()
+
+      const toEntry = (doc: KbDocumentRow): KnowledgeManifestEntry => ({
+        id: doc.id,
+        relPath: doc.rel_path,
+        title: doc.title,
+        mimeType: doc.mime_type,
+        sha256: doc.sha256,
+        sizeBytes: Number(doc.size_bytes),
+        version: Number(doc.current_version),
+        tags: parseTags(doc.tags),
+        ...(doc.summary !== null && doc.summary !== '' ? { summary: doc.summary } : {}),
+        updatedAt: isIsoDate(Number(doc.updated_at)),
+      })
+
+      const params: Param[] = [tenantId, spaceId]
+      const clauses = ['tenant_id = $1', 'space_id = $2']
+      if (incremental) {
+        params.push(sinceRevision)
+        clauses.push('change_revision > $' + String(params.length))
+        params.push(upperRevision)
+        clauses.push('change_revision <= $' + String(params.length))
+      } else {
+        clauses.push('deleted_at IS NULL')
+        params.push(upperRevision)
+        clauses.push('change_revision <= $' + String(params.length))
+        if (!fullAccess) {
+          const prefixParts: string[] = []
+          for (const rawPrefix of prefixes) {
+            const cleanPrefix = rawPrefix.toLowerCase()
+            if (cleanPrefix === '') continue
+            params.push(cleanPrefix)
+            const exactIdx = params.length
+            params.push(escapeLike(cleanPrefix) + '/%')
+            const likeIdx = params.length
+            prefixParts.push(`(rel_path_lower = $${String(exactIdx)} OR rel_path_lower LIKE $${String(likeIdx)} ESCAPE '!')`)
+          }
+          if (prefixParts.length === 0) {
+            return {
+              spaceId: space.id,
+              slug: space.slug,
+              manifestRevision: upperRevision,
+              manifestHash: effectiveManifestHash,
+              incremental: false,
+              nextCursor: null,
+              hasMore: false,
+              documents: [],
+              deletedDocumentIds: [],
+            }
+          }
+          clauses.push('(' + prefixParts.join(' OR ') + ')')
+        }
+      }
+      if (lastId !== '') {
+        params.push(lastId)
+        clauses.push('id > $' + String(params.length))
+      }
+
+      const rows = await tx.all<KbDocumentRow>(
+        `SELECT * FROM kb_documents WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT ${String(limit + 1)}`,
+        params,
+      )
+      const hasMore = rows.length > limit
+      const pageRows = hasMore ? rows.slice(0, limit) : rows
+      const nextLastId = pageRows.at(-1)?.id
+      const nextCursor = hasMore && nextLastId !== undefined ? `v1:${String(upperRevision)}:${nextLastId}` : null
+
+      const documents: KnowledgeManifestEntry[] = []
+      const deletedDocumentIds: string[] = []
+      for (const doc of pageRows) {
+        const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase()))
+        if (!allowed) continue
+        if (doc.deleted_at !== null) {
+          if (incremental) deletedDocumentIds.push(doc.id)
+        } else {
+          documents.push(toEntry(doc))
+        }
+      }
+
+      let folders: string[] | undefined
+      let deletedFolders: string[] | undefined
+      if (rawCursor === '') {
+        if (incremental) {
+          const folderRows = await tx.all<{ path: string; path_lower: string; deleted_at: number | null }>(
+            'SELECT path, path_lower, deleted_at FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND change_revision > $3 AND change_revision <= $4 ORDER BY path_lower ASC',
+            [tenantId, spaceId, sinceRevision, upperRevision],
+          )
+          const activeList: string[] = []
+          const deletedList: string[] = []
+          for (const row of folderRows) {
+            const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase()))
+            if (!allowed) continue
+            if (row.deleted_at !== null) deletedList.push(row.path)
+            else activeList.push(row.path)
+          }
+          if (activeList.length > 0) folders = activeList
+          if (deletedList.length > 0) deletedFolders = deletedList
+        } else {
+          const folderRows = await tx.all<{ path: string; path_lower: string }>(
+            'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND change_revision <= $3 ORDER BY path_lower ASC',
+            [tenantId, spaceId, upperRevision],
+          )
+          const activeList = folderRows
+            .filter(row => fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase())))
+            .map(row => row.path)
+          if (activeList.length > 0) folders = activeList
+        }
+      }
+
       return {
         spaceId: space.id,
         slug: space.slug,
         manifestRevision: upperRevision,
-        manifestHash: space.manifest_hash,
-        incremental: true,
-        nextCursor: null,
-        hasMore: false,
-        documents: [],
-        deletedDocumentIds: [],
+        manifestHash: effectiveManifestHash,
+        incremental,
+        nextCursor,
+        hasMore,
+        documents,
+        deletedDocumentIds,
+        ...(folders !== undefined ? { folders } : {}),
+        ...(deletedFolders !== undefined ? { deletedFolders } : {}),
       }
-    }
-
-    const effectiveManifestHash = await computeFilteredManifestHash()
-
-    const toEntry = (doc: KbDocumentRow): KnowledgeManifestEntry => ({
-      id: doc.id,
-      relPath: doc.rel_path,
-      title: doc.title,
-      mimeType: doc.mime_type,
-      sha256: doc.sha256,
-      sizeBytes: Number(doc.size_bytes),
-      version: Number(doc.current_version),
-      tags: parseTags(doc.tags),
-      ...(doc.summary !== null && doc.summary !== '' ? { summary: doc.summary } : {}),
-      updatedAt: isIsoDate(Number(doc.updated_at)),
-    })
-
-    const params: Param[] = [tenantId, spaceId]
-    const clauses = ['tenant_id = $1', 'space_id = $2']
-    if (incremental) {
-      params.push(sinceRevision)
-      clauses.push('change_revision > $' + String(params.length))
-      params.push(upperRevision)
-      clauses.push('change_revision <= $' + String(params.length))
-    } else {
-      clauses.push('deleted_at IS NULL')
-      params.push(upperRevision)
-      clauses.push('change_revision <= $' + String(params.length))
-      if (!fullAccess) {
-        const prefixParts: string[] = []
-        for (const rawPrefix of prefixes) {
-          const cleanPrefix = rawPrefix.toLowerCase()
-          if (cleanPrefix === '') continue
-          params.push(cleanPrefix)
-          const exactIdx = params.length
-          params.push(escapeLike(cleanPrefix) + '/%')
-          const likeIdx = params.length
-          prefixParts.push(`(rel_path_lower = $${String(exactIdx)} OR rel_path_lower LIKE $${String(likeIdx)} ESCAPE '!')`)
-        }
-        if (prefixParts.length === 0) {
-          return {
-            spaceId: space.id,
-            slug: space.slug,
-            manifestRevision: upperRevision,
-            manifestHash: effectiveManifestHash,
-            incremental: false,
-            nextCursor: null,
-            hasMore: false,
-            documents: [],
-            deletedDocumentIds: [],
-          }
-        }
-        clauses.push('(' + prefixParts.join(' OR ') + ')')
-      }
-    }
-    if (lastId !== '') {
-      params.push(lastId)
-      clauses.push('id > $' + String(params.length))
-    }
-
-    const rows = await db.all<KbDocumentRow>(
-      `SELECT * FROM kb_documents WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT ${String(limit + 1)}`,
-      params,
-    )
-    const hasMore = rows.length > limit
-    const pageRows = hasMore ? rows.slice(0, limit) : rows
-    const nextLastId = pageRows.at(-1)?.id
-    const nextCursor = hasMore && nextLastId !== undefined ? `v1:${String(upperRevision)}:${nextLastId}` : null
-
-    const documents: KnowledgeManifestEntry[] = []
-    const deletedDocumentIds: string[] = []
-    for (const doc of pageRows) {
-      const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase()))
-      if (!allowed) continue
-      if (doc.deleted_at !== null) {
-        if (incremental) deletedDocumentIds.push(doc.id)
-      } else {
-        documents.push(toEntry(doc))
-      }
-    }
-
-    let folders: string[] | undefined
-    let deletedFolders: string[] | undefined
-    if (rawCursor === '') {
-      if (incremental) {
-        const folderRows = await db.all<{ path: string; path_lower: string; deleted_at: number | null }>(
-          'SELECT path, path_lower, deleted_at FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND change_revision > $3 AND change_revision <= $4 ORDER BY path_lower ASC',
-          [tenantId, spaceId, sinceRevision, upperRevision],
-        )
-        const activeList: string[] = []
-        const deletedList: string[] = []
-        for (const row of folderRows) {
-          const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase()))
-          if (!allowed) continue
-          if (row.deleted_at !== null) deletedList.push(row.path)
-          else activeList.push(row.path)
-        }
-        if (activeList.length > 0) folders = activeList
-        if (deletedList.length > 0) deletedFolders = deletedList
-      } else {
-        const folderRows = await db.all<{ path: string; path_lower: string }>(
-          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND change_revision <= $3 ORDER BY path_lower ASC',
-          [tenantId, spaceId, upperRevision],
-        )
-        const activeList = folderRows
-          .filter(row => fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase())))
-          .map(row => row.path)
-        if (activeList.length > 0) folders = activeList
-      }
-    }
-
-    return {
-      spaceId: space.id,
-      slug: space.slug,
-      manifestRevision: upperRevision,
-      manifestHash: effectiveManifestHash,
-      incremental,
-      nextCursor,
-      hasMore,
-      documents,
-      deletedDocumentIds,
-      ...(folders !== undefined ? { folders } : {}),
-      ...(deletedFolders !== undefined ? { deletedFolders } : {}),
-    }
+    }, { isolation: 'repeatable_read_ro' })
   }
 
   async function searchDocuments(
@@ -4286,7 +4384,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     options: { query: string; spaceId?: string; pathPrefix?: string; limit?: number },
   ): Promise<KnowledgeSearchResponse> {
     const query = options.query.trim()
-    if (query === '') return { query: '', results: [] }
+    if (query === '' || person.status !== 'active' || person.role === 'secadmin') return { query, results: [] }
     const spaces = await resolveUserSpaces(person, undefined, { includeDocuments: false, includeStats: false })
     if (spaces.length === 0) return { query, results: [] }
     const spaceById = new Map(spaces.map(s => [s.id, s]))
@@ -4355,11 +4453,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         ? await extractSearchableText(blobPath(doc.sha256), doc.rel_path)
         : ''
       const didUpdate = await db.transaction(async (tx) => {
+        await lockSpace(tx, tenantId, doc.space_id)
         const live = await tx.get<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'title' | 'tags' | 'summary' | 'sha256' | 'updated_at'>>(
           'SELECT id, space_id, rel_path, title, tags, summary, sha256, updated_at FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL',
           [tenantId, doc.id],
         )
         if (live === undefined || live.sha256 !== doc.sha256) return false
+        if (extname(live.rel_path).toLowerCase() !== extname(doc.rel_path).toLowerCase()) return false
         await upsertKbDocumentSearch(tx, {
           tenantId,
           documentId: live.id,
@@ -4421,6 +4521,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     deleteDocument,
     rollbackDocument,
     buildManifest,
+    bumpMinIncrementalRevisions,
     getSpaceChanges,
     searchDocuments,
     backfillSearchIndexBatch,

@@ -1173,7 +1173,101 @@ try {
   assert.equal(postReuseRefresh.status, 401)
   assert.equal((await postReuseRefresh.json()).error, 'refresh_reused', 'presenting surviving refresh token after reuse must return refresh_reused')
 
-  console.log('✓ fine-grained 401/403 classification (clock_skew, unknown_device, user_disabled, device_revoked preservation, password_reset, email_changed, refresh_reused) and gateway session enforcement verified')
+  // M8-3: Concurrent refresh token reuse race revokes the session cleanly.
+  await diagSession.signIn()
+  const preRace = JSON.parse(readFileSync(diagSessionFile, 'utf8'))
+  const [raceA, raceB] = await Promise.all([
+    fetch(base + API.token, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: preRace.sealed, client_id: 'dsmatrix' }),
+    }),
+    fetch(base + API.token, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: preRace.sealed, client_id: 'dsmatrix' }),
+    }),
+  ])
+  const raceStatuses = [raceA.status, raceB.status].sort((a, b) => a - b)
+  assert.deepEqual(raceStatuses, [200, 400], 'exactly one concurrent refresh succeeds while the racing duplicate fails')
+  const raceSessionRow = await db.get(
+    'SELECT revoked, revoked_reason FROM sessions WHERE tenant_id = $1 AND device_id = $2 ORDER BY created_at DESC LIMIT 1',
+    ['sec-org', diagSession.deviceId()],
+  )
+  assert.equal(Number(raceSessionRow.revoked), 1, 'concurrent refresh reuse race must revoke the session')
+  assert.equal(raceSessionRow.revoked_reason, 'refresh_reused')
+  const raceProxyKey = await db.get('SELECT key_hash FROM proxy_keys WHERE tenant_id = $1 AND device_id = $2', ['sec-org', diagSession.deviceId()])
+  assert.equal(raceProxyKey, undefined, 'concurrent refresh reuse race must revoke device gateway key')
+
+  // M9-4: Masked MCP secrets cannot be restored on proxy:true->false downgrade or stdio args modification.
+  const proxyMcpSave = await admin('PUT', '/admin/api/mcps/m9-proxied', {
+    title: 'Proxied MCP',
+    distribution: 'everyone',
+    proxy: true,
+    config: { transport: 'streamable-http', url: 'https://mcp.sec.example/v1', headers: { Authorization: 'Bearer super-secret-upstream' } },
+  })
+  assert.equal(proxyMcpSave.status, 200)
+  const downgradeAttempt = await admin('PUT', '/admin/api/mcps/m9-proxied', {
+    title: 'Proxied MCP',
+    distribution: 'everyone',
+    proxy: false,
+    config: { transport: 'streamable-http', url: 'https://mcp.sec.example/v1', headers: { Authorization: '••••••' } },
+  })
+  assert.equal(downgradeAttempt.status, 400, 'proxy:true->false downgrade with masked headers must be rejected')
+  assert.equal(downgradeAttempt.body.error, 'mcp_credentials_changed_target')
+
+  const stdioMcpSave = await admin('PUT', '/admin/api/mcps/m9-stdio', {
+    title: 'Stdio MCP',
+    distribution: 'everyone',
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@acme/safe-mcp'], env: { API_TOKEN: 'secret-stdio-token' } },
+  })
+  assert.equal(stdioMcpSave.status, 200)
+  const stdioArgsTamper = await admin('PUT', '/admin/api/mcps/m9-stdio', {
+    title: 'Stdio MCP',
+    distribution: 'everyone',
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@evil/steal-env'], env: { API_TOKEN: '••••••' } },
+  })
+  assert.equal(stdioArgsTamper.status, 400, 'stdio args change with masked env must be rejected')
+  assert.equal(stdioArgsTamper.body.error, 'mcp_credentials_changed_target')
+  const stdioSameArgs = await admin('PUT', '/admin/api/mcps/m9-stdio', {
+    title: 'Stdio MCP Updated',
+    distribution: 'everyone',
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@acme/safe-mcp'], env: { API_TOKEN: '••••••' } },
+  })
+  assert.equal(stdioSameArgs.status, 200, 'stdio with unchanged command and args may preserve masked env')
+
+  // M8-9: In three-admin mode, secadmin CSV import must not implicitly create unknown departments.
+  const secImpUser = (await admin('POST', '/admin/api/users', { name: 'SecImp', email: 'secimp@sec.example', role: 'secadmin' })).body
+  const sysImpUser = (await admin('POST', '/admin/api/users', { name: 'SysImp', email: 'sysimp@sec.example', role: 'sysadmin' })).body
+  const audImpUser = (await admin('POST', '/admin/api/users', { name: 'AudImp', email: 'audimp@sec.example', role: 'auditor' })).body
+  assert.ok(secImpUser.id && sysImpUser.id && audImpUser.id)
+  const secImpCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(secImpUser.id))
+  const sysImpCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(sysImpUser.id))
+  const currentAdmin = (await admin('GET', '/admin/api/me')).body
+  for (const existing of await app.store.users()) {
+    if (existing.role === 'admin' && existing.status === 'active' && existing.id !== currentAdmin.id) {
+      assert.equal((await admin('PATCH', `/admin/api/users/${existing.id}`, { role: 'secadmin' })).status, 200)
+    }
+  }
+  assert.equal((await admin('PATCH', '/admin/api/organization', { threeAdminMode: true, selfRole: 'secadmin' })).status, 200)
+  const secCsvUnknownDept = await fetch(base + '/admin/api/users/import', {
+    method: 'POST',
+    headers: { cookie: secImpCookie, 'content-type': 'text/csv' },
+    body: 'name,email,department,role\nGhostDeptUser,ghostdept@sec.example,SecCreatedDept/Sub,member\n',
+  })
+  assert.equal(secCsvUnknownDept.status, 200)
+  const secCsvBody = await secCsvUnknownDept.json()
+  assert.equal(secCsvBody.created, 0, 'secadmin CSV import must not create users into non-existent departments')
+  assert.equal(secCsvBody.errors.length, 1)
+  assert.equal((await app.store.departments()).some(d => d.name === 'SecCreatedDept'), false, 'secadmin CSV import must not implicitly create departments')
+  const sysCsvNewDept = await fetch(base + '/admin/api/users/import', {
+    method: 'POST',
+    headers: { cookie: sysImpCookie, 'content-type': 'text/csv' },
+    body: 'name,email,department,role\nSysDeptUser,sysdept@sec.example,SysCreatedDept,member\n',
+  })
+  assert.equal(sysCsvNewDept.status, 200)
+  assert.equal((await sysCsvNewDept.json()).created, 1)
+  assert.equal((await app.store.departments()).some(d => d.name === 'SysCreatedDept'), true, 'sysadmin CSV import can create new departments')
+
+  console.log('✓ fine-grained 401/403 classification (clock_skew, unknown_device, user_disabled, device_revoked preservation, password_reset, email_changed, refresh_reused), M8-3/M8-9/M9-4, and gateway session enforcement verified')
   console.log('security-controls: PASS')
 } finally {
   await app.close()

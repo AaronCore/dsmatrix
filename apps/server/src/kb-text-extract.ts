@@ -6,7 +6,7 @@
  * @module @dsmatrix/server/kb-text-extract
  */
 
-import { open, stat } from 'node:fs/promises'
+import { open, stat, type FileHandle } from 'node:fs/promises'
 import { extname } from 'node:path'
 import { promisify } from 'node:util'
 import { inflateRaw } from 'node:zlib'
@@ -63,31 +63,88 @@ function decodeXmlEntities(text: string): string {
   })
 }
 
+const BLOCK_BREAK_CLOSE_TAGS = new Set(['w:p', 'w:tr', 'p', 'tr', 'a:p', 'row', 'si', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div'])
+const CELL_SPACE_CLOSE_TAGS = new Set(['w:tc', 'tc', 'td', 'th', 'c', 'v'])
+const BREAK_OPEN_TAGS = new Set(['w:br', 'a:br', 'br'])
+const TAB_OPEN_TAGS = new Set(['w:tab', 'a:tab'])
+
 function stripXmlToText(xml: string): string {
-  const spaced = xml
-    .replace(/<(?:w:br|a:br|br)\b[^>]*\/?>/gi, '\n')
-    .replace(/<\/(?:w:p|w:tr|p|tr|a:p|row|si|li|h[1-6]|div)\b[^>]*>/gi, '\n')
-    .replace(/<(?:w:tab|a:tab)\b[^>]*\/?>/gi, ' ')
-    .replace(/<\/(?:w:tc|tc|td|th|c|v)\b[^>]*>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
-  return decodeXmlEntities(spaced).replace(/[ \t\r]+/g, ' ').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  const out: string[] = []
+  const len = xml.length
+  let i = 0
+  while (i < len) {
+    const lt = xml.indexOf('<', i)
+    if (lt < 0) {
+      out.push(xml.slice(i))
+      break
+    }
+    if (lt > i) out.push(xml.slice(i, lt))
+    let gt = -1
+    let nextLt = -1
+    for (let j = lt + 1; j < len; j += 1) {
+      const ch = xml.charCodeAt(j)
+      if (ch === 62) { gt = j; break }
+      if (ch === 60) { nextLt = j; break }
+    }
+    if (gt < 0) {
+      if (nextLt < 0) {
+        out.push(xml.slice(lt))
+        break
+      }
+      out.push(xml.slice(lt, nextLt))
+      i = nextLt
+      continue
+    }
+    const tagContent = xml.slice(lt + 1, gt).trim()
+    if (tagContent !== '') {
+      const isClosing = tagContent.startsWith('/')
+      const nameStart = isClosing ? 1 : 0
+      let nameEnd = nameStart
+      while (nameEnd < tagContent.length) {
+        const code = tagContent.charCodeAt(nameEnd)
+        if (code <= 32 || code === 47) break
+        nameEnd += 1
+      }
+      const tagName = tagContent.slice(nameStart, nameEnd).toLowerCase()
+      if (isClosing) {
+        if (BLOCK_BREAK_CLOSE_TAGS.has(tagName)) out.push('\n')
+        else if (CELL_SPACE_CLOSE_TAGS.has(tagName)) out.push(' ')
+      } else if (BREAK_OPEN_TAGS.has(tagName)) {
+        out.push('\n')
+      } else if (TAB_OPEN_TAGS.has(tagName)) {
+        out.push(' ')
+      }
+    }
+    i = gt + 1
+  }
+  return decodeXmlEntities(out.join(''))
+    .replace(/[ \t\r]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function stripIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  let end = buf.length
+  while (end > 0 && ((buf[end - 1] ?? 0) & 0xc0) === 0x80) end -= 1
+  if (end > 0) {
+    const lead = buf[end - 1] ?? 0
+    if ((lead & 0x80) !== 0) {
+      let seqLen = 1
+      if ((lead & 0xe0) === 0xc0) seqLen = 2
+      else if ((lead & 0xf0) === 0xe0) seqLen = 3
+      else if ((lead & 0xf8) === 0xf0) seqLen = 4
+      if (end - 1 + seqLen > buf.length) end -= 1
+    }
+  }
+  return buf.subarray(0, end)
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
   const cleaned = text.split('\0').join('').trim()
   if (Buffer.byteLength(cleaned, 'utf8') <= maxBytes) return cleaned
   const buf = Buffer.from(cleaned, 'utf8').subarray(0, maxBytes)
-  // Avoid splitting a multi-byte UTF-8 sequence at the tail.
-  let end = buf.length
-  while (end > 0 && ((buf[end - 1] ?? 0) & 0xc0) === 0x80) end -= 1
-  if (end > 0) {
-    const lead = buf[end - 1] ?? 0
-    if ((lead & 0x80) !== 0) {
-      const seqLen = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1
-      if (end - 1 + seqLen > buf.length) end -= 1
-    }
-  }
-  return buf.subarray(0, end).toString('utf8').trim()
+  return stripIncompleteTrailingUtf8(buf).toString('utf8').trim()
 }
 
 function wantsOpenXmlEntry(ext: string, entryName: string): boolean {
@@ -107,45 +164,67 @@ function wantsOpenXmlEntry(ext: string, entryName: string): boolean {
   return false
 }
 
-async function extractOpenXmlFromBuffer(buf: Buffer, ext: string): Promise<string> {
-  const totalSize = buf.length
+interface RandomAccessReader {
+  readonly size: number
+  readSlice(offset: number, length: number): Promise<Buffer>
+}
+
+async function readHandleSlice(fh: FileHandle, offset: number, length: number): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0)
+  const buf = Buffer.alloc(length)
+  let pos = 0
+  while (pos < length) {
+    const { bytesRead } = await fh.read(buf, pos, length - pos, offset + pos)
+    if (bytesRead === 0) break
+    pos += bytesRead
+  }
+  return buf.subarray(0, pos)
+}
+
+async function extractOpenXmlFromReader(reader: RandomAccessReader, ext: string): Promise<string> {
+  const totalSize = reader.size
   if (totalSize < 22 || totalSize > MAX_OPENXML_FILE_BYTES) return ''
 
   const tailLen = Math.min(totalSize, 65_557)
   const tailStart = totalSize - tailLen
-  let eocdAbs = -1
-  for (let i = totalSize - 22; i >= tailStart; i -= 1) {
-    if (buf.readUInt32LE(i) === EOCD_SIG && i + 22 + buf.readUInt16LE(i + 20) === totalSize) {
-      eocdAbs = i
+  const tailBuf = await reader.readSlice(tailStart, tailLen)
+  if (tailBuf.length < 22) return ''
+
+  let eocdRel = -1
+  for (let i = tailBuf.length - 22; i >= 0; i -= 1) {
+    if (tailBuf.readUInt32LE(i) === EOCD_SIG && tailStart + i + 22 + tailBuf.readUInt16LE(i + 20) === totalSize) {
+      eocdRel = i
       break
     }
   }
-  if (eocdAbs < 0) return ''
-  if (buf.readUInt16LE(eocdAbs + 4) !== 0 || buf.readUInt16LE(eocdAbs + 6) !== 0) return ''
+  if (eocdRel < 0) return ''
+  if (tailBuf.readUInt16LE(eocdRel + 4) !== 0 || tailBuf.readUInt16LE(eocdRel + 6) !== 0) return ''
 
-  const totalEntries = buf.readUInt16LE(eocdAbs + 10)
-  const cdSize = buf.readUInt32LE(eocdAbs + 12)
-  const cdOffset = buf.readUInt32LE(eocdAbs + 16)
+  const totalEntries = tailBuf.readUInt16LE(eocdRel + 10)
+  const cdSize = tailBuf.readUInt32LE(eocdRel + 12)
+  const cdOffset = tailBuf.readUInt32LE(eocdRel + 16)
   if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) return ''
   if (totalEntries > MAX_OPENXML_ENTRIES || cdSize > MAX_OPENXML_CD_BYTES || cdOffset + cdSize > totalSize) return ''
 
+  const cdBuf = await reader.readSlice(cdOffset, cdSize)
+  if (cdBuf.length < cdSize) return ''
+
   const matched: Array<{ name: string; method: number; compSize: number; uncompSize: number; lfhOff: number }> = []
-  let pos = cdOffset
-  const cdEnd = cdOffset + cdSize
-  for (let idx = 0; idx < totalEntries && pos + 46 <= cdEnd; idx += 1) {
-    if (buf.readUInt32LE(pos) !== CD_SIG) return ''
-    const flags = buf.readUInt16LE(pos + 8)
-    const method = buf.readUInt16LE(pos + 10)
-    const compSize = buf.readUInt32LE(pos + 20)
-    const uncompSize = buf.readUInt32LE(pos + 24)
-    const nameLen = buf.readUInt16LE(pos + 28)
-    const extraLen = buf.readUInt16LE(pos + 30)
-    const commentLen = buf.readUInt16LE(pos + 32)
-    const lfhOff = buf.readUInt32LE(pos + 42)
+  let pos = 0
+  for (let idx = 0; idx < totalEntries && pos + 46 <= cdSize; idx += 1) {
+    if (cdBuf.readUInt32LE(pos) !== CD_SIG) return ''
+    const flags = cdBuf.readUInt16LE(pos + 8)
+    const method = cdBuf.readUInt16LE(pos + 10)
+    const compSize = cdBuf.readUInt32LE(pos + 20)
+    const uncompSize = cdBuf.readUInt32LE(pos + 24)
+    const nameLen = cdBuf.readUInt16LE(pos + 28)
+    const extraLen = cdBuf.readUInt16LE(pos + 30)
+    const commentLen = cdBuf.readUInt16LE(pos + 32)
+    const lfhOff = cdBuf.readUInt32LE(pos + 42)
     const headerEnd = pos + 46 + nameLen + extraLen + commentLen
-    if (headerEnd > cdEnd) return ''
+    if (headerEnd > cdSize) return ''
     if ((flags & 0x0001) === 0) {
-      const nameBuf = buf.subarray(pos + 46, pos + 46 + nameLen)
+      const nameBuf = cdBuf.subarray(pos + 46, pos + 46 + nameLen)
       const name = (flags & 0x0800) !== 0 ? nameBuf.toString('utf8') : nameBuf.toString('latin1')
       if (wantsOpenXmlEntry(ext, name) && uncompSize <= MAX_OPENXML_ENTRY_BYTES && compSize <= MAX_OPENXML_ENTRY_BYTES) {
         matched.push({ name, method, compSize, uncompSize, lfhOff })
@@ -165,8 +244,10 @@ async function extractOpenXmlFromBuffer(buf: Buffer, ext: string): Promise<strin
   for (const entry of matched) {
     if (totalUncomp >= MAX_OPENXML_UNCOMPRESSED_TOTAL) break
     if (seenLfhOffsets.has(entry.lfhOff)) continue
-    if (entry.lfhOff + 30 > totalSize || buf.readUInt32LE(entry.lfhOff) !== LFH_SIG) continue
-    const dataOffset = entry.lfhOff + 30 + buf.readUInt16LE(entry.lfhOff + 26) + buf.readUInt16LE(entry.lfhOff + 28)
+    if (entry.lfhOff + 30 > totalSize) continue
+    const lfhBuf = await reader.readSlice(entry.lfhOff, 30)
+    if (lfhBuf.length < 30 || lfhBuf.readUInt32LE(0) !== LFH_SIG) continue
+    const dataOffset = entry.lfhOff + 30 + lfhBuf.readUInt16LE(26) + lfhBuf.readUInt16LE(28)
     const dataEnd = dataOffset + entry.compSize
     if (dataEnd > totalSize) continue
     if (seenDataRanges.some(([start, end]) => dataOffset < end && dataEnd > start)) continue
@@ -174,7 +255,8 @@ async function extractOpenXmlFromBuffer(buf: Buffer, ext: string): Promise<strin
     seenDataRanges.push([dataOffset, dataEnd])
     const remainingBudget = Math.min(MAX_OPENXML_ENTRY_BYTES, MAX_OPENXML_UNCOMPRESSED_TOTAL - totalUncomp)
     if (remainingBudget <= 0) break
-    const comp = buf.subarray(dataOffset, dataEnd)
+    const comp = await reader.readSlice(dataOffset, entry.compSize)
+    if (comp.length < entry.compSize) continue
     let rawXml: Buffer
     if (entry.method === 0) {
       if (comp.length > remainingBudget) break
@@ -207,17 +289,21 @@ export async function extractSearchableTextFromBuffer(buf: Buffer, relPath: stri
   const ext = extname(relPath).toLowerCase()
   if (OPENXML_EXTENSIONS.has(ext)) {
     try {
-      return await extractOpenXmlFromBuffer(buf, ext)
+      return await extractOpenXmlFromReader({
+        size: buf.length,
+        readSlice: (offset, length) => Promise.resolve(buf.subarray(offset, offset + length)),
+      }, ext)
     } catch (_openXmlFailed) {
       // Malformed Office archive degrades to metadata-only indexing.
       return ''
     }
   }
   if (!TEXT_EXTENSIONS.has(ext)) return ''
-  const slice = buf.length > MAX_SEARCH_BODY_BYTES ? buf.subarray(0, MAX_SEARCH_BODY_BYTES) : buf
+  const clipped = buf.length > MAX_SEARCH_BODY_BYTES ? buf.subarray(0, MAX_SEARCH_BODY_BYTES) : buf
   // Reject files with NUL bytes to avoid indexing misnamed binaries.
-  if (slice.includes(0)) return ''
-  return truncateUtf8(slice.toString('utf8'), MAX_SEARCH_BODY_BYTES)
+  if (clipped.includes(0)) return ''
+  const safeSlice = buf.length >= MAX_SEARCH_BODY_BYTES ? stripIncompleteTrailingUtf8(clipped) : clipped
+  return truncateUtf8(safeSlice.toString('utf8'), MAX_SEARCH_BODY_BYTES)
 }
 
 export async function extractSearchableText(filePath: string, relPath: string): Promise<string> {
@@ -230,29 +316,19 @@ export async function extractSearchableText(filePath: string, relPath: string): 
       if (info.size > MAX_OPENXML_FILE_BYTES) return ''
       const fh = await open(filePath, 'r')
       try {
-        const buf = Buffer.alloc(info.size)
-        let offset = 0
-        while (offset < info.size) {
-          const { bytesRead } = await fh.read(buf, offset, info.size - offset, offset)
-          if (bytesRead === 0) break
-          offset += bytesRead
-        }
-        return await extractOpenXmlFromBuffer(buf.subarray(0, offset), ext)
+        return await extractOpenXmlFromReader({
+          size: info.size,
+          readSlice: (offset, length) => readHandleSlice(fh, offset, length),
+        }, ext)
       } finally {
         await fh.close()
       }
     }
-    const readBytes = Math.min(info.size, MAX_SEARCH_BODY_BYTES)
+    const readBytes = Math.min(info.size, MAX_SEARCH_BODY_BYTES + 1)
     const fh = await open(filePath, 'r')
     try {
-      const buf = Buffer.alloc(readBytes)
-      let offset = 0
-      while (offset < readBytes) {
-        const { bytesRead } = await fh.read(buf, offset, readBytes - offset, offset)
-        if (bytesRead === 0) break
-        offset += bytesRead
-      }
-      return await extractSearchableTextFromBuffer(buf.subarray(0, offset), relPath)
+      const buf = await readHandleSlice(fh, 0, readBytes)
+      return await extractSearchableTextFromBuffer(buf, relPath)
     } finally {
       await fh.close()
     }

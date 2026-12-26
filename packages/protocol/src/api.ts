@@ -408,9 +408,21 @@ export function verifyDeviceProof(publicKey: KeyObject, proof: string, method: s
   const timestamp = withNonce !== null ? (withNonce[1] ?? '') : (legacy?.[1] ?? '')
   const nonce = withNonce !== null ? (withNonce[2] ?? '') : ''
   const signature = withNonce !== null ? (withNonce[3] ?? '') : (legacy?.[2] ?? '')
+  let sigBuf: Buffer
+  try {
+    sigBuf = Buffer.from(signature, 'base64')
+  } catch {
+    return { ok: false, reason: 'malformed' }
+  }
+  if (sigBuf.toString('base64') !== signature) {
+    return { ok: false, reason: 'malformed' }
+  }
+  if (sigBuf.length !== 64) {
+    return { ok: false, reason: 'invalid_signature' }
+  }
   let verified = false
   try {
-    verified = verify(null, proofMessage(method, path, timestamp, body, nonce), publicKey, Buffer.from(signature, 'base64'))
+    verified = verify(null, proofMessage(method, path, timestamp, body, nonce), publicKey, sigBuf)
   } catch {
     return { ok: false, reason: 'invalid_signature' }
   }

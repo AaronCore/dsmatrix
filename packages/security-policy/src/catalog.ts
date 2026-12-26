@@ -896,6 +896,117 @@ function unionStrings(a: readonly string[] | undefined, b: readonly string[] | u
   return out
 }
 
+function tightenAllowlistStrings(a: readonly string[] | undefined, b: readonly string[] | undefined): string[] | undefined {
+  if (a === undefined && b === undefined) return undefined
+  const listA = (a ?? []).map(s => s.trim()).filter(Boolean)
+  const listB = (b ?? []).map(s => s.trim()).filter(Boolean)
+  if (listA.length === 0 && listB.length === 0) return a !== undefined || b !== undefined ? [] : undefined
+  if (listA.length === 0) return [...new Set(listB)]
+  if (listB.length === 0) return [...new Set(listA)]
+  const setB = new Set(listB.map(s => s.toLowerCase()))
+  const intersected: string[] = []
+  const seen = new Set<string>()
+  for (const item of listA) {
+    const key = item.toLowerCase()
+    if (setB.has(key) && !seen.has(key)) {
+      seen.add(key)
+      intersected.push(item)
+    }
+  }
+  return intersected
+}
+
+function tightenOptionalStringSet(a: readonly string[] | undefined, b: readonly string[] | undefined): string[] | undefined {
+  if (a === undefined) return b === undefined ? undefined : [...new Set(b)]
+  if (b === undefined) return [...new Set(a)]
+  const setB = new Set(b.map(s => s.trim().toLowerCase()))
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of a) {
+    const key = item.trim().toLowerCase()
+    if (setB.has(key) && !seen.has(key)) {
+      seen.add(key)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+const FILE_BOUNDARY_RANK: Record<FilesystemBoundary['mode'], number> = {
+  host: 1,
+  'allowlisted-roots': 2,
+  workspace: 3,
+}
+
+function intersectExplicitStrings(a: readonly string[] | undefined, b: readonly string[] | undefined): string[] | undefined {
+  if (a === undefined && b === undefined) return undefined
+  const listA = (a ?? []).map(s => s.trim()).filter(Boolean)
+  const listB = (b ?? []).map(s => s.trim()).filter(Boolean)
+  if (a === undefined) return [...new Set(listB)]
+  if (b === undefined) return [...new Set(listA)]
+  if (listA.length === 0 || listB.length === 0) return []
+  const setB = new Set(listB.map(s => s.toLowerCase()))
+  const intersected: string[] = []
+  const seen = new Set<string>()
+  for (const item of listA) {
+    const key = item.toLowerCase()
+    if (setB.has(key) && !seen.has(key)) {
+      seen.add(key)
+      intersected.push(item)
+    }
+  }
+  return intersected
+}
+
+function tightenFileBoundary(
+  base: FilesystemBoundary | undefined,
+  extra: FilesystemBoundary | undefined,
+): FilesystemBoundary | undefined {
+  if (base === undefined) return extra === undefined ? undefined : structuredClone(extra)
+  if (extra === undefined) return structuredClone(base)
+  const baseRank = FILE_BOUNDARY_RANK[base.mode]
+  const extraRank = FILE_BOUNDARY_RANK[extra.mode]
+  if (baseRank > extraRank) return structuredClone(base)
+  if (extraRank > baseRank) return structuredClone(extra)
+  if (base.mode === 'allowlisted-roots' && extra.mode === 'allowlisted-roots') {
+    const hasExplicitRoots = base.roots !== undefined || extra.roots !== undefined
+    const roots = intersectExplicitStrings(base.roots, extra.roots) ?? []
+    if (roots.length === 0 && hasExplicitRoots) {
+      return { mode: 'workspace' }
+    }
+    return { mode: 'allowlisted-roots', ...(roots.length > 0 ? { roots } : {}) }
+  }
+  return structuredClone(base)
+}
+
+function dedupeFileRules(rules: readonly FileAccessRule[]): FileAccessRule[] {
+  const byId = new Map<string, FileAccessRule>()
+  for (const rule of rules) {
+    const existing = byId.get(rule.id)
+    if (existing === undefined) {
+      byId.set(rule.id, rule)
+    } else {
+      const winnerEffect = tightenEffect(existing.effect, rule.effect) ?? rule.effect
+      byId.set(rule.id, winnerEffect === existing.effect ? existing : rule)
+    }
+  }
+  return [...byId.values()]
+}
+
+function dedupeCustomCommandRules(rules: readonly CustomCommandRule[]): CustomCommandRule[] {
+  const byId = new Map<string, CustomCommandRule>()
+  for (const rule of rules) {
+    const existing = byId.get(rule.id)
+    if (existing === undefined) {
+      byId.set(rule.id, rule)
+    } else {
+      const winnerEffect = tightenEffect(existing.effect, rule.effect) ?? rule.effect
+      byId.set(rule.id, winnerEffect === existing.effect ? existing : rule)
+    }
+  }
+  return [...byId.values()]
+}
+
 export function mergeDesiredSecurityPolicies(
   base: DesiredSecurityPolicy | undefined,
   extra: DesiredSecurityPolicy | undefined,
@@ -928,35 +1039,46 @@ export function mergeDesiredSecurityPolicies(
 
   const baseEgress = base.network?.egress
   const extraEgress = extra.network?.egress
+  const mergedAllowDomains = tightenAllowlistStrings(baseEgress?.allowDomains, extraEgress?.allowDomains)
+  const mergedDenyDomains = unionStrings(baseEgress?.denyDomains, extraEgress?.denyDomains)
+  const mergedIntranetSuffixes = tightenOptionalStringSet(baseEgress?.intranetSuffixes, extraEgress?.intranetSuffixes)
+  const mergedAllowedCidrs = tightenAllowlistStrings(baseEgress?.allowedCidrs, extraEgress?.allowedCidrs)
+  const mergedHostnameAllowlist = tightenAllowlistStrings(baseEgress?.hostnameAllowlist, extraEgress?.hostnameAllowlist)
+  const hadNonEmptyAllowlist = [
+    baseEgress?.allowDomains,
+    extraEgress?.allowDomains,
+    baseEgress?.allowedCidrs,
+    extraEgress?.allowedCidrs,
+    baseEgress?.hostnameAllowlist,
+    extraEgress?.hostnameAllowlist,
+  ].some(list => (list ?? []).some(item => item.trim() !== ''))
+  const hasRemainingAllowlist = (mergedAllowDomains?.length ?? 0) > 0
+    || (mergedAllowedCidrs?.length ?? 0) > 0
+    || (mergedHostnameAllowlist?.length ?? 0) > 0
+  // Fail-closed when intersecting explicit egress allowlists eliminates every entry so evaluation cannot fall back to allow-all.
+  const finalDenyDomains = hadNonEmptyAllowlist && !hasRemainingAllowlist
+    ? unionStrings(mergedDenyDomains, ['*'])
+    : mergedDenyDomains
   const mergedEgress: NetworkEgressPolicy | undefined = (baseEgress !== undefined || extraEgress !== undefined)
     ? {
-        ...(unionStrings(baseEgress?.allowDomains, extraEgress?.allowDomains) !== undefined
-          ? { allowDomains: unionStrings(baseEgress?.allowDomains, extraEgress?.allowDomains) }
-          : {}),
-        ...(unionStrings(baseEgress?.denyDomains, extraEgress?.denyDomains) !== undefined
-          ? { denyDomains: unionStrings(baseEgress?.denyDomains, extraEgress?.denyDomains) }
-          : {}),
+        ...(mergedAllowDomains !== undefined ? { allowDomains: mergedAllowDomains } : {}),
+        ...(finalDenyDomains !== undefined ? { denyDomains: finalDenyDomains } : {}),
         ...(baseEgress?.allowIntranetHttp !== undefined || extraEgress?.allowIntranetHttp !== undefined
           ? { allowIntranetHttp: (baseEgress?.allowIntranetHttp ?? true) && (extraEgress?.allowIntranetHttp ?? true) }
           : {}),
-        ...(unionStrings(baseEgress?.intranetSuffixes, extraEgress?.intranetSuffixes) !== undefined
-          ? { intranetSuffixes: unionStrings(baseEgress?.intranetSuffixes, extraEgress?.intranetSuffixes) }
-          : {}),
+        ...(mergedIntranetSuffixes !== undefined ? { intranetSuffixes: mergedIntranetSuffixes } : {}),
         ...(tightenEffect(baseEgress?.remoteHttpEffect, extraEgress?.remoteHttpEffect) !== undefined
           ? { remoteHttpEffect: tightenEffect(baseEgress?.remoteHttpEffect, extraEgress?.remoteHttpEffect) }
           : {}),
         ...(tightenNonInteractive(baseEgress?.onNonInteractive, extraEgress?.onNonInteractive) !== undefined
           ? { onNonInteractive: tightenNonInteractive(baseEgress?.onNonInteractive, extraEgress?.onNonInteractive) }
           : {}),
-        ...(unionStrings(baseEgress?.allowedCidrs, extraEgress?.allowedCidrs) !== undefined
-          ? { allowedCidrs: unionStrings(baseEgress?.allowedCidrs, extraEgress?.allowedCidrs) }
-          : {}),
-        ...(unionStrings(baseEgress?.hostnameAllowlist, extraEgress?.hostnameAllowlist) !== undefined
-          ? { hostnameAllowlist: unionStrings(baseEgress?.hostnameAllowlist, extraEgress?.hostnameAllowlist) }
-          : {}),
+        ...(mergedAllowedCidrs !== undefined ? { allowedCidrs: mergedAllowedCidrs } : {}),
+        ...(mergedHostnameAllowlist !== undefined ? { hostnameAllowlist: mergedHostnameAllowlist } : {}),
       }
     : undefined
 
+  const mergedIgnorePatterns = tightenOptionalStringSet(base.dlp?.ignorePatterns, extra.dlp?.ignorePatterns)
   const mergedDlp: ClientDlpPolicyConfig | undefined = (base.dlp !== undefined || extra.dlp !== undefined)
     ? {
         ...(base.dlp?.enabled !== undefined || extra.dlp?.enabled !== undefined
@@ -968,14 +1090,14 @@ export function mergeDesiredSecurityPolicies(
         ...(base.dlp?.excludePublicExamples !== undefined || extra.dlp?.excludePublicExamples !== undefined
           ? { excludePublicExamples: (base.dlp?.excludePublicExamples ?? true) && (extra.dlp?.excludePublicExamples ?? true) }
           : {}),
-        ...(unionStrings(base.dlp?.ignorePatterns, extra.dlp?.ignorePatterns) !== undefined
-          ? { ignorePatterns: unionStrings(base.dlp?.ignorePatterns, extra.dlp?.ignorePatterns) }
-          : {}),
+        ...(mergedIgnorePatterns !== undefined ? { ignorePatterns: mergedIgnorePatterns } : {}),
       }
     : undefined
 
-  const fileRules = [...(base.files?.rules ?? []), ...(extra.files?.rules ?? [])]
-  const customCmdRules = [...(base.commands?.customRules ?? []), ...(extra.commands?.customRules ?? [])]
+  const fileRules = dedupeFileRules([...(base.files?.rules ?? []), ...(extra.files?.rules ?? [])])
+  const customCmdRules = dedupeCustomCommandRules([...(base.commands?.customRules ?? []), ...(extra.commands?.customRules ?? [])])
+  const mergedBoundary = tightenFileBoundary(base.files?.boundary, extra.files?.boundary)
+  const mergedGatewayDlpSummary = extra.gatewayDlpSummary ?? base.gatewayDlpSummary
 
   return {
     locked: base.locked === true || extra.locked === true,
@@ -991,9 +1113,7 @@ export function mergeDesiredSecurityPolicies(
             ...(base.files?.protectEnvFiles !== undefined || extra.files?.protectEnvFiles !== undefined
               ? { protectEnvFiles: base.files?.protectEnvFiles === true || extra.files?.protectEnvFiles === true }
               : {}),
-            ...(extra.files?.boundary ?? base.files?.boundary !== undefined
-              ? { boundary: extra.files?.boundary ?? base.files?.boundary }
-              : {}),
+            ...(mergedBoundary !== undefined ? { boundary: mergedBoundary } : {}),
             ...(fileRules.length > 0 ? { rules: fileRules } : {}),
           },
         }
@@ -1012,9 +1132,7 @@ export function mergeDesiredSecurityPolicies(
       : {}),
     ...(mergedEgress !== undefined ? { network: { egress: mergedEgress } } : {}),
     ...(mergedDlp !== undefined ? { dlp: mergedDlp } : {}),
-    ...(extra.gatewayDlpSummary ?? base.gatewayDlpSummary !== undefined
-      ? { gatewayDlpSummary: extra.gatewayDlpSummary ?? base.gatewayDlpSummary }
-      : {}),
+    ...(mergedGatewayDlpSummary !== undefined ? { gatewayDlpSummary: mergedGatewayDlpSummary } : {}),
   }
 }
 
@@ -1062,5 +1180,18 @@ export function mergeEnterpriseAndLocalSecurity(
   const localPolicy = localGuardrailsToPolicy(local)
   if (enterprise === undefined) return localPolicy
   if (enterprise.locked === true) return structuredClone(enterprise)
-  return mergeDesiredSecurityPolicies(enterprise, localPolicy)
+  // Do not let local hardcoded default intranet suffixes expand or intersect enterprise's explicit configuration.
+  const localForEnterprise: DesiredSecurityPolicy = enterprise.network?.egress?.intranetSuffixes !== undefined && localPolicy.network?.egress !== undefined
+    ? {
+        ...localPolicy,
+        network: {
+          egress: {
+            allowIntranetHttp: localPolicy.network.egress.allowIntranetHttp,
+            remoteHttpEffect: localPolicy.network.egress.remoteHttpEffect,
+            onNonInteractive: localPolicy.network.egress.onNonInteractive,
+          },
+        },
+      }
+    : localPolicy
+  return mergeDesiredSecurityPolicies(enterprise, localForEnterprise)
 }

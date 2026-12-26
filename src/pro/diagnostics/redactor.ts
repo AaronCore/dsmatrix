@@ -48,8 +48,10 @@ const EXCLUDED_DATA_NOTICE_EN = [
 ]
 
 const SHARED_SECRET_DLP_ENGINE = compileDlpEngine(BUILTIN_HIGH_CONFIDENCE_DLP_RULES)
-const KV_SECRET_RE = /(["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED|\[REDACTED:)(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s&,;"'}\]]{1,512}))/giu
-const URL_QUERY_PARAM_RE = /([?&](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)(?!<REDACTED>)([^&#\s"'<>)\]},;]+)/giu
+const DSMATRIX_TOKEN_RE = /\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}/gu
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)(?!<REDACTED_AUTH>@|\[REDACTED:)[^/\s@?#]+@/giu
+const KV_SECRET_RE = /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|hmac[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED|\[REDACTED:)(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s&,;"'}\]]{1,512}))/giu
+const URL_QUERY_PARAM_RE = /([?&#](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)(?!<REDACTED>)([^&#\s"'<>)\]},;]+)/giu
 
 const WIN_USER_HOME_RE = /[A-Za-z]:\\{1,2}Users\\{1,2}[^\\/:*?"<>|\s]+/giu
 const WIN_USER_HOME_FWD_RE = /[A-Za-z]:\/Users\/[^/:*?"<>|\s]+/giu
@@ -61,7 +63,7 @@ const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu
 const PRIVATE_IPV4_RE = /(?<![\d.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})(?![\d.])/gu
 const INTERNAL_HOST_RE = /\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:local|internal|corp|lan|intranet)\b/giu
 
-const SENSITIVE_KEY_RE = /^(?:authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|private[_-]?key|id[_-]?token|session[_-]?token|token)$/iu
+const SENSITIVE_KEY_RE = /(?:authorization|set-cookie|cookie|api[_-]?key|private[_-]?key|hmac[_-]?key|token|secret|password|passwd)/iu
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
@@ -164,6 +166,14 @@ export function createRedactor(options: RedactorOptions): Redactor {
       for (let i = 0; i < dlpScan.matches.length; i += 1) bump('secret')
       text = dlpScan.redactedText
     }
+    text = text.replace(DSMATRIX_TOKEN_RE, () => {
+      bump('secret')
+      return '<REDACTED_SECRET>'
+    })
+    text = text.replace(URL_USERINFO_RE, (_m, scheme: string) => {
+      bump('secret')
+      return `${scheme}<REDACTED_AUTH>@`
+    })
     text = text.replace(KV_SECRET_RE, (_m, prefix: string, dq?: string, sq?: string) => {
       bump('secret')
       if (dq !== undefined) return `${prefix}"<REDACTED_SECRET>"`
@@ -250,9 +260,12 @@ export function createRedactor(options: RedactorOptions): Redactor {
       if (parsed.username !== '' || parsed.password !== '') {
         bump('secret')
       }
-      if (parsed.search !== '') {
+      if (parsed.search !== '' || parsed.hash !== '') {
         URL_QUERY_PARAM_RE.lastIndex = 0
-        if (URL_QUERY_PARAM_RE.test(parsed.search)) {
+        const hasSensitiveSearch = parsed.search !== '' && URL_QUERY_PARAM_RE.test(parsed.search)
+        URL_QUERY_PARAM_RE.lastIndex = 0
+        const hasSensitiveHash = parsed.hash !== '' && URL_QUERY_PARAM_RE.test(parsed.hash)
+        if (hasSensitiveSearch || hasSensitiveHash) {
           bump('urlParam')
         }
       }

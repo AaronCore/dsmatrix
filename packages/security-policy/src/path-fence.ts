@@ -5,8 +5,37 @@ export type PathPlatform = NodeJS.Platform
 
 const EMBEDDED_DRIVE_RE = /(?:^|[\\/])[A-Za-z]:[\\/]/u
 
+function stripWindowsExtendedPrefix(raw: string): string {
+  if (/^\\\\\?\\UNC\\/iu.test(raw)) return '\\\\' + raw.slice('\\\\?\\UNC\\'.length)
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/u.test(raw)) return raw.slice('\\\\?\\'.length)
+  return raw
+}
+
+function isUnmappableWindowsVolumePath(raw: string): boolean {
+  return /^\\\\[?.]\\Volume\{/iu.test(raw) || /^\/\/[?.]\/Volume\{/iu.test(raw)
+}
+
+function hasWindowsInvalidColon(raw: string): boolean {
+  const trimmed = raw.trim()
+  const unwrapped = stripWindowsExtendedPrefix(trimmed)
+  // Drive-relative path like `C:foo` (missing slash after drive letter) or NTFS ADS (`file::$DATA`, `file:stream`).
+  if (/^[A-Za-z]:(?![\\/])/u.test(unwrapped)) return true
+  const afterDrive = /^[A-Za-z]:[\\/]/u.test(unwrapped) ? unwrapped.slice(2) : unwrapped
+  return afterDrive.includes(':')
+}
+
 export function normalizePathForCompare(rawPath: string, platform: PathPlatform = process.platform): string {
-  let normalized = rawPath.replace(/\\/gu, '/').replace(/\/+/gu, '/')
+  const unwrapped = platform === 'win32' ? stripWindowsExtendedPrefix(rawPath) : rawPath
+  let normalized = unwrapped.replace(/\\/gu, '/').replace(/\/+/gu, '/')
+  if (platform === 'win32') {
+    // Strip Windows trailing dots/spaces per path segment (e.g. `id_rsa.` or `id_rsa `).
+    const parts = normalized.split('/')
+    normalized = parts.map((seg, idx) => {
+      if (idx === 0 && /^[A-Za-z]:$/u.test(seg)) return seg
+      if (seg === '.' || seg === '..' || seg === '') return seg
+      return seg.replace(/[. ]+$/u, '')
+    }).join('/')
+  }
   if (normalized.length > 1 && normalized.endsWith('/') && !/^[A-Za-z]:\/$/u.test(normalized)) {
     normalized = normalized.slice(0, -1)
   }
@@ -56,9 +85,12 @@ export function resolvePathWithNonExistentTail(
   const trimmed = targetPath.trim()
   if (trimmed === '') return { ok: false, reason: 'empty' }
   if (trimmed.includes('\0')) return { ok: false, reason: 'null_byte' }
+  if (platform === 'win32' && (isUnmappableWindowsVolumePath(trimmed) || hasWindowsInvalidColon(trimmed))) {
+    return { ok: false, reason: 'invalid_path' }
+  }
   if (hasEmbeddedDriveLetter(trimmed)) return { ok: false, reason: 'embedded_drive' }
 
-  let expanded = trimmed
+  let expanded = platform === 'win32' ? stripWindowsExtendedPrefix(trimmed) : trimmed
   if (options.homeDir !== undefined) {
     if (
       expanded === '~'
@@ -99,9 +131,13 @@ export function resolvePathWithNonExistentTail(
         crossedSymlink = true
         try {
           const realBase = realpathNative(probe)
+          if (platform === 'win32' && isUnmappableWindowsVolumePath(realBase)) {
+            return { ok: false, reason: 'invalid_path' }
+          }
+          const cleanRealBase = platform === 'win32' ? stripWindowsExtendedPrefix(realBase) : realBase
           const reconstructed = missingSegments.length === 0
-            ? realBase
-            : join(realBase, ...missingSegments.reverse())
+            ? cleanRealBase
+            : join(cleanRealBase, ...missingSegments.reverse())
           return {
             ok: true,
             resolved: reconstructed,
@@ -140,12 +176,16 @@ export function resolvePathWithNonExistentTail(
         }
       }
       const realBase = realpathNative(probe)
-      if (normalizePathForCompare(realBase, platform) !== normalizePathForCompare(probe, platform)) {
+      if (platform === 'win32' && isUnmappableWindowsVolumePath(realBase)) {
+        return { ok: false, reason: 'invalid_path' }
+      }
+      const cleanRealBase = platform === 'win32' ? stripWindowsExtendedPrefix(realBase) : realBase
+      if (normalizePathForCompare(cleanRealBase, platform) !== normalizePathForCompare(probe, platform)) {
         crossedSymlink = true
       }
       const reconstructed = missingSegments.length === 0
-        ? realBase
-        : join(realBase, ...missingSegments.reverse())
+        ? cleanRealBase
+        : join(cleanRealBase, ...missingSegments.reverse())
       return {
         ok: true,
         resolved: reconstructed,

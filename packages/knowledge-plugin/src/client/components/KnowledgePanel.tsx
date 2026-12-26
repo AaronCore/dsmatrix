@@ -396,13 +396,19 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       return
     }
     const remote = ctx.remote.knowledge
-    if (remote === undefined) return
+    if (remote === undefined) {
+      setSearching(false)
+      return
+    }
     const searchKey = `${activeSpaceId ?? ''}\0${trimmed}`
-    if (activeSpaceContentKey === '' && lastSearchKeyRef.current === searchKey) return
-    lastSearchKeyRef.current = searchKey
+    if (activeSpaceContentKey === '' && lastSearchKeyRef.current === searchKey) {
+      setSearching(false)
+      return
+    }
     const seq = ++searchSeqRef.current
     setSearching(true)
     const timer = setTimeout(() => {
+      lastSearchKeyRef.current = searchKey
       void remote.searchFiles(trimmed, 50, activeSpaceId).then((res) => {
         if (seq !== searchSeqRef.current) return
         if (res.ok) {

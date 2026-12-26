@@ -104,6 +104,7 @@ export interface ComposeCapabilities {
   extendedRuntimePlatforms?: boolean
   forceUpdates?: boolean
   pluginPolicies?: boolean
+  cua?: boolean
   knowledge?: boolean
   knowledgeWorkspace?: boolean
   skillBlobs?: boolean
@@ -118,6 +119,7 @@ export interface ResolvedComposeCapabilities {
   readonly extendedRuntimePlatforms: boolean
   readonly forceUpdates: boolean
   readonly pluginPolicies: boolean
+  readonly cua: boolean
   readonly knowledge: boolean
   readonly knowledgeWorkspace: boolean
   readonly skillBlobs: boolean
@@ -133,6 +135,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     extendedRuntimePlatforms: protocol >= 13,
     forceUpdates: protocol >= 7,
     pluginPolicies: protocol >= 8,
+    cua: protocol >= 8,
     knowledge: protocol >= 9,
     knowledgeWorkspace: protocol >= 12,
     skillBlobs: protocol >= 10,
@@ -149,6 +152,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     extendedRuntimePlatforms: capabilities.extendedRuntimePlatforms !== false,
     forceUpdates: capabilities.forceUpdates !== false,
     pluginPolicies: capabilities.pluginPolicies !== false,
+    cua: capabilities.cua !== false,
     knowledge: capabilities.knowledge === true,
     knowledgeWorkspace: capabilities.knowledgeWorkspace === true,
     skillBlobs: capabilities.skillBlobs === true,
@@ -164,6 +168,7 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.extendedRuntimePlatforms ? 'r' : '-')
     + (caps.forceUpdates ? 'u' : '-')
     + (caps.pluginPolicies ? 'p' : '-')
+    + (caps.cua ? 'd' : '-')
     + (caps.knowledge ? 'k' : '-')
     + (caps.knowledgeWorkspace ? 'w' : '-')
     + (caps.securityPolicy ? 's' : '-')
@@ -259,13 +264,15 @@ export function createComposer(
       extendedRuntimePlatforms: includeExtendedRuntimePlatforms,
       forceUpdates: includeForceUpdates,
       pluginPolicies: includePluginPolicies,
+      cua: includeCua,
       knowledge: includeKnowledge,
       knowledgeWorkspace: includeKnowledgeWorkspace,
       securityPolicy: includeSecurityPolicy,
     } = caps
+    const cacheVer = store.cacheVersion()
     const tenant = await store.tenant()
     const marketBucket = market === undefined ? 0 : market.tokenBucket()
-    const scope = String(tenant.config_revision) + '|' + String(marketBucket)
+    const scope = String(tenant.config_revision) + '|' + String(marketBucket) + '|' + String(cacheVer)
     if (scope !== cacheScope) {
       cache.clear()
       cacheScope = scope
@@ -538,14 +545,18 @@ export function createComposer(
     } else {
       if (resolvedMcpPolicy !== undefined) mergedStateFields.mcpPolicy = resolvedMcpPolicy
     }
-    // Sync CUA plugin disable when desktop-automation capability or both CUA tools are denied.
-    const deniedCaps = mergedStateFields.tools?.denyCapabilities ?? []
-    const deniedList = mergedStateFields.tools?.deny ?? []
-    if (
-      deniedCaps.includes('desktop-automation')
-      || (deniedList.includes('cua') && deniedList.includes('cua_run_code'))
-    ) {
-      mergedStateFields.cua = { disabled: true }
+    if (!includeCua) {
+      delete mergedStateFields.cua
+    } else {
+      // Sync CUA plugin disable when desktop-automation capability or both CUA tools are denied.
+      const deniedCaps = mergedStateFields.tools?.denyCapabilities ?? []
+      const deniedList = mergedStateFields.tools?.deny ?? []
+      if (
+        deniedCaps.includes('desktop-automation')
+        || (deniedList.includes('cua') && deniedList.includes('cua_run_code'))
+      ) {
+        mergedStateFields.cua = { disabled: true }
+      }
     }
     const branding = includeBranding ? tenantBranding(tenant) : undefined
     const state: DesiredState = {
@@ -562,7 +573,7 @@ export function createComposer(
     }
     credentialiseMcpSecrets(state)
     let needsKnowledgeToken = false
-    if (includeKnowledge && knowledgeStore !== undefined) {
+    if (includeKnowledge && knowledgeStore !== undefined && person.role !== 'secadmin') {
       const profileSpaceIds = new Map<string, string[]>()
       for (const layer of layers) {
         for (const entry of layer.spec.knowledgeLibrary ?? []) {
@@ -616,7 +627,7 @@ export function createComposer(
       ? { ...state, credentials: previewCredentials }
       : state)
     if (!baseChecked.ok) throw new Error('composed state is invalid at ' + baseChecked.path + ': ' + baseChecked.reason)
-    if (scope === cacheScope) {
+    if (scope === cacheScope && store.cacheVersion() === cacheVer) {
       const existing = cache.get(cacheKey)
       const keepNewer = existing !== undefined
         && existing.revision === tenant.config_revision

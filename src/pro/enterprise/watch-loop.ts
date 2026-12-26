@@ -20,7 +20,7 @@ export function createWatchLoopRunner(deps: {
   readonly getServerSession: () => ServerSession | undefined
   readonly getCachedRevision: () => number | undefined
   readonly isOffline: () => boolean
-  readonly hasUsableServerCache: () => boolean
+  readonly hasUsableServerCache: (now?: number) => boolean
   readonly triggerMissingSession: () => Promise<void>
   readonly onBackOnline: () => void
   readonly onWentOffline: (error: unknown) => void
@@ -31,6 +31,7 @@ export function createWatchLoopRunner(deps: {
   readonly offlineRetryMaxMs?: number | undefined
 }): WatchLoopRunner {
   let watchAbort: AbortController | undefined
+  let activeRun: Promise<void> | undefined
 
   const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => {
     if (signal.aborted || ms <= 0) return Promise.resolve()
@@ -50,31 +51,31 @@ export function createWatchLoopRunner(deps: {
 
   const isDone = (): boolean => deps.isStopped() || deps.isRetired?.() === true
 
-  return {
-    abort() {
-      watchAbort?.abort()
-      watchAbort = undefined
-    },
-    async run(tick, onTerminalError) {
-      let failures = 0
-      let fastReturns = 0
-      const minIntervalMs = deps.watchMinIntervalMs ?? 1_000
-      while (!isDone()) {
-        const current = deps.getServerSession()
-        const revision = deps.getCachedRevision()
-        if (current !== undefined && !current.isSignedIn()) {
-          await deps.triggerMissingSession()
-          return
-        }
-        watchAbort = new AbortController()
+  const executeRun = async (
+    tick: () => Promise<WatchSyncOutcome>,
+    onTerminalError: (error: SessionError) => Promise<void>,
+  ): Promise<void> => {
+    let failures = 0
+    let fastReturns = 0
+    const minIntervalMs = deps.watchMinIntervalMs ?? 1_000
+    while (!isDone()) {
+      const current = deps.getServerSession()
+      const revision = deps.getCachedRevision()
+      if (current !== undefined && !current.isSignedIn()) {
+        await deps.triggerMissingSession()
+        return
+      }
+      const controller = new AbortController()
+      watchAbort = controller
+      try {
         if (current === undefined || revision === undefined) {
-          await abortableSleep(deps.offlineRetryBaseMs ?? 30_000, watchAbort.signal)
+          await abortableSleep(deps.offlineRetryBaseMs ?? 30_000, controller.signal)
           continue
         }
         const wasOffline = deps.isOffline()
         const startedAt = Date.now()
         try {
-          const answer = await current.watch(revision, watchAbort.signal)
+          const answer = await current.watch(revision, controller.signal)
           if (isDone()) return
           const elapsedMs = Date.now() - startedAt
           let appliedUpdate = false
@@ -86,7 +87,7 @@ export function createWatchLoopRunner(deps: {
               const base = deps.offlineRetryBaseMs ?? DEFAULT_OFFLINE_RETRY_BASE_MS
               const max = deps.offlineRetryMaxMs ?? DEFAULT_OFFLINE_RETRY_MAX_MS
               const delay = Math.min(max, base * 2 ** Math.min(failures - 1, 3))
-              await abortableSleep(delay, watchAbort.signal)
+              await abortableSleep(delay, controller.signal)
               continue
             }
             failures = 0
@@ -109,13 +110,16 @@ export function createWatchLoopRunner(deps: {
             } else {
               fastReturns = 0
             }
-            await abortableSleep(waitMs, watchAbort.signal)
+            await abortableSleep(waitMs, controller.signal)
           }
         } catch (error) {
           if (isDone() || (error instanceof SessionError && error.kind === 'cancelled')) return
           failures += 1
           fastReturns = 0
-          if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !deps.hasUsableServerCache()))) {
+          const clockSkewNow = error instanceof SessionError && error.code === 'clock_skew' && error.serverTime !== undefined
+            ? Math.max(Date.now(), error.serverTime)
+            : undefined
+          if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !deps.hasUsableServerCache(clockSkewNow)))) {
             await onTerminalError(error)
             return
           }
@@ -129,11 +133,26 @@ export function createWatchLoopRunner(deps: {
             : unsupportedWatch
               ? Math.min(300_000, 15_000 * 2 ** Math.min(failures, 4))
               : Math.min(max, base * 2 ** Math.min(failures - 1, 3))
-          await abortableSleep(delay, watchAbort.signal)
-        } finally {
-          watchAbort = undefined
+          await abortableSleep(delay, controller.signal)
         }
+      } finally {
+        if (watchAbort === controller) watchAbort = undefined
       }
+    }
+  }
+
+  return {
+    abort() {
+      watchAbort?.abort()
+      watchAbort = undefined
+    },
+    run(tick, onTerminalError) {
+      if (activeRun !== undefined) return activeRun
+      const currentRun = executeRun(tick, onTerminalError).finally(() => {
+        if (activeRun === currentRun) activeRun = undefined
+      })
+      activeRun = currentRun
+      return currentRun
     },
   }
 }

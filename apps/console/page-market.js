@@ -8,9 +8,11 @@ import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, em
 /** The community index this client offers to personal users. */
 const COMMUNITY_INDEX = 'https://dsh-market-pro.com/index.json'
 
+export const SAFE_PLUGIN_ICON_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,/i
+
 /** An inline icon, or a letter: remote images would tell third parties who is browsing. */
 function pluginIcon(plugin) {
-  if (typeof plugin.icon === 'string' && plugin.icon.startsWith('data:image/')) return h('img', { class: 'plugin-icon', src: plugin.icon, alt: '' })
+  if (typeof plugin.icon === 'string' && SAFE_PLUGIN_ICON_DATA_URL_RE.test(plugin.icon)) return h('img', { class: 'plugin-icon', src: plugin.icon, alt: '' })
   const letter = (loc(plugin.title) || plugin.name.replace(/^@[^/]+\//, '')).trim().slice(0, 1).toUpperCase()
   return h('span', { class: 'plugin-icon letter', 'aria-hidden': 'true' }, letter)
 }
@@ -147,6 +149,7 @@ export async function render(ctx, section = 'approved') {
     let activeSub = initialSub === 'settings' ? 'settings' : 'sources'
     let drawerMarket = market
     let settingsDirty = false
+    let closeDrawer = null
     const drawerBody = h('div')
     const switcherHost = h('div', { class: 'filters' })
     const reloadDrawerMarket = async () => {
@@ -154,6 +157,14 @@ export async function render(ctx, section = 'approved') {
       settingsDirty = false
       renderSub()
       void ctx.refresh()
+    }
+    const openSourceFromDrawer = () => {
+      closeDrawer?.()
+      void sourceDialog(ctx, { onSaved: () => ctx.refresh() })
+    }
+    const openBrowseFromDrawer = (sourceId) => {
+      closeDrawer?.()
+      void browseDialog(ctx, drawerMarket, sourceId)
     }
     const renderSub = () => {
       switcherHost.replaceChildren(segmentedControl([
@@ -182,7 +193,7 @@ export async function render(ctx, section = 'approved') {
           writable && drawerMarket.sources.length > 0 && h('div', { class: 'inline-add' }, button(t('添加来源'), {
             kind: 'small primary',
             iconName: 'plus',
-            onclick: () => sourceDialog(ctx, { onSaved: reloadDrawerMarket }),
+            onclick: openSourceFromDrawer,
           })),
           cardGrid(drawerMarket.sources, source => resourceCard({
             leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
@@ -195,7 +206,7 @@ export async function render(ctx, section = 'approved') {
               ...(source.error ? [{ label: t('状态'), value: tf('上次刷新失败：{reason}', { reason: source.error }), wide: true }] : []),
             ],
             actions: [
-              button(t('挑选插件'), { kind: 'small ghost', onclick: () => browseDialog(ctx, drawerMarket, source.id) }),
+              button(t('挑选插件'), { kind: 'small ghost', onclick: () => openBrowseFromDrawer(source.id) }),
               writable && button(t('刷新'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
                 const result = await api('POST', '/admin/api/market/sources/' + encodeURIComponent(source.id) + '/refresh', undefined, { timeoutMs: 120_000 })
                 if (result.error) toast(tf('刷新失败：{reason}', { reason: result.error }), 'bad'); else toast(tf('已刷新，共 {n} 个插件', { n: result.pluginCount }))
@@ -218,7 +229,7 @@ export async function render(ctx, section = 'approved') {
               action: writable && button(t('添加来源'), {
                 kind: 'primary',
                 iconName: 'plus',
-                onclick: () => sourceDialog(ctx, { onSaved: reloadDrawerMarket }),
+                onclick: openSourceFromDrawer,
               }),
             }),
           }),
@@ -236,23 +247,26 @@ export async function render(ctx, section = 'approved') {
       drawer: true,
       wide: true,
       isDirty: () => activeSub === 'settings' && settingsDirty,
-      build: (close) => ({
-        body: [switcherHost, drawerBody],
-        actions: [button(t('关闭'), {
-          autofocus: true,
-          onclick: async () => {
-            if (activeSub === 'settings' && settingsDirty) {
-              const ok = await confirmAction({
-                title: t('放弃未保存的修改？'),
-                text: t('当前内容尚未保存，关闭后修改将会丢失'),
-                confirmLabel: t('放弃修改'),
-              })
-              if (!ok) return
-            }
-            close()
-          },
-        })],
-      }),
+      build: (close) => {
+        closeDrawer = close
+        return {
+          body: [switcherHost, drawerBody],
+          actions: [button(t('关闭'), {
+            autofocus: true,
+            onclick: async () => {
+              if (activeSub === 'settings' && settingsDirty) {
+                const ok = await confirmAction({
+                  title: t('放弃未保存的修改？'),
+                  text: t('当前内容尚未保存，关闭后修改将会丢失'),
+                  confirmLabel: t('放弃修改'),
+                })
+                if (!ok) return
+              }
+              close()
+            },
+          })],
+        }
+      },
     })
   }
 
@@ -781,8 +795,18 @@ function sourceDialog(ctx, options = {}) {
 }
 
 /** Search a source and pick a version to approve; `focus` opens one plugin directly. */
-function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
-  const state = { sourceId, query: focus ?? '', offset: 0, entries: [], total: 0, seq: 0 }
+function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus, initialState = null) {
+  const state = initialState !== null
+    ? {
+        sourceId: initialState.sourceId,
+        query: initialState.query,
+        offset: initialState.offset,
+        entries: [...initialState.entries],
+        total: initialState.total,
+        selectedVersions: new Map(initialState.selectedVersions),
+        seq: 0,
+      }
+    : { sourceId, query: focus ?? '', offset: 0, entries: [], total: 0, selectedVersions: new Map(), seq: 0 }
   let timer = null
   const dialogPromise = openDialog({
     title: t('从来源挑选插件'),
@@ -818,7 +842,11 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
       }
       const pickRow = (entry) => {
         const versions = Array.isArray(entry.versions) ? entry.versions : []
-        const chosen = { version: versions.find(item => !item.version.includes('-'))?.version ?? versions[0]?.version ?? '' }
+        const defaultVersion = versions.find(item => !item.version.includes('-'))?.version ?? versions[0]?.version ?? ''
+        const savedVersion = state.selectedVersions.get(entry.name)
+        const chosen = {
+          version: savedVersion && versions.some(item => item.version === savedVersion) ? savedVersion : defaultVersion,
+        }
         const status = entry.company?.status === 'approved' ? badge(tf('已上架 {v}', { v: entry.company.version }), 'ok') : entry.company?.status === 'blocked' ? badge(t('已禁用'), 'bad') : null
         const repoUrl = safeHttpUrl(entry.repository?.url)
         const homeUrl = safeHttpUrl(entry.homepage)
@@ -830,10 +858,22 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
             repoUrl && h('a', { href: repoUrl, target: '_blank', rel: 'noopener noreferrer' }, t('源码')),
             homeUrl && h('a', { href: homeUrl, target: '_blank', rel: 'noopener noreferrer' }, t('主页'))),
           ctx.canWrite() && versions.length > 0 && h('div', { class: 'pick-actions' },
-            select(versions.map(item => [item.version, item.version + ' / ' + new Date(item.publishTimestamp * 1000).toLocaleDateString(lang === 'en' ? 'en' : 'zh-CN') + (item.engines.dsh ? ' / dsh ' + item.engines.dsh : '')]), chosen.version, (value) => { chosen.version = value }, t('版本')),
+            select(versions.map(item => [item.version, item.version + ' / ' + new Date(item.publishTimestamp * 1000).toLocaleDateString(lang === 'en' ? 'en' : 'zh-CN') + (item.engines.dsh ? ' / dsh ' + item.engines.dsh : '')]), chosen.version, (value) => { chosen.version = value; state.selectedVersions.set(entry.name, value) }, t('版本')),
             button(entry.company?.status === 'approved' ? t('换成这个版本') : t('上架'), { kind: 'small primary', onclick: async () => {
-              const done = await approveDialog(ctx, { sourceId: state.sourceId, entry, version: chosen.version })
-              if (done) { close(true); ctx.refresh() }
+              const snapshot = {
+                sourceId: state.sourceId,
+                query: state.query,
+                offset: state.offset,
+                entries: [...state.entries],
+                total: state.total,
+                selectedVersions: new Map(state.selectedVersions),
+                scrollTop: list.scrollTop,
+                bodyScrollTop: list.closest('.dialog-body')?.scrollTop ?? 0,
+              }
+              close()
+              const done = await approveDialog(ctx, { sourceId: snapshot.sourceId, entry, version: chosen.version })
+              if (done) ctx.refresh()
+              else void browseDialog(ctx, market, snapshot.sourceId, undefined, snapshot)
             } })))
       }
       const sources = market.sources.length > 1 && select(market.sources.map(source => [source.id, loc(source.title) || source.url]), state.sourceId, (value) => { state.sourceId = value; state.offset = 0; void busy(null, () => load(false)) }, t('来源'))
@@ -850,7 +890,16 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
       return {
         body: [h('div', { class: 'filters' }, search, sources), list, more],
         actions: [button(t('关闭'), { onclick: () => close() })],
-        onMount: () => { void busy(null, () => load(false)) },
+        onMount: () => {
+          if (initialState !== null) {
+            draw()
+            list.scrollTop = initialState.scrollTop
+            const bodyEl = list.closest('.dialog-body')
+            if (bodyEl) bodyEl.scrollTop = initialState.bodyScrollTop
+            return
+          }
+          void busy(null, () => load(false))
+        },
       }
     },
   })

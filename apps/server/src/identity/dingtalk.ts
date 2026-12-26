@@ -151,27 +151,39 @@ export function createDingTalk(config: DingTalkConfig, fetchImpl: typeof fetch =
         const departmentIds = [ROOT, ...departments.map(dep => dep.externalId)]
         await mapWithConcurrency(departmentIds, 4, async (departmentId) => {
           let cursor = 0
+          const seenCursors = new Set<number>([cursor])
+          let completed = false
           for (let page = 0; page < 10_000; page += 1) {
             const result = await topapi<{ has_more?: boolean; next_cursor?: number; list?: Array<{ unionid?: string; name?: string; email?: string; org_email?: string; dept_id_list?: number[] }> }>(
               '/topapi/v2/user/list', { dept_id: Number(departmentId), cursor, size: 50 }, 'DingTalk department members')
             for (const member of result.list ?? []) {
-              if (typeof member.unionid !== 'string' || users.has(member.unionid)) continue
+              const externalId = typeof member.unionid === 'string' ? member.unionid.trim() : ''
+              if (externalId === '' || users.has(externalId)) continue
               if (users.size >= MAX_DIRECTORY_USERS) {
                 throw new IdentityError('directory_too_large', `DingTalk directory exceeded maximum user count (${String(MAX_DIRECTORY_USERS)})`, 422)
               }
               const primary = member.dept_id_list?.map(String).find(id => id !== ROOT) ?? null
-              users.set(member.unionid, {
-                externalId: member.unionid,
-                name: member.name ?? member.unionid,
-                email: (member.org_email || member.email || '').toLowerCase() || null,
+              users.set(externalId, {
+                externalId,
+                name: member.name ?? externalId,
+                email: (member.org_email || member.email || '').trim().toLowerCase() || null,
                 // Listed means still in the organisation; leaving removes them from the list.
                 active: true,
                 departmentExternalId: primary,
               })
             }
-            if (result.has_more !== true) break
-            if (result.next_cursor === undefined) throw new IdentityError('idp_error', 'DingTalk department members answered an incomplete page cursor', 502)
+            if (result.has_more !== true) {
+              completed = true
+              break
+            }
+            if (result.next_cursor === undefined || seenCursors.has(result.next_cursor)) {
+              throw new IdentityError('idp_error', 'DingTalk department members answered an incomplete or repeated page cursor', 502)
+            }
+            seenCursors.add(result.next_cursor)
             cursor = result.next_cursor
+          }
+          if (!completed) {
+            throw new IdentityError('idp_error', 'DingTalk department members did not stop paging', 502)
           }
         })
         return { departments, users: [...users.values()] }

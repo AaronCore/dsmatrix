@@ -105,18 +105,20 @@ function nsToMs(ns: number): number {
   return Math.round((ns / 1e6) * 100) / 100
 }
 
+const SENSITIVE_META_KEY_RE = /(?:authorization|set-cookie|cookie|api[_-]?key|private[_-]?key|hmac[_-]?key|token|secret|password|passwd)/iu
+
 function safeLogSanitize(text: string): string {
   return text
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu, '<REDACTED_PRIVATE_KEY>')
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/gu, '<REDACTED_PRIVATE_KEY>')
     .replace(/(?:[A-Za-z0-9+/=\r\n]{16,})?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu, '<REDACTED_PRIVATE_KEY>')
-    .replace(/\bsk-dsmatrix-[A-Za-z0-9._-]{4,}/gu, '<REDACTED_SECRET>')
+    .replace(/\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}/gu, '<REDACTED_SECRET>')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}/gu, '<REDACTED_SECRET>')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, '<REDACTED_SECRET>')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 <REDACTED_SECRET>')
-    .replace(/([?&](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)[^&#\s"'<>)\]},;]+/giu, '$1<REDACTED>')
-    .replace(/\b(token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret)(\s*[:=]\s*)[^\s&,;"'}\]]+/giu, '$1$2<REDACTED_SECRET>')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@?#]+:[^/\s@?#]*@/giu, '$1<REDACTED_AUTH>@')
+    .replace(/([?&#](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)[^&#\s"'<>)\]},;]+/giu, '$1<REDACTED>')
+    .replace(/\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|hmac[_-]?key|password|passwd|secret|id[_-]?token|token))(\s*[:=]\s*)[^\s&,;"'}\]]+/giu, '$1$2<REDACTED_SECRET>')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)(?!<REDACTED_AUTH>@)[^/\s@?#]+@/giu, '$1<REDACTED_AUTH>@')
     .slice(0, 1_500)
 }
 
@@ -139,6 +141,8 @@ export class DiagnosticsRecorder {
   private readonly pendingLogLines: string[] = []
   private flushTimer: ReturnType<typeof setTimeout> | undefined
   private flushChain: Promise<void> = Promise.resolve()
+  private asyncFlushActive = false
+  private syncGeneration = 0
   private logDirReady = false
   private currentLogBytes: number | undefined
   private droppedLogLines = 0
@@ -160,7 +164,9 @@ export class DiagnosticsRecorder {
     this.slowOpThresholdMs = options.slowOpThresholdMs ?? DEFAULT_SLOW_OP_THRESHOLD_MS
     this.logFilePath = options.logFilePath
     this.prevLogFilePath = options.logFilePath !== undefined
-      ? options.logFilePath.replace(/\.jsonl$/u, '.prev.jsonl')
+      ? (options.logFilePath.endsWith('.jsonl')
+          ? options.logFilePath.replace(/\.jsonl$/u, '.prev.jsonl')
+          : `${options.logFilePath}.prev`)
       : undefined
     this.maxLogFileBytes = options.maxLogFileBytes ?? DEFAULT_MAX_LOG_FILE_BYTES
     this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS
@@ -237,6 +243,20 @@ export class DiagnosticsRecorder {
     return this.lastHostExit
   }
 
+  private sanitizeMeta(meta: Record<string, DiagnosticsMetaValue>): Record<string, DiagnosticsMetaValue> {
+    const out: Record<string, DiagnosticsMetaValue> = {}
+    for (const [key, value] of Object.entries(meta)) {
+      if (SENSITIVE_META_KEY_RE.test(key)) {
+        out[key] = '<REDACTED_SECRET>'
+      } else if (typeof value === 'string') {
+        out[key] = this.sanitizeLine(value)
+      } else {
+        out[key] = value
+      }
+    }
+    return out
+  }
+
   record(input: DiagnosticsRecordEventInput): void {
     if (this.disposed) return
     this.eventSeq += 1
@@ -250,7 +270,7 @@ export class DiagnosticsRecorder {
       ...(input.durationMs !== undefined ? { durationMs: Math.round(input.durationMs) } : {}),
       ...(input.httpStatus !== undefined ? { httpStatus: input.httpStatus } : {}),
       ...(input.requestId !== undefined && input.requestId !== '' ? { requestId: input.requestId.slice(0, 128) } : {}),
-      ...(input.meta !== undefined ? { meta: input.meta } : {}),
+      ...(input.meta !== undefined ? { meta: this.sanitizeMeta(input.meta) } : {}),
     }
     this.events.push(event)
     if (this.events.length > this.maxEvents) {
@@ -365,6 +385,8 @@ export class DiagnosticsRecorder {
     const filePath = this.logFilePath
     if (filePath === undefined || this.pendingLogLines.length === 0) return
     const batch = this.pendingLogLines.splice(0, this.pendingLogLines.length)
+    const concurrentAsync = this.asyncFlushActive
+    this.syncGeneration += 1
     let chunkIndex = 0
     let chunks: LogWriteChunk[] = []
     try {
@@ -372,25 +394,27 @@ export class DiagnosticsRecorder {
         mkdirSync(dirname(filePath), { recursive: true })
         this.logDirReady = true
       }
-      if (this.currentLogBytes === undefined) {
+      let activeBytes = concurrentAsync ? undefined : this.currentLogBytes
+      if (activeBytes === undefined) {
         try {
-          this.currentLogBytes = statSync(filePath).size
+          activeBytes = statSync(filePath).size
         } catch {
-          this.currentLogBytes = 0
+          activeBytes = 0
         }
       }
-      chunks = buildLogWriteChunks(batch, this.currentLogBytes, this.maxLogFileBytes)
+      chunks = buildLogWriteChunks(batch, activeBytes, this.maxLogFileBytes)
       for (; chunkIndex < chunks.length; chunkIndex += 1) {
         const chunk = chunks[chunkIndex]
         if (chunk === undefined) continue
         if (chunk.rotateBefore && this.prevLogFilePath !== undefined) {
           rmSync(this.prevLogFilePath, { force: true })
           if (existsSync(filePath)) renameSync(filePath, this.prevLogFilePath)
-          this.currentLogBytes = 0
+          activeBytes = 0
         }
         appendFileSync(filePath, chunk.payload, { encoding: 'utf8', mode: 0o600 })
-        this.currentLogBytes = (this.currentLogBytes ?? 0) + chunk.bytes
+        activeBytes += chunk.bytes
       }
+      this.currentLogBytes = concurrentAsync ? undefined : activeBytes
       this.lastLogWriteError = undefined
     } catch (error) {
       this.logDirReady = false
@@ -403,14 +427,7 @@ export class DiagnosticsRecorder {
     }
   }
 
-  dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
-    if (this.flushTimer !== undefined) {
-      clearTimeout(this.flushTimer)
-      this.flushTimer = undefined
-    }
-    this.flushSync()
+  private disableEventLoopMonitor(): void {
     if (this.eventLoopMonitor !== undefined) {
       try {
         this.eventLoopMonitor.disable()
@@ -419,6 +436,32 @@ export class DiagnosticsRecorder {
       }
       this.eventLoopMonitor = undefined
     }
+  }
+
+  async close(): Promise<void> {
+    if (this.disposed) {
+      await this.flushChain
+      return
+    }
+    this.disposed = true
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = undefined
+    }
+    this.scheduleFlushImmediate()
+    await this.flushChain
+    this.disableEventLoopMonitor()
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = undefined
+    }
+    this.flushSync()
+    this.disableEventLoopMonitor()
   }
 
   private requeueFront(lines: readonly string[]): void {
@@ -465,6 +508,8 @@ export class DiagnosticsRecorder {
   private async writeBatchAsync(batch: readonly string[]): Promise<void> {
     const filePath = this.logFilePath
     if (filePath === undefined || batch.length === 0) return
+    this.asyncFlushActive = true
+    const startGen = this.syncGeneration
     let chunkIndex = 0
     let chunks: LogWriteChunk[] = []
     try {
@@ -472,24 +517,50 @@ export class DiagnosticsRecorder {
         await mkdir(dirname(filePath), { recursive: true })
         this.logDirReady = true
       }
-      if (this.currentLogBytes === undefined) {
+      let activeBytes = this.syncGeneration === startGen ? this.currentLogBytes : undefined
+      if (activeBytes === undefined) {
         try {
-          this.currentLogBytes = (await stat(filePath)).size
-        } catch {
-          this.currentLogBytes = 0
+          activeBytes = (await stat(filePath)).size
+        } catch (_statErr) {
+          // Missing log file starts from zero bytes.
+          activeBytes = 0
+        }
+        if (this.syncGeneration === startGen) {
+          this.currentLogBytes = activeBytes
         }
       }
-      chunks = buildLogWriteChunks(batch, this.currentLogBytes, this.maxLogFileBytes)
+      chunks = buildLogWriteChunks(batch, activeBytes, this.maxLogFileBytes)
       for (; chunkIndex < chunks.length; chunkIndex += 1) {
         const chunk = chunks[chunkIndex]
         if (chunk === undefined) continue
         if (chunk.rotateBefore && this.prevLogFilePath !== undefined) {
-          await rm(this.prevLogFilePath, { force: true })
-          if (existsSync(filePath)) await rename(filePath, this.prevLogFilePath)
-          this.currentLogBytes = 0
+          let shouldRotate = true
+          if (this.syncGeneration !== startGen) {
+            let actualBytes = 0
+            try {
+              actualBytes = (await stat(filePath)).size
+            } catch (_statErr) {
+              // Missing log file does not need rotation.
+              actualBytes = 0
+            }
+            shouldRotate = actualBytes > 0 && actualBytes + chunk.bytes > this.maxLogFileBytes
+            activeBytes = actualBytes
+          }
+          if (shouldRotate) {
+            await rm(this.prevLogFilePath, { force: true })
+            if (existsSync(filePath)) await rename(filePath, this.prevLogFilePath)
+            activeBytes = 0
+            if (this.syncGeneration === startGen) {
+              this.currentLogBytes = 0
+            }
+          }
         }
         await appendFile(filePath, chunk.payload, { encoding: 'utf8', mode: 0o600 })
-        this.currentLogBytes = (this.currentLogBytes ?? 0) + chunk.bytes
+        activeBytes += chunk.bytes
+        this.currentLogBytes = this.syncGeneration === startGen ? activeBytes : undefined
+      }
+      if (this.syncGeneration !== startGen) {
+        this.currentLogBytes = undefined
       }
       this.lastLogWriteError = undefined
     } catch (error) {
@@ -500,6 +571,8 @@ export class DiagnosticsRecorder {
         ? chunks.slice(chunkIndex).flatMap(c => c.lines)
         : batch
       this.requeueFront(remaining)
+    } finally {
+      this.asyncFlushActive = false
     }
   }
 }

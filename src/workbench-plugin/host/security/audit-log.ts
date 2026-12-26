@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -9,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { SecurityEventRecord } from '@dsmatrix/security-policy'
 
 export const SECURITY_AUDIT_DIRNAME = 'security-audit'
@@ -73,16 +74,17 @@ function trimLocalDailyFileIfNeeded(filePath: string): void {
   }
   const lines = raw.split('\n').filter(Boolean)
   const kept = lines.slice(-1_000).join('\n') + '\n'
-  const tmp = `${filePath}.${String(process.pid)}.tmp`
+  const tmp = `${filePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    writeFileSync(tmp, kept, { mode: 0o600 })
+    writeFileSync(tmp, kept, { flag: 'wx', mode: 0o600 })
   } catch (_writeTmpErr) {
     return
   }
   try {
     renameSync(tmp, filePath)
   } catch (_renameErr) {
-    // Keep previous log file if atomic rotation fails on a busy handle.
+    // Clean up temp file if atomic rotation fails on a busy handle.
+    safeRemoveFile(tmp)
   }
 }
 
@@ -95,6 +97,7 @@ function writeEnterpriseQueueEntry(
     detail: Record<string, string | number | boolean>
   },
 ): void {
+  mkdirSync(dirname(queueFilePath), { recursive: true })
   let lines: string[] = []
   if (existsSync(queueFilePath)) {
     lines = readFileSync(queueFilePath, 'utf8').split('\n').filter(Boolean)
@@ -138,9 +141,14 @@ function writeEnterpriseQueueEntry(
       },
     })
     const nextContent = [summaryLine, ...parsedKept, JSON.stringify(entry)].join('\n') + '\n'
-    const tmp = `${queueFilePath}.${String(process.pid)}.tmp`
-    writeFileSync(tmp, nextContent, { mode: 0o600 })
-    renameSync(tmp, queueFilePath)
+    const tmp = `${queueFilePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
+    writeFileSync(tmp, nextContent, { flag: 'wx', mode: 0o600 })
+    try {
+      renameSync(tmp, queueFilePath)
+    } catch (renameErr) {
+      safeRemoveFile(tmp)
+      throw renameErr
+    }
     return
   }
   appendFileSync(queueFilePath, JSON.stringify(entry) + '\n', { mode: 0o600 })

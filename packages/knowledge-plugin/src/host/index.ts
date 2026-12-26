@@ -42,8 +42,24 @@ interface HostContextLike {
   sessionPersistence?: { stat?(id: string, options?: { signal?: AbortSignal }): Promise<{ header: { cwd?: string } } | undefined> }
   sessionProjections?: { getProjectionsFromCache?(header: { cwd?: string }, keys: readonly string[]): { values?: { workingDirectory?: string } } | undefined }
   on?(event: string, listener: (...args: unknown[]) => void): () => void
-  effect?(fn: () => void | (() => void), label?: string): () => void
+  effect?(fn: () => void | (() => void | Promise<void>), label?: string): () => void
   inject?(services: readonly string[], callback: (child: HostContextLike) => void | (() => void)): unknown
+}
+
+function disposeResource(resource: unknown): Promise<void> | void {
+  if (typeof resource === 'function') {
+    const out = (resource as () => unknown)()
+    if (out instanceof Promise) return out.then(() => undefined)
+    return undefined
+  }
+  if (resource !== null && typeof resource === 'object' && 'dispose' in resource) {
+    const disposeFn = (resource as { dispose?: unknown }).dispose
+    if (typeof disposeFn === 'function') {
+      const out = disposeFn.call(resource)
+      if (out instanceof Promise) return out.then(() => undefined)
+    }
+  }
+  return undefined
 }
 
 function safeGet<T>(ctx: HostContextLike, key: string): T | undefined {
@@ -123,8 +139,37 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
 
   const KNOWLEDGE_CONTEXT_NAME = 'dsmatrix:knowledge-attachments'
 
-  const registerLifecycle = (hostCtx: HostContextLike): (() => void) => {
+  const registerTypert = (hostCtx: HostContextLike): (() => void) => {
     const disposers: Array<() => void> = []
+    if (hostCtx.reflect?.provide !== undefined) {
+      disposers.push(hostCtx.reflect.provide(KNOWLEDGE_SERVICE_KEY, remoteService))
+    }
+    const typert = safeGet<HostContextLike['typert']>(hostCtx, 'typert')
+    if (typert?.register !== undefined) {
+      disposers.push(typert.register({
+        package: KNOWLEDGE_PACKAGE_NAME,
+        face: 'host',
+        schemas: [],
+        model: { services: [], events: [], objects: [] },
+        invocations: createKnowledgeRemoteDescriptors(),
+      }))
+    }
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  const registerLifecycle = (hostCtx: HostContextLike): (() => Promise<void>) => {
+    const disposers: Array<() => void | Promise<void>> = []
+    // Registered first so LIFO teardown releases underlying sync/upload/attachment resources last.
+    disposers.push(async () => {
+      lifecycleState = 'disposed'
+      await Promise.allSettled([
+        sync.close(),
+        remoteService.close(),
+        attachments.close(),
+      ])
+    })
     if (hostCtx.on !== undefined) {
       const unsubCred = hostCtx.on('credentials/reference-updated', (ref) => {
         if (typeof ref === 'string') sync.onCredentialUpdated(ref)
@@ -159,33 +204,68 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
     if (liveCredentials !== undefined || process.env[credentialRef] !== undefined || hostCtx.inject === undefined) {
       startSyncOnce()
     }
-    disposers.push(() => {
-      lifecycleState = 'disposed'
-      sync.dispose()
-      remoteService.dispose()
-    })
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
 
-  const registerTypert = (hostCtx: HostContextLike): (() => void) => {
-    const disposers: Array<() => void> = []
-    if (hostCtx.reflect?.provide !== undefined) {
-      disposers.push(hostCtx.reflect.provide(KNOWLEDGE_SERVICE_KEY, remoteService))
+    if (hostCtx.inject !== undefined) {
+      const credFork = hostCtx.inject(['credentials'], (credCtx) => {
+        const nextCreds = safeGet<HostContextLike['credentials']>(credCtx, 'credentials')
+        const changed = nextCreds !== liveCredentials
+        liveCredentials = nextCreds
+        if (lifecycleState === 'disposed') return
+        if (lifecycleState === 'idle') {
+          lifecycleState = 'running'
+          sync.start()
+        } else if (changed) {
+          sync.onCredentialUpdated(credentialRef)
+        }
+        return () => {
+          if (liveCredentials === nextCreds) {
+            liveCredentials = undefined
+          }
+        }
+      })
+      disposers.push(() => disposeResource(credFork))
+      const typertFork = hostCtx.inject(['typert'], (typertCtx) => registerTypert(typertCtx))
+      disposers.push(() => disposeResource(typertFork))
+      const toolsFork = hostCtx.inject(['tools'], (toolsCtx) => registerKnowledgeTools(toolsCtx, sync))
+      disposers.push(() => disposeResource(toolsFork))
+      const promptFork = hostCtx.inject(['systemPrompt', 'workingDirectory'], (child) => {
+        const promptSvc = safeGet<HostContextLike['systemPrompt']>(child, 'systemPrompt')
+        const wdSvc = safeGet<HostContextLike['workingDirectory']>(child, 'workingDirectory')
+        if (promptSvc?.context === undefined) return
+        return promptSvc.context({
+          name: KNOWLEDGE_CONTEXT_NAME,
+          order: 230,
+          required: false,
+          interpolate: false,
+          text: ({ agent }) => {
+            const session = agent?.session
+            if (session === undefined) return ''
+            let cwd: string | undefined
+            try { cwd = wdSvc?.get(session) } catch { cwd = undefined }
+            return attachments.buildPromptText(session.id, cwd, (items) => sync.getAttachmentSignatures(items))
+          },
+        })
+      })
+      disposers.push(() => disposeResource(promptFork))
+    } else {
+      disposers.push(registerTypert(hostCtx))
+      disposers.push(registerKnowledgeTools(hostCtx, sync))
     }
-    const typert = safeGet<HostContextLike['typert']>(hostCtx, 'typert')
-    if (typert?.register !== undefined) {
-      disposers.push(typert.register({
-        package: KNOWLEDGE_PACKAGE_NAME,
-        face: 'host',
-        schemas: [],
-        model: { services: [], events: [], objects: [] },
-        invocations: createKnowledgeRemoteDescriptors(),
-      }))
-    }
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
+
+    return async () => {
+      let firstError: unknown
+      let hasError = false
+      for (const dispose of disposers.reverse()) {
+        try {
+          await dispose()
+        } catch (err) {
+          if (!hasError) {
+            firstError = err
+            hasError = true
+          }
+        }
+      }
+      if (hasError) throw firstError
     }
   }
 
@@ -193,48 +273,5 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
     ctx.effect(() => registerLifecycle(ctx), 'dsmatrix-knowledge: host lifecycle')
   } else {
     registerLifecycle(ctx)
-  }
-
-  if (ctx.inject !== undefined) {
-    ctx.inject(['credentials'], (credCtx) => {
-      const nextCreds = safeGet<HostContextLike['credentials']>(credCtx, 'credentials')
-      const changed = nextCreds !== liveCredentials
-      liveCredentials = nextCreds
-      if (lifecycleState === 'disposed') return
-      if (lifecycleState === 'idle') {
-        lifecycleState = 'running'
-        sync.start()
-      } else if (changed) {
-        sync.onCredentialUpdated(credentialRef)
-      }
-      return () => {
-        if (liveCredentials === nextCreds) {
-          liveCredentials = undefined
-        }
-      }
-    })
-    ctx.inject(['typert'], (typertCtx) => registerTypert(typertCtx))
-    ctx.inject(['tools'], (toolsCtx) => registerKnowledgeTools(toolsCtx, sync))
-    ctx.inject(['systemPrompt', 'workingDirectory'], (child) => {
-      const promptSvc = safeGet<HostContextLike['systemPrompt']>(child, 'systemPrompt')
-      const wdSvc = safeGet<HostContextLike['workingDirectory']>(child, 'workingDirectory')
-      if (promptSvc?.context === undefined) return
-      return promptSvc.context({
-        name: KNOWLEDGE_CONTEXT_NAME,
-        order: 230,
-        required: false,
-        interpolate: false,
-        text: ({ agent }) => {
-          const session = agent?.session
-          if (session === undefined) return ''
-          let cwd: string | undefined
-          try { cwd = wdSvc?.get(session) } catch { cwd = undefined }
-          return attachments.buildPromptText(session.id, cwd, (items) => sync.getAttachmentSignatures(items))
-        },
-      })
-    })
-  } else {
-    registerTypert(ctx)
-    registerKnowledgeTools(ctx, sync)
   }
 }

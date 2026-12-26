@@ -364,6 +364,35 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     return `dsmatrix-agent-runtime-${runtimeVersion}-${platform}.zip`
   }
 
+  // Per-digest mutex serializes disk placement, rollback cleanup, and removal so concurrent uploads/deletes of identical packs never drop a live .zip file.
+  const digestLocks = new Map<string, Promise<void>>()
+
+  async function withSha256Lock<T>(sha256: string, fn: () => Promise<T>): Promise<T> {
+    const key = sha256.toLowerCase()
+    const prev = digestLocks.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const next = new Promise<void>(resolve => { release = resolve })
+    const tail = prev.then(() => next)
+    digestLocks.set(key, tail)
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (digestLocks.get(key) === tail) digestLocks.delete(key)
+    }
+  }
+
+  async function pruneUnreferencedFileLocked(sha256: string): Promise<void> {
+    const ref = await db.get<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2',
+      [tenantId, sha256.toLowerCase()],
+    )
+    if (Number(ref?.n ?? 0) === 0) {
+      await rm(diskPathFor(sha256), { force: true }).catch(() => undefined)
+    }
+  }
+
   async function uploadFromStream(req: IncomingMessage, requestedFilename: string | undefined, uploadedBy: string): Promise<HostedRuntimePack> {
     const contentLengthHeader = req.headers['content-length']
     if (typeof contentLengthHeader === 'string') {
@@ -377,7 +406,7 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     const dir = tenantDir()
     await mkdir(dir, { recursive: true })
     const tmpPath = join(dir, '.tmp-' + randomBytes(8).toString('hex') + '.zip')
-    const out = createWriteStream(tmpPath, { flags: 'w', mode: 0o600 })
+    const out = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
     const hash = createHash('sha256')
     let sizeBytes = 0
     const meter = new Transform({
@@ -401,25 +430,25 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
       const meta = await readRuntimeManifestFromZip(tmpPath)
       const filename = safeFilename(requestedFilename, meta.runtimeVersion, meta.platform)
       const finalPath = diskPathFor(sha256)
-      const existedBefore = existsSync(finalPath)
-      await rename(tmpPath, finalPath)
-      movedToFinal = true
-
       const now = Date.now()
-      try {
-        await retryTransaction(db, async (tx) => {
-          await tx.run('DELETE FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2', [tenantId, sha256])
-          await tx.run(
-            'INSERT INTO agent_runtime_packages (tenant_id, sha256, platform, runtime_version, python_version, filename, size_bytes, signed, uploaded_by, uploaded_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
-            [tenantId, sha256, meta.platform, meta.runtimeVersion, meta.pythonVersion, filename, sizeBytes, meta.signed ? 1 : 0, uploadedBy, now],
-          )
-        })
-      } catch (err) {
-        if (!existedBefore) {
-          await rm(finalPath, { force: true }).catch(() => undefined)
+      await withSha256Lock(sha256, async () => {
+        if (!existsSync(finalPath)) {
+          await rename(tmpPath, finalPath)
+          movedToFinal = true
         }
-        throw err
-      }
+        try {
+          await retryTransaction(db, async (tx) => {
+            await tx.run('DELETE FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2', [tenantId, sha256])
+            await tx.run(
+              'INSERT INTO agent_runtime_packages (tenant_id, sha256, platform, runtime_version, python_version, filename, size_bytes, signed, uploaded_by, uploaded_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+              [tenantId, sha256, meta.platform, meta.runtimeVersion, meta.pythonVersion, filename, sizeBytes, meta.signed ? 1 : 0, uploadedBy, now],
+            )
+          })
+        } catch (err) {
+          await pruneUnreferencedFileLocked(sha256)
+          throw err
+        }
+      })
 
       return {
         sha256,
@@ -507,35 +536,38 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
   }> {
     if (!/^[0-9a-f]{64}$/i.test(rawSha256)) throw new HttpError(404, 'runtime_pack_not_found')
     const sha256 = rawSha256.toLowerCase()
-    const existing = await retryTransaction(db, async (tx) => {
-      const row = await tx.get<{ filename: string; platform: string; runtime_version: string }>(
-        'SELECT filename, platform, runtime_version FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2',
-        [tenantId, sha256],
-      )
-      if (row === undefined) throw new HttpError(404, 'runtime_pack_not_found')
-
-      if (!force) {
-        const activeProfiles = await tx.all<{ id: string; name: string; spec: string }>(
-          'SELECT p.id, p.name, v.spec FROM profiles p JOIN profile_versions v ON v.tenant_id = p.tenant_id AND v.profile_id = p.id AND v.version = p.current_version WHERE p.tenant_id = $1 AND p.archived_at IS NULL ORDER BY p.name',
-          [tenantId],
+    const existing = await withSha256Lock(sha256, async () => {
+      const row = await retryTransaction(db, async (tx) => {
+        const found = await tx.get<{ filename: string; platform: string; runtime_version: string }>(
+          'SELECT filename, platform, runtime_version FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2',
+          [tenantId, sha256],
         )
-        const affected = activeProfiles.filter((profileRow) => {
-          const parsed = JSON.parse(profileRow.spec) as ProfileSpec
-          return Object.values(parsed.agentRuntime?.packages ?? {}).some(pkg => pkg?.sha256?.toLowerCase() === sha256)
-        })
-        if (affected.length > 0) {
-          throw new HttpError(409, 'runtime_pack_in_use', 'runtime pack is referenced by profiles', {
-            profiles: affected.map(p => ({ id: p.id, name: p.name })),
-          })
-        }
-      }
+        if (found === undefined) throw new HttpError(404, 'runtime_pack_not_found')
 
-      const removed = await tx.run('DELETE FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2', [tenantId, sha256])
-      if (removed === 0) throw new HttpError(404, 'runtime_pack_not_found')
+        if (!force) {
+          const activeProfiles = await tx.all<{ id: string; name: string; spec: string }>(
+            'SELECT p.id, p.name, v.spec FROM profiles p JOIN profile_versions v ON v.tenant_id = p.tenant_id AND v.profile_id = p.id AND v.version = p.current_version WHERE p.tenant_id = $1 AND p.archived_at IS NULL ORDER BY p.name',
+            [tenantId],
+          )
+          const affected = activeProfiles.filter((profileRow) => {
+            const parsed = JSON.parse(profileRow.spec) as ProfileSpec
+            return Object.values(parsed.agentRuntime?.packages ?? {}).some(pkg => pkg?.sha256?.toLowerCase() === sha256)
+          })
+          if (affected.length > 0) {
+            throw new HttpError(409, 'runtime_pack_in_use', 'runtime pack is referenced by profiles', {
+              profiles: affected.map(p => ({ id: p.id, name: p.name })),
+            })
+          }
+        }
+
+        const removed = await tx.run('DELETE FROM agent_runtime_packages WHERE tenant_id = $1 AND sha256 = $2', [tenantId, sha256])
+        if (removed === 0) throw new HttpError(404, 'runtime_pack_not_found')
+        return found
+      })
+      await pruneUnreferencedFileLocked(sha256)
       return row
     })
 
-    await rm(diskPathFor(sha256), { force: true }).catch(() => undefined)
     return {
       sha256,
       filename: existing.filename,

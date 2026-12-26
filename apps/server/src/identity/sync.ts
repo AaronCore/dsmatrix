@@ -14,7 +14,7 @@
  */
 
 import { newId } from '../crypto.ts'
-import { leaderLockId, type Db } from '../db.ts'
+import { leaderLockId, retryTransaction, type Db } from '../db.ts'
 import { HttpError } from '../http.ts'
 import type { Store } from '../store.ts'
 import type { DirectoryConnector, DirectoryDepartment, DirectorySnapshot, DirectoryUser } from './types.ts'
@@ -86,12 +86,16 @@ export interface DirectorySyncOptions {
   onTopologyChanged?(): Promise<void>
 }
 
+type ActiveSyncOutcome =
+  | { kind: 'ok'; run: SyncRun }
+  | { kind: 'skipped_remote' }
+  | { kind: 'failed'; error: unknown }
+
 export function createDirectorySync(options: DirectorySyncOptions) {
   const { db, store, connector, config } = options
   const source = connector.source
   const tenantId = store.tenantId
-  let running: Promise<SyncRun> | undefined
-  let scheduledInFlight: Promise<unknown> | undefined
+  let activeSync: { force: boolean; promise: Promise<ActiveSyncOutcome> } | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let starter: ReturnType<typeof setTimeout> | undefined
 
@@ -128,7 +132,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
 
     // People.
     const userByExternal = new Map(managedUsers.map(person => [person.external_id, person]))
-    const unmanagedByEmail = new Map(unmanaged.map(person => [person.email as string, person]))
+    const unmanagedByEmail = new Map(unmanaged.map(person => [(person.email as string).trim().toLowerCase(), person]))
     const seen = new Set<string>()
     for (const person of snapshot.users) {
       seen.add(person.externalId)
@@ -137,9 +141,10 @@ export function createDirectorySync(options: DirectorySyncOptions) {
       const existing = userByExternal.get(person.externalId)
       if (existing === undefined) {
         if (!person.active) continue
-        const adoptable = person.email === null ? undefined : unmanagedByEmail.get(person.email)
-        if (adoptable !== undefined) {
-          unmanagedByEmail.delete(person.email as string)
+        const normalizedEmail = person.email === null ? null : person.email.trim().toLowerCase()
+        const adoptable = normalizedEmail === null || normalizedEmail === '' ? undefined : unmanagedByEmail.get(normalizedEmail)
+        if (adoptable !== undefined && normalizedEmail !== null) {
+          unmanagedByEmail.delete(normalizedEmail)
           result.users.adopt.push({ id: adoptable.id, name: adoptable.name, user: normalised })
         } else {
           result.users.create.push(normalised)
@@ -188,7 +193,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
   }
 
   async function apply(planned: SyncPlan): Promise<void> {
-    const disabled = await db.transaction(async (tx) => {
+    const disabled = await retryTransaction(db, async (tx) => {
       const now = Date.now()
       const departmentId = new Map((await tx.all<{ id: string; external_id: string }>('SELECT id, external_id FROM departments WHERE tenant_id = $1 AND source = $2', [tenantId, source])).map(dep => [dep.external_id, dep.id]))
       for (const dep of planned.departments.create) {
@@ -277,7 +282,31 @@ export function createDirectorySync(options: DirectorySyncOptions) {
   }
 
   const syncLockId = leaderLockId(tenantId, 'directory-sync')
-  let interruptedCleaned = false
+
+  async function cleanupInterruptedRuns(): Promise<void> {
+    await db.run(
+      "UPDATE directory_runs SET status = 'failed', error = 'interrupted', finished_at = $1 WHERE tenant_id = $2 AND status = 'running'",
+      [Date.now(), tenantId],
+    )
+  }
+
+  async function findActiveRun(): Promise<SyncRun | undefined> {
+    const active = await db.get<{ id: string; source: string; trigger: string; started_at: number; finished_at: number | null; status: SyncRun['status']; summary: string | null; error: string | null }>(
+      "SELECT id, source, trigger, started_at, finished_at, status, summary, error FROM directory_runs WHERE tenant_id = $1 AND status = 'running' ORDER BY started_at DESC LIMIT 1",
+      [tenantId],
+    )
+    if (active === undefined) return undefined
+    return {
+      id: active.id,
+      source: active.source,
+      trigger: active.trigger,
+      startedAt: active.started_at,
+      finishedAt: active.finished_at,
+      status: active.status,
+      summary: active.summary === null ? {} : JSON.parse(active.summary) as Record<string, number>,
+      error: active.error,
+    }
+  }
 
   async function executeRun(input: { trigger: string; force?: boolean; actor?: string }): Promise<SyncRun> {
     const current: SyncRun = { id: newId('dsr'), source, trigger: input.trigger, startedAt: Date.now(), finishedAt: null, status: 'running', summary: {}, error: null }
@@ -310,40 +339,49 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     return current
   }
 
-  /** One run at a time across replicas; a request made during a local run shares that run's result. */
-  function run(input: { trigger: string; force?: boolean; actor?: string }): Promise<SyncRun> {
-    if (running !== undefined) return running
-    const task = (async (): Promise<SyncRun> => {
-      if (db.withLeaderLock === undefined) {
-        return executeRun(input)
-      }
-      let result: SyncRun | undefined
-      const acquired = await db.withLeaderLock(syncLockId, async () => {
-        result = await executeRun(input)
-      })
-      if (acquired && result !== undefined) return result
-      const active = await db.get<{ id: string; source: string; trigger: string; started_at: number; finished_at: number | null; status: SyncRun['status']; summary: string | null; error: string | null }>(
-        "SELECT id, source, trigger, started_at, finished_at, status, summary, error FROM directory_runs WHERE tenant_id = $1 AND status = 'running' ORDER BY started_at DESC LIMIT 1",
-        [tenantId],
-      )
-      if (active !== undefined) {
-        return {
-          id: active.id,
-          source: active.source,
-          trigger: active.trigger,
-          startedAt: active.started_at,
-          finishedAt: active.finished_at,
-          status: active.status,
-          summary: active.summary === null ? {} : JSON.parse(active.summary) as Record<string, number>,
-          error: active.error,
-        }
-      }
+  async function resolveSyncOutcome(outcome: ActiveSyncOutcome, wantForce: boolean): Promise<SyncRun> {
+    if (outcome.kind === 'ok') return outcome.run
+    if (outcome.kind === 'failed') throw outcome.error
+    if (wantForce) {
       throw new HttpError(409, 'sync_already_running', 'directory sync is already running on another instance')
-    })().finally(() => {
-      if (running === task) running = undefined
+    }
+    const active = await findActiveRun()
+    if (active !== undefined) return active
+    throw new HttpError(409, 'sync_already_running', 'directory sync is already running on another instance')
+  }
+
+  /** One run at a time across replicas; a non-force request made during a local run shares that run's result. */
+  function run(input: { trigger: string; force?: boolean; actor?: string }): Promise<SyncRun> {
+    const wantForce = input.force === true
+    if (activeSync !== undefined) {
+      if (wantForce && !activeSync.force) {
+        return Promise.reject(new HttpError(409, 'sync_already_running', 'directory sync is already running; retry shortly'))
+      }
+      return activeSync.promise.then(outcome => resolveSyncOutcome(outcome, wantForce))
+    }
+    const outcomePromise = (async (): Promise<ActiveSyncOutcome> => {
+      try {
+        if (db.withLeaderLock === undefined) {
+          await cleanupInterruptedRuns()
+          return { kind: 'ok', run: await executeRun(input) }
+        }
+        let result: SyncRun | undefined
+        const acquired = await db.withLeaderLock(syncLockId, async () => {
+          await cleanupInterruptedRuns()
+          result = await executeRun(input)
+        })
+        if (acquired && result !== undefined) return { kind: 'ok', run: result }
+        return { kind: 'skipped_remote' }
+      } catch (error) {
+        return { kind: 'failed', error }
+      }
+    })()
+    const entry = { force: wantForce, promise: outcomePromise }
+    activeSync = entry
+    void outcomePromise.finally(() => {
+      if (activeSync === entry) activeSync = undefined
     })
-    running = task
-    return task
+    return outcomePromise.then(outcome => resolveSyncOutcome(outcome, wantForce))
   }
 
   async function runs(limit = 20): Promise<SyncRun[]> {
@@ -353,32 +391,27 @@ export function createDirectorySync(options: DirectorySyncOptions) {
   }
 
   function runScheduled(): void {
-    if (scheduledInFlight !== undefined || running !== undefined) return
-    const work = async (): Promise<void> => {
-      if (!interruptedCleaned) {
-        interruptedCleaned = true
-        await db.run(
-          "UPDATE directory_runs SET status = 'failed', error = 'interrupted', finished_at = $1 WHERE tenant_id = $2 AND status = 'running'",
-          [Date.now(), tenantId],
-        )
+    if (activeSync !== undefined) return
+    const task = (async (): Promise<ActiveSyncOutcome> => {
+      const work = async (): Promise<SyncRun> => {
+        await cleanupInterruptedRuns()
+        return executeRun({ trigger: 'schedule' })
       }
-      const task = executeRun({ trigger: 'schedule' })
-      running = task
-      try {
-        await task
-      } finally {
-        if (running === task) running = undefined
-      }
-    }
-    const flight = (db.withLeaderLock !== undefined
-      ? db.withLeaderLock(syncLockId, work)
-      : work()
-    ).catch((error: unknown) => {
+      if (db.withLeaderLock === undefined) return { kind: 'ok', run: await work() }
+      let result: SyncRun | undefined
+      const acquired = await db.withLeaderLock(syncLockId, async () => {
+        result = await work()
+      })
+      return acquired && result !== undefined ? { kind: 'ok', run: result } : { kind: 'skipped_remote' }
+    })().catch((error: unknown): ActiveSyncOutcome => {
       console.error('[directory-sync] scheduled run failed:', error)
-    }).finally(() => {
-      if (scheduledInFlight === flight) scheduledInFlight = undefined
+      return { kind: 'failed', error }
     })
-    scheduledInFlight = flight
+    const entry = { force: false, promise: task }
+    activeSync = entry
+    void task.finally(() => {
+      if (activeSync === entry) activeSync = undefined
+    })
   }
 
   return {
@@ -387,7 +420,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     preview,
     run,
     runs,
-    isRunning: () => running !== undefined || scheduledInFlight !== undefined,
+    isRunning: () => activeSync !== undefined,
     start() {
       // Leader-locked scheduled runs avoid multi-replica sync collisions and prevent a new replica from killing an active run.
       starter = setTimeout(() => { runScheduled() }, 10_000)
@@ -398,10 +431,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     async stop() {
       if (starter !== undefined) clearTimeout(starter)
       if (timer !== undefined) clearInterval(timer)
-      const pending: Array<Promise<unknown>> = []
-      if (running !== undefined) pending.push(running)
-      if (scheduledInFlight !== undefined) pending.push(scheduledInFlight)
-      if (pending.length > 0) await Promise.allSettled(pending)
+      if (activeSync !== undefined) await Promise.allSettled([activeSync.promise])
     },
   }
 }

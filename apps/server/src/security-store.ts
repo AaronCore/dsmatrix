@@ -14,14 +14,19 @@ import {
   validateHostnameRulePattern,
   validateSafeRegexPattern,
   type CompiledDlpEngine,
+  type CustomCommandRule,
   type DesiredSecurityPolicy,
   type DlpAction,
   type DlpPolicyConfig,
+  type FileAccessRule,
+  type RuleEffect,
   type SecurityProfileTier,
   type TenantSecurityOverride,
   type TenantSecurityPolicyDoc,
 } from '@dsmatrix/security-policy'
 import type { Sealer } from './crypto.ts'
+import { retryTransaction, type Db } from './db.ts'
+import { HttpError } from './http.ts'
 import type { Store, User } from './store.ts'
 
 interface SecurityPolicyRow {
@@ -338,6 +343,75 @@ const SECURITY_TIER_RANK: Record<SecurityProfileTier, number> = {
   strict: 3,
 }
 
+const RULE_EFFECT_RANK: Record<RuleEffect, number> = {
+  allow: 1,
+  prompt: 2,
+  deny: 3,
+}
+
+const MAX_PROTOCOL_FILE_RULES = 200
+const MAX_PROTOCOL_CUSTOM_COMMAND_RULES = 100
+const MAX_PROTOCOL_STRING_LIST = 1000
+const MAX_PROTOCOL_DLP_IGNORE_PATTERNS = 100
+
+function dedupeAndBoundRules<T extends { id: string; effect: RuleEffect }>(
+  rules: readonly T[],
+  limit: number,
+): T[] {
+  const byId = new Map<string, T>()
+  for (const rule of rules) {
+    const existing = byId.get(rule.id)
+    if (existing === undefined || RULE_EFFECT_RANK[rule.effect] > RULE_EFFECT_RANK[existing.effect]) {
+      byId.set(rule.id, rule)
+    }
+  }
+  const unique = [...byId.values()]
+  if (unique.length <= limit) return unique
+  // Keep stricter rules first so bounding to protocol limits never drops deny rules in favor of allow rules.
+  return unique
+    .map((rule, index) => ({ rule, index }))
+    .sort((a, b) => RULE_EFFECT_RANK[b.rule.effect] - RULE_EFFECT_RANK[a.rule.effect] || a.index - b.index)
+    .slice(0, limit)
+    .map(item => item.rule)
+}
+
+function dedupeAndBoundStrings(values: readonly string[], limit: number): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const value of values) {
+    if (seen.has(value)) continue
+    seen.add(value)
+    out.push(value)
+    if (out.length >= limit) break
+  }
+  return out
+}
+
+function boundDesiredSecurityPolicy(policy: DesiredSecurityPolicy): DesiredSecurityPolicy {
+  const out: DesiredSecurityPolicy = structuredClone(policy)
+  if (out.files?.rules !== undefined) {
+    out.files.rules = dedupeAndBoundRules<FileAccessRule>(out.files.rules, MAX_PROTOCOL_FILE_RULES)
+  }
+  if (out.files?.boundary?.roots !== undefined) {
+    out.files.boundary.roots = dedupeAndBoundStrings(out.files.boundary.roots, MAX_PROTOCOL_STRING_LIST)
+  }
+  if (out.commands?.customRules !== undefined) {
+    out.commands.customRules = dedupeAndBoundRules<CustomCommandRule>(out.commands.customRules, MAX_PROTOCOL_CUSTOM_COMMAND_RULES)
+  }
+  if (out.network?.egress !== undefined) {
+    const egress = out.network.egress
+    if (egress.allowDomains !== undefined) egress.allowDomains = dedupeAndBoundStrings(egress.allowDomains, MAX_PROTOCOL_STRING_LIST)
+    if (egress.denyDomains !== undefined) egress.denyDomains = dedupeAndBoundStrings(egress.denyDomains, MAX_PROTOCOL_STRING_LIST)
+    if (egress.intranetSuffixes !== undefined) egress.intranetSuffixes = dedupeAndBoundStrings(egress.intranetSuffixes, MAX_PROTOCOL_STRING_LIST)
+    if (egress.allowedCidrs !== undefined) egress.allowedCidrs = dedupeAndBoundStrings(egress.allowedCidrs, MAX_PROTOCOL_STRING_LIST)
+    if (egress.hostnameAllowlist !== undefined) egress.hostnameAllowlist = dedupeAndBoundStrings(egress.hostnameAllowlist, MAX_PROTOCOL_STRING_LIST)
+  }
+  if (out.dlp?.ignorePatterns !== undefined) {
+    out.dlp.ignorePatterns = dedupeAndBoundStrings(out.dlp.ignorePatterns, MAX_PROTOCOL_DLP_IGNORE_PATTERNS)
+  }
+  return out
+}
+
 const VALID_SECURITY_TIERS = new Set<string>(['relaxed', 'standard', 'strict'])
 const VALID_DLP_ACTIONS = new Set<string>(['audit', 'redact', 'block'])
 
@@ -536,6 +610,7 @@ export function validateSecurityPolicyUpdate(input: Partial<TenantSecurityPolicy
       return '自定义 DLP 规则数量不能超过 100 条'
     }
     const validConfidences = new Set<string>(DLP_CONFIDENCES)
+    const builtinIds = new Set(BUILTIN_DLP_RULES.map(r => r.id))
     const seenIds = new Set<string>()
     for (let i = 0; i < customRules.length; i += 1) {
       const rule: unknown = customRules[i]
@@ -547,6 +622,9 @@ export function validateSecurityPolicyUpdate(input: Partial<TenantSecurityPolicy
         return `无效的自定义规则 ID：${String(rec['id'])}`
       }
       const ruleId = rec['id']
+      if (builtinIds.has(ruleId)) {
+        return `自定义规则 ID 不能与内置规则 ID 冲突：${ruleId}`
+      }
       if (seenIds.has(ruleId)) {
         return `重复的自定义规则 ID：${ruleId}`
       }
@@ -647,8 +725,8 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
   let cached: CachedTenantPolicy | undefined
   const observeDedup = new Map<string, number>()
 
-  async function loadRow(): Promise<SecurityPolicyRow | undefined> {
-    return store.db.get<SecurityPolicyRow>(
+  async function loadRow(db: Db = store.db): Promise<SecurityPolicyRow | undefined> {
+    return db.get<SecurityPolicyRow>(
       `SELECT tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json,
               client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by
        FROM tenant_security_policies WHERE tenant_id = $1`,
@@ -747,134 +825,151 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
 
   async function updatePolicy(next: Partial<TenantSecurityPolicyDoc>, actorId: string): Promise<TenantSecurityPolicyDoc> {
     const err = validateSecurityPolicyUpdate(next)
-    if (err !== undefined) throw new Error(err)
-    const current = await getPolicy()
-    const existingRow = await loadRow()
-    const nextProfiles = next.profiles ?? current.profiles
-    const currentTier: SecurityProfileTier = current.clientGuardrails.profile ?? 'standard'
-    const resolvedTier: SecurityProfileTier = next.clientGuardrails?.profile ?? currentTier
-    const profileChanged = next.clientGuardrails?.profile !== undefined && next.clientGuardrails.profile !== currentTier
-    const targetPreset = nextProfiles?.[resolvedTier] !== undefined
-      ? mergeDesiredSecurityPolicies(SECURITY_PROFILE_PRESETS[resolvedTier], nextProfiles[resolvedTier])
-      : SECURITY_PROFILE_PRESETS[resolvedTier]
-    const nextClientGuardrails: DesiredSecurityPolicy = next.clientGuardrails === undefined
-      ? current.clientGuardrails
-      : mergeClientGuardrailsUpdate(
-          current.clientGuardrails,
-          next.clientGuardrails,
-          targetPreset,
-          profileChanged,
-        )
+    if (err !== undefined) throw new HttpError(400, 'invalid_security_policy', err)
 
-    const merged: TenantSecurityPolicyDoc = {
-      gatewayDlp: {
-        ...current.gatewayDlp,
-        ...(next.gatewayDlp ?? {}),
-        enabled: next.gatewayDlp?.enabled ?? current.gatewayDlp.enabled,
-        action: normalizeDlpAction(next.gatewayDlp?.action, current.gatewayDlp.action),
-      },
-      clientGuardrails: nextClientGuardrails,
-      mcpAllowUserDefined: next.mcpAllowUserDefined ?? current.mcpAllowUserDefined,
-      overrides: next.overrides ?? current.overrides,
-      ...(nextProfiles !== undefined
-        ? { profiles: nextProfiles }
-        : {}),
-      hmacKeyRotatedAt: current.hmacKeyRotatedAt ?? null,
-    }
+    const persisted = await retryTransaction(store.db, async (tx) => {
+      const existingRow = await loadRow(tx)
+      const current = rowToDoc(existingRow)
+      const nextProfiles = next.profiles ?? current.profiles
+      const currentTier: SecurityProfileTier = current.clientGuardrails.profile ?? 'standard'
+      const resolvedTier: SecurityProfileTier = next.clientGuardrails?.profile ?? currentTier
+      const profileChanged = next.clientGuardrails?.profile !== undefined && next.clientGuardrails.profile !== currentTier
+      const targetPreset = nextProfiles?.[resolvedTier] !== undefined
+        ? mergeDesiredSecurityPolicies(SECURITY_PROFILE_PRESETS[resolvedTier], nextProfiles[resolvedTier])
+        : SECURITY_PROFILE_PRESETS[resolvedTier]
+      const nextClientGuardrails: DesiredSecurityPolicy = next.clientGuardrails === undefined
+        ? current.clientGuardrails
+        : mergeClientGuardrailsUpdate(
+            current.clientGuardrails,
+            next.clientGuardrails,
+            targetPreset,
+            profileChanged,
+          )
 
-    let hmacKeySealed = existingRow?.dlp_hmac_key_sealed ?? null
-    const now = Date.now()
-    if (hmacKeySealed === null && merged.gatewayDlp.enabled) {
-      hmacKeySealed = sealer.seal(randomBytes(32).toString('hex'))
-      merged.hmacKeyRotatedAt = now
-    }
+      const mergedGuardrailsErr = validateClientGuardrailsShape(nextClientGuardrails, 'clientGuardrails')
+      if (mergedGuardrailsErr !== undefined) {
+        throw new HttpError(400, 'invalid_security_policy', mergedGuardrailsErr)
+      }
 
-    const overridesBlob = JSON.stringify({
-      overrides: merged.overrides,
-      mcpAllowUserDefined: merged.mcpAllowUserDefined,
-      ...(merged.profiles !== undefined ? { profiles: merged.profiles } : {}),
-      hmacKeyRotatedAt: merged.hmacKeyRotatedAt,
+      const merged: TenantSecurityPolicyDoc = {
+        gatewayDlp: {
+          ...current.gatewayDlp,
+          ...(next.gatewayDlp ?? {}),
+          enabled: next.gatewayDlp?.enabled ?? current.gatewayDlp.enabled,
+          action: normalizeDlpAction(next.gatewayDlp?.action, current.gatewayDlp.action),
+        },
+        clientGuardrails: nextClientGuardrails,
+        mcpAllowUserDefined: next.mcpAllowUserDefined ?? current.mcpAllowUserDefined,
+        overrides: next.overrides ?? current.overrides,
+        ...(nextProfiles !== undefined
+          ? { profiles: nextProfiles }
+          : {}),
+        hmacKeyRotatedAt: current.hmacKeyRotatedAt ?? null,
+      }
+
+      let hmacKeySealed = existingRow?.dlp_hmac_key_sealed ?? null
+      const now = Date.now()
+      if (hmacKeySealed === null && merged.gatewayDlp.enabled) {
+        hmacKeySealed = sealer.seal(randomBytes(32).toString('hex'))
+        merged.hmacKeyRotatedAt = now
+      }
+
+      const overridesBlob = JSON.stringify({
+        overrides: merged.overrides,
+        mcpAllowUserDefined: merged.mcpAllowUserDefined,
+        ...(merged.profiles !== undefined ? { profiles: merged.profiles } : {}),
+        hmacKeyRotatedAt: merged.hmacKeyRotatedAt,
+      })
+
+      await tx.run(
+        `INSERT INTO tenant_security_policies (
+          tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json,
+          client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (tenant_id) DO UPDATE SET
+          gateway_dlp_enabled = EXCLUDED.gateway_dlp_enabled,
+          gateway_dlp_action = EXCLUDED.gateway_dlp_action,
+          gateway_dlp_config_json = EXCLUDED.gateway_dlp_config_json,
+          client_guardrails_json = EXCLUDED.client_guardrails_json,
+          overrides_json = EXCLUDED.overrides_json,
+          dlp_hmac_key_sealed = COALESCE(EXCLUDED.dlp_hmac_key_sealed, tenant_security_policies.dlp_hmac_key_sealed),
+          updated_at = EXCLUDED.updated_at,
+          updated_by = EXCLUDED.updated_by`,
+        [
+          store.tenantId,
+          merged.gatewayDlp.enabled ? 1 : 0,
+          merged.gatewayDlp.action,
+          JSON.stringify(merged.gatewayDlp),
+          JSON.stringify(merged.clientGuardrails),
+          overridesBlob,
+          hmacKeySealed,
+          now,
+          actorId,
+        ],
+      )
+      await store.bumpRevision(tx)
+      tx.onCommit?.(() => { cached = undefined })
+      return merged
     })
 
-    await store.db.run(
-      `INSERT INTO tenant_security_policies (
-        tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json,
-        client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      ON CONFLICT (tenant_id) DO UPDATE SET
-        gateway_dlp_enabled = EXCLUDED.gateway_dlp_enabled,
-        gateway_dlp_action = EXCLUDED.gateway_dlp_action,
-        gateway_dlp_config_json = EXCLUDED.gateway_dlp_config_json,
-        client_guardrails_json = EXCLUDED.client_guardrails_json,
-        overrides_json = EXCLUDED.overrides_json,
-        dlp_hmac_key_sealed = COALESCE(EXCLUDED.dlp_hmac_key_sealed, tenant_security_policies.dlp_hmac_key_sealed),
-        updated_at = EXCLUDED.updated_at,
-        updated_by = EXCLUDED.updated_by`,
-      [
-        store.tenantId,
-        merged.gatewayDlp.enabled ? 1 : 0,
-        merged.gatewayDlp.action,
-        JSON.stringify(merged.gatewayDlp),
-        JSON.stringify(merged.clientGuardrails),
-        overridesBlob,
-        hmacKeySealed,
-        now,
-        actorId,
-      ],
-    )
     cached = undefined
-    await store.bumpRevision()
     await store.audit({
       actorType: 'admin',
       actorId,
       action: 'security.policy.updated',
       target: store.tenantId,
       detail: {
-        gatewayDlpEnabled: merged.gatewayDlp.enabled,
-        gatewayDlpAction: merged.gatewayDlp.action,
-        mcpAllowUserDefined: merged.mcpAllowUserDefined,
-        overrideCount: merged.overrides.length,
-        customRuleCount: merged.gatewayDlp.customRules?.length ?? 0,
+        gatewayDlpEnabled: persisted.gatewayDlp.enabled,
+        gatewayDlpAction: persisted.gatewayDlp.action,
+        mcpAllowUserDefined: persisted.mcpAllowUserDefined,
+        overrideCount: persisted.overrides.length,
+        customRuleCount: persisted.gatewayDlp.customRules?.length ?? 0,
       },
     })
     return getPolicy()
   }
 
   async function rotateHmacKey(actorId: string): Promise<{ rotatedAt: number }> {
-    const current = await getPolicy()
-    const now = Date.now()
-    const nextKey = randomBytes(32).toString('hex')
-    const sealed = sealer.seal(nextKey)
-    const overridesBlob = JSON.stringify({
-      overrides: current.overrides,
-      mcpAllowUserDefined: current.mcpAllowUserDefined,
-      ...(current.profiles !== undefined ? { profiles: current.profiles } : {}),
-      hmacKeyRotatedAt: now,
+    const now = await retryTransaction(store.db, async (tx) => {
+      const existingRow = await loadRow(tx)
+      const current = rowToDoc(existingRow)
+      const rotatedAt = Date.now()
+      const nextKey = randomBytes(32).toString('hex')
+      const sealed = sealer.seal(nextKey)
+      const overridesBlob = JSON.stringify({
+        overrides: current.overrides,
+        mcpAllowUserDefined: current.mcpAllowUserDefined,
+        ...(current.profiles !== undefined ? { profiles: current.profiles } : {}),
+        hmacKeyRotatedAt: rotatedAt,
+      })
+      await tx.run(
+        `INSERT INTO tenant_security_policies (
+          tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json,
+          client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (tenant_id) DO UPDATE SET
+          dlp_hmac_key_sealed = EXCLUDED.dlp_hmac_key_sealed,
+          overrides_json = EXCLUDED.overrides_json,
+          updated_at = EXCLUDED.updated_at,
+          updated_by = EXCLUDED.updated_by`,
+        [
+          store.tenantId,
+          current.gatewayDlp.enabled ? 1 : 0,
+          current.gatewayDlp.action,
+          JSON.stringify(current.gatewayDlp),
+          JSON.stringify(current.clientGuardrails),
+          overridesBlob,
+          sealed,
+          rotatedAt,
+          actorId,
+        ],
+      )
+      await store.bumpRevision(tx)
+      tx.onCommit?.(() => { cached = undefined })
+      return rotatedAt
     })
-    await store.db.run(
-      `INSERT INTO tenant_security_policies (
-        tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json,
-        client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      ON CONFLICT (tenant_id) DO UPDATE SET
-        dlp_hmac_key_sealed = EXCLUDED.dlp_hmac_key_sealed,
-        overrides_json = EXCLUDED.overrides_json,
-        updated_at = EXCLUDED.updated_at,
-        updated_by = EXCLUDED.updated_by`,
-      [
-        store.tenantId,
-        current.gatewayDlp.enabled ? 1 : 0,
-        current.gatewayDlp.action,
-        JSON.stringify(current.gatewayDlp),
-        JSON.stringify(current.clientGuardrails),
-        overridesBlob,
-        sealed,
-        now,
-        actorId,
-      ],
-    )
+
     cached = undefined
-    await store.bumpRevision()
     await store.audit({
       actorType: 'admin',
       actorId,
@@ -989,8 +1084,9 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
       value: gwEnabled ? gwAction : 'disabled',
     })
 
+    const bounded = boundDesiredSecurityPolicy(merged)
     return {
-      security: merged,
+      security: bounded,
       mcpAllowUserDefined: doc.mcpAllowUserDefined,
       sources,
     }
@@ -999,8 +1095,12 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
   function shouldEmitObservedAudit(deviceId: string, ruleId: string, fingerprint: string, now = Date.now()): boolean {
     const key = `${deviceId}|${ruleId}|${fingerprint}`
     const prev = observeDedup.get(key)
-    if (prev !== undefined && now - prev < OBSERVE_DEDUP_WINDOW_MS) {
-      return false
+    if (prev !== undefined) {
+      if (now - prev < OBSERVE_DEDUP_WINDOW_MS) {
+        return false
+      }
+      // Refresh insertion order so LRU eviction does not drop a freshly renewed key.
+      observeDedup.delete(key)
     }
     if (observeDedup.size >= MAX_OBSERVE_DEDUP_KEYS) {
       for (const [k, ts] of observeDedup.entries()) {
@@ -1016,7 +1116,7 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
   }
 
   async function dlpStats(days = 7): Promise<DlpStatsResponse> {
-    const boundedDays = Math.max(1, Math.min(90, Math.floor(days)))
+    const boundedDays = Number.isFinite(days) ? Math.max(1, Math.min(90, Math.floor(days))) : 7
     const sinceMs = Date.now() - boundedDays * 24 * 60 * 60 * 1000
     const rows = await store.db.all<{ target: string | null; action: string; hits: number | string; users: number | string }>(
       `SELECT target, action, COUNT(*) AS hits, COUNT(DISTINCT actor_id) AS users

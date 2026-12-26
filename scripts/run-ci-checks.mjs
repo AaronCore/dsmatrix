@@ -81,6 +81,8 @@ export const SERVER_TASKS = [
   nodeTask('check:gateway-dlp', 'scripts/check-gateway-dlp.mjs'),
   nodeTask('check:skill-submissions', 'scripts/check-skill-submissions.mjs'),
   nodeTask('check:market', 'scripts/check-market.mjs'),
+  nodeTask('check:security', 'scripts/check-security-controls.mjs'),
+  nodeTask('check:role-workflows', 'scripts/check-role-workflows.mjs'),
   nodeTask('check:scale-guards', 'scripts/check-scale-guards.mjs'),
   nodeTask('check:directory', 'scripts/check-directory.mjs'),
   nodeTask('check:console-logic', 'scripts/check-console-logic.mjs'),
@@ -273,6 +275,15 @@ export function buildPostgresTasks(pgBaseUrl) {
   )
 }
 
+export function resolvePgAdminCandidates(explicitDb, dbNames = []) {
+  const targetSet = new Set(dbNames)
+  return [...new Set([
+    ...(explicitDb && !targetSet.has(explicitDb) ? [explicitDb] : []),
+    'dsmatrix',
+    'postgres',
+  ].filter((db) => !targetSet.has(db)))]
+}
+
 export async function ensurePostgresDatabases(
   pgBaseUrl,
   dbNames = collectPostgresDatabases(),
@@ -308,11 +319,7 @@ export async function ensurePostgresDatabases(
   outer: for (const tmpl of candidateTemplates) {
     if (seenOrigins.has(tmpl.originBase)) continue
     seenOrigins.add(tmpl.originBase)
-    const adminCandidates = [...new Set([
-      ...(tmpl.explicitDb ? [tmpl.explicitDb] : []),
-      'dsmatrix',
-      'postgres',
-    ])]
+    const adminCandidates = resolvePgAdminCandidates(tmpl.explicitDb, dbNames)
     for (const adminDb of adminCandidates) {
       const candidate = new Client({ connectionString: tmpl.urlForDb(adminDb) })
       try {
@@ -364,11 +371,7 @@ export async function dropPostgresDatabases(pgBaseUrl, dbNames = collectPostgres
   const serverRequire = createRequire(join(ROOT_DIR, 'apps', 'server', 'package.json'))
   const { Client } = serverRequire('pg')
   let client = null
-  const adminCandidates = [...new Set([
-    ...(tmpl.explicitDb ? [tmpl.explicitDb] : []),
-    'dsmatrix',
-    'postgres',
-  ])]
+  const adminCandidates = resolvePgAdminCandidates(tmpl.explicitDb, dbNames)
   for (const adminDb of adminCandidates) {
     const candidate = new Client({ connectionString: tmpl.urlForDb(adminDb) })
     try {
@@ -407,43 +410,86 @@ function tailLines(text, maxLines = 100) {
   return `... (${lines.length - maxLines} earlier line(s) omitted)\n${lines.slice(-maxLines).join('\n')}`
 }
 
-export function runTask(task, { timeoutMs = DEFAULT_TASK_TIMEOUT_MS } = {}) {
+export function runTask(
+  task,
+  { timeoutMs = DEFAULT_TASK_TIMEOUT_MS, killGraceMs = 5_000, settleGraceMs = 2_000 } = {},
+) {
   const startedAt = performance.now()
+  const isPosix = process.platform !== 'win32'
   return new Promise((resolveTask) => {
     const child = spawn(task.command, task.args, {
       cwd: ROOT_DIR,
       env: { ...process.env, ...task.env },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: isPosix,
     })
     let stdout = ''
     let stderr = ''
     let timedOut = false
     let killTimer = null
+    let forceSettleTimer = null
     let settled = false
 
-    const timeoutTimer = timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true
-          if (process.platform === 'win32' && typeof child.pid === 'number') {
-            spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' })
-            return
+    const signalProcessGroup = (sig) => {
+      if (typeof child.pid !== 'number') return
+      try {
+        process.kill(-child.pid, sig)
+      } catch (err) {
+        if (err?.code !== 'ESRCH') {
+          try {
+            child.kill(sig)
+          } catch (_ignoreChildKill) {
+            // Child exited between process-group signal failure and fallback direct kill.
           }
-          child.kill('SIGTERM')
-          killTimer = setTimeout(() => {
-            child.kill('SIGKILL')
-          }, 5_000)
-          killTimer.unref()
-        }, timeoutMs)
-      : null
-    timeoutTimer?.unref()
+        }
+      }
+    }
 
     const finish = (payload) => {
       if (settled) return
       settled = true
       if (timeoutTimer) clearTimeout(timeoutTimer)
       if (killTimer) clearTimeout(killTimer)
+      if (forceSettleTimer) clearTimeout(forceSettleTimer)
       resolveTask(payload)
     }
+
+    const scheduleForceSettle = () => {
+      forceSettleTimer = setTimeout(() => {
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        finish({
+          name: task.name,
+          ok: false,
+          timedOut: true,
+          forcedSettle: true,
+          seconds: (performance.now() - startedAt) / 1000,
+          stdout,
+          stderr,
+          status: child.exitCode,
+          signal: child.signalCode ?? null,
+        })
+      }, settleGraceMs)
+      forceSettleTimer.unref()
+    }
+
+    const timeoutTimer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          if (!isPosix && typeof child.pid === 'number') {
+            spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' })
+            scheduleForceSettle()
+            return
+          }
+          signalProcessGroup('SIGTERM')
+          killTimer = setTimeout(() => {
+            signalProcessGroup('SIGKILL')
+            scheduleForceSettle()
+          }, killGraceMs)
+          killTimer.unref()
+        }, timeoutMs)
+      : null
+    timeoutTimer?.unref()
 
     child.stdout.on('data', (chunk) => { stdout += chunk.toString() })
     child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
@@ -489,7 +535,7 @@ async function runPool(label, tasks, concurrency, taskOptions = {}) {
         console.log(`✓ ${result.name} (${result.seconds.toFixed(2)}s)`)
       } else {
         const exitDesc = result.timedOut
-          ? `TIMED OUT after ${result.seconds.toFixed(2)}s, exit=${String(result.status ?? result.signal)}`
+          ? `TIMED OUT after ${result.seconds.toFixed(2)}s, exit=${String(result.status ?? result.signal)}${result.forcedSettle ? ', forcedSettle=true' : ''}`
           : `${result.seconds.toFixed(2)}s, exit=${String(result.status ?? result.signal)}`
         console.error(`✗ ${result.name} (${exitDesc})`)
         const outTail = result.timedOut ? tailLines(result.stdout) : result.stdout.trimEnd()
