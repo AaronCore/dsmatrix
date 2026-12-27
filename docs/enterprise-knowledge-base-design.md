@@ -1,8 +1,8 @@
 # 企业知识库模块技术设计
 
-- 日期：2026-12-20
-- 状态：修订定稿（已合入双视角盲审全部 P0–P3 修订项）
-- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[用户需求提取](user-requirements-2026-12-18.md)
+- 日期：2026-12-20（最近同步：2026-12-27）
+- 状态：已实施并演进至 `v2.2.0`（覆盖协议 v9–v13、Migration 25 / 26 / 33 / 35）
+- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[目录级权限实施计划](archive/enterprise-knowledge-base-folder-permissions-plan.md)、[v2.2 修复与架构优化实施计划](archive/v2.2-remediation-and-optimization-plan.md)、[用户需求提取](user-requirements-2026-12-18.md)
 
 ---
 
@@ -12,7 +12,7 @@
 
 1. **管理范式与现有能力对齐**：沿用 Skill 库与场景包的组织树授权（全员 / 部门及子部门 / 成员 / 场景包联动）、分发策略（自动同步 / 员工自选）与员工投稿审核工作流。
 2. **控制面与数据面分离**：`DesiredState` 仅携带当前用户获授权的知识空间摘要与独立设备级访问凭据；文档正文通过服务端内容寻址存储（CAS）与客户端按空间增量同步链路传输。
-3. **专注分发与挂载，解析交由 Harness 原生处理**：服务端与客户端仅负责受控分发、本地只读同步、工作区逻辑附加及产出物回传，不构建自定义本地解析器或向量/全文索引库；文档读取、检索、版式渲染与数据分析由 DeepSeek Harness 原生文件工具、`tool-document` 及离线 Agent Python 运行时（[ADR-0010](adr/0010-agent-runtime-pack.md)）承担。
+3. **轻量原生优先，按需演进可移植全文检索**：基础解析与版式渲染由 DeepSeek Harness 原生文件工具、`tool-document` 及离线 Agent Python 运行时（[ADR-0010](adr/0010-agent-runtime-pack.md)）承担，不引入独立向量数据库或重型检索中间件；自 `v2.2.0`（Migration 35）起，在服务端依托 PostgreSQL GIN 与 SQLite FTS5 原生全文索引补充受 ACL 实时裁剪的跨空间全文检索，并通过 `@dsmatrix/plugin-knowledge` 向 Agent 暴露 `dsmatrix_kb_search` 与 `dsmatrix_kb_read` 只读工具，外部企业 RAG 系统可通过控制台内置 RAGFlow / Dify 代理 MCP 预设接入。
 4. **客户端插件化与低耦合壳体**：客户端同步、工作区挂载、上下文注入、`@` 引用、预览浏览与产出物共享全部收敛在独立标准 DSH 插件 `@dsmatrix/plugin-knowledge`（`packages/knowledge-plugin`），使用 DSH 原生 `TypertRemoteService` 通信与 `ctx.credentials` 凭据机制，不新增 Electron `PRO_IPC` 通道、不修改 `preload-addon.ts`、不增加 `upstream-patches`。
 
 ```mermaid
@@ -39,9 +39,9 @@ flowchart TB
 
   subgraph Plugin["独立 DSH 插件 @dsmatrix/plugin-knowledge"]
     subgraph Host["Host 侧（Node / Cordis）"]
-      Sync["sync.ts<br/>监听 .desired-spaces.json 与 credentials 更新<br/>分空间增量同步 / CAS 落盘 / 自愈 / 上传投稿"]
+      Sync["sync.ts<br/>监听 .desired-spaces.json 与 credentials 更新<br/>分页增量 /changes 同步 / 硬链接去重 / 异步分空间账本"]
       Attach["attachments.ts<br/>维护 .attachments.json<br/>ctx.systemPrompt.context（interpolate: false）"]
-      Rpc["remote.ts（TypertRemoteService）<br/>查询 / 挂载 / 路径校验上传 / 流式状态推送"]
+      Rpc["remote.ts（TypertRemoteService）<br/>查询 / 跨空间全文检索 / 按需读取 / 挂载 / 路径校验上传"]
     end
 
     subgraph Client["Client 侧（Browser / React）"]
@@ -57,7 +57,7 @@ flowchart TB
     Rpc --> Attach
   end
 
-  LocalFS[("<dshHome>/knowledge/<br/>.desired-spaces.json / .ledger.json / .attachments.json<br/>.objects/ + 各空间只读目录")]
+  LocalFS[("<dshHome>/knowledge/<br/>.desired-spaces.json / .ledger/&lt;spaceId&gt;.json / .attachments.json<br/>.objects/（只读硬链接源）+ 各空间只读目录")]
 
   Compose -- "DesiredState.knowledge + kb-dsmatrix-* 令牌" --> Ctrl
   Rec -- "静态配置（不因文档更新重启插件）" --> Host
@@ -533,3 +533,15 @@ export interface DesiredKnowledgeConfig {
 1. **服务端双引擎集成测试（SQLite + PostgreSQL）**：覆盖三种网关模式独立鉴权与跨面令牌拒绝、软删/归档后重建同路径/`slug`、前缀碰撞拒绝、祖先部门继承与删部门级联清理、场景包联动与归档阻断、静默超时后台同步不续期、配额并发锁与投稿限流、多实例延迟 CAS GC、单段 `Range`/`416`、原始字节流上传、RFC 5987 中文下载头、`crossSiteDownload`、预览 Magic Bytes 与安全头校验、审计哈希链完整性。
 2. **插件与壳体集成测试**：将构建后的 `@dsmatrix/plugin-knowledge` 加载进真实 Cordis / DSH 运行时对接本地测试 Server，验证 `ctx.remote.$mount` 与 `$stream`、凭据轮换与失效中止、`.desired-spaces.json` 触发增量同步不重启插件、无重启热加载前端入口、只读位与 `.objects` 损坏自愈、会话工作区外路径上传拒绝、以及远端吊销先 `stopHost` 再清盘（含 `.knowledge-wipe-pending` 恢复）。
 3. **端到端业务闭环测试**：控制台建空间并上传 PDF/DOCX/MD 验证浏览器在线预览与授权 → 客户端自动同步 → 对话中附加目录与 `@` 引用验证 Harness 原生读取解析 → 产出新文件右键共享提交 → 控制台或维护者审核通过后验证第二台设备自动增量同步 → 撤销权限与吊销设备验证本地文件与挂载关系完全清除。
+
+---
+
+## 9. 后续增量演进落地记录（v2.1–v2.2）
+
+在初版（Phase 1–4，Migration 25）落地基础上，截至 `v2.2.0` / `console-v2.2.0` 已补充落地以下增量能力：
+
+| 迭代 / 迁移 | 变更内容 |
+| --- | --- |
+| **Migration 26**（目录级授权） | `kb_permissions` 增加 `path_prefix` 与 `path_prefix_lower`，支持按完整目录段边界进行只读与维护权限纯并集授权；`ProfileSpec.knowledgeLibrary` 兼容扩展为 `string \| { spaceId, pathPrefix? }`，支持场景包按子目录分发（详见 [enterprise-knowledge-base-folder-permissions-plan.md](archive/enterprise-knowledge-base-folder-permissions-plan.md)）。 |
+| **Migration 33**（显式目录与空间类型） | 新增 `kb_folders` 表持久化显式目录与空间类型元信息，支持空目录创建、目录重命名联动权限与场景包更新以及更完整的目录树管理。 |
+| **Migration 35**（增量同步与跨空间全文检索，`v2.2.0`） | 1. **增量变更同步**：`kb_documents` 与 `kb_folders` 增加 `change_revision`（`kb_folders` 补充 `deleted_at`），新增分页增量接口 `GET /v1/knowledge/spaces/:spaceId/changes`（旧版服务端 404 时客户端自动回退 `/manifest`）。<br>2. **客户端去重与异步账本**：`.objects/<sha256>.bin` 落盘后置为只读，工作目录优先同卷硬链接或 CoW 克隆（`COPYFILE_FICLONE`），`maxLocalBytes` 核算真实物理占用；单文件 `.ledger.json` 幂等迁移为分空间 `.ledger/<spaceId>.json` 异步原子写入，巡检改为分批让出事件循环的异步扫描。<br>3. **可移植双引擎全文检索**：新增 `kb_document_search` 表（PostgreSQL 使用 `to_tsvector('simple', ...)` + GIN 索引，SQLite 使用 FTS5 `unicode61` 虚拟表并辅以中英子串匹配），文档上传、回滚及投稿审核入库时提取 UTF-8 文本/代码与 `.docx`/`.xlsx`/`.pptx` 正文，存量文档正文由 `retention.ts` 后台分批回填；开放受实时 ACL 裁剪的 `GET /v1/knowledge/search`。<br>4. **插件检索工具与外部 RAG 预设**：`@dsmatrix/plugin-knowledge` 注册 `dsmatrix_kb_search` 与 `dsmatrix_kb_read` 只读工具，右侧栏搜索与 `@` 引用融合本地与服务端全文检索（覆盖未订阅的 `optional` 空间）；控制台 MCP 库内置带员工身份头透传的 RAGFlow 与 Dify 外部知识库预设模板。 |

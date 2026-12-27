@@ -1,50 +1,65 @@
-# Agent 离线运行时包实机手工验收清单
+# Agent 离线运行时实机手工验收清单
 
-配套 [agent-runtime-pack.md](./agent-runtime-pack.md) 第 7 节，用于在正式发版前完成需要真实操作系统环境、沙箱令牌、TCC 与交互会话的手工验收。
-
----
-
-## 一、通用实机冒烟（Windows x64 + macOS arm64）
-
-1. **环境变量完整到达 Agent**
-   - 启动打包客户端，待「设置 → 智能体环境」显示「内置 3.12.x」。
-   - 在官方对话界面的 Agent 会话中运行一条 shell 命令：
-     - Windows：`pwsh` 执行 `Get-Command python; python -c "import os, sys; print(sys.executable, os.environ.get('PYTHONNOUSERSITE'), os.environ.get('NODE_PATH'))"`
-     - macOS：`bash` 执行 `which python; python -c "import os, sys; print(sys.executable, os.environ.get('PYTHONNOUSERSITE'), os.environ.get('NODE_PATH'))"`
-   - 确认解释器位于 `<客户端目录>/runtimes/agent/current/`，`PYTHONNOUSERSITE=1`、`PYTHONDONTWRITEBYTECODE=1`、`PIP_NO_INDEX=1`、`MPLBACKEND=Agg`、`NODE_PATH=.../current/node_modules` 均存在且未被 harness 过滤。
-2. **后台导入后不重启热生效**
-   - 删除数据目录里的 `runtimes/agent` 后启动客户端，在后台导入尚未完成前先打开一个对话；等待导入完成（设置页变为「内置 3.12.x」）。
-   - 不重启客户端，在同一会话内让 Agent 直接运行 `python --version`，确认立即成功且客户端日志没有重启 `dsh web`。
-3. **客户端升级路径**
-   - 从旧版升级到内置运行时版本**相同**的新版客户端：确认启动日志跳过重新解压，Agent 仍可正常执行 Python。
-   - 从旧版升级到内置运行时版本**更高**的新版客户端：确认启动后自动在后台解压新版本并原子切换 `current`，期间 Agent 完成后旧目录可被回收。
+配套 [agent-runtime-pack.md](agent-runtime-pack.md)，用于在正式发版前完成依赖真实操作系统、沙箱令牌、macOS 签名/TCC 与交互会话的手工验收。
 
 ---
 
-## 二、Windows x64 实机验收（建议干净虚拟机：无本机 Python，仅有商店占位符）
+## 一、通用实机冒烟（全平台）
 
-1. **安装与首次导入无弹窗**
-   - 运行 NSIS 安装包并启动客户端，确认全程不弹 UAC、SmartScreen 或 Windows Store 弹窗。
-   - 设置页「智能体环境」应识别占位符并自动后台导入内置运行时，无提示、无联网。
-2. **`Path` 与 `PATH` 并存及 `pwsh` 前置优先级**
-   - 确认系统环境变量使用 `Path`，子进程接收环境同时覆盖 `Path` / `PATH`，内置 `python` 排在系统与 `WindowsApps` 之前。
-3. **Windows ACL 沙箱下运行办公 Skill（Python + Node `sharp`）**
+1. **内置运行时环境变量完整到达 Agent**
+   - 启动打包客户端，在「桌面设置 → 运行环境」（企业模式在「企业工作台 → 客户端设置」）确认当前状态显示为内置 Python 3.12 且办公库状态为就绪。
+   - 在对话会话中执行命令验证：
+     - Windows（`pwsh`）：`Get-Command python; python -c "import os, sys; print(sys.executable, os.environ.get('PYTHONNOUSERSITE'), os.environ.get('PYTHONDONTWRITEBYTECODE'), os.environ.get('PYTHONUTF8'), os.environ.get('MPLBACKEND'))"`
+     - macOS / Linux（`bash`）：`which python3; python3 -c "import os, sys; print(sys.executable, os.environ.get('PYTHONNOUSERSITE'), os.environ.get('PYTHONDONTWRITEBYTECODE'), os.environ.get('PYTHONUTF8'), os.environ.get('MPLBACKEND'))"`
+   - 确认解释器位于应用内置的 `primary-runtime/dependencies/python/`（或企业自定义运行时 `<clientHome>/runtimes/custom-agent/`），且 `PYTHONNOUSERSITE=1`、`PYTHONDONTWRITEBYTECODE=1`、`PYTHONUTF8=1`、`MPLBACKEND=Agg` 全部存在。
+2. **个人模式策略切换（`local-first` 与 `bundled`）**
+   - 在已安装本机 Python 3.10+ 的机器上切换「Python 来源」为「优先本机（`local-first`）」并重启宿主，确认 `<clientHome>/desktop-agent-runtime.patch.yml` 已生成（禁用 `workspace-dependencies` 且 `skill-office` 切为 `user`），Agent 命中本机 Python。
+   - 切回「优先内置（`bundled`）」并重启宿主，确认 `desktop-agent-runtime.patch.yml` 已移除，Agent 切回内置 `primary-runtime`。
+3. **旧版目录残留清理**
+   - 在 `<clientHome>/runtimes/agent/` 构造历史残留目录后启动客户端，确认设置页展示旧运行时清理入口，点击清理后该目录被完整删除且不影响当前内置 `primary-runtime`。
+
+---
+
+## 二、企业托管与四平台自定义运行时包验收
+
+1. **内置运行时信任上报**
+   - 在 `win-x64`、`mac-arm64`、`mac-x64`、`linux-x64` 任一平台加入企业服务端（默认 `agentRuntime.python = 'bundled'`），在管理控制台「设备与分发 → 已接入设备」核对终端上报的 `pythonKind: bundled`、`trust: official-signed`、`integrity: ok` 与 `officeLibraries: ready`。
+2. **企业自定义运行时包下发与激活**
+   - 在管理控制台上传合法 `.zip` 或 `.tar.gz` 运行时包并绑定至测试场景包的对应平台键（`win-x64` / `mac-arm64` / `mac-x64` / `linux-x64`）。
+   - 客户端同步期望状态后，确认归档包经 SHA-256 与安全条目校验落盘至 `<clientHome>/runtimes/custom-agent/<version>-<sha12>/`，`active.json` 已写入；重启宿主后 `DSH_PRIMARY_RUNTIME` 指向该自定义目录，终端上报切换为 `trust: org-pinned`。
+   - 构造错误 SHA-256 或含越界路径/符号链接的归档包进行负向验证，确认客户端拒绝安装且不污染现有生效目录。
+3. **协议向下兼容裁剪**
+   - 使用 `v2.1.3`（`PROTOCOL_VERSION = 12`）客户端连接配置了 `mac-x64` / `linux-x64` 运行时包的 `console-v2.2.0` 服务端，确认客户端同步不报协议字段校验错误。
+
+---
+
+## 三、Windows x64 实机验收（无本机 Python，仅有商店占位符环境）
+
+1. **占位符零触发与 `Path`/`PATH` 优先级**
+   - 安装并启动客户端，确认全程不触发 Microsoft Store `python.exe` 弹窗。
+   - 确认系统环境变量使用 `Path` 时，子进程环境中的内置 Python 目录仍排在系统目录与 `WindowsApps` 之前。
+2. **Windows ACL 沙箱下运行办公 Skill（Python + Node `sharp`）**
    - 默认 `workspace-write` 权限下让 Agent 执行：
-     - Python 生成 `.xlsx`（pandas/openpyxl）、`.docx`（python-docx）及 `.png` 图表（matplotlib，验证 `MPLBACKEND=Agg` 与字体缓存退回临时目录可正常工作）；
-     - Node 脚本 `require('docx')` 与 `require('pptxgenjs')` + `require('sharp')`（将 SVG 图标栅格化为 PNG）生成文档。
-   - 确认全部产出完整，且运行时目录无新写入，不触发防火墙弹窗（如涉及本地 HTTP 预览仅监听 `127.0.0.1`）。
-4. **企业强制模式未就绪与通道切换**
-   - 放入企业 `managed.json`（含 `agentRuntime: { python: "bundled" }` 或不写默认 `bundled`），模拟固定哈希下载失败场景，确认 Agent 执行 `python` 时走 `agent-missing` 报错入口、退出码为 9009 并输出企业提示文案，不会退回本机 Python。
+     - Python 生成 `.xlsx`（`pandas` / `openpyxl`）、`.docx`（`python-docx`）、`.pdf`（`reportlab` / `pdfplumber`）及 `.png` 图表（`matplotlib`，验证 `MPLBACKEND=Agg`）；
+     - Node 脚本加载 `docx`、`pptxgenjs`、`pdf-lib` 与 `sharp` 生成文档与栅格图像。
+   - 确认全部产出正常落盘至工作区，运行时目录无写入且不触发防火墙弹窗。
 
 ---
 
-## 三、macOS arm64 实机验收（建议未装 Xcode 命令行工具 CLT 的干净机器）
+## 四、macOS 实机验收（未装 Xcode CLT 环境）
 
-1. **占位符零触发**
-   - 确认 `/usr/bin/python3` 为 CLT stub 且 `xcode-select -p` 失败的机器上启动客户端：系统**绝不**弹出「是否安装命令行开发者工具」对话框；设置页后台静默导入内置运行时。
-2. **Gatekeeper 与隔离属性**
-   - 安装 DMG 拖入 `/Applications` 并首次启动、导入完成后，确认运行任意 Python 扩展（`lxml`、`PIL`、`cryptography`）与 Node `sharp` **不会**弹出 `.so` / `.node` 无法验证开发者提示；用 `xattr -l` 抽检解压树无 `com.apple.quarantine`。
-3. **`sandbox-exec` 下运行办公 Skill（Python + Node `sharp`）**
-   - 默认 `workspace-write` 权限下分别用 Python（pandas/openpyxl/python-docx/matplotlib）与 Node（`require('docx')` / `require('pptxgenjs')` / `require('sharp')`）生成文档与 PNG，确认均成功。
-4. **隐私授权（TCC）复用**
-   - 若用户已对客户端授予「文稿」访问权限，Agent 通过内置 `python3` 读写 `~/Documents` 下项目文件时**不会**弹出新的「python3 想要访问文稿中的文件」授权提示。
+1. **CLT 占位符零触发**
+   - 在 `/usr/bin/python3` 为 CLT stub 且 `xcode-select -p` 失败的机器上启动客户端，确认绝不弹出「是否安装命令行开发者工具」对话框，且个人模式下自动回落使用内置 `primary-runtime`。
+2. **签名边界与 Gatekeeper 验证**
+   - 安装 DMG 拖入 `/Applications` 启动后，确认调用 Python 原生扩展（`lxml`、`PIL`、`pandas`）与 Node `sharp` 不触发 Gatekeeper 隔离拦截，且内嵌 `DSH Computer Use.app` 公证封条与外层自签名均保持完整。
+3. **Seatbelt 沙箱与隐私授权（TCC）复用**
+   - 默认 `workspace-write` 权限下完成 Python 与 Node 办公产出测试。
+   - 客户端获得「文稿」目录访问授权后，通过内置 `python3` 读写 `~/Documents` 下工作区文件时，系统不重复弹出独立的 `python3` 隐私授权对话框。
+
+---
+
+## 五、Linux x64 实机验收（`.deb` 与 `AppImage`）
+
+1. **沙箱启动兼容与运行时可用性**
+   - 在 Ubuntu 24.04+（开启 `kernel.apparmor_restrict_unprivileged_userns=1`）环境分别验证 `.deb` 与 `AppImage` 正常启动，且 Agent 内置 `primary-runtime` 执行 Python/Node 办公库无缺库报错。
+   - 确认终端向企业控制台正确上报 `linux-x64` 运行时状态与 `trust: official-signed`。
