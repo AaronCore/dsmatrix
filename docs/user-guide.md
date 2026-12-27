@@ -109,8 +109,6 @@ Official DSH ships a Custom plugin market (the **Discover** tab on the Plugins p
 
 You can then browse, filter, and install plugins under **Plugins** → **Discover**; installation is done by the official plugin manager.
 
-![After the first launch, the Plugins page's Discover tab already lists the curated plugins](images/dsh-desktop-discover.png)
-
 The index comes from [awesome-dsh-plugin-pro](https://github.com/bruc3van/awesome-dsh-plugin-pro): repositories tagged `dsh-plugin` are collected daily, maintainers verify eligibility, exclude archived, disabled, and ineligible projects, and publish curated subscription entries ranked by stars. Counts follow source updates. **Being listed is not a security endorsement; review the source and permissions before installing.**
 
 Rules:

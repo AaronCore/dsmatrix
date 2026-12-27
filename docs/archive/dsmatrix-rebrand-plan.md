@@ -19,7 +19,7 @@
 | 更新清单 | 新版桌面端使用 `dsmatrix-latest.json`，新 Release 不上传 `latest.json`。此项用于隔离老客户端：老客户端经仓库跳转请求 `latest.json` 得到 404，回退查询 GitHub API 后因资产前缀不匹配进入 `unsupportedPlatform`，不会下载新品牌安装包 |
 | 存量用户通知 | 老客户端无应用内提示。存量企业客户逐个直接通知；个人用户通过 Release 说明与 README 告知 |
 | 预置插件索引 | 默认预置插件索引变更为 `https://dsh-market-pro.com/index.json`（客户端与管理控制台同步）。原地址 `https://bruc3van.com/dsh-plugins/index.json` 保留至存量客户全部完成切换 |
-| 原生菜单与退出弹窗 | 扩展 [upstream-patches/03-main-and-preload-pro-hooks.patch](../upstream-patches/03-main-and-preload-pro-hooks.patch)，将上游原生菜单栏与退出确认框中的 `DeepSeek Harness` 替换为 `DS矩阵`（中文）/ `DSMatrix`（英文） |
+| 原生菜单与退出弹窗 | 扩展 [upstream-patches/03-main-and-preload-pro-hooks.patch](../../upstream-patches/03-main-and-preload-pro-hooks.patch)，将上游原生菜单栏与退出确认框中的 `DeepSeek Harness` 替换为 `DS矩阵`（中文）/ `DSMatrix`（英文） |
 | 图标资源 | 沿用现有 `resources/icon*` 与 `logo.svg` / `brand-mark.ts` 图形素材，仅替换文字与品牌标识 |
 
 ---
@@ -63,12 +63,12 @@
 
 以下标识由上游内核或外部依赖决定，保持原样：
 
-- 子模块目录 `upstream/deepseek-harness` 及上游 npm 包 `@deepseek-ai/*`；上游 `locale.ts` 原生菜单与退出弹窗文案通过扩展 [upstream-patches/03-main-and-preload-pro-hooks.patch](../upstream-patches/03-main-and-preload-pro-hooks.patch) 注入应用名称覆写，不直接修改子模块源码提交。
+- 子模块目录 `upstream/deepseek-harness` 及上游 npm 包 `@deepseek-ai/*`；上游 `locale.ts` 原生菜单与退出弹窗文案通过扩展 [upstream-patches/03-main-and-preload-pro-hooks.patch](../../upstream-patches/03-main-and-preload-pro-hooks.patch) 注入应用名称覆写，不直接修改子模块源码提交。
 - 子进程运行时环境变量 `DSH_HOME`、`DSH_CLIENT_VERSION`、`DSH_PRIMARY_RUNTIME`、`DSH_PTC_RUNTIME_NODE`。
-- 上游桌面宿主原生 IPC 契约 `dsh-desktop:*`（[upstream-patches/desktop-ipc-contract.json](../upstream-patches/desktop-ipc-contract.json)）。
-- 独立发布的 npm 插件包名 `dsh-market-pro`（[scripts/stage-bundled-market.mjs](../scripts/stage-bundled-market.mjs)）。
-- SSO 防锁死哈希域前缀 `'dsh-identity-proof-v1'`（[apps/server/src/identity/fingerprint.ts](../apps/server/src/identity/fingerprint.ts)）。该值参与 `auth_method_verifications.config_hash` 计算，修改后迁移脚本无法重算（需要管理员重新验证全部登录方式），因此保留。
-- [apps/console/tokens.css](../apps/console/tokens.css) 与 [src/pro/shell-pages/tokens.ts](../src/pro/shell-pages/tokens.ts) 受 [scripts/check-console-tokens.mjs](../scripts/check-console-tokens.mjs) 逐字符一致性校验，CSS Token 名保持不变。
+- 上游桌面宿主原生 IPC 契约 `dsh-desktop:*`（[upstream-patches/desktop-ipc-contract.json](../../upstream-patches/desktop-ipc-contract.json)）。
+- 独立发布的 npm 插件包名 `dsh-market-pro`（[scripts/stage-bundled-market.mjs](../../scripts/stage-bundled-market.mjs)）。
+- SSO 防锁死哈希域前缀 `'dsh-identity-proof-v1'`（[apps/server/src/identity/fingerprint.ts](../../apps/server/src/identity/fingerprint.ts)）。该值参与 `auth_method_verifications.config_hash` 计算，修改后迁移脚本无法重算（需要管理员重新验证全部登录方式），因此保留。
+- [apps/console/tokens.css](../../apps/console/tokens.css) 与 [src/pro/shell-pages/tokens.ts](../../src/pro/shell-pages/tokens.ts) 受 [scripts/check-console-tokens.mjs](../../scripts/check-console-tokens.mjs) 逐字符一致性校验，CSS Token 名保持不变。
 
 ### 3. 旧品牌标识的允许出现位置
 
@@ -103,9 +103,9 @@
 2. 企业模式激活时使用 `~/.dsmatrix/enterprise/dsh`。
 3. 其余情况使用 `~/.dsmatrix/dsh`。
 
-[src/pro/data-home.ts](../src/pro/data-home.ts) 的 `resolveClientHome` 仅读取 `DSMATRIX_HOME`，缺省返回 `~/.dsmatrix`。删除 `DshDataMode`、`dshHomeForMode`、`migrateLegacyClientHome`、`isLegacyClientHome` 与 `LEGACY_SETTING_KEYS`。
+[src/pro/data-home.ts](../../src/pro/data-home.ts) 的 `resolveClientHome` 仅读取 `DSMATRIX_HOME`，缺省返回 `~/.dsmatrix`。删除 `DshDataMode`、`dshHomeForMode`、`migrateLegacyClientHome`、`isLegacyClientHome` 与 `LEGACY_SETTING_KEYS`。
 
-[src/pro/client-settings.ts](../src/pro/client-settings.ts) 删除 `dshDataMode`、`dshDataFallback*` 字段，以及仅服务于历史版本设置文件的 `RawLegacySettings`、`hasDeprecatedFields`、`loadWithLegacyCheck`、`legacyConnectNoticeShown`、`legacyBundleNoticeShown`。新目录下的 `settings.json` 只由新版客户端或导入白名单写入，不会出现这些字段。
+[src/pro/client-settings.ts](../../src/pro/client-settings.ts) 删除 `dshDataMode`、`dshDataFallback*` 字段，以及仅服务于历史版本设置文件的 `RawLegacySettings`、`hasDeprecatedFields`、`loadWithLegacyCheck`、`legacyConnectNoticeShown`、`legacyBundleNoticeShown`。新目录下的 `settings.json` 只由新版客户端或导入白名单写入，不会出现这些字段。
 
 ### 2. “从旧版导入”功能
 
@@ -177,7 +177,7 @@
 
 ### 2. 启动自检
 
-为避免未迁移的部署以错误配置静默运行，[apps/server/src/config.ts](../apps/server/src/config.ts) 与 [apps/server/src/main.ts](../apps/server/src/main.ts) 在启动时执行两项检查，失败时退出并输出处理步骤：
+为避免未迁移的部署以错误配置静默运行，[apps/server/src/config.ts](../../apps/server/src/config.ts) 与 [apps/server/src/main.ts](../../apps/server/src/main.ts) 在启动时执行两项检查，失败时退出并输出处理步骤：
 
 1. 环境中存在任一已改名的 `DSH_*` 配置变量时，列出这些变量及对应的 `DSMATRIX_*` 名称。
 2. 数据库中存在组织签名密钥但无法用当前密钥解密时，提示执行迁移脚本。
@@ -210,7 +210,7 @@ docker compose run --rm server node src/migrate-legacy.ts
 
 ### 4. 存量部署升级步骤
 
-写入 [docs/enterprise.md](enterprise.md) 与 [docs/enterprise.zh.md](enterprise.zh.md)：
+写入 [docs/enterprise.md](../enterprise.md) 与 [docs/enterprise.zh.md](../enterprise.zh.md)：
 
 1. 停止服务，备份数据库与 `/data` 卷。
 2. `.env` 中的 `DSH_*` 变量改名为 `DSMATRIX_*`；`DSMATRIX_SERVER_SECRET` 的值保持不变。
@@ -224,8 +224,8 @@ docker compose run --rm server node src/migrate-legacy.ts
 
 ### 5. 容器与编排
 
-- [apps/server/Dockerfile](../apps/server/Dockerfile)：filter 改为 `@dsmatrix/server...`，`DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite`，系统用户改名为 `dsmatrix`。`addgroup` / `adduser` 的创建顺序保持不变，使 UID/GID 与旧镜像一致，既有 `/data` 卷的属主继续有效。
-- [deploy/docker-compose.yml](../deploy/docker-compose.yml)：`name: dsmatrix`，PostgreSQL 用户名与库名改为 `${POSTGRES_USER:-dsmatrix}`、`${POSTGRES_DB:-dsmatrix}`，端口改为 `${DSMATRIX_PORT:-8080}`，环境变量改为 `DSMATRIX_*`。
+- [apps/server/Dockerfile](../../apps/server/Dockerfile)：filter 改为 `@dsmatrix/server...`，`DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite`，系统用户改名为 `dsmatrix`。`addgroup` / `adduser` 的创建顺序保持不变，使 UID/GID 与旧镜像一致，既有 `/data` 卷的属主继续有效。
+- [deploy/docker-compose.yml](../../deploy/docker-compose.yml)：`name: dsmatrix`，PostgreSQL 用户名与库名改为 `${POSTGRES_USER:-dsmatrix}`、`${POSTGRES_DB:-dsmatrix}`，端口改为 `${DSMATRIX_PORT:-8080}`，环境变量改为 `DSMATRIX_*`。
 
 ---
 
@@ -238,67 +238,67 @@ docker compose run --rm server node src/migrate-legacy.ts
 1. 在 GitHub 将仓库 `bruc3van/dsh-desktop-pro` 重命名为 `bruc3van/dsmatrix`。
 2. 确认 `https://dsh-market-pro.com/index.json` 可访问并返回合法插件索引；部署 `https://dsmatrix.app` 主页（或先指向新仓库 README）。
 3. 首次推送 `ghcr.io/bruc3van/dsmatrix-server` 后，在 GitHub Packages 将其可见性设置为 Public 并关联到 `bruc3van/dsmatrix`。
-4. 在 macOS 上使用更新后的 [scripts/create-mac-signing-cert.mjs](../scripts/create-mac-signing-cert.mjs) 签发 `DSMatrix Code Signing` 自签名 `.p12` 证书，更新 [scripts/mac-signing-cert.sha1](../scripts/mac-signing-cert.sha1) 与 GitHub Secrets（`MAC_SIGN_P12_BASE64`、`MAC_SIGN_P12_PASSWORD`）。
+4. 在 macOS 上使用更新后的 [scripts/create-mac-signing-cert.mjs](../../scripts/create-mac-signing-cert.mjs) 签发 `DSMatrix Code Signing` 自签名 `.p12` 证书，更新 [scripts/mac-signing-cert.sha1](../../scripts/mac-signing-cert.sha1) 与 GitHub Secrets（`MAC_SIGN_P12_BASE64`、`MAC_SIGN_P12_PASSWORD`）。
 5. 逐个通知存量企业客户切换时间窗口与第四节第 4 小节的升级步骤。
 
 ### 阶段 1：Monorepo 包名、协议层与打包签名层
 
 - **包清单与锁文件**：
-  - [package.json](../package.json)：`name: "dsmatrix"`、`desktopName: "dsmatrix.desktop"`、`homepage: "https://dsmatrix.app"`、`repository.url`、`@dsmatrix/protocol`。
-  - [packages/protocol/package.json](../packages/protocol/package.json)、[apps/server/package.json](../apps/server/package.json)、[apps/console/package.json](../apps/console/package.json)：改为 `@dsmatrix/*`。
+  - [package.json](../../package.json)：`name: "dsmatrix"`、`desktopName: "dsmatrix.desktop"`、`homepage: "https://dsmatrix.app"`、`repository.url`、`@dsmatrix/protocol`。
+  - [packages/protocol/package.json](../../packages/protocol/package.json)、[apps/server/package.json](../../apps/server/package.json)、[apps/console/package.json](../../apps/console/package.json)：改为 `@dsmatrix/*`。
   - 重建 `pnpm-lock.yaml`，全仓替换 `@dsh-desktop-pro/protocol` 导入路径。
 - **协议层**：
-  - [packages/protocol/src/enrollment.ts](../packages/protocol/src/enrollment.ts)、[packages/protocol/src/desired-state.ts](../packages/protocol/src/desired-state.ts)、[packages/protocol/src/api.ts](../packages/protocol/src/api.ts)、[packages/protocol/src/profile.ts](../packages/protocol/src/profile.ts)：替换 `ENROLLMENT_SCHEMA`、`DESIRED_STATE_SCHEMA`、`DEVICE_ID_HEADER`、`DEVICE_PROOF_HEADER`、`PROTOCOL_HEADER` 的值；新增 `OAUTH_CLIENT_ID = 'dsmatrix'` 供客户端与服务端共用。
+  - [packages/protocol/src/enrollment.ts](../../packages/protocol/src/enrollment.ts)、[packages/protocol/src/desired-state.ts](../../packages/protocol/src/desired-state.ts)、[packages/protocol/src/api.ts](../../packages/protocol/src/api.ts)、[packages/protocol/src/profile.ts](../../packages/protocol/src/profile.ts)：替换 `ENROLLMENT_SCHEMA`、`DESIRED_STATE_SCHEMA`、`DEVICE_ID_HEADER`、`DEVICE_PROOF_HEADER`、`PROTOCOL_HEADER` 的值；新增 `OAUTH_CLIENT_ID = 'dsmatrix'` 供客户端与服务端共用。
 - **打包、上游补丁与构建脚本**：
-  - [scripts/pro-builder-overlay.mjs](../scripts/pro-builder-overlay.mjs)：`appId`、`productName`、`protocols`（`dsmatrix`）、`artifactName`、`extraMetadata`、`mac.extendInfo`、`linux.executableName`、`StartupWMClass`、`deb.packageName`、`deb.fpm`。
-  - [scripts/package-desktop.mjs](../scripts/package-desktop.mjs)：`DSH_PRO_PRODUCT_NAME: 'DSMatrix'`、`DSH_PRO_LINUX_EXECUTABLE: 'dsmatrix'`。
-  - [scripts/setup-linux-ci.sh](../scripts/setup-linux-ci.sh)：AppArmor 配置中的可执行文件名与 `AppImage` 路径。
-  - [scripts/build-workbench-plugin.mjs](../scripts/build-workbench-plugin.mjs)：`PLUGIN_PACKAGE_NAME = '@dsmatrix/workbench-plugin'`。
-  - [scripts/lib/electron-env.mjs](../scripts/lib/electron-env.mjs)：`isDiagnosticKnob` 清理列表加入 `DSMATRIX_*`。
-  - [scripts/release-artifacts.mjs](../scripts/release-artifacts.mjs)、[scripts/check-identity.mjs](../scripts/check-identity.mjs)（加入第二节第 3 小节的旧品牌残留检查）、[scripts/write-update-feed.mjs](../scripts/write-update-feed.mjs)、[scripts/write-release-notes.mjs](../scripts/write-release-notes.mjs)、[scripts/write-console-release-notes.mjs](../scripts/write-console-release-notes.mjs)、[scripts/org-key.mjs](../scripts/org-key.mjs)、[scripts/sync-preset-skills.mjs](../scripts/sync-preset-skills.mjs)。
-  - [scripts/prepare-pro-windows-installer.ps1](../scripts/prepare-pro-windows-installer.ps1)：删除 `$badgeLabel`（`PRO` 徽章）绘制分支，单标渲染 `DSMatrix`，更新 `strings.nsh` 替换目标。
-  - [upstream-patches/03-main-and-preload-pro-hooks.patch](../upstream-patches/03-main-and-preload-pro-hooks.patch)：深链拦截改为 `dsmatrix://`；注入应用名替换上游 `locale.ts` 的原生菜单栏与退出确认框文案。
-  - [upstream-patches/04-packaging-pro-overlay.patch](../upstream-patches/04-packaging-pro-overlay.patch)：默认值 `app.dsmatrix.desktop`、`DSMatrix`、`dsmatrix`、DMG 文件名；产品名改读 `targetEnv.DSH_PRO_PRODUCT_NAME`。
-  - [upstream-patches/05-windows-installer-polish.patch](../upstream-patches/05-windows-installer-polish.patch)：C++ 安装/卸载器标题与报告文本。
-  - [resources/deb-after-install.sh](../resources/deb-after-install.sh)、[resources/deb-after-remove.sh](../resources/deb-after-remove.sh)；`resources/dsh-desktop-deb.apparmor` 改名为 `resources/dsmatrix-deb.apparmor`。
-  - [scripts/create-mac-signing-cert.mjs](../scripts/create-mac-signing-cert.mjs)、[scripts/check-mac-signature.mjs](../scripts/check-mac-signature.mjs)、[scripts/smoke-upstream-desktop.mjs](../scripts/smoke-upstream-desktop.mjs)。
+  - [scripts/pro-builder-overlay.mjs](../../scripts/pro-builder-overlay.mjs)：`appId`、`productName`、`protocols`（`dsmatrix`）、`artifactName`、`extraMetadata`、`mac.extendInfo`、`linux.executableName`、`StartupWMClass`、`deb.packageName`、`deb.fpm`。
+  - [scripts/package-desktop.mjs](../../scripts/package-desktop.mjs)：`DSH_PRO_PRODUCT_NAME: 'DSMatrix'`、`DSH_PRO_LINUX_EXECUTABLE: 'dsmatrix'`。
+  - [scripts/setup-linux-ci.sh](../../scripts/setup-linux-ci.sh)：AppArmor 配置中的可执行文件名与 `AppImage` 路径。
+  - [scripts/build-workbench-plugin.mjs](../../scripts/build-workbench-plugin.mjs)：`PLUGIN_PACKAGE_NAME = '@dsmatrix/workbench-plugin'`。
+  - [scripts/lib/electron-env.mjs](../../scripts/lib/electron-env.mjs)：`isDiagnosticKnob` 清理列表加入 `DSMATRIX_*`。
+  - [scripts/release-artifacts.mjs](../../scripts/release-artifacts.mjs)、[scripts/check-identity.mjs](../../scripts/check-identity.mjs)（加入第二节第 3 小节的旧品牌残留检查）、[scripts/write-update-feed.mjs](../../scripts/write-update-feed.mjs)、[scripts/write-release-notes.mjs](../../scripts/write-release-notes.mjs)、[scripts/write-console-release-notes.mjs](../../scripts/write-console-release-notes.mjs)、[scripts/org-key.mjs](../../scripts/org-key.mjs)、[scripts/sync-preset-skills.mjs](../../scripts/sync-preset-skills.mjs)。
+  - [scripts/prepare-pro-windows-installer.ps1](../../scripts/prepare-pro-windows-installer.ps1)：删除 `$badgeLabel`（`PRO` 徽章）绘制分支，单标渲染 `DSMatrix`，更新 `strings.nsh` 替换目标。
+  - [upstream-patches/03-main-and-preload-pro-hooks.patch](../../upstream-patches/03-main-and-preload-pro-hooks.patch)：深链拦截改为 `dsmatrix://`；注入应用名替换上游 `locale.ts` 的原生菜单栏与退出确认框文案。
+  - [upstream-patches/04-packaging-pro-overlay.patch](../../upstream-patches/04-packaging-pro-overlay.patch)：默认值 `app.dsmatrix.desktop`、`DSMatrix`、`dsmatrix`、DMG 文件名；产品名改读 `targetEnv.DSH_PRO_PRODUCT_NAME`。
+  - [upstream-patches/05-windows-installer-polish.patch](../../upstream-patches/05-windows-installer-polish.patch)：C++ 安装/卸载器标题与报告文本。
+  - [resources/deb-after-install.sh](../../resources/deb-after-install.sh)、[resources/deb-after-remove.sh](../../resources/deb-after-remove.sh)；`resources/dsh-desktop-deb.apparmor` 改名为 `resources/dsmatrix-deb.apparmor`。
+  - [scripts/create-mac-signing-cert.mjs](../../scripts/create-mac-signing-cert.mjs)、[scripts/check-mac-signature.mjs](../../scripts/check-mac-signature.mjs)、[scripts/smoke-upstream-desktop.mjs](../../scripts/smoke-upstream-desktop.mjs)。
 
 ### 阶段 2：桌面端数据环境与品牌替换
 
 - **数据环境与导入**：
-  - [src/pro/data-home.ts](../src/pro/data-home.ts)、[src/pro/client-settings.ts](../src/pro/client-settings.ts)：按第三节第 1 小节精简。
+  - [src/pro/data-home.ts](../../src/pro/data-home.ts)、[src/pro/client-settings.ts](../../src/pro/client-settings.ts)：按第三节第 1 小节精简。
   - 新增 `src/pro/migration/legacy-import.ts`：`detectLegacyInstall`、`importLegacyData`。
-  - [src/pro/ipc-channels.ts](../src/pro/ipc-channels.ts)、[src/pro/preload-addon.ts](../src/pro/preload-addon.ts)：删除 `connectionSetDataMode` / `setDshDataMode`；新增旧版安装探测与请求导入两个通道。
-  - [src/pro/migration/web-to-desktop.ts](../src/pro/migration/web-to-desktop.ts)：`MARKER_FILE` 改为 `.dsmatrix-migrated-from-web.json`，`WebToDesktopMigrationMode` 移除 `'personal-shared'`。
+  - [src/pro/ipc-channels.ts](../../src/pro/ipc-channels.ts)、[src/pro/preload-addon.ts](../../src/pro/preload-addon.ts)：删除 `connectionSetDataMode` / `setDshDataMode`；新增旧版安装探测与请求导入两个通道。
+  - [src/pro/migration/web-to-desktop.ts](../../src/pro/migration/web-to-desktop.ts)：`MARKER_FILE` 改为 `.dsmatrix-migrated-from-web.json`，`WebToDesktopMigrationMode` 移除 `'personal-shared'`。
 - **主进程、更新器、安全与工作台**：
-  - [src/pro/extension.ts](../src/pro/extension.ts)：移除 `connectionSetDataMode` handler 与数据模式分支；`join(userHome, '.dsh')` 回退全部替换为 `join(clientHome, 'dsh')`；`beforeBoot` 起始处处理待导入请求；引导页接入“从旧版导入”选项；`registerProtocol` 与 `onSecondInstance` 改为 `dsmatrix://`；`resolveBrandName()` 按 `isChineseLocale()` 返回 `'DS矩阵'` / `'DSMatrix'`；更新诊断导出文件名、弹窗与工作台插件 ID。
-  - [src/pro/shell-pages/index.ts](../src/pro/shell-pages/index.ts)：引导页增加“从旧版导入”选项与确认内容。
-  - [src/pro/resources.ts](../src/pro/resources.ts)：`PRO_WELCOME_BRAND_SVG` 改为单标 `DSMatrix` 并去除 `PRO` 徽章。
-  - [src/pro/updater/index.ts](../src/pro/updater/index.ts)、[src/pro/updater/feed.ts](../src/pro/updater/feed.ts)：`DEFAULT_FEED_URL` 改为 `https://github.com/bruc3van/dsmatrix/releases/latest/download/dsmatrix-latest.json`；`DEFAULT_GITHUB_API_URL`、`RELEASES_PAGE_URL` 改为 `bruc3van/dsmatrix`；`user-agent` 改为 `dsmatrix/<version>`；`fallbackReleaseAssetName` 与 `checkForUpdates` 中的缺省文件名前缀改为 `dsmatrix-`；macOS 临时目录改为 `.dsmatrix-update-*`。
-  - [src/pro/bundled-market/index.ts](../src/pro/bundled-market/index.ts)：`PRESET_INDEX_URL = 'https://dsh-market-pro.com/index.json'`，更新 seat / preset / market 标记名。
-  - [src/pro/tray-and-dock.ts](../src/pro/tray-and-dock.ts)、[src/pro/shell-preload.ts](../src/pro/shell-preload.ts)、[src/pro/network/index.ts](../src/pro/network/index.ts)、[src/pro/agent-runtime/index.ts](../src/pro/agent-runtime/index.ts)。
-  - [src/pro/security/secret-codec.ts](../src/pro/security/secret-codec.ts)、[src/pro/security/mac-folder-access.ts](../src/pro/security/mac-folder-access.ts)（TCC 指引中的系统设置应用条目名为 `DSMatrix`，与 `CFBundleName` 一致）。
-  - [src/pro/enterprise/managed-source.ts](../src/pro/enterprise/managed-source.ts)（`systemManagedDir` 返回新目录）、[src/pro/enterprise/controller.ts](../src/pro/enterprise/controller.ts)（`overlaySettings` 移除 `dshDataMode`；深链解析改为 `dsmatrix://`）、[src/pro/enterprise/server-session.ts](../src/pro/enterprise/server-session.ts)（改用 `OAUTH_CLIENT_ID` 与新回调文案）、[src/pro/enterprise/reconcile.ts](../src/pro/enterprise/reconcile.ts)（托管块、账本与技能标记改为新名称）、[src/pro/enterprise/policy-plugin.ts](../src/pro/enterprise/policy-plugin.ts)（`name = 'dsmatrix-policy'` 及 Symbol 名）。
-  - [src/workbench-plugin/index.ts](../src/workbench-plugin/index.ts)：`name = 'dsmatrix-workbench'`。
-  - [src/workbench-plugin/client/icons.tsx](../src/workbench-plugin/client/icons.tsx)（个人模式品牌回退名）、[src/workbench-plugin/client/index.ts](../src/workbench-plugin/client/index.ts)（仓库链接与 toast id）、[src/workbench-plugin/client/styles.ts](../src/workbench-plugin/client/styles.ts)。
-  - [src/workbench-plugin/client/components/DesktopSettingsTab.tsx](../src/workbench-plugin/client/components/DesktopSettingsTab.tsx)：移除“共享环境 / 桌面端独立环境”分段按钮组及切换逻辑；保留只读路径展示与内置插件市场开关；新增“从旧版导入”按钮、确认对话框与备份目录路径展示。
-  - [src/workbench-plugin/client/types.ts](../src/workbench-plugin/client/types.ts)、[src/workbench-plugin/client/locales.ts](../src/workbench-plugin/client/locales.ts)：更新类型及全部中英文品牌词条，移除共享环境及 `~/.dsh` 文案，新增导入相关词条。
+  - [src/pro/extension.ts](../../src/pro/extension.ts)：移除 `connectionSetDataMode` handler 与数据模式分支；`join(userHome, '.dsh')` 回退全部替换为 `join(clientHome, 'dsh')`；`beforeBoot` 起始处处理待导入请求；引导页接入“从旧版导入”选项；`registerProtocol` 与 `onSecondInstance` 改为 `dsmatrix://`；`resolveBrandName()` 按 `isChineseLocale()` 返回 `'DS矩阵'` / `'DSMatrix'`；更新诊断导出文件名、弹窗与工作台插件 ID。
+  - [src/pro/shell-pages/index.ts](../../src/pro/shell-pages/index.ts)：引导页增加“从旧版导入”选项与确认内容。
+  - [src/pro/resources.ts](../../src/pro/resources.ts)：`PRO_WELCOME_BRAND_SVG` 改为单标 `DSMatrix` 并去除 `PRO` 徽章。
+  - [src/pro/updater/index.ts](../../src/pro/updater/index.ts)、[src/pro/updater/feed.ts](../../src/pro/updater/feed.ts)：`DEFAULT_FEED_URL` 改为 `https://github.com/bruc3van/dsmatrix/releases/latest/download/dsmatrix-latest.json`；`DEFAULT_GITHUB_API_URL`、`RELEASES_PAGE_URL` 改为 `bruc3van/dsmatrix`；`user-agent` 改为 `dsmatrix/<version>`；`fallbackReleaseAssetName` 与 `checkForUpdates` 中的缺省文件名前缀改为 `dsmatrix-`；macOS 临时目录改为 `.dsmatrix-update-*`。
+  - [src/pro/bundled-market/index.ts](../../src/pro/bundled-market/index.ts)：`PRESET_INDEX_URL = 'https://dsh-market-pro.com/index.json'`，更新 seat / preset / market 标记名。
+  - [src/pro/tray-and-dock.ts](../../src/pro/tray-and-dock.ts)、[src/pro/shell-preload.ts](../../src/pro/shell-preload.ts)、[src/pro/network/index.ts](../../src/pro/network/index.ts)、[src/pro/agent-runtime/index.ts](../../src/pro/agent-runtime/index.ts)。
+  - [src/pro/security/secret-codec.ts](../../src/pro/security/secret-codec.ts)、[src/pro/security/mac-folder-access.ts](../../src/pro/security/mac-folder-access.ts)（TCC 指引中的系统设置应用条目名为 `DSMatrix`，与 `CFBundleName` 一致）。
+  - [src/pro/enterprise/managed-source.ts](../../src/pro/enterprise/managed-source.ts)（`systemManagedDir` 返回新目录）、[src/pro/enterprise/controller.ts](../../src/pro/enterprise/controller.ts)（`overlaySettings` 移除 `dshDataMode`；深链解析改为 `dsmatrix://`）、[src/pro/enterprise/server-session.ts](../../src/pro/enterprise/server-session.ts)（改用 `OAUTH_CLIENT_ID` 与新回调文案）、[src/pro/enterprise/reconcile.ts](../../src/pro/enterprise/reconcile.ts)（托管块、账本与技能标记改为新名称）、[src/pro/enterprise/policy-plugin.ts](../../src/pro/enterprise/policy-plugin.ts)（`name = 'dsmatrix-policy'` 及 Symbol 名）。
+  - [src/workbench-plugin/index.ts](../../src/workbench-plugin/index.ts)：`name = 'dsmatrix-workbench'`。
+  - [src/workbench-plugin/client/icons.tsx](../../src/workbench-plugin/client/icons.tsx)（个人模式品牌回退名）、[src/workbench-plugin/client/index.ts](../../src/workbench-plugin/client/index.ts)（仓库链接与 toast id）、[src/workbench-plugin/client/styles.ts](../../src/workbench-plugin/client/styles.ts)。
+  - [src/workbench-plugin/client/components/DesktopSettingsTab.tsx](../../src/workbench-plugin/client/components/DesktopSettingsTab.tsx)：移除“共享环境 / 桌面端独立环境”分段按钮组及切换逻辑；保留只读路径展示与内置插件市场开关；新增“从旧版导入”按钮、确认对话框与备份目录路径展示。
+  - [src/workbench-plugin/client/types.ts](../../src/workbench-plugin/client/types.ts)、[src/workbench-plugin/client/locales.ts](../../src/workbench-plugin/client/locales.ts)：更新类型及全部中英文品牌词条，移除共享环境及 `~/.dsh` 文案，新增导入相关词条。
 
 ### 阶段 3：服务端、管理控制台与 CI/CD
 
 - **服务端**：
-  - [apps/server/Dockerfile](../apps/server/Dockerfile)：见第四节第 5 小节。
-  - [apps/server/src/crypto.ts](../apps/server/src/crypto.ts)：`createSealer` 的 salt 改为 `dsmatrix-server`；`open` 增加解码后长度不足 28 字节时抛 `invalid sealed value` 的校验。
-  - [apps/server/src/config.ts](../apps/server/src/config.ts)：全部 `DSH_*` 配置变量改为 `DSMATRIX_*`；默认凭据名改为 `DSMATRIX_ORG_GATEWAY_KEY`；默认数据库路径改为 `sqlite:./data/dsmatrix-server.sqlite`；加入第四节第 2 小节的环境变量检查。
-  - [apps/server/src/main.ts](../apps/server/src/main.ts)：启动日志中的变量名；加入组织签名密钥解密检查。
+  - [apps/server/Dockerfile](../../apps/server/Dockerfile)：见第四节第 5 小节。
+  - [apps/server/src/crypto.ts](../../apps/server/src/crypto.ts)：`createSealer` 的 salt 改为 `dsmatrix-server`；`open` 增加解码后长度不足 28 字节时抛 `invalid sealed value` 的校验。
+  - [apps/server/src/config.ts](../../apps/server/src/config.ts)：全部 `DSH_*` 配置变量改为 `DSMATRIX_*`；默认凭据名改为 `DSMATRIX_ORG_GATEWAY_KEY`；默认数据库路径改为 `sqlite:./data/dsmatrix-server.sqlite`；加入第四节第 2 小节的环境变量检查。
+  - [apps/server/src/main.ts](../../apps/server/src/main.ts)：启动日志中的变量名；加入组织签名密钥解密检查。
   - 新增 `apps/server/src/migrate-legacy.ts`：见第四节第 3 小节。
-  - [apps/server/src/app.ts](../apps/server/src/app.ts)（Cookie 常量、`client_id` 校验）、[apps/server/src/auth.ts](../apps/server/src/auth.ts)（`client_id` 校验与审计 `detail.client`）、[apps/server/src/gateway.ts](../apps/server/src/gateway.ts)（`sk-dsmatrix-` 前缀、`key_alias`、`issued_by`）、[apps/server/src/proxy.ts](../apps/server/src/proxy.ts)（Key 前缀校验、`x-dsmatrix-fallback-model`）、[apps/server/src/mcp-proxy.ts](../apps/server/src/mcp-proxy.ts)（`x-dsmatrix-mcp-refused`）、[apps/server/src/client-releases.ts](../apps/server/src/client-releases.ts)（仅识别 `dsmatrix-` 前缀）、[apps/server/src/runtime-packs.ts](../apps/server/src/runtime-packs.ts)、[apps/server/src/preset-skills-catalog.ts](../apps/server/src/preset-skills-catalog.ts)、[apps/server/preset-skills/manifest.json](../apps/server/preset-skills/manifest.json)、[apps/server/office-skills/manifest.json](../apps/server/office-skills/manifest.json)（Schema 字面量）。
-  - [apps/server/src/compose.ts](../apps/server/src/compose.ts)、[apps/server/src/pages.ts](../apps/server/src/pages.ts)、[apps/server/src/metering.ts](../apps/server/src/metering.ts)、[apps/server/src/market.ts](../apps/server/src/market.ts)、[apps/server/src/migrations.ts](../apps/server/src/migrations.ts)、[apps/server/src/retention.ts](../apps/server/src/retention.ts)、[apps/server/src/password.ts](../apps/server/src/password.ts)（`DUMMY_SALT`）、[apps/server/src/identity/dingtalk.ts](../apps/server/src/identity/dingtalk.ts)、[apps/server/src/identity/wecom.ts](../apps/server/src/identity/wecom.ts)：品牌字符串、环境变量名与注释。[apps/server/src/identity/fingerprint.ts](../apps/server/src/identity/fingerprint.ts) 不改动。
+  - [apps/server/src/app.ts](../../apps/server/src/app.ts)（Cookie 常量、`client_id` 校验）、[apps/server/src/auth.ts](../../apps/server/src/auth.ts)（`client_id` 校验与审计 `detail.client`）、[apps/server/src/gateway.ts](../../apps/server/src/gateway.ts)（`sk-dsmatrix-` 前缀、`key_alias`、`issued_by`）、[apps/server/src/proxy.ts](../../apps/server/src/proxy.ts)（Key 前缀校验、`x-dsmatrix-fallback-model`）、[apps/server/src/mcp-proxy.ts](../../apps/server/src/mcp-proxy.ts)（`x-dsmatrix-mcp-refused`）、[apps/server/src/client-releases.ts](../../apps/server/src/client-releases.ts)（仅识别 `dsmatrix-` 前缀）、[apps/server/src/runtime-packs.ts](../../apps/server/src/runtime-packs.ts)、[apps/server/src/preset-skills-catalog.ts](../../apps/server/src/preset-skills-catalog.ts)、[apps/server/preset-skills/manifest.json](../../apps/server/preset-skills/manifest.json)、[apps/server/office-skills/manifest.json](../../apps/server/office-skills/manifest.json)（Schema 字面量）。
+  - [apps/server/src/compose.ts](../../apps/server/src/compose.ts)、[apps/server/src/pages.ts](../../apps/server/src/pages.ts)、[apps/server/src/metering.ts](../../apps/server/src/metering.ts)、[apps/server/src/market.ts](../../apps/server/src/market.ts)、[apps/server/src/migrations.ts](../../apps/server/src/migrations.ts)、[apps/server/src/retention.ts](../../apps/server/src/retention.ts)、[apps/server/src/password.ts](../../apps/server/src/password.ts)（`DUMMY_SALT`）、[apps/server/src/identity/dingtalk.ts](../../apps/server/src/identity/dingtalk.ts)、[apps/server/src/identity/wecom.ts](../../apps/server/src/identity/wecom.ts)：品牌字符串、环境变量名与注释。[apps/server/src/identity/fingerprint.ts](../../apps/server/src/identity/fingerprint.ts) 不改动。
 - **管理控制台**：
-  - [apps/console/index.html](../apps/console/index.html)、[apps/console/app.js](../apps/console/app.js)、[apps/console/i18n.js](../apps/console/i18n.js)、[apps/console/i18n-en.js](../apps/console/i18n-en.js)、[apps/console/api.js](../apps/console/api.js)、[apps/console/page-settings.js](../apps/console/page-settings.js)（加入地址说明改为 `dsmatrix://join`）、[apps/console/page-updates.js](../apps/console/page-updates.js)、[apps/console/page-profiles.js](../apps/console/page-profiles.js)（默认凭据名、草稿键）、[apps/console/page-market.js](../apps/console/page-market.js)（`COMMUNITY_INDEX`）、[apps/console/page-identity.js](../apps/console/page-identity.js)、[apps/console/page-models.js](../apps/console/page-models.js)、[apps/console/page-mcps.js](../apps/console/page-mcps.js)、[apps/console/page-quotas.js](../apps/console/page-quotas.js)、[apps/console/page-usage.js](../apps/console/page-usage.js)、[apps/console/page-branding.js](../apps/console/page-branding.js)。
+  - [apps/console/index.html](../../apps/console/index.html)、[apps/console/app.js](../../apps/console/app.js)、[apps/console/i18n.js](../../apps/console/i18n.js)、[apps/console/i18n-en.js](../../apps/console/i18n-en.js)、[apps/console/api.js](../../apps/console/api.js)、[apps/console/page-settings.js](../../apps/console/page-settings.js)（加入地址说明改为 `dsmatrix://join`）、[apps/console/page-updates.js](../../apps/console/page-updates.js)、[apps/console/page-profiles.js](../../apps/console/page-profiles.js)（默认凭据名、草稿键）、[apps/console/page-market.js](../../apps/console/page-market.js)（`COMMUNITY_INDEX`）、[apps/console/page-identity.js](../../apps/console/page-identity.js)、[apps/console/page-models.js](../../apps/console/page-models.js)、[apps/console/page-mcps.js](../../apps/console/page-mcps.js)、[apps/console/page-quotas.js](../../apps/console/page-quotas.js)、[apps/console/page-usage.js](../../apps/console/page-usage.js)、[apps/console/page-branding.js](../../apps/console/page-branding.js)。
 - **部署与工作流**：
-  - [deploy/docker-compose.yml](../deploy/docker-compose.yml)、`deploy/.env.example`。
-  - [.github/workflows/ci.yml](../.github/workflows/ci.yml)（数据库测试变量改名）、[.github/workflows/release.yml](../.github/workflows/release.yml)（生成并上传 `dsmatrix-latest.json`，不上传 `latest.json`；更新 Release 标题、cache key 与失败产物名）、[.github/workflows/release-console.yml](../.github/workflows/release-console.yml)（镜像名、Release 标题与数据库测试变量）。
+  - [deploy/docker-compose.yml](../../deploy/docker-compose.yml)、`deploy/.env.example`。
+  - [.github/workflows/ci.yml](../../.github/workflows/ci.yml)（数据库测试变量改名）、[.github/workflows/release.yml](../../.github/workflows/release.yml)（生成并上传 `dsmatrix-latest.json`，不上传 `latest.json`；更新 Release 标题、cache key 与失败产物名）、[.github/workflows/release-console.yml](../../.github/workflows/release-console.yml)（镜像名、Release 标题与数据库测试变量）。
 
 ### 阶段 4：测试脚本、文档与验证
 
@@ -311,13 +311,13 @@ docker compose run --rm server node src/migrate-legacy.ts
      - 现有 `dsh/` 被改名为备份目录；复制失败时现有数据保持不变且请求文件被删除。
      - 两次改名之间中断后重新启动得到完整结果；重复导入结果一致。
      - 仅存在 `~/.dsh`、不存在 `~/.bruc3van-dsh-desktop` 时不显示入口。
-  2. **服务端迁移脚本**（并入 [scripts/check-server.mjs](../scripts/check-server.mjs)，SQLite 与 PostgreSQL 各一次）：
+  2. **服务端迁移脚本**（并入 [scripts/check-server.mjs](../../scripts/check-server.mjs)，SQLite 与 PostgreSQL 各一次）：
      - 用旧 salt 构造含全部密文列的数据库，执行脚本后新版服务端正常启动并能解密。
      - 脚本重复执行结果不变；中途失败时数据库保持原状。
      - 凭据名与预置索引改写、旧设备与旧托管资产清理。
      - 未迁移的数据库与残留 `DSH_*` 变量分别触发启动自检失败。
      - 携带 `x-dsh-*` 头与 `client_id=dsh-desktop-pro` 的请求被拒绝。
-- 更新 [README.md](../README.md)、[README_EN.md](../README_EN.md)、[NOTICE](../NOTICE)、[CONTRIBUTING.md](../CONTRIBUTING.md)、[CHANGELOG.md](../CHANGELOG.md) 及 `docs/` 下全部中英文文档。新增内容：破坏性变更说明、第四节第 4 小节的服务端升级步骤、“从旧版导入”使用说明、老客户端卸载指引。
+- 更新 [README.md](../../README.md)、[README_EN.md](../../README_EN.md)、[NOTICE](../../NOTICE)、[CONTRIBUTING.md](../../CONTRIBUTING.md)、[CHANGELOG.md](../../CHANGELOG.md) 及 `docs/` 下全部中英文文档。新增内容：破坏性变更说明、第四节第 4 小节的服务端升级步骤、“从旧版导入”使用说明、老客户端卸载指引。
 
 ---
 

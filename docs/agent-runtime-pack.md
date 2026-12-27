@@ -461,7 +461,7 @@ zip 里自带的逐文件哈希只能发现文件损坏：造一个恶意 zip，
 - 5.4 的启动时核对照常进行；发现不一致时只停用并上报，不自动修复（客户端没有写权限）。
 - 当前用户能写这个目录时，不把它当作加固部署，按普通的 A 渠道处理。
 
-这一项已完成实现（见 [agent-runtime.ts](../src/main/agent-runtime.ts) 的 `findHardenedSystemRuntime` 与设置页状态展示）。
+这一项已完成实现（历史实现位于旧版 `src/main/agent-runtime.ts` 的 `findHardenedSystemRuntime`，桌面底座迁移后运行时控制逻辑已收敛至 [src/pro/agent-runtime/index.ts](../src/pro/agent-runtime/index.ts)）。
 
 ### 5.8 相关的现有问题
 

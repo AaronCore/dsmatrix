@@ -107,8 +107,6 @@ Linux 更新会按当前安装格式下载并校验 DEB 或 AppImage，然后打
 
 之后在左侧 **插件** → **发现** 里就能直接浏览、筛选、安装插件，安装由官方插件管理器完成。
 
-![首次启动后，插件页的「发现」已列出精选插件](images/dsh-desktop-discover.png)
-
 这份列表来自 [awesome-dsh-plugin-pro](https://github.com/bruc3van/awesome-dsh-plugin-pro)：每日采集带 `dsh-plugin` 标签的仓库，由维护者核实收录条件，排除已归档、停用和不符合条件的项目，按 Star 排序发布精选订阅；数量随数据源更新。**收录不代表安全背书，安装前请自行查看源码和权限。**
 
 规则：

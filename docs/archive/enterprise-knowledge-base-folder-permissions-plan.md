@@ -2,7 +2,7 @@
 
 - 日期：2026-12-20
 - 状态：已实施
-- 基线文档：[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)
+- 基线文档：[enterprise-knowledge-base-design.md](../enterprise-knowledge-base-design.md)
 
 ---
 
@@ -80,7 +80,7 @@ function matchPathPrefix(relPathLower: string, prefixLower: string): boolean {
 
 ## 3. 数据模型与迁移方案（Migration 26）
 
-在 [migrations.ts](../apps/server/src/migrations.ts) 中新增 Migration 26，兼容 PostgreSQL 与 SQLite：
+在 [migrations.ts](../../apps/server/src/migrations.ts) 中新增 Migration 26，兼容 PostgreSQL 与 SQLite：
 
 ```sql
 ALTER TABLE kb_permissions
@@ -110,7 +110,7 @@ CREATE INDEX IF NOT EXISTS kb_permissions_space_prefix
 
 ### 4.1 `ProfileSpec.knowledgeLibrary` 兼容扩展
 
-在 [profile.ts](../packages/protocol/src/profile.ts) 中将 `knowledgeLibrary` 扩展为兼容联合类型：
+在 [profile.ts](../../packages/protocol/src/profile.ts) 中将 `knowledgeLibrary` 扩展为兼容联合类型：
 
 ```ts
 export interface KnowledgeLibraryRef {
@@ -147,7 +147,7 @@ export type KnowledgeLibraryEntry = string | KnowledgeLibraryRef
 ### 5.1 权限解析与分层清单计算（`knowledge-store.ts`）
 
 1. **访问上下文**：
-   - 将 [knowledge-store.ts](../apps/server/src/knowledge-store.ts) 中的 `resolveUserSpaces` 内部计算升级为返回完整前缀集合：
+   - 将 [knowledge-store.ts](../../apps/server/src/knowledge-store.ts) 中的 `resolveUserSpaces` 内部计算升级为返回完整前缀集合：
      - `readPrefixes: string[]`
      - `maintainPrefixes: string[]`
      - `effectiveSyncMode: 'auto' | 'optional'`（只要任一命中该空间的活跃场景包引用即生效为 `auto`）
@@ -182,7 +182,7 @@ export type KnowledgeLibraryEntry = string | KnowledgeLibraryRef
 
 ### 5.3 关联模块适配（`compose.ts` / `identity/sync.ts`）
 
-- [compose.ts](../apps/server/src/compose.ts)：从 `layers` 提取 `spec.knowledgeLibrary` 时统一转为 `KnowledgeLibraryRef[]` 传给 `knowledgeStore.resolveUserSpaces`。
+- [compose.ts](../../apps/server/src/compose.ts)：从 `layers` 提取 `spec.knowledgeLibrary` 时统一转为 `KnowledgeLibraryRef[]` 传给 `knowledgeStore.resolveUserSpaces`。
 - `activeProfileKnowledgeMap` 与归档 `kb_space_in_use` 校验：同时识别字符串 `spaceId` 与对象 `{ spaceId, pathPrefix }`，确保仅引用子目录的场景包也会阻止空间被直接归档。
 - 目录同步与部门删除级联清理 `kb_permissions`：现有 `DELETE FROM kb_permissions WHERE tenant_id = $1 AND target_type = 'department' AND target_id = $2` 自动覆盖全部 `path_prefix` 行。
 
@@ -204,14 +204,14 @@ export type KnowledgeLibraryEntry = string | KnowledgeLibraryRef
    - 每个空间行支持勾选整个空间，同时提供展开按钮按目录树勾选指定子目录；已关联列表以 `空间名 / 目录前缀` 展示。
    - 保持与现有 `spec.knowledgeLibrary` 数据结构兼容，编辑保存时整空间项写字符串、子目录项写 `{ spaceId, pathPrefix }`。
 4. **已知显示问题修复**：
-   - 修复 [page-knowledge.js](../apps/console/page-knowledge.js) 中 CSV 预览 `contentHost.replaceChildren(...)` 传入布尔 `false` 导致表格下方渲染字面量 `false` 的问题。
+   - 修复 [page-knowledge.js](../../apps/console/page-knowledge.js) 中 CSV 预览 `contentHost.replaceChildren(...)` 传入布尔 `false` 导致表格下方渲染字面量 `false` 的问题。
 
 ### 6.2 客户端插件（`packages/knowledge-plugin`）
 
 1. **同步引擎零协议改造**：
    - 服务端在 `manifest` 与 `desired-state` 中已完成过滤；当员工权限从整空间缩减到某子目录或从目录 A 切换至目录 B 时，增量同步自动删除本地不再出现的旧目录文件。
 2. **右侧栏排版与权限反馈**：
-   - 修复 [styles.ts](../packages/knowledge-plugin/src/client/styles.ts) 中 `.dsh_kb_btn` 缺少 `white-space: nowrap; flex-shrink: 0` 导致的按钮换行与长文件名拥挤问题。
+   - 修复 [styles.ts](../../packages/knowledge-plugin/src/client/styles.ts) 中 `.dsh_kb_btn` 缺少 `white-space: nowrap; flex-shrink: 0` 导致的按钮换行与长文件名拥挤问题。
    - 当维护操作（上传、删除、审核投稿）收到服务端 `403 kb_forbidden` 时，在面板内展示明确的范围受限提示。
 
 ---

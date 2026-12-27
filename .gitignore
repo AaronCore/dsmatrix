@@ -3,8 +3,6 @@ node_modules/
 .build/
 .runtime/
 .runtime-archive/
-.agent-runtime/
-.agent-runtime-cache/
 dist/
 release/
 /shots/
