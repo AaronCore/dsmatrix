@@ -1,9 +1,9 @@
 # 统一执行节点、Web 工作台与自主任务调度技术设计
 
-- 日期：2026-12-24
-- 状态：修订定稿（已对齐 `v2.2.0` 协议 v13 / Migration 35 代码基线、安全护栏方案与上游源码契约）
-- 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、知识库空间类型与显式目录 `Migration 33`、多实例设备证明防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
-- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)
+- 日期：2026-12-24（最近修订：2026-12-27）
+- 状态：修订定稿（已对齐 `v2.2.0` 协议 v13 / Migration 35 代码基线、安全护栏方案、上游源码契约，并合入阶段零前置基建交付路线）
+- 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、知识库空间类型与显式目录 `Migration 33`、多实例设备证明防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计按「阶段零（前置基建）→ 阶段一至三」依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
+- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)、[roadmap.md](roadmap.md)
 
 ---
 
@@ -31,7 +31,7 @@
    - 配置按账号（`user_id`，区分 `'human' | 'service'`）合成场景包、安全基线与个人偏好。
    - 归属单一用户的客户端与持久个人容器登记于 `devices` 表（`device_kind` 取值 `'desktop' | 'web_cli' | 'web_managed' | 'computer_node'`，仅 `'desktop'` 计入 `max_devices_per_user` 桌面并发配额）。
    - 跨账号复用的无头 Worker 登记于 `runners` 表（支持绑定 `department_id` 限定部门级私有执行池），按单次 `TaskRun` 动态签发绑定 `(run_id, user_id)` 的短期凭据，并为每次运行分配独立的瞬态 `<runnerRunRoot>/<runId>/dsh-home` 与 `<runnerRunRoot>/<runId>/work`，运行结束后整体销毁，消除跨账号会话日志、知识文件与办公转换缓存残留。
-5. **三阶段同构演进与安全护栏默认内建**：阶段一沉淀的多 Profile 协调器（`@dsmatrix/runtime-reconciler`）、引导宿主（`@dsmatrix/runner`）与宿主管控插件（`@dsmatrix/plugin-enterprise-host`）直接构成阶段二 Web 容器基础镜像；阶段二持久容器叠加固定构建的 Linux `cua-driver`、浏览器环境与按需鉴权 noVNC 层演进为阶段三云端虚拟桌面节点；无头运行与虚拟桌面默认启用 `packages/security-policy` 护栏与 PTC `disableNodeApi: true`。
+5. **前置收敛与三阶段同构演进、安全护栏默认内建**：阶段零先行完成 `packages/runtime-reconciler` 抽离与管理控制台 TypeScript + `esbuild` 工程化收敛，消除跨端对账耦合与前端类型断层；阶段一基于多 Profile 协调器、引导宿主（`@dsmatrix/runner`）与宿主管控插件（`@dsmatrix/plugin-enterprise-host`）构建无头基础镜像；阶段二持久容器叠加固定构建的 Linux `cua-driver`、浏览器环境与按需鉴权 noVNC 层演进为阶段三云端虚拟桌面节点；无头运行与虚拟桌面默认启用 `packages/security-policy` 护栏与 PTC `disableNodeApi: true`。
 
 ### 1.3 总体架构
 
@@ -588,7 +588,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS im_channel_bindings_route
 
 | 路径 | 类型 | 所属阶段 | 主要职责 |
 |---|---|---|---|
-| `packages/runtime-reconciler` | 纯 Node 库 | 阶段一 | 多 Profile 期望状态对账、凭据非空过滤与 `0o600` 写入、插件 `- insert:` 注入、PTC `disableNodeApi` 联动与 YAML `!js` 解析 |
+| `packages/runtime-reconciler` | 纯 Node 库 | 阶段零（0.1） | 从 `src/pro/enterprise/` 抽离的多 Profile 期望状态对账、凭据非空过滤与 `0o600` 写入、插件 `- insert:` 注入、PTC `disableNodeApi` 联动与 YAML `!js` 解析 |
+| `apps/console`（工程化演进） | 管理控制台前端 | 阶段零（0.2） | 现有 41 个 `.js` 源码迁移为 TypeScript + `esbuild` 编译链路，直接导入 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 共享类型，支撑阶段一至三全部新增管理视图 |
 | `packages/runner` | 纯 Node CLI / 守护进程 | 阶段一 | 节点注册、心跳、任务拉取、无密钥环凭据密封、单次运行独立 `dsh-home` + `work` 隔离、父进程本地控制桥与 `dsh` 子进程监护 |
 | `packages/enterprise-host-plugin` | 纯 Host Cordis 插件 | 阶段一至三 | 模块化承载 `auth`（阶段二）、`telemetry`（阶段一）、`scheduleSync`（阶段二）、`remoteApproval`（阶段三），零 Client 代码与零 `@deepseek-ai/*` 静态导入 |
 | `src/workbench-plugin`（演进） | 双端 Cordis 插件 | 阶段二 / 三 | 在保留端侧安全护栏的基础上，支持纯浏览器 Web 挂载、父进程本地控制桥通信、跨端会话目录、成员远程派单与审批卡片 |
@@ -598,10 +599,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS im_channel_bindings_route
 
 ### 5.2 分阶段交付清单与验收条件
 
+```mermaid
+flowchart LR
+  P01["阶段 0.1<br/>抽离 runtime-reconciler<br/>(纯重构 PR)"] --> P02["阶段 0.2<br/>apps/console 迁至 TS + esbuild<br/>(工程化 PR)"]
+  P02 --> P1["阶段一<br/>定时调度与隔离无头执行<br/>(Protocol v14 / M36)"]
+  P1 --> P21["阶段二 2.1<br/>Web CLI 与跨端协同<br/>(Protocol v15 / M37)"]
+  P21 --> P22["阶段二 2.2<br/>中心化托管 Web 平台<br/>(orchestrator + /app 反代)"]
+  P22 --> P3["阶段三<br/>自主电脑节点与审批接管<br/>(Protocol v16 / M38)"]
+```
+
 | 阶段 | 交付范围 | 验收条件 |
 |---|---|---|
-| **阶段一：定时调度与隔离无头执行** | 1. `Migration 36` 与 `PROTOCOL_VERSION = 14`（含部门级 `runners`、`artifact_blobs.last_referenced_at`、`kb_run_tokens`、`proxy_keys` 运行级收窄列、`authenticateDeviceKeyDetailed` 双分支鉴权、`task_run_events` 非空序号唯一约束与 `retention.ts` 运行清理）；<br>2. 管理台服务账号、Runner 令牌（含部门作用域）、定时任务与运行详情视图（遵循三员分立权限）；<br>3. `packages/runtime-reconciler`、`packages/runner`（单次运行独立 `dsh-home` + `work` 隔离、`DSH_TELEMETRY_DISABLED=1`、`--approval-policy never`）、`packages/enterprise-host-plugin`（`telemetry` 子模块）；<br>4. `deploy/Dockerfile.runner`（含 Python 3.12 + Node + LibreOffice + Poppler）接入 `deploy/docker-compose.yml` 受限执行网络。 | 无桌面端在线时，管理台创建绑定服务账号的定时任务，`dsmatrix-runner` 在独立瞬态 `dsh-home` 与 `work` 目录执行任务并在结束后完整销毁目录（后序其他部门任务无法读取前序会话或知识文件）；跨部门任务无法被其他部门私有 Runner 领取；运行级密钥与内联 Skill Bundle 正常生效，越界调用模型/MCP/知识空间在执行面与网关层双双拦截并记入 `run_id` 审计；`tool-document` 与 `present` 正常产出 PDF/Office 文件至 `artifact_blobs`，经知识库 GC 后仍可鉴权下载；`ops` 事件重传幂等零重复；`SIGTERM` 超时准确标记 `timed_out`。 |
-| **阶段二（2.1）：无桌面服务器 Web CLI** | 1. `Migration 37` 中 `user_preferences`、`session_catalog` 与 `PROTOCOL_VERSION = 15`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. 演进 `src/workbench-plugin`（纯浏览器兼容 + 本地控制桥通信）与 `packages/enterprise-host-plugin`（`auth` 子模块）；<br>4. 桌面客户端接入 `user_preferences` 与 `session_catalog` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，浏览器经企业身份认证进入 Web UI 与「企业工作台」；`plugin_manager` 模型工具默认被拦截；父子进程并发切换订阅与刷新令牌零 `session.refresh_reused` 报错；同一账号桌面端与 Web 端偏好及轻量会话目录实时同步。 |
+| **阶段零（0.1）：抽离跨 Profile 对账包** | 1. 新建纯 Node 工作区包 `packages/runtime-reconciler`，从 `src/pro/enterprise/reconcile.ts`、`plugin-sync.ts` 与 YAML `!js` `PATCH_SCHEMA` 抽离多 Profile 对账逻辑与分桶台账（`.dsmatrix-managed.<profile>.json`）；<br>2. 桌面主进程切至调用 `@dsmatrix/runtime-reconciler`（`targetProfile: 'desktop'`），纳入 `tsconfig.json` 与 `scripts/check-architecture-boundaries.mjs` 纯 Node 边界校验；<br>3. 本批次无协议版本或数据库迁移变更，桌面客户端与服务端对外行为保持完全等价。 | `pnpm run typecheck`、`pnpm run lint`、`pnpm run check:architecture`、`pnpm run check:enterprise`、`pnpm run check:pro` 与 `pnpm run smoke:upstream-desktop` 全量通过；`packages/runtime-reconciler` 零 `electron` 依赖且无对 `src/pro/` 的反向引用。 |
+| **阶段零（0.2）：管理控制台 TypeScript + `esbuild` 工程化** | 1. 新增 `tsconfig.console.json` 与控制台构建脚本（`scripts/build-console.mjs`），将 `apps/console/` 现有 41 个 `.js` 文件迁移为 `.ts` 并编译产出至服务端托管静态目录，直接导入 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 类型；<br>2. 同步适配 `scripts/check-identity.mjs`（更新原 `apps/console/package.json` 无构建脚本断言）、`scripts/check-console-logic.mjs`、`apps/server/Dockerfile` 与 `package.json` 构建流水线；<br>3. 保持 `style-src 'self'` CSP、令牌一致性（`check:console-tokens`）与全部路由及界面交互零回归。 | `pnpm run typecheck`、`pnpm run lint`、`pnpm run check:identity`、`pnpm run check:console-tokens`、`pnpm run check:console`、`pnpm run check:console-routes` 与 `pnpm run smoke:server-docker` 全量通过；控制台静态产物与 Docker 镜像冷启动正常加载全部页面。 |
+| **阶段一：定时调度与隔离无头执行** | 1. `Migration 36` 与 `PROTOCOL_VERSION = 14`（含部门级 `runners`、`artifact_blobs.last_referenced_at`、`kb_run_tokens`、`proxy_keys` 运行级收窄列、`authenticateDeviceKeyDetailed` 双分支鉴权、`task_run_events` 非空序号唯一约束与 `retention.ts` 运行清理）；<br>2. 基于阶段零控制台 TS 工程新增服务账号、Runner 令牌（含部门作用域）、定时任务与运行详情视图（遵循三员分立权限）；<br>3. 扩展阶段零 `packages/runtime-reconciler` 支持 `targetProfile: 'headless'`，新建 `packages/runner`（单次运行独立 `dsh-home` + `work` 隔离、父进程本地 Socket 控制桥、`DSH_TELEMETRY_DISABLED=1`、`--approval-policy never`）与 `packages/enterprise-host-plugin`（`telemetry` 子模块）；<br>4. `deploy/Dockerfile.runner`（含 Python 3.12 + Node + LibreOffice + Poppler）接入 `deploy/docker-compose.yml` 受限执行网络。 | 无桌面端在线时，管理台创建绑定服务账号的定时任务，`dsmatrix-runner` 在独立瞬态 `dsh-home` 与 `work` 目录执行任务并在结束后完整销毁目录（后序其他部门任务无法读取前序会话或知识文件）；跨部门任务无法被其他部门私有 Runner 领取；运行级密钥与内联 Skill Bundle 正常生效，越界调用模型/MCP/知识空间在执行面与网关层双双拦截并记入 `run_id` 审计；`tool-document` 与 `present` 正常产出 PDF/Office 文件至 `artifact_blobs`，经知识库 GC 后仍可鉴权下载；`ops` 事件重传幂等零重复；`SIGTERM` 超时准确标记 `timed_out`。 |
+| **阶段二（2.1）：无桌面服务器 Web CLI** | 1. `Migration 37` 中 `user_preferences`、`session_catalog` 与 `PROTOCOL_VERSION = 15`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. 演进 `src/workbench-plugin`（纯浏览器兼容 + 本地控制桥通信）、将桌面主进程接入与 `packages/runner` 共用的父进程本地 Socket 控制桥，并启用 `packages/enterprise-host-plugin` 的 `auth` 子模块；<br>4. 桌面客户端接入 `user_preferences` 与 `session_catalog` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，浏览器经企业身份认证进入 Web UI 与「企业工作台」；`plugin_manager` 模型工具默认被拦截；父子进程并发切换订阅与刷新令牌零 `session.refresh_reused` 报错；同一账号桌面端与 Web 端偏好及轻量会话目录实时同步。 |
 | **阶段二（2.2）：中心化按需托管 Web 平台** | 1. `Migration 37` 中 `web_workspaces` 与 `packages/orchestrator`（支持 `runc` / `runsc`、内存/CPU/磁盘配额与 `dsmatrix-exec-net` 东西向隔离）；<br>2. `/app/:workspaceId/*` 反向代理（满足全部 8 项规则，含 `--no-open`、`--public-url`、双语唤醒过渡页与登出实时断连）；<br>3. 挂载 `packages/enterprise-host-plugin`（`scheduleSync` 子模块，严格区分 `status === 'active'` 的 `scheduledAt`）；<br>4. 休眠容器定时唤醒与静默回收联动。 | 管理服务端零 `docker.sock` 挂载，员工 SSO 登录后展示唤醒过渡页并自动进入隔离的 `dsh --profile web` 容器（容器内无法探测 `postgres:5432` 或其他员工容器）；闲置超期自动休眠保留磁盘数据；已暂停或已结束的个人定时任务不会误唤醒休眠容器，活跃定时任务到期前自动唤醒容器完成投递；控制面登出或停用账号后，已打开的浏览器 WebSocket 连接被立即强制切断。 |
 | **阶段三：自主电脑节点、成员派单与审批接管** | 1. `Migration 38` 与 `PROTOCOL_VERSION = 16`（含 `cua.mode` 兼容裁剪、成员侧 `/v1/runs` / `/v1/computer-nodes` / `/v1/schedules` API 与 `im_channel_bindings`）；<br>2. `deploy/Dockerfile.virtual-desktop`（固定编译 `/usr/local/bin/cua-driver` + `cua-driver-mcp`）与限时鉴权 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」、日常办公机保护策略与工作台「执行与审批」界面；<br>4. `packages/enterprise-host-plugin`（`remoteApproval` 子模块：`tools/pre-execute` 主动拦截 + 双瀑布 + `request_human_takeover`）与企业 IM 回调路由。 | 普通成员在 Web 工作台、桌面工作台或企业 IM 向个人云端虚拟桌面或绑定的物理主机派发多步骤任务，关闭网页后持续执行；`cua-driver-mcp` 桌面动作与敏感业务 MCP 调用在 `tools/pre-execute` 被主动挂起并推送带脱敏参数与截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，仅发起人或授权审批人可接入限时 noVNC（`auditor` 接入被拒），恢复或超时后立即断开画面流并写入哈希链审计。 |
 
@@ -614,8 +626,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS im_channel_bindings_route
    - `'session-telemetry/record'` 脱敏瀑布与 `'deliverables/presented'` 捕获；
    - `ctx.schedule.catalog()`（核验 `scheduledAt` 与 `status` 枚举）及 `ctx.schedule.edit()` 异常/错误码处理；
    - `tools/pre-execute` 主动触发审批、`'approval/request'`、`'user-questions/request'`、`request_human_takeover` 工具注册与 `plugin_manager` / `schedule_*` 真实工具名禁用。
-2. **架构边界静态门禁（扩展 `scripts/check-architecture-boundaries.mjs`）**：将 `packages/runtime-reconciler`、`packages/runner`、`packages/enterprise-host-plugin`、`packages/orchestrator` 纳入扫描与 `UNBOUND_METHOD_TSCONFIGS` 检查，强制校验纯 Node 包零 `electron` 引用、Client 代码零 `node:*` 引用、Host 插件零 `@deepseek-ai/*` 与 `zod` 静态导入，以及 `upstream-patches/patch-manifest.json` 补丁预算零新增。
+2. **架构边界静态门禁（扩展 `scripts/check-architecture-boundaries.mjs`）**：将 `packages/runtime-reconciler`、`packages/runner`、`packages/enterprise-host-plugin`、`packages/orchestrator` 以及阶段 0.2 的 `tsconfig.console.json` 纳入扫描与 `UNBOUND_METHOD_TSCONFIGS` 检查，强制校验纯 Node 包零 `electron` 引用、浏览器端（`client/` 与 `apps/console/`）零 `node:*` 引用、Host 插件零 `@deepseek-ai/*` 与 `zod` 静态导入，以及 `upstream-patches/patch-manifest.json` 补丁预算零新增。
 3. **端到端（E2E）集成验收**：
+   - **阶段零**：0.1 与 0.2 各自独立完成 `pnpm run lint && pnpm run check:ci`（含 PostgreSQL 套件）、`pnpm run smoke:server-docker` 与 `pnpm run smoke:upstream-desktop`，确保纯基建重构零行为回归后再合入阶段一业务变更。
    - **阶段一**：基于真实 PostgreSQL 与 SQLite 双引擎运行——验证服务账号全路径隔离、MCP `identityHeaders` 校验、三员分立（`sysadmin` / `secadmin` / `auditor`）接口权限、跨部门私有 Runner 防越权领取、可移植行锁 `max_concurrency` 门控、`authenticateDeviceKeyDetailed` 运行级密钥鉴权与网关硬 DLP 联动、瞬态 `dsh-home` 销毁无残留、`task_run_events` 中 `ops` 记录重传幂等、`artifact_blobs` 在 `runRetention` 期间的并发上传安全，以及 `LibreOffice` + `Poppler` 文档工具产出。
    - **阶段二**：启动真实 `packages/orchestrator` 与 `dsmatrix web` 容器——验证无密钥环凭据密封、控制桥串行刷新 Token、`/app/:workspaceId/*` 8 项反代规则（含唤醒过渡页、`308` 跳转、Cookie `Path` 隔离、登出即时断开 WebSocket）、`dsmatrix-exec-net` 阻断跨容器与数据库端口直连、活跃/暂停个人定时任务的精准休眠唤醒区分，以及 `session_catalog` 跨端同步。
    - **阶段三**：启动真实 `Dockerfile.virtual-desktop`（含真实 `cua-driver` 二进制与 Xvfb）及 Playwright（使用精确角色与语义选择器）——验证普通成员从工作台与本地 IM 协议桩派发远程任务、GUI 串行队列、`tools/pre-execute` 主动拦截 `mcp__cua-driver-mcp__*` 推送截图审批卡片、`request_human_takeover` 期间 noVNC 鉴权接入（含 `auditor` `403` 拒绝）及恢复后强制断流与哈希链审计完整性。

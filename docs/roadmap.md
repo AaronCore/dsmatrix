@@ -16,22 +16,18 @@
 
 ## 二、近期推进（P1）
 
-### 1. 统一执行平面前置基建
+### 1. 统一执行节点、Web 工作台与自主任务调度（阶段零至阶段三）
 
-作为统一执行平面开发的首个前置批次（自 [v2.2 实施计划](archive/v2.2-remediation-and-optimization-plan.md) 第 5 节转入）：
+详见已定稿设计 [unified-execution-and-automation-design.md](unified-execution-and-automation-design.md)（按阶段零前置基建 + 阶段一至三依次推进，协议演进 `PROTOCOL_VERSION = 14–16`，数据库演进 `Migration 36–38`）：
 
-- **抽离跨 Profile 共享对账包**：从 [src/pro/enterprise/reconcile.ts](../src/pro/enterprise/reconcile.ts) 抽离供 `desktop` / `headless` / `web` 共用的 `packages/runtime-reconciler`，并建立桌面主进程与容器节点共用的父进程本地 Socket 控制桥。
-- **管理控制台工程化迁移**：为 `apps/console/` 建立 TypeScript + `esbuild` 编译链路，将 41 个前端 `.js` 文件迁移为 `.ts`，直接复用 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 共享类型。
+- **阶段零（前置基建，两个独立重构 PR，无协议与数据库变更）**：
+  - **0.1 抽离 `packages/runtime-reconciler`**：从 [src/pro/enterprise/reconcile.ts](../src/pro/enterprise/reconcile.ts) 抽离供 `desktop` / `headless` / `web` 共用的纯 Node 对账包并切回桌面端调用。
+  - **0.2 管理控制台 TypeScript + `esbuild` 工程化**：将 `apps/console/` 现有 41 个 `.js` 文件迁移为 `.ts` 编译链路，直接复用 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 共享类型。
+- **阶段一（无头调度与共享执行池，`PROTOCOL_VERSION = 14`、`Migration 36`）**：交付 `@dsmatrix/runner`（含父进程本地 Socket 控制桥）、纯 Host 管控插件 `@dsmatrix/plugin-enterprise-host`（`telemetry` 子模块）与 `deploy/Dockerfile.runner`，支持服务账号隔离、部门私有 Runner 池、Cron 定时批处理、事件流采集与交付物归档。
+- **阶段二（Web 工作台与跨端协同，`PROTOCOL_VERSION = 15`、`Migration 37`）**：2.1 交付无桌面服务器 Web CLI、桌面主进程接入共享本地控制桥与 `user_preferences`/`session_catalog` 同步；2.2 交付独立容器编排代理（`packages/orchestrator`）、`/app/:workspaceId/*` 反代与休眠唤醒以及 `scheduleSync` 个人定时任务同步。
+- **阶段三（自主电脑节点与人工接管，`PROTOCOL_VERSION = 16`、`Migration 38`）**：交付云端持久化 Linux 虚拟桌面与授权物理机自主执行、高危工具主动前置审批、以及登录与验证码场景的 `request_human_takeover` 限时鉴权 noVNC 人工接管与企业 IM 回调绑定。
 
-### 2. 统一执行节点、Web 工作台与自主任务调度
-
-详见已定稿设计 [unified-execution-and-automation-design.md](unified-execution-and-automation-design.md)（协议演进 `PROTOCOL_VERSION = 14–16`，数据库演进 `Migration 36–38`）：
-
-- **阶段一（无头调度与共享执行池）**：交付 `@dsmatrix/runner` 与纯 Host 管控插件 `@dsmatrix/plugin-enterprise-host`，支持服务账号隔离、部门私有 Runner 池、Cron 定时批处理、事件流采集与交付物归档。
-- **阶段二（托管 Web 工作台与跨端协同）**：交付基于独立容器编排代理（`packages/orchestrator`）的 `dsh --profile web` 工作区、统一认证与实时会话吊销、个人定时任务同步及跨端远程派单。
-- **阶段三（自主电脑节点与人工接管）**：交付云端持久化 Linux 虚拟桌面与授权物理机自主执行、高危工具主动前置审批、以及登录与验证码场景的 `request_human_takeover` 限时鉴权 noVNC 人工接管。
-
-### 3. 企业安全护栏（阶段二）
+### 2. 企业安全护栏（阶段二）
 
 详见 [security-guardrails-design.md](security-guardrails-design.md) 阶段二演进范围：
 
