@@ -217,11 +217,12 @@ export function resolvePathWithNonExistentTail(
   }
 }
 
-export function canonicalizeDirForCompare(dir: string): string {
+export function canonicalizeDirForCompare(dir: string, platform: PathPlatform = process.platform): string {
   try {
     return realpathNative(dir)
   } catch (_missingDir) {
-    return dir
+    const resolved = resolvePathWithNonExistentTail(dir, dir, { platform })
+    return resolved.ok ? resolved.resolved : dir
   }
 }
 
@@ -238,7 +239,7 @@ export function isPathInsideRoot(
     return normCandidate.startsWith(rootWithSlash)
   }
   if (check(root)) return true
-  const canonicalRoot = canonicalizeDirForCompare(root)
+  const canonicalRoot = canonicalizeDirForCompare(root, platform)
   if (canonicalRoot !== root && check(canonicalRoot)) return true
   return false
 }

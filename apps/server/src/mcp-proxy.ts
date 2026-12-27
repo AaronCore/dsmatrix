@@ -365,6 +365,7 @@ interface DlpStreamResult {
   dlpBlocked: boolean
   responseHttpStatus?: number
   rpcSummary?: { error: string | null; completed: boolean }
+  sendResponse?: () => void
 }
 
 async function handleUpstreamResponseWithDlp(
@@ -969,14 +970,23 @@ async function handleUpstreamResponseWithDlp(
       if (totalBytes === 0) {
         chunks.length = 0
         releaseRespBytes()
-        ctx.res.writeHead(upstream.status, {
+        const emptyHeaders = {
           ...(rawType !== null && rawType !== '' ? { 'content-type': rawType } : {}),
           'content-length': '0',
           'cache-control': 'no-store',
           ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-        })
-        ctx.res.end()
-        return { tail: '', cut, type, dlpBlocked: false }
+        }
+        return {
+          tail: '',
+          cut,
+          type,
+          dlpBlocked: false,
+          sendResponse: () => {
+            if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+            ctx.res.writeHead(upstream.status, emptyHeaders)
+            ctx.res.end()
+          },
+        }
       }
 
       const rawBuf = Buffer.concat(chunks, totalBytes)
@@ -1021,15 +1031,26 @@ async function handleUpstreamResponseWithDlp(
           const status = plainOutcome.verdict === 'error_fail_closed' && plainOutcome.httpStatus !== undefined
             ? plainOutcome.httpStatus
             : 400
-          ctx.res.writeHead(status, {
+          const blockHeaders = {
             'content-type': 'application/json; charset=utf-8',
             'content-length': String(Buffer.byteLength(payload, 'utf8')),
             'cache-control': 'no-store',
             'x-dsmatrix-mcp-refused': code,
             ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-          })
-          ctx.res.end(payload)
-          return { tail: payload.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: status, rpcSummary: { error: code, completed: true } }
+          }
+          return {
+            tail: payload.slice(-24_000),
+            cut: false,
+            type: 'application/json',
+            dlpBlocked: true,
+            responseHttpStatus: status,
+            rpcSummary: { error: code, completed: true },
+            sendResponse: () => {
+              if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+              ctx.res.writeHead(status, blockHeaders)
+              ctx.res.end(payload)
+            },
+          }
         }
         if (!isKnownTextType && enforcing) {
           const code = 'dlp_unsupported_content_type'
@@ -1053,34 +1074,63 @@ async function handleUpstreamResponseWithDlp(
               deviceId: dlpCtx.deviceId,
             },
           }).catch(() => undefined)
-          ctx.res.writeHead(400, {
+          const unsupportedHeaders = {
             'content-type': 'application/json; charset=utf-8',
             'content-length': String(Buffer.byteLength(payload, 'utf8')),
             'cache-control': 'no-store',
             'x-dsmatrix-mcp-refused': code,
             ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-          })
-          ctx.res.end(payload)
-          return { tail: payload.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: 400, rpcSummary: { error: code, completed: true } }
+          }
+          return {
+            tail: payload.slice(-24_000),
+            cut: false,
+            type: 'application/json',
+            dlpBlocked: true,
+            responseHttpStatus: 400,
+            rpcSummary: { error: code, completed: true },
+            sendResponse: () => {
+              if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+              ctx.res.writeHead(400, unsupportedHeaders)
+              ctx.res.end(payload)
+            },
+          }
         }
         if (plainOutcome.verdict === 'redact' && plainOutcome.rewroteBody) {
-          ctx.res.writeHead(upstream.status, {
+          const redactedHeaders = {
             'content-type': type,
             'content-length': String(Buffer.byteLength(plainBody, 'utf8')),
             'cache-control': 'no-store',
             ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-          })
-          ctx.res.end(plainBody)
-          return { tail: plainBody.slice(-24_000), cut, type, dlpBlocked: false }
+          }
+          return {
+            tail: plainBody.slice(-24_000),
+            cut,
+            type,
+            dlpBlocked: false,
+            sendResponse: () => {
+              if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+              ctx.res.writeHead(upstream.status, redactedHeaders)
+              ctx.res.end(plainBody)
+            },
+          }
         }
-        ctx.res.writeHead(upstream.status, {
+        const rawHeaders = {
           'content-type': type,
           'content-length': String(rawBuf.byteLength),
           'cache-control': 'no-store',
           ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-        })
-        ctx.res.end(rawBuf)
-        return { tail: rawBody.slice(-24_000), cut, type, dlpBlocked: false }
+        }
+        return {
+          tail: rawBody.slice(-24_000),
+          cut,
+          type,
+          dlpBlocked: false,
+          sendResponse: () => {
+            if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+            ctx.res.writeHead(upstream.status, rawHeaders)
+            ctx.res.end(rawBuf)
+          },
+        }
       }
 
       const extracted = extractMcpResponseSlots(parsedJson)
@@ -1105,28 +1155,48 @@ async function handleUpstreamResponseWithDlp(
         const status = outcome.verdict === 'error_fail_closed' && outcome.httpStatus !== undefined
           ? outcome.httpStatus
           : 200
-        ctx.res.writeHead(status, {
+        const jsonBlockHeaders = {
           'content-type': 'application/json; charset=utf-8',
           'content-length': String(Buffer.byteLength(bodyStr, 'utf8')),
           'cache-control': 'no-store',
           'x-dsmatrix-mcp-refused': code,
           ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-        })
-        ctx.res.end(bodyStr)
-        return { tail: bodyStr.slice(-24_000), cut: false, type: 'application/json', dlpBlocked: true, responseHttpStatus: status, rpcSummary: { error: code, completed: true } }
+        }
+        return {
+          tail: bodyStr.slice(-24_000),
+          cut: false,
+          type: 'application/json',
+          dlpBlocked: true,
+          responseHttpStatus: status,
+          rpcSummary: { error: code, completed: true },
+          sendResponse: () => {
+            if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+            ctx.res.writeHead(status, jsonBlockHeaders)
+            ctx.res.end(bodyStr)
+          },
+        }
       }
 
       const outBody = outcome.verdict === 'redact' && outcome.rewroteBody
         ? JSON.stringify(parsedJson)
         : rawBody
-      ctx.res.writeHead(upstream.status, {
+      const outHeaders = {
         'content-type': type,
         'content-length': String(Buffer.byteLength(outBody, 'utf8')),
         'cache-control': 'no-store',
         ...sessionId !== null && sessionId !== '' && { 'mcp-session-id': sessionId },
-      })
-      ctx.res.end(outBody)
-      return { tail: outBody.slice(-24_000), cut, type, dlpBlocked: false }
+      }
+      return {
+        tail: outBody.slice(-24_000),
+        cut,
+        type,
+        dlpBlocked: false,
+        sendResponse: () => {
+          if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.closed) return
+          ctx.res.writeHead(upstream.status, outHeaders)
+          ctx.res.end(outBody)
+        },
+      }
     } finally {
       releaseRespBytes()
     }
@@ -1317,7 +1387,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         }
         upstreamConsumed = true
         if (activeDlp !== undefined && activeDlp.enabled && securityStore !== undefined) {
-          await handleUpstreamResponseWithDlp(ctx, upstream, abort, idle, {
+          const resStream = await handleUpstreamResponseWithDlp(ctx, upstream, abort, idle, {
             store,
             securityStore,
             dlp: activeDlp,
@@ -1326,6 +1396,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
             endpoint: MCP_PROXY_PREFIX + '/' + item.id,
             budget,
           })
+          resStream.sendResponse?.()
         } else {
           await streamUpstreamResponse(ctx, upstream, abort, idle)
         }
@@ -1668,6 +1739,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
         else if (dlpBlocked) recordStatus = 'refused'
         await recordCalls(recordStatus, streamed.responseHttpStatus ?? upstream.status, error)
       }
+      streamed.sendResponse?.()
       if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
       releaseBytes()

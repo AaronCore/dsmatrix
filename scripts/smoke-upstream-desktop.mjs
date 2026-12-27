@@ -212,6 +212,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
   ].join('\n')
 
   const scratch = mkdtempSync(join(tmpdir(), 'dsmatrix-smoke-'))
+  let child = null
   try {
     const probePath = join(scratch, 'probe.mjs')
     writeFileSync(probePath, probeScript, 'utf8')
@@ -248,7 +249,6 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
       'utf8',
     )
     const secret = randomBytes(32).toString('base64url')
-    let child = null
     const ready = await new Promise((resolveReady, rejectReady) => {
       child = spawn(
         electronBin,

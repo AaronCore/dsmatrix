@@ -412,13 +412,13 @@ function expandPatternBase(pattern: string, context: FileEvaluationContext): str
   const platform = context.platform ?? process.platform
   let expanded = pattern.trim()
   if (expanded === '~') {
-    expanded = canonicalizeDirForCompare(context.homeDir)
+    expanded = canonicalizeDirForCompare(context.homeDir, platform)
   } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
-    expanded = join(canonicalizeDirForCompare(context.homeDir), expanded.slice(2))
+    expanded = join(canonicalizeDirForCompare(context.homeDir, platform), expanded.slice(2))
   } else if (expanded.startsWith('<clientHome>/')) {
-    expanded = join(canonicalizeDirForCompare(context.clientHome), expanded.slice('<clientHome>/'.length))
+    expanded = join(canonicalizeDirForCompare(context.clientHome, platform), expanded.slice('<clientHome>/'.length))
   } else if (expanded.startsWith('<workspace>/')) {
-    expanded = join(canonicalizeDirForCompare(context.workspaceDir), expanded.slice('<workspace>/'.length))
+    expanded = join(canonicalizeDirForCompare(context.workspaceDir, platform), expanded.slice('<workspace>/'.length))
   }
   return normalizePathForCompare(expanded, platform)
 }
