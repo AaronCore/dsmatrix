@@ -2,7 +2,7 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [Unreleased]
+## [2.2.0] - 2026-12-27
 
 ### 新功能
 
@@ -13,17 +13,19 @@
 ### 改进
 
 - **管理控制台持久化外壳局部路由**：控制台顶栏与左侧导航栏在首次挂载后保持常驻，路由切换仅更新激活项样式、面包屑与主内容区，导航徽标计数改为后台静默差分刷新，消除切页整屏闪烁并保留侧边导航滚动位置。
-- **多实例 PostgreSQL 高可用状态一致性增强**：引入跨副本分布式领主锁（`pg_try_advisory_lock`），防止定时通讯录同步与留存清理任务在多实例下并发冲突；在线修改身份源配置时通过 `pg_notify('identity')` 实时广播各实例重载并清空 OIDC 元数据与 JWKS 缓存；`metering` 与 `market` 内存缓存代数绑定至 `store.cacheVersion()` 并在配额与上游变更时即时失效；共享卷 `.tmp-*` 残留文件改由留存清理任务按 1 小时宽限周期清理，避免多实例滚动启动误删在途上传临时文件。
+- **多实例 PostgreSQL 高可用状态一致性增强**：引入跨副本分布式领主锁（`pg_try_advisory_lock` 与数据库迁移阻塞咨询锁），防止多实例并发执行数据库迁移、定时通讯录同步与留存清理任务；在线修改身份源配置时通过 `pg_notify('identity')` 实时广播各实例重载并清空 OIDC 元数据与 JWKS 缓存；`compose`、`metering` 与 `market` 内存缓存代数绑定至 `store.cacheVersion()` 并在配额与上游变更时即时失效；共享卷 `.tmp-*` 残留文件改由留存清理任务按 1 小时宽限周期清理，避免多实例滚动启动误删在途上传临时文件。
 - **四平台自定义 Agent 运行时包分发**：协议 `PROTOCOL_VERSION = 13` 扩展自定义运行时包支持平台至 `win-x64`、`mac-arm64`、`mac-x64`、`linux-x64`，管理控制台运行时包上传与展示同步适配四平台。
+- **多场景包更新策略严格合并与审计链分批校验**：同时命中多个场景包时，`updates.force` 改为取逻辑或、`updates.minVersion` 按语义版本取较高者；审计日志哈希链校验改为分批游标读取并衔接 `audit_checkpoints`；服务端容器 `HEALTHCHECK` 改为读取 `${PORT:-8080}`。
 
 ### 安全加固
 
-- **模型网关入站二进制附件与 MCP 代理响应硬 DLP**：按 MIME 类型分流检测 data URI 二进制附件及 `/llm/v1/responses` `input_file`、`input_audio` 载荷，消除纯文本敏感词对 Base64 二进制块的误报与漏检；为 MCP 代理网关补齐 JSON 响应与 POST/GET SSE 流式事件的硬 DLP 拦截。
-- **跨实例防爆破锁定与设备证明防重放**：密码登录失败计数与锁定状态改用数据库原子条件更新，消除多实例并发绕过风险；新增数据库表 `used_device_proofs` 作为设备请求证明 5 分钟时间窗的二级防重放校验并纳入周期清理。
+- **模型网关入站二进制附件与 MCP 代理响应硬 DLP**：按 MIME 类型分流检测 data URI 二进制附件及 `/llm/v1/responses` `input_file`、`input_audio` 载荷，消除纯文本敏感词对 Base64 二进制块的误报与漏检；为 MCP 代理网关补齐 JSON 响应与 POST/GET SSE 流式事件的硬 DLP 拦截，并在强制模式下对非白名单媒体类型执行 fail-closed 拦截（记录实际拦截 HTTP 状态码至 `mcp_requests`）。
+- **跨实例防爆破锁定、设备证明防重放与密码校验限流**：密码登录失败计数与锁定状态改用数据库原子条件更新，消除多实例并发绕过风险；新增数据库表 `used_device_proofs` 作为设备请求证明 5 分钟时间窗的二级防重放校验并纳入周期清理；设备证明签名严格校验标准 Base64 编码与 64 字节 Ed25519 签名长度；`scrypt` 密码哈希增加并发槽上限（8）防止高并发 CPU 耗尽。
+- **管理边界与外部输入校验加固**：三员分立 `secadmin` 角色不再下发企业知识库空间配置；OIDC 发现文档增加端点 URL 合法性校验；托管插件市场上传的 SVG 图标接入安全清洗校验；协议层与安全策略引擎补齐 ReDoS 交错量词回溯检测及单调收紧合并规则。
 
 ### 升级兼容性说明
 
-本版本协议版本由 `PROTOCOL_VERSION = 12` 升级至 `13`，新增增量数据库迁移 **Migration 34**（`used_device_proofs` 设备证明防重放表）与 **Migration 35**（`kb_documents`/`kb_folders` 增量修订列 `change_revision`、`kb_folders.deleted_at` 与 `kb_document_search` 全文检索索引表，兼容 PostgreSQL GIN 与 SQLite FTS5，服务端启动时自动执行迁移并回填既有文档元数据索引）。企业部署请按标准顺序先升级管理服务端至 `console-v2.2.0`，再升级桌面客户端至 `v2.2.0`；存量 `v2.1.3` 及更早桌面客户端连接本版本服务端时，服务端将通过 `ComposeCapabilities` 自动裁剪 `mac-x64` 与 `linux-x64` 运行时包字段并保留 `/v1/knowledge/spaces/:spaceId/manifest` 全量接口向下兼容。
+本版本协议版本由 `PROTOCOL_VERSION = 12` 升级至 `13`，新增增量数据库迁移 **Migration 34**（`used_device_proofs` 设备证明防重放表）与 **Migration 35**（`kb_spaces.min_incremental_revision`、`kb_documents`/`kb_folders` 增量修订列 `change_revision`、`kb_folders.deleted_at` 与 `kb_document_search` 全文检索索引表，兼容 PostgreSQL GIN 与 SQLite FTS5）。启动迁移阶段仅回填既有文档元数据索引，正文全文索引由留存任务在启动后及每小时后台分批提取补齐（每批 50 篇）；PostgreSQL 多实例部署须确保数据库连接支持会话级咨询锁与 `LISTEN/NOTIFY`（若使用 PgBouncer 须避免事务池模式）。企业部署请按标准顺序先升级管理服务端至 `console-v2.2.0`，再升级桌面客户端至 `v2.2.0`；存量 `v2.1.3` 及更早桌面客户端连接本版本服务端时，服务端将通过 `ComposeCapabilities` 自动裁剪 `mac-x64` 与 `linux-x64` 运行时包字段（并对协议 `< 8` 的旧端裁剪 `cua` 字段）且保留 `/v1/knowledge/spaces/:spaceId/manifest` 全量接口向下兼容。
 
 ## [2.1.3] - 2026-12-26
 
